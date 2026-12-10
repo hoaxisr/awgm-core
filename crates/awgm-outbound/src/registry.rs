@@ -587,6 +587,56 @@ pub async fn probe_outbound_delay_timed(
         .context("delay test timed out")?
 }
 
+const PROBE_TARGETS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+
+pub async fn probe_builtin_targets(ob: OutboundRef, timeout_ms: u64) -> Result<(u32, u32)> {
+    let until = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 60_000));
+    let mut last = anyhow::anyhow!("no probe target");
+    for (i, host) in PROBE_TARGETS.iter().enumerate() {
+        let left = until.saturating_duration_since(Instant::now());
+        let budget = left / (PROBE_TARGETS.len() - i) as u32;
+        match probe_target_once(&ob, host, budget).await {
+            Ok(t) => return Ok(t),
+            Err((connected, e)) => {
+                last = e;
+                if !connected {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+async fn probe_target_once(
+    ob: &OutboundRef,
+    host: &str,
+    budget: Duration,
+) -> std::result::Result<(u32, u32), (bool, anyhow::Error)> {
+    let start = Instant::now();
+    let elapsed_ms = |s: Instant| s.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
+    let target = TargetAddr::from_host_port(host, 80);
+    let mut stream = match tokio::time::timeout(budget, ob.dial_tcp(&target)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err((false, e)),
+        Err(_) => return Err((false, anyhow::anyhow!("{host}: connect timed out"))),
+    };
+    let hs_ms = elapsed_ms(start);
+    let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let io = async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let mut b = [0u8; 1];
+        stream.read(&mut b).await
+    };
+    match tokio::time::timeout(budget.saturating_sub(start.elapsed()), io).await {
+        Ok(Ok(n)) if n > 0 => Ok((hs_ms, elapsed_ms(start))),
+        Ok(Ok(_)) => Err((true, anyhow::anyhow!("{host}: the target sent no data"))),
+        Ok(Err(e)) => Err((true, anyhow::anyhow!("{host}: {e}"))),
+        Err(_) => Err((true, anyhow::anyhow!("{host}: no answer in time"))),
+    }
+}
+
 pub async fn probe_outbound_delay(ob: OutboundRef, url: &str, timeout_ms: u64) -> Result<u32> {
     probe_outbound_delay_timed(ob, url, timeout_ms)
         .await
@@ -683,6 +733,119 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream};
+
+    enum Step {
+        DialErr,
+        Silent,
+        Answer(&'static [u8]),
+    }
+
+    struct ScriptedOutbound {
+        steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
+        seen: Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+    }
+
+    impl Outbound for ScriptedOutbound {
+        fn tag(&self) -> &str {
+            "scripted"
+        }
+
+        fn kind(&self) -> &'static str {
+            "Scripted"
+        }
+
+        fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async move {
+                let step = self
+                    .steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected dial");
+                let answer: Option<&'static [u8]> = match step {
+                    Step::DialErr => bail!("dial refused"),
+                    Step::Silent => None,
+                    Step::Answer(b) => Some(b),
+                };
+                let (client, mut server) = tokio::io::duplex(4096);
+                let seen = Arc::clone(&self.seen);
+                let to = target.to_string();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match server.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    seen.lock().unwrap().push((to, req));
+                    if let Some(b) = answer {
+                        let _ = server.write_all(b).await;
+                    }
+                });
+                Ok(Box::new(client) as ProxyStream)
+            })
+        }
+
+        fn dial_udp<'a>(
+            &'a self,
+            _target: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+            Box::pin(async move { bail!("no udp") })
+        }
+    }
+
+    async fn probe_with(steps: Vec<Step>) -> (Result<(u32, u32)>, Vec<(String, Vec<u8>)>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ob: OutboundRef = Arc::new(ScriptedOutbound {
+            steps: std::sync::Mutex::new(steps.into()),
+            seen: Arc::clone(&seen),
+        });
+        let r = probe_builtin_targets(ob, 2000).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let seen = seen.lock().unwrap().clone();
+        (r, seen)
+    }
+
+    #[tokio::test]
+    async fn builtin_probe_accepts_any_answer_from_first_target() {
+        let (r, seen) = probe_with(vec![Step::Answer(b"HTTP/1.1 301 Moved")]).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "1.1.1.1:80");
+        assert_eq!(
+            seen[0].1,
+            b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_probe_moves_to_second_target_when_first_is_silent() {
+        let (r, seen) = probe_with(vec![Step::Silent, Step::Answer(b"x")]).await;
+        assert!(r.is_ok(), "{r:?}");
+        let targets: Vec<&str> = seen.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(targets, ["1.1.1.1:80", "8.8.8.8:80"]);
+        assert_eq!(
+            seen[1].1,
+            b"GET / HTTP/1.1\r\nHost: 8.8.8.8\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_probe_does_not_retry_a_node_that_failed_to_connect() {
+        let (r, seen) = probe_with(vec![Step::DialErr]).await;
+        assert!(r.is_err());
+        assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn builtin_probe_fails_when_both_targets_are_silent() {
+        let (r, seen) = probe_with(vec![Step::Silent, Step::Silent]).await;
+        assert!(r.is_err());
+        assert_eq!(seen.len(), 2);
+    }
 
     #[test]
     fn formats_rfc3339_utc_correctly() {

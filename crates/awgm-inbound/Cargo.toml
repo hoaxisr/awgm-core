@@ -1,0 +1,22 @@
+[package]
+name = "awgm-inbound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+base64.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+portable-atomic.workspace = true
+socket2.workspace = true
+libc.workspace = true
+ipnet.workspace = true
+smoltcp.workspace = true
+log.workspace = true
+awgm-proto.workspace = true
+awgm-router.workspace = true
+awgm-outbound.workspace = true

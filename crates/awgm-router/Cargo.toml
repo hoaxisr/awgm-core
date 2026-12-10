@@ -1,0 +1,24 @@
+[package]
+name = "awgm-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+socket2.workspace = true
+ipnet.workspace = true
+lru.workspace = true
+regex-lite.workspace = true
+flate2.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+quinn.workspace = true
+log.workspace = true
+awgm-proto.workspace = true
+awgm-crypto.workspace = true

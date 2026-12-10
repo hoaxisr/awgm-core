@@ -1,0 +1,42 @@
+[package]
+name = "awgm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "awgm-core"
+path = "src/main.rs"
+
+[features]
+default = ["full"]
+full = ["servers", "scout", "desync"]
+lite = []
+servers = ["dep:awgm-servers"]
+scout = ["dep:awgm-scout", "awgm-api/scout"]
+desync = ["dep:awgm-desync", "awgm-outbound/desync", "awgm-api/desync"]
+aws-lc = ["awgm-crypto/aws-lc"]
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+ipnet.workspace = true
+portable-atomic.workspace = true
+awgm-proto.workspace = true
+awgm-crypto.workspace = true
+awgm-router.workspace = true
+awgm-outbound = { workspace = true, default-features = false }
+awgm-inbound.workspace = true
+awgm-api = { workspace = true, default-features = false }
+awgm-servers = { workspace = true, optional = true }
+awgm-scout = { workspace = true, optional = true }
+awgm-desync = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

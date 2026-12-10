@@ -1,0 +1,28 @@
+[package]
+name = "awgm-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["scout", "desync"]
+scout = ["dep:awgm-scout", "dep:tokio-util"]
+desync = ["awgm-outbound/desync"]
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, optional = true }
+subtle.workspace = true
+sha1.workspace = true
+base64.workspace = true
+socket2.workspace = true
+zeroize.workspace = true
+log.workspace = true
+awgm-proto.workspace = true
+awgm-router.workspace = true
+awgm-outbound.workspace = true
+awgm-scout = { workspace = true, optional = true }

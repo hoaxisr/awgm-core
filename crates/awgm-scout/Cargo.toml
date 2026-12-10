@@ -1,0 +1,27 @@
+[package]
+name = "awgm-scout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+awgm-proto.workspace = true
+awgm-outbound.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

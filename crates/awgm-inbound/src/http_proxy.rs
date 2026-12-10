@@ -1,0 +1,819 @@
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+
+use awgm_proto::TargetAddr;
+use awgm_proto::config::{InboundConfig, InboundUser};
+
+use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::socks::handle_socks5_stream;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn run_http_or_mixed_inbound(
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    mixed: bool,
+) -> Result<()> {
+    let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
+    let port = cfg
+        .listen_port
+        .ok_or_else(|| anyhow::anyhow!("inbound '{}' missing listen_port", cfg.tag))?;
+    let bind_addr = parse_listen_addr(host, port)?;
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("bind inbound '{}' on {}", cfg.tag, bind_addr))?;
+    serve_http_or_mixed_listener(listener, cfg, rt, mixed).await
+}
+
+pub async fn serve_http_or_mixed_listener(
+    listener: TcpListener,
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    mixed: bool,
+) -> Result<()> {
+    let bind_addr = listener.local_addr()?;
+    let kind = if mixed { "Mixed (SOCKS5+HTTP)" } else { "HTTP" };
+    log::info!("{} inbound '{}' listening on {}", kind, cfg.tag, bind_addr);
+
+    let cfg = Arc::new(cfg);
+    loop {
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => match e.kind() {
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset => continue,
+                _ => {
+                    log::warn!("{} inbound '{}' accept error: {e}; retrying", kind, cfg.tag);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let peer = normalize_sockaddr(peer);
+        let _ = stream.set_nodelay(true);
+        let cfg_c = Arc::clone(&cfg);
+        let rt_c = Arc::clone(&rt);
+        tokio::spawn(async move {
+            let res = if mixed {
+                let mut first = [0u8; 1];
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await {
+                    Ok(Ok(_)) if first[0] == 0x05 => {
+                        handle_socks5_stream(stream, peer, &cfg_c, rt_c, true).await
+                    }
+                    Ok(Ok(_)) => {
+                        handle_http_stream(stream, peer, &cfg_c, rt_c, Some(first[0])).await
+                    }
+                    Ok(Err(e)) => Err(e.into()),
+                    Err(_) => Err(anyhow::anyhow!("mixed inbound handshake timeout")),
+                }
+            } else {
+                handle_http_stream(stream, peer, &cfg_c, rt_c, None).await
+            };
+            if let Err(e) = res {
+                log::debug!("http/mixed {} error: {e:#}", peer);
+            }
+        });
+    }
+}
+
+/// Constant-time HTTP `Proxy-Authorization: Basic <b64>` validator (C1).
+pub(crate) fn verify_http_proxy_auth(auth_header: Option<&str>, users: &[InboundUser]) -> bool {
+    if users.is_empty() {
+        return true;
+    }
+    let Some(hdr) = auth_header else {
+        return false;
+    };
+    let mut parts = hdr.split_whitespace();
+    let Some(scheme) = parts.next() else {
+        return false;
+    };
+    let Some(token) = parts.next() else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
+        return false;
+    };
+    let Ok(cred) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = cred.split_once(':') else {
+        return false;
+    };
+    let ub = user.as_bytes();
+    let pb = pass.as_bytes();
+    users.iter().any(|u| {
+        let eu = u.username.as_bytes();
+        let ep = u.password.as_bytes();
+        ub.len() == eu.len() && pb.len() == ep.len() && bool::from(ub.ct_eq(eu) & pb.ct_eq(ep))
+    })
+}
+
+async fn handle_http_stream(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    cfg: &InboundConfig,
+    rt: Arc<InboundRuntime>,
+    first_byte: Option<u8>,
+) -> Result<()> {
+    let mut header_buf = Vec::with_capacity(2048);
+    if let Some(b) = first_byte {
+        header_buf.push(b);
+    }
+
+    let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        loop {
+            if let Some(pos) = find_crlf_crlf(&header_buf) {
+                return Ok::<usize, anyhow::Error>(pos);
+            }
+            if header_buf.len() > 16_384 {
+                bail!("HTTP request header too large");
+            }
+            let mut tmp = [0u8; 2048];
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                bail!("EOF before HTTP headers complete");
+            }
+            header_buf.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await
+    .context("HTTP proxy handshake timeout")??;
+
+    let head_bytes = &header_buf[..header_end];
+    let leftover = header_buf[header_end + 4..].to_vec();
+    let head_str = std::str::from_utf8(head_bytes).context("invalid UTF-8 HTTP header")?;
+    if !validate_http_head_lines(head_str) {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        bail!("malformed HTTP header lines (bare CR/LF or invalid header name)");
+    }
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty HTTP request"))?;
+
+    // C1: Enforce Proxy-Authorization when `users` is configured on HTTP or Mixed inbound.
+    if !cfg.users.is_empty() {
+        let mut proxy_auth: Option<&str> = None;
+        for line in head_str.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("proxy-authorization")
+            {
+                proxy_auth = Some(v.trim());
+                break;
+            }
+        }
+        if !verify_http_proxy_auth(proxy_auth, &cfg.users) {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"awgm-core\"\r\n\
+                      Content-Length: 0\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await;
+            bail!("HTTP proxy authentication failed");
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target_str = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let target = TargetAddr::parse_host_port(target_str)
+            .unwrap_or_else(|_| TargetAddr::from_host_port(target_str, 443));
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        let init = if leftover.is_empty() {
+            None
+        } else {
+            Some(leftover)
+        };
+        return relay_tcp(
+            rt,
+            &cfg.tag,
+            "http",
+            peer,
+            stream,
+            target,
+            init,
+            cfg.sniff,
+            cfg.sniff_override_destination,
+        )
+        .await;
+    }
+
+    let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
+        match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        }
+    } else {
+        let mut host_hdr = "";
+        for line in head_str.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("host")
+            {
+                host_hdr = v.trim();
+                break;
+            }
+        }
+        (host_hdr, target_str)
+    };
+
+    if host_port.is_empty() {
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        bail!("HTTP proxy request missing host");
+    }
+
+    let target = TargetAddr::parse_host_port(host_port)
+        .unwrap_or_else(|_| TargetAddr::from_host_port(host_port, 80));
+
+    let Ok((rebuilt, body_mode)) =
+        rebuild_plain_http_request(method, origin_path, version, head_str, &leftover)
+    else {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        bail!("ambiguous or invalid HTTP proxy request framing");
+    };
+
+    // M5 + H2: Enforce strict single-request body framing (both Content-Length and chunked)
+    // and wake `up_fut` immediately on origin response EOF so keep-alive / pipelined follow-up
+    // requests (and Proxy-Authorization headers) can NEVER leak to the origin server.
+    let guarded = SingleHttpReqStream {
+        inner: stream,
+        body_mode,
+        resp_done: false,
+        read_waker: None,
+    };
+
+    relay_tcp(
+        rt,
+        &cfg.tag,
+        "http",
+        peer,
+        guarded,
+        target,
+        Some(rebuilt),
+        cfg.sniff,
+        cfg.sniff_override_destination,
+    )
+    .await
+}
+
+/// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,
+/// and no whitespace or control characters in header field names (preventing request smuggling).
+fn validate_http_head_lines(head_str: &str) -> bool {
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return false;
+    };
+    if req_line.is_empty() || req_line.contains(['\r', '\n']) {
+        return false;
+    }
+    for line in lines {
+        if line.contains(['\r', '\n']) {
+            return false;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReqBodyMode {
+    Tunnel,
+    Fixed(u64),
+    Chunked(ChunkedTracker),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkedState {
+    SizeLine,
+    Data(u64),
+    DataCr,
+    DataLf,
+    Trailers { at_line_start: bool, saw_cr: bool },
+    Done,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ChunkedTracker {
+    state: ChunkedState,
+    line_buf: Vec<u8>,
+}
+
+impl ChunkedTracker {
+    fn new() -> Self {
+        Self {
+            state: ChunkedState::SizeLine,
+            line_buf: Vec::new(),
+        }
+    }
+
+    /// Consumes bytes belonging to a single HTTP/1.1 chunked body and returns
+    /// `(bytes_consumed_for_this_body, body_complete)`. Any bytes after `consumed` belong to a
+    /// pipelined follow-up request and MUST NOT be forwarded to the first origin.
+    fn feed(&mut self, data: &[u8]) -> io::Result<(usize, bool)> {
+        let mut i = 0;
+        while i < data.len() {
+            match self.state {
+                ChunkedState::Done => return Ok((i, true)),
+                ChunkedState::SizeLine => {
+                    let b = data[i];
+                    i += 1;
+                    if b == b'\n' {
+                        if self.line_buf.last() != Some(&b'\r') {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "bare LF in chunk size line",
+                            ));
+                        }
+                        self.line_buf.pop();
+                        let line = std::str::from_utf8(&self.line_buf).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 chunk size")
+                        })?;
+                        // L1: RFC 9112 §7.1 `chunk-size = 1*HEXDIG` (no leading whitespace, no +/- sign)
+                        let hex_part = match line.split_once(';') {
+                            Some((sz_s, _)) => sz_s.trim_end_matches([' ', '\t']),
+                            None => line,
+                        };
+                        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid chunk size syntax",
+                            ));
+                        }
+                        let sz = u64::from_str_radix(hex_part, 16).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid hex chunk size")
+                        })?;
+                        self.line_buf.clear();
+                        if sz == 0 {
+                            self.state = ChunkedState::Trailers {
+                                at_line_start: true,
+                                saw_cr: false,
+                            };
+                        } else {
+                            self.state = ChunkedState::Data(sz);
+                        }
+                    } else {
+                        if self.line_buf.len() >= 1024 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "chunk size line too long",
+                            ));
+                        }
+                        self.line_buf.push(b);
+                    }
+                }
+                ChunkedState::Data(rem) => {
+                    let avail = (data.len() - i) as u64;
+                    let take = rem.min(avail) as usize;
+                    i += take;
+                    let left = rem - take as u64;
+                    self.state = if left == 0 {
+                        ChunkedState::DataCr
+                    } else {
+                        ChunkedState::Data(left)
+                    };
+                }
+                ChunkedState::DataCr => {
+                    if data[i] != b'\r' {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "expected CR after chunk data",
+                        ));
+                    }
+                    i += 1;
+                    self.state = ChunkedState::DataLf;
+                }
+                ChunkedState::DataLf => {
+                    if data[i] != b'\n' {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "expected LF after chunk data",
+                        ));
+                    }
+                    i += 1;
+                    self.state = ChunkedState::SizeLine;
+                }
+                ChunkedState::Trailers {
+                    at_line_start,
+                    saw_cr,
+                } => {
+                    let b = data[i];
+                    i += 1;
+                    if saw_cr {
+                        if b != b'\n' {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "bare CR in chunk trailers",
+                            ));
+                        }
+                        if at_line_start {
+                            self.state = ChunkedState::Done;
+                            return Ok((i, true));
+                        }
+                        self.state = ChunkedState::Trailers {
+                            at_line_start: true,
+                            saw_cr: false,
+                        };
+                    } else if b == b'\r' {
+                        self.state = ChunkedState::Trailers {
+                            at_line_start,
+                            saw_cr: true,
+                        };
+                    } else if b == b'\n' {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "bare LF in chunk trailers",
+                        ));
+                    } else {
+                        self.state = ChunkedState::Trailers {
+                            at_line_start: false,
+                            saw_cr: false,
+                        };
+                    }
+                }
+            }
+        }
+        Ok((i, matches!(self.state, ChunkedState::Done)))
+    }
+}
+
+/// Rewrites a plain HTTP proxy request for forwarding to the origin server:
+/// strips `Proxy-*`, `Connection`, `Keep-Alive`, and any hop-by-hop headers named in `Connection`,
+/// appends `Connection: close` (unless a valid `Connection: Upgrade` + `Upgrade` is requested),
+/// and returns the exact body framing tracker.
+fn rebuild_plain_http_request(
+    method: &str,
+    origin_path: &str,
+    version: &str,
+    head_str: &str,
+    leftover: &[u8],
+) -> Result<(Vec<u8>, ReqBodyMode)> {
+    if !validate_http_head_lines(head_str) {
+        bail!("malformed HTTP header lines");
+    }
+
+    let mut hop_headers: Vec<String> = Vec::new();
+    let mut conn_has_upgrade = false;
+    let mut has_upgrade_hdr = false;
+    let mut te_codings: Vec<String> = Vec::new();
+    let mut content_length: Option<u64> = None;
+
+    for line in head_str.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if t == "upgrade" {
+                        conn_has_upgrade = true;
+                    } else if matches!(t.as_str(), "content-length" | "transfer-encoding" | "host")
+                    {
+                        // M1: Never allow Connection to strip end-to-end framing or routing headers.
+                        bail!("Connection header cannot nominate end-to-end header '{t}'");
+                    } else if !t.is_empty() {
+                        hop_headers.push(t);
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("upgrade") && !val.is_empty() {
+                has_upgrade_hdr = true;
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                // M2: Collect every transfer-coding across all TE headers in strict order.
+                for tok in val.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if t.is_empty() {
+                        bail!("empty transfer-coding in Transfer-Encoding header");
+                    }
+                    te_codings.push(t);
+                }
+            } else if key.eq_ignore_ascii_case("content-length") {
+                // L1: RFC 9110 §8.6 `Content-Length = 1*DIGIT` (no leading `+` sign).
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    bail!("invalid Content-Length header");
+                }
+                let parsed = val
+                    .parse::<u64>()
+                    .context("invalid Content-Length header")?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    bail!("conflicting Content-Length headers");
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+    let has_transfer_encoding = !te_codings.is_empty();
+    if has_transfer_encoding && content_length.is_some() {
+        bail!("conflicting Transfer-Encoding and Content-Length");
+    }
+    if has_transfer_encoding {
+        let chunked_count = te_codings
+            .iter()
+            .filter(|t| t.as_str() == "chunked")
+            .count();
+        if chunked_count != 1 || te_codings.last().map(|s| s.as_str()) != Some("chunked") {
+            bail!("Transfer-Encoding must end with a single 'chunked' coding");
+        }
+    }
+    let is_upgrade = conn_has_upgrade && has_upgrade_hdr;
+
+    let mut rebuilt = Vec::with_capacity(head_str.len() + leftover.len() + 32);
+    rebuilt.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
+    for line in head_str.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = line.split_once(':') {
+            let key = k.trim();
+            let protected = key.eq_ignore_ascii_case("content-length")
+                || key.eq_ignore_ascii_case("transfer-encoding")
+                || key.eq_ignore_ascii_case("host")
+                || (is_upgrade && key.eq_ignore_ascii_case("upgrade"));
+            if !protected
+                && (key.eq_ignore_ascii_case("proxy-connection")
+                    || key.eq_ignore_ascii_case("proxy-authorization")
+                    || key.eq_ignore_ascii_case("keep-alive")
+                    || (!is_upgrade && key.eq_ignore_ascii_case("connection"))
+                    || hop_headers.iter().any(|h| key.eq_ignore_ascii_case(h)))
+            {
+                continue;
+            }
+        }
+        rebuilt.extend_from_slice(line.as_bytes());
+        rebuilt.extend_from_slice(b"\r\n");
+    }
+    if !is_upgrade {
+        rebuilt.extend_from_slice(b"Connection: close\r\n");
+    }
+    rebuilt.extend_from_slice(b"\r\n");
+
+    let body_mode = if is_upgrade {
+        rebuilt.extend_from_slice(leftover);
+        ReqBodyMode::Tunnel
+    } else if has_transfer_encoding {
+        let mut tracker = ChunkedTracker::new();
+        let (consumed, done) = tracker.feed(leftover)?;
+        rebuilt.extend_from_slice(&leftover[..consumed]);
+        if done {
+            ReqBodyMode::Fixed(0)
+        } else {
+            ReqBodyMode::Chunked(tracker)
+        }
+    } else if let Some(cl) = content_length {
+        // M3: Take min in u64 before narrowing to usize (safe on 32-bit MIPS when cl >= 4 GiB).
+        let take = cl.min(leftover.len() as u64) as usize;
+        rebuilt.extend_from_slice(&leftover[..take]);
+        ReqBodyMode::Fixed(cl - take as u64)
+    } else {
+        // No body declared: discard any pipelined bytes so follow-up requests never leak.
+        ReqBodyMode::Fixed(0)
+    };
+
+    Ok((rebuilt, body_mode))
+}
+
+struct SingleHttpReqStream {
+    inner: TcpStream,
+    body_mode: ReqBodyMode,
+    resp_done: bool,
+    read_waker: Option<Waker>,
+}
+
+impl AsyncRead for SingleHttpReqStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.resp_done {
+            return Poll::Ready(Ok(()));
+        }
+        match &mut this.body_mode {
+            ReqBodyMode::Tunnel => {
+                this.read_waker = Some(cx.waker().clone());
+                Pin::new(&mut this.inner).poll_read(cx, buf)
+            }
+            ReqBodyMode::Fixed(0) => {
+                // Drain/discard any pipelined client bytes to detect client disconnect without
+                // ever forwarding a second request to the origin; wake immediately on response EOF.
+                this.read_waker = Some(cx.waker().clone());
+                let mut discard = [0u8; 256];
+                loop {
+                    let mut dbuf = ReadBuf::new(&mut discard);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut dbuf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            if dbuf.filled().is_empty() {
+                                return Poll::Ready(Ok(()));
+                            }
+                        }
+                    }
+                }
+            }
+            ReqBodyMode::Fixed(rem) => {
+                this.read_waker = Some(cx.waker().clone());
+                let limit = (*rem).min(buf.remaining() as u64) as usize;
+                let dst = buf.initialize_unfilled_to(limit);
+                let mut sub = ReadBuf::new(dst);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        buf.advance(n);
+                        *rem -= n as u64;
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            }
+            ReqBodyMode::Chunked(tracker) => {
+                this.read_waker = Some(cx.waker().clone());
+                let limit = buf.remaining();
+                let dst = buf.initialize_unfilled_to(limit);
+                let mut sub = ReadBuf::new(dst);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let filled = sub.filled();
+                        if filled.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
+                        let (consumed, done) = match tracker.feed(filled) {
+                            Ok(v) => v,
+                            Err(e) => return Poll::Ready(Err(e)),
+                        };
+                        buf.advance(consumed);
+                        if done {
+                            this.body_mode = ReqBodyMode::Fixed(0);
+                        }
+                        Poll::Ready(Ok(()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SingleHttpReqStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if !matches!(this.body_mode, ReqBodyMode::Tunnel) {
+            this.resp_done = true;
+            if let Some(w) = this.read_waker.take() {
+                w.wake();
+            }
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_proxy_auth_enforced_strictly() {
+        let users = vec![InboundUser {
+            username: "admin".to_string(),
+            password: "s3cret:pass".to_string(),
+        }];
+        let good = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("admin:s3cret:pass")
+        );
+        let bad = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("admin:wrong")
+        );
+        assert!(verify_http_proxy_auth(Some(&good), &users));
+        assert!(!verify_http_proxy_auth(Some(&bad), &users));
+        assert!(!verify_http_proxy_auth(None, &users));
+        assert!(!verify_http_proxy_auth(Some("Bearer xyz"), &users));
+        assert!(verify_http_proxy_auth(None, &[]));
+    }
+
+    #[test]
+    fn plain_http_strips_proxy_auth_forces_close_and_drops_pipelined_second_req() {
+        let head = "GET http://a.example/x HTTP/1.1\r\n\
+Host: a.example\r\n\
+Proxy-Authorization: Basic c2VjcmV0\r\n\
+Connection: keep-alive, X-Hop\r\n\
+X-Hop: secret\r\n\
+User-Agent: test";
+        let pipelined =
+            b"GET http://b.example/ HTTP/1.1\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n";
+        let (rebuilt, mode) =
+            rebuild_plain_http_request("GET", "/x", "HTTP/1.1", head, pipelined).unwrap();
+        let s = String::from_utf8(rebuilt).unwrap();
+        assert!(s.starts_with("GET /x HTTP/1.1\r\n"));
+        assert!(!s.contains("Proxy-Authorization"));
+        assert!(!s.contains("X-Hop"));
+        assert!(!s.contains("b.example"));
+        assert!(s.contains("Connection: close\r\n"));
+        assert_eq!(mode, ReqBodyMode::Fixed(0));
+
+        // Reject ambiguous TE + CL smuggling
+        let bad = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nContent-Length: 5";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", bad, b"").is_err());
+
+        // Reject bare LF header smuggling (M4)
+        let smuggled = "POST http://a.example/ HTTP/1.1\r\nX-Pad: a\nTransfer-Encoding: chunked\r\nContent-Length: 5";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", smuggled, b"").is_err());
+
+        // Chunked body stops forwarding at terminal 0\r\n\r\n so pipelined 2nd req never leaks (H2)
+        let chunked_head =
+            "POST http://a.example/up HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked";
+        let chunked_leftover =
+            b"5\r\nhello\r\n0\r\n\r\nGET http://evil.example/ HTTP/1.1\r\nProxy-Authorization: Basic secret\r\n\r\n";
+        let (rebuilt_c, mode_c) =
+            rebuild_plain_http_request("POST", "/up", "HTTP/1.1", chunked_head, chunked_leftover)
+                .unwrap();
+        let sc = String::from_utf8(rebuilt_c).unwrap();
+        assert!(sc.ends_with("5\r\nhello\r\n0\r\n\r\n"));
+        assert!(!sc.contains("evil.example"));
+        assert!(!sc.contains("Proxy-Authorization"));
+        assert_eq!(mode_c, ReqBodyMode::Fixed(0));
+
+        // 4 GiB Content-Length preserves leftover body on 32-bit targets (M3)
+        let huge_cl =
+            "POST http://a.example/big HTTP/1.1\r\nHost: a.example\r\nContent-Length: 4294967296";
+        let (rebuilt_h, mode_h) =
+            rebuild_plain_http_request("POST", "/big", "HTTP/1.1", huge_cl, b"abcd").unwrap();
+        assert!(rebuilt_h.ends_with(b"\r\n\r\nabcd"));
+        assert_eq!(mode_h, ReqBodyMode::Fixed(4_294_967_292));
+
+        // Reject Connection nominating Content-Length / Transfer-Encoding / Host (M1)
+        let conn_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: Content-Length\r\nContent-Length: 4";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", conn_cl, b"abcd").is_err());
+
+        // Reject TE.TE smuggling (multiple TE headers or duplicate chunked) (M2)
+        let te_id = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_id, b"0\r\n\r\n").is_err());
+        let te_dup = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked, chunked";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_dup, b"0\r\n\r\n").is_err());
+
+        // Reject +5 Content-Length and +5 / leading-WS chunk sizes (L1)
+        let plus_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: +5";
+        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", plus_cl, b"hello").is_err());
+        let mut tr = ChunkedTracker::new();
+        assert!(tr.feed(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        let mut tr2 = ChunkedTracker::new();
+        assert!(tr2.feed(b" 5\r\nhello\r\n0\r\n\r\n").is_err());
+    }
+}

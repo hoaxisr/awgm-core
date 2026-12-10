@@ -1,0 +1,21 @@
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "linker-flavor=ld.lld",
+    "--cfg", "aes_armv8",
+    "--cfg", "polyval_armv8",
+    "--cfg", "chacha20_force_neon",
+]
+
+[target.mipsel-unknown-linux-musl]
+rustflags = [
+    "-C", "target-feature=+crt-static,+soft-float",
+    "-C", "link-self-contained=no",
+]
+
+[target.mips-unknown-linux-musl]
+rustflags = [
+    "-C", "target-feature=+crt-static,+soft-float",
+    "-C", "link-self-contained=no",
+]

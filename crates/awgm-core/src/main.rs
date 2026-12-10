@@ -390,19 +390,43 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file '{}'", path.display()))?;
         let val: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON in '{}'", path.display()))?;
+            .with_context(|| format!("decode config at {}", path.display()))?;
         let Value::Object(obj) = val else {
             bail!(
                 "config file '{}' must contain a JSON object",
                 path.display()
             );
         };
+        if let Some(Value::Array(obs)) = obj.get("outbounds") {
+            for (i, v) in obs.iter().enumerate() {
+                decode_outbound(v).with_context(|| {
+                    format!("decode config at {}: outbounds[{i}]", path.display())
+                })?;
+            }
+        }
         merge_config_object(&mut merged, obj);
     }
     let cfg: Config =
         serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+fn decode_outbound(v: &Value) -> Result<()> {
+    let ob: awgm_proto::config::OutboundConfig =
+        serde_json::from_value(strip_null_object_fields(v.clone()))?;
+    ob.validate()
+}
+
+fn fatal_line(e: &anyhow::Error) -> String {
+    format!("FATAL[0000] {e:#}")
+}
+
+fn is_sing_box_subcommand(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("run" | "check" | "tun-mux" | "rule-set")
+    )
 }
 
 fn load_config_from_args(args: &[String]) -> Result<Config> {
@@ -1216,9 +1240,21 @@ fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
             .is_some_and(|a| a == "--control" || a == "--probe")
 }
 
-fn main() -> Result<()> {
-    let argv0 = std::env::args().next().unwrap_or_default();
+fn main() {
     let args = strip_global_flags(std::env::args().skip(1).collect());
+    if let Err(e) = real_main(&args) {
+        if is_sing_box_subcommand(&args) {
+            eprintln!("{}", fatal_line(&e));
+        } else {
+            eprintln!("Error: {e:?}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn real_main(args: &[String]) -> Result<()> {
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let args = args.to_vec();
 
     // Drop-in `awgm-warpscout` symlink mode: enter `scout` directly when argv[0] basename
     // contains `warpscout` (preserving exact exit codes 0/1/2/3 and stdin/stdout NDJSON).
@@ -1287,14 +1323,6 @@ fn main() -> Result<()> {
         "check" => {
             let cfg = load_config_from_args(&args[1..])?;
             check_config(&cfg)?;
-            let rules_n = cfg.route.as_ref().map(|r| r.rules.len()).unwrap_or(0);
-            println!(
-                "OK: {} inbounds, {} outbounds, {} endpoints, {} route rules",
-                cfg.inbounds.len(),
-                cfg.outbounds.len(),
-                cfg.endpoints.len(),
-                rules_n
-            );
             Ok(())
         }
         "probe-tls" => {
@@ -1331,6 +1359,73 @@ mod tests {
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn load_err(name: &str, files: &[(&str, &str)]) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("awgm-decode-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for (f, body) in files {
+            std::fs::write(dir.join(f), body).unwrap();
+            paths.push(dir.join(f));
+        }
+        let err = format!("{:#}", load_config_files(&paths).unwrap_err());
+        (dir, err)
+    }
+
+    #[test]
+    fn unknown_outbound_type_is_attributed_to_file_and_local_index() {
+        let (dir, err) = load_err(
+            "type",
+            &[
+                (
+                    "00-a.json",
+                    r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#,
+                ),
+                (
+                    "10-b.json",
+                    r#"{"outbounds":[{"type":"direct","tag":"e"},{"type":"nosuch","tag":"x"}]}"#,
+                ),
+            ],
+        );
+        let want = format!(
+            "decode config at {}: outbounds[1]: unknown outbound type: nosuch",
+            dir.join("10-b.json").display()
+        );
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[test]
+    fn mistyped_outbound_field_is_attributed_to_file_and_local_index() {
+        let (dir, err) = load_err(
+            "field",
+            &[(
+                "00-a.json",
+                r#"{"outbounds":[{"type":"trojan","tag":"t","server":"h","server_port":"x","password":"p"}]}"#,
+            )],
+        );
+        let want = format!(
+            "decode config at {}: outbounds[0]",
+            dir.join("00-a.json").display()
+        );
+        assert!(err.starts_with(&want), "{err}");
+        assert!(matches!(err.as_bytes()[want.len()], b'.' | b':'), "{err}");
+    }
+
+    #[test]
+    fn invalid_json_is_attributed_to_file() {
+        let (dir, err) = load_err("json", &[("00-a.json", r#"{"outbounds":["#)]);
+        let want = format!("decode config at {}: ", dir.join("00-a.json").display());
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[test]
+    fn sing_box_mode_errors_use_fatal_prefix() {
+        assert_eq!(
+            fatal_line(&anyhow::anyhow!("inner").context("outer")),
+            "FATAL[0000] outer: inner"
+        );
     }
 
     #[test]

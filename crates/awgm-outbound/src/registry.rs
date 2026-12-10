@@ -505,7 +505,7 @@ pub fn build_leaf_outbound(
             ob.tag
         ),
         "selector" | "urltest" | "fallback" => Ok(None),
-        other => bail!("unsupported outbound type '{}' (tag '{}')", other, ob.tag),
+        other => bail!("unknown outbound type: {other}"),
     }
 }
 

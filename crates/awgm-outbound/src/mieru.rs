@@ -861,7 +861,7 @@ fn pdep64(src: u64, mut mask: u64) -> u64 {
     let mut res = 0u64;
     let mut s = src;
     while mask != 0 {
-        let lowest = mask.isolate_lowest_one();
+        let lowest = mask & mask.wrapping_neg();
         if (s & 1) != 0 {
             res |= lowest;
         }
@@ -876,7 +876,7 @@ fn pext64(src: u64, mut mask: u64) -> u64 {
     let mut res = 0u64;
     let mut bit = 1u64;
     while mask != 0 {
-        let lowest = mask.isolate_lowest_one();
+        let lowest = mask & mask.wrapping_neg();
         if (src & lowest) != 0 {
             res |= bit;
         }
@@ -3041,6 +3041,27 @@ impl AsyncWrite for MieruUdpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdep64_deposits_low_source_bits_into_mask_positions() {
+        assert_eq!(pdep64(0b101, 0b1101_0000), 0b1001_0000);
+        assert_eq!(pdep64(0b010, 0b1101_0000), 0b0100_0000);
+        assert_eq!(
+            pdep64(u64::MAX, 0x8000_0000_0000_0001),
+            0x8000_0000_0000_0001
+        );
+        assert_eq!(pdep64(0b1, 0x8000_0000_0000_0000), 0x8000_0000_0000_0000);
+        assert_eq!(pdep64(u64::MAX, 0), 0);
+    }
+
+    #[test]
+    fn pext64_extracts_mask_positions_into_low_bits() {
+        assert_eq!(pext64(0b1001_0000, 0b1101_0000), 0b101);
+        assert_eq!(pext64(0b0100_0000, 0b1101_0000), 0b010);
+        assert_eq!(pext64(0x8000_0000_0000_0000, 0x8000_0000_0000_0000), 1);
+        assert_eq!(pext64(u64::MAX, 0xF0F0), 0xFF);
+        assert_eq!(pext64(u64::MAX, 0), 0);
+    }
 
     #[test]
     fn mieru_metadata_roundtrip_session_and_data() {

@@ -158,6 +158,7 @@ impl OutboundRegistry {
                 domain_resolver: Some(Arc::clone(&domain_resolver)),
                 domain_resolver_tag,
                 domain_strategy,
+                finalmask: None,
             };
             let built = build_endpoint_outbound(ep, dial_opts)?;
             map.write().unwrap().insert(ep.tag.clone(), built);
@@ -201,6 +202,7 @@ impl OutboundRegistry {
                 domain_resolver: Some(Arc::clone(&domain_resolver)),
                 domain_resolver_tag,
                 domain_strategy,
+                finalmask: None,
             };
             #[cfg(feature = "desync")]
             if ob.outbound_type == "desync" {
@@ -467,8 +469,10 @@ pub(crate) fn record_delay_history(
 /// Builds any single leaf outbound (returns `None` for group types `selector`/`urltest`/`fallback`).
 pub fn build_leaf_outbound(
     ob: &OutboundConfig,
-    dial_opts: DialOptions,
+    mut dial_opts: DialOptions,
 ) -> Result<Option<OutboundRef>> {
+    dial_opts.finalmask =
+        crate::finalmask::compile(ob.finalmask.as_ref(), dial_opts.tcp_fast_open)?;
     match ob.outbound_type.as_str() {
         "direct" | "dns" => Ok(Some(Arc::new(DirectOutbound::new(
             ob.tag.clone(),

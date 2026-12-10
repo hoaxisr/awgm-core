@@ -3,6 +3,7 @@ pub mod block;
 #[cfg(feature = "desync")]
 pub mod desync;
 pub mod direct;
+pub mod finalmask;
 pub mod group;
 pub mod hysteria2;
 pub mod ip_stack;

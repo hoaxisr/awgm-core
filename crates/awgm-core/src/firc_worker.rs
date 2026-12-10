@@ -1147,6 +1147,7 @@ fn make_dial_opts(args: &FircArgs) -> DialOptions {
         domain_resolver_tag: None,
         domain_strategy: None,
         tcp_fast_open: false,
+        finalmask: None,
     }
 }
 

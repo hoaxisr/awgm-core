@@ -341,6 +341,10 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
 
     let flow = param(&u.params, "flow").map(str::to_string);
     let transport = build_transport_from_params(&u.params);
+    let finalmask = match param(&u.params, "fm") {
+        Some(raw) => serde_json::from_str(raw).context("invalid fm")?,
+        None => None,
+    };
 
     Ok(ParsedLink {
         name: name.clone(),
@@ -353,6 +357,7 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
             flow,
             tls,
             transport,
+            finalmask,
             ..Default::default()
         },
     })
@@ -1732,6 +1737,40 @@ fn parse_desync_link(rest: &str) -> Result<ParsedLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VL: &str =
+        "vless://8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124@10.0.0.1:443?type=tcp&security=none";
+
+    #[test]
+    fn vless_link_fm_param_becomes_the_outbound_finalmask() {
+        let fm = "%7B%22tcp%22%3A%5B%7B%22type%22%3A%22fragment%22%2C%22settings%22%3A%7B%22packets%22%3A%22tlshello%22%2C%22length%22%3A%2210-20%22%7D%7D%5D%7D";
+        let p = parse_proxy_link(&format!("{VL}&fm={fm}#n"), None).unwrap();
+        let mask = p[0].outbound.finalmask.as_ref().unwrap();
+        assert_eq!(mask.tcp.len(), 1);
+        assert_eq!(mask.tcp[0].settings.packets, "tlshello");
+        assert_eq!(
+            mask.tcp[0].settings.length,
+            crate::finalmask::XrayRange { from: 10, to: 20 }
+        );
+    }
+
+    #[test]
+    fn vless_link_with_empty_or_null_fm_has_no_finalmask() {
+        for q in ["&fm=", "&fm=null", ""] {
+            let p = parse_proxy_link(&format!("{VL}{q}#n"), None).unwrap();
+            assert!(p[0].outbound.finalmask.is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn vless_link_with_unsupported_fm_is_rejected() {
+        let fm = "%7B%22tcp%22%3A%5B%7B%22type%22%3A%22header-custom%22%7D%5D%7D";
+        let e = parse_proxy_link(&format!("{VL}&fm={fm}#n"), None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("finalmask: mask \"header-custom\" is not supported"),
+            "{e:#}"
+        );
+    }
 
     #[test]
     fn parses_real_trusttunnel_multi_address_deep_link() {

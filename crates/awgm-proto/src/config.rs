@@ -514,6 +514,8 @@ pub struct OutboundConfig {
     pub connect_timeout: Option<String>,
     #[serde(default)]
     pub tcp_fast_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalmask: Option<crate::finalmask::FinalMaskConfig>,
 
     // Shadowsocks / Naive / Mieru credentials
     #[serde(default)]

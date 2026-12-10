@@ -95,6 +95,7 @@ pub struct DialOptions {
     pub domain_resolver: Option<DomainResolverSlot>,
     pub domain_resolver_tag: Option<String>,
     pub domain_strategy: Option<String>,
+    pub finalmask: Option<crate::finalmask::Masks>,
 }
 
 impl fmt::Debug for DialOptions {
@@ -108,6 +109,7 @@ impl fmt::Debug for DialOptions {
             .field("detour", &self.detour)
             .field("domain_resolver_tag", &self.domain_resolver_tag)
             .field("domain_strategy", &self.domain_strategy)
+            .field("finalmask", &self.finalmask)
             .finish()
     }
 }
@@ -124,6 +126,7 @@ impl Default for DialOptions {
             domain_resolver: None,
             domain_resolver_tag: None,
             domain_strategy: None,
+            finalmask: None,
         }
     }
 }
@@ -618,6 +621,14 @@ pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Resu
 /// Dials a TCP stream to `target`, routing through `opts.detour` when configured (with recursion guard)
 /// or directly via `dial_tcp_with_opts` otherwise.
 pub async fn dial_tcp_stream(target: &TargetAddr, opts: &DialOptions) -> Result<ProxyStream> {
+    let stream = dial_tcp_unmasked(target, opts).await?;
+    Ok(match &opts.finalmask {
+        Some(masks) => crate::finalmask::wrap(stream, masks),
+        None => stream,
+    })
+}
+
+async fn dial_tcp_unmasked(target: &TargetAddr, opts: &DialOptions) -> Result<ProxyStream> {
     if let Some(detour) = &opts.detour {
         let depth = DETOUR_DEPTH.try_with(|d| *d).unwrap_or(0);
         if depth >= MAX_DETOUR_DEPTH {

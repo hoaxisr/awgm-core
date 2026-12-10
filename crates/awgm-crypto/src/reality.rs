@@ -359,9 +359,15 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     push_ext(&mut rec, 0x0023, &[])?;
 
     // 5. ALPN (0x0010)
-    if !cfg.alpn.is_empty() {
+    let default_alpn = ["h2".to_string(), "http/1.1".to_string()];
+    let alpn: &[String] = if cfg.alpn.is_empty() {
+        &default_alpn
+    } else {
+        &cfg.alpn
+    };
+    {
         let mut list = Vec::new();
-        for p in &cfg.alpn {
+        for p in alpn {
             let pb = p.as_bytes();
             if pb.is_empty() || pb.len() > 255 {
                 continue;
@@ -1596,6 +1602,52 @@ mod tests {
             .unwrap();
         assert_eq!(&plain[0..4], &[26, 9, 8, 0]);
         assert_eq!(&plain[8..12], &[0xab, 0xcd, 0xef, 0x01]);
+    }
+
+    fn hello_ext(record: &[u8], ty: u16) -> Option<Vec<u8>> {
+        let hs = &record[5..];
+        let mut p = 39 + hs[38] as usize;
+        p += 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 1 + hs[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2;
+        while p + 4 <= end {
+            let et = u16::from_be_bytes([hs[p], hs[p + 1]]);
+            let el = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+            if et == ty {
+                return Some(hs[p + 4..p + 4 + el].to_vec());
+            }
+            p += 4 + el;
+        }
+        None
+    }
+
+    #[test]
+    fn reality_client_hello_without_configured_alpn_offers_h2_and_http11() {
+        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+            let cfg = RealityClientConfig {
+                server_name: "example.com".to_string(),
+                public_key: PublicKey::from(&StaticSecret::from([0x22u8; 32])).to_bytes(),
+                short_id: vec![1, 2],
+                fingerprint,
+                alpn: vec![],
+                support_x25519mlkem768: true,
+            };
+            let out = build_reality_client_hello(&cfg).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x0c\x02h2\x08http/1.1"[..])
+            );
+            let only_h2 = RealityClientConfig {
+                alpn: vec!["h2".to_string()],
+                ..cfg
+            };
+            let out = build_reality_client_hello(&only_h2).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x03\x02h2"[..])
+            );
+        }
     }
 
     #[test]

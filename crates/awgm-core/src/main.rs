@@ -1087,6 +1087,35 @@ fn is_direct_warpscout_invocation(argv0: &str) -> bool {
         .is_some_and(|n| n.to_ascii_lowercase().contains("warpscout"))
 }
 
+const AWGM_BOX_BUILD: u16 = 27;
+
+fn strip_global_flags(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|a| a != "--disable-color")
+        .collect()
+}
+
+fn is_awgm_box_invocation(argv0: &str) -> bool {
+    std::path::Path::new(argv0)
+        .file_name()
+        .is_some_and(|n| n == "awgm-box")
+}
+
+fn awgm_box_version_text(name_only: bool) -> String {
+    let version = format!("{VERSION}-awgm.{AWGM_BOX_BUILD}");
+    if name_only {
+        return format!("{version}\n");
+    }
+    let mut caps: Vec<&str> = Vec::new();
+    if cfg!(feature = "desync") {
+        caps.push("forkop-desync-v1");
+    }
+    format!(
+        "awgm-box version {version}\nbased on awgm-core {VERSION}\n\nCapabilities: {}\n",
+        caps.join(" ")
+    )
+}
+
 fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
     let invoked_as_tunvless = std::path::Path::new(argv0)
         .file_name()
@@ -1100,7 +1129,7 @@ fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
 
 fn main() -> Result<()> {
     let argv0 = std::env::args().next().unwrap_or_default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = strip_global_flags(std::env::args().skip(1).collect());
 
     // Drop-in `awgm-warpscout` symlink mode: enter `scout` directly when argv[0] basename
     // contains `warpscout` (preserving exact exit codes 0/1/2/3 and stdin/stdout NDJSON).
@@ -1154,6 +1183,11 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?;
             rt.block_on(firc_worker::run_firc_worker(&args[1..], VERSION))
+        }
+        "version" | "-v" | "--version" if is_awgm_box_invocation(&argv0) => {
+            let name_only = args[1..].iter().any(|a| a == "-n" || a == "--name");
+            print!("{}", awgm_box_version_text(name_only));
+            Ok(())
         }
         "version" | "-v" | "--version" => {
             cmd_version(&args[1..]);
@@ -1233,6 +1267,64 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn disable_color_is_dropped_wherever_it_appears() {
+        assert_eq!(
+            strip_global_flags(strs(&["--disable-color", "desync", "profiles"])),
+            strs(&["desync", "profiles"])
+        );
+        assert_eq!(
+            strip_global_flags(strs(&["desync", "--disable-color", "check"])),
+            strs(&["desync", "check"])
+        );
+        assert_eq!(
+            strip_global_flags(strs(&["run", "-C", "/x/config.d"])),
+            strs(&["run", "-C", "/x/config.d"])
+        );
+    }
+
+    #[test]
+    fn awgm_box_invocation_matches_basename_exactly() {
+        assert!(is_awgm_box_invocation(
+            "/opt/etc/awg-manager/singbox/awgm-box"
+        ));
+        assert!(is_awgm_box_invocation("awgm-box"));
+        assert!(!is_awgm_box_invocation("/opt/bin/awgm-core"));
+        assert!(!is_awgm_box_invocation("/opt/bin/awgm-box-old"));
+        assert!(!is_awgm_box_invocation(""));
+    }
+
+    #[test]
+    fn awgm_box_version_is_parsed_by_awg_manager_as_build_27() {
+        let text = awgm_box_version_text(false);
+        let first = text.lines().next().unwrap();
+        let v = first.strip_prefix("awgm-box version ").unwrap();
+        assert_eq!(v, format!("{}-awgm.27", env!("CARGO_PKG_VERSION")));
+        let build: u16 = v.rsplit("-awgm.").next().unwrap().parse().unwrap();
+        assert!(build < 28);
+        assert_eq!(awgm_box_version_text(true), format!("{v}\n"));
+    }
+
+    #[test]
+    fn awgm_box_capabilities_list_only_implemented_features() {
+        let text = awgm_box_version_text(false);
+        let caps: Vec<&str> = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Capabilities:"))
+            .map(|r| r.split_whitespace().collect())
+            .unwrap_or_default();
+        let expected: Vec<&str> = if cfg!(feature = "desync") {
+            vec!["forkop-desync-v1"]
+        } else {
+            vec![]
+        };
+        assert_eq!(caps, expected);
+    }
 
     #[test]
     fn merges_config_directory_in_sorted_order_ignoring_non_json() {

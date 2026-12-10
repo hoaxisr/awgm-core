@@ -174,10 +174,10 @@ impl StreamTransport {
                     .map_err(|_| anyhow::anyhow!("invalid XHTTP host authority '{raw_host}'"))?;
                 let auth_host = auth.host();
                 let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
-                    && !auth_host
+                    && auth_host
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
-                        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+                        .is_none_or(|inner| inner.parse::<std::net::Ipv6Addr>().is_err());
                 if auth_host.is_empty() || xhost.contains('@') || invalid_brackets {
                     bail!("invalid XHTTP host authority '{raw_host}'");
                 }

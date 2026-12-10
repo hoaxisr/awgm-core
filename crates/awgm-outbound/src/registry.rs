@@ -741,9 +741,11 @@ mod tests {
         Answer(&'static [u8]),
     }
 
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
     struct ScriptedOutbound {
         steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
-        seen: Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
+        seen: Seen,
     }
 
     impl Outbound for ScriptedOutbound {

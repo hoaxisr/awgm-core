@@ -908,7 +908,7 @@ fn build_fakeip_pool(cfg: &Config) -> Result<Option<Arc<FakeIpPool>>> {
     Ok(Some(Arc::new(FakeIpPool::from_config(&fip)?)))
 }
 
-async fn cmd_run(cfg: Config) -> Result<()> {
+async fn start_instance(cfg: Config) -> Result<()> {
     if let Some(log_cfg) = &cfg.log {
         init_logger(&log_cfg.level, log_cfg.disabled);
     } else {
@@ -1053,15 +1053,104 @@ async fn cmd_run(cfg: Config) -> Result<()> {
         cfg.endpoints.len()
     );
 
-    wait_for_shutdown_signal().await;
-    log::info!("shutdown signal received, stopping awgm-core...");
-    for h in inbound_handles {
-        h.abort();
+    drop((inbound_handles, bg_tasks));
+    Ok(())
+}
+
+enum RunSignal {
+    Reload,
+    Stop,
+}
+
+#[cfg(unix)]
+struct RunSignals {
+    term: tokio::signal::unix::Signal,
+    hup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl RunSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+        })
     }
-    for h in bg_tasks {
-        h.abort();
+
+    async fn next(&mut self) -> RunSignal {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => RunSignal::Stop,
+            _ = self.term.recv() => RunSignal::Stop,
+            _ = self.hup.recv() => RunSignal::Reload,
+        }
+    }
+}
+
+fn check_config(cfg: &Config) -> Result<()> {
+    let fakeip = build_fakeip_pool(cfg)?;
+    let router = Router::from_config(cfg, fakeip.clone())?;
+    let outbounds = OutboundRegistry::from_config(cfg)?;
+    if let Some(dns_cfg) = &cfg.dns {
+        let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
+        let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
+        let srv = Arc::new(DnsServer::from_config_with_deps(
+            dns_cfg,
+            fakeip,
+            default_mark,
+            router.rule_sets(),
+            Some(Arc::downgrade(&ob_lookup)),
+        )?);
+        outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn run_with_reload(args: &[String]) -> Result<()> {
+    let control = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut signals = control.block_on(async { RunSignals::install() })?;
+    let mut cfg = load_config_from_args(args)?;
+    loop {
+        let instance = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        instance.block_on(start_instance(cfg))?;
+        let next = loop {
+            match control.block_on(signals.next()) {
+                RunSignal::Stop => break None,
+                RunSignal::Reload => {
+                    match load_config_from_args(args).and_then(|c| check_config(&c).map(|()| c)) {
+                        Ok(c) => break Some(c),
+                        Err(e) => log::error!("reload service: {e:#}"),
+                    }
+                }
+            }
+        };
+        instance.shutdown_timeout(std::time::Duration::from_secs(5));
+        match next {
+            Some(c) => cfg = c,
+            None => {
+                log::info!("shutdown signal received, stopping awgm-core...");
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_with_reload(args: &[String]) -> Result<()> {
+    let cfg = load_config_from_args(args)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        start_instance(cfg).await?;
+        wait_for_shutdown_signal().await;
+        Ok(())
+    })
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1197,22 +1286,7 @@ fn main() -> Result<()> {
         "rule-set" => cmd_rule_set(&args[1..]),
         "check" => {
             let cfg = load_config_from_args(&args[1..])?;
-            let fakeip = build_fakeip_pool(&cfg)?;
-            let router = Router::from_config(&cfg, fakeip.clone())?;
-            let outbounds = OutboundRegistry::from_config(&cfg)?;
-            if let Some(dns_cfg) = &cfg.dns {
-                let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
-                let ob_lookup: Arc<dyn OutboundLookup> =
-                    Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-                let srv = Arc::new(DnsServer::from_config_with_deps(
-                    dns_cfg,
-                    fakeip,
-                    default_mark,
-                    router.rule_sets(),
-                    Some(Arc::downgrade(&ob_lookup)),
-                )?);
-                outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
-            }
+            check_config(&cfg)?;
             let rules_n = cfg.route.as_ref().map(|r| r.rules.len()).unwrap_or(0);
             println!(
                 "OK: {} inbounds, {} outbounds, {} endpoints, {} route rules",
@@ -1229,20 +1303,7 @@ fn main() -> Result<()> {
                 .build()?;
             rt.block_on(cmd_probe_tls(&args[1..]))
         }
-        "run" => {
-            let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(cmd_run(cfg))
-        }
-        "tun-mux" => {
-            let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(cmd_run(cfg))
-        }
+        "run" | "tun-mux" => run_with_reload(&args[1..]),
         #[cfg(feature = "servers")]
         "servers" => servers_cmd::cmd_servers_sync(&args[1..], VERSION),
         #[cfg(not(feature = "servers"))]

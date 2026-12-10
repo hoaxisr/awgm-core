@@ -1122,6 +1122,8 @@ pub struct RealityConfig {
     pub public_key: String,
     #[serde(default)]
     pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_x25519mlkem768: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

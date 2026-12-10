@@ -319,6 +319,7 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
                     enabled: true,
                     public_key: pbk,
                     short_id: sid,
+                    support_x25519mlkem768: None,
                 }),
                 ..Default::default()
             })

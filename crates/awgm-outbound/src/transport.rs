@@ -560,6 +560,7 @@ impl StreamSecurity {
                     short_id,
                     fingerprint: fp,
                     alpn,
+                    support_x25519mlkem768: rc.support_x25519mlkem768.unwrap_or(true),
                 },
                 fragment: tls.fragment || tls.record_fragment,
             })
@@ -1935,6 +1936,32 @@ impl AsyncWrite for GrpcStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reality_security(reality: serde_json::Value) -> StreamSecurity {
+        let tls: TlsConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "reality": reality,
+        }))
+        .unwrap();
+        StreamSecurity::from_config(Some(&tls), "example.com", &StreamTransport::None).unwrap()
+    }
+
+    #[test]
+    fn reality_mlkem_share_follows_support_x25519mlkem768() {
+        let pk = "SDYRQQyLeeg_-4rakU5Gw3KCbAHYtw-5JmYp-RqgxDM";
+        let flag = |v: serde_json::Value| match reality_security(v) {
+            StreamSecurity::Reality { cfg, .. } => cfg.support_x25519mlkem768,
+            _ => panic!("not reality"),
+        };
+        assert!(flag(serde_json::json!({"enabled": true, "public_key": pk})));
+        assert!(flag(
+            serde_json::json!({"enabled": true, "public_key": pk, "support_x25519mlkem768": true})
+        ));
+        assert!(!flag(
+            serde_json::json!({"enabled": true, "public_key": pk, "support_x25519mlkem768": false})
+        ));
+    }
 
     async fn read_masked_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> (u8, Vec<u8>) {
         let mut h = [0u8; 2];

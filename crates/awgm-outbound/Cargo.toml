@@ -24,6 +24,7 @@ h2.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 uuid.workspace = true
 base64.workspace = true
 hex.workspace = true

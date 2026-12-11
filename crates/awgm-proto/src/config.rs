@@ -715,6 +715,18 @@ pub struct OutboundConfig {
     pub tolerance: Option<u16>,
     #[serde(default)]
     pub idle_timeout: Option<String>,
+    #[serde(default)]
+    pub keep_alive_period: Option<String>,
+    #[serde(default)]
+    pub stream_receive_window: Option<crate::bytes::MemoryBytes>,
+    #[serde(default)]
+    pub connection_receive_window: Option<crate::bytes::MemoryBytes>,
+    #[serde(default)]
+    pub max_concurrent_streams: Option<u32>,
+    #[serde(default)]
+    pub disable_path_mtu_discovery: bool,
+    #[serde(default)]
+    pub bbr_profile: Option<String>,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]

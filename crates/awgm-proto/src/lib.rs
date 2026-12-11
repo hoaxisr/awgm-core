@@ -1,4 +1,5 @@
 pub mod addr;
+pub mod bytes;
 pub mod config;
 pub mod finalmask;
 pub mod firc;

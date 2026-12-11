@@ -5,6 +5,7 @@ pub mod desync;
 pub mod direct;
 pub mod finalmask;
 pub mod group;
+mod hy2_cc;
 pub mod hysteria2;
 pub mod ip_stack;
 pub mod masque;

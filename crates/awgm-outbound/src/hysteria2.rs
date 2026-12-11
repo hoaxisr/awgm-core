@@ -1,3 +1,4 @@
+use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -46,6 +47,8 @@ pub struct Hysteria2Outbound {
     down_bps: u64,
     salamander_psk: Option<Vec<u8>>,
     dial_opts: DialOptions,
+    quic: Hy2Quic,
+    send_bps: u64,
     conn: Mutex<Option<Arc<Hy2Session>>>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
@@ -64,6 +67,74 @@ struct Hy2Session {
 impl Drop for Hy2Session {
     fn drop(&mut self) {
         self.demux_task.abort();
+    }
+}
+
+fn open_quic_socket(server: SocketAddr, opts: &DialOptions) -> Result<std::net::UdpSocket> {
+    let sock = bind_udp_with_opts(server.is_ipv6(), opts)?.into_std()?;
+    sock.connect(server)?;
+    Ok(sock)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Hy2Quic {
+    idle: Duration,
+    keep_alive: Duration,
+    stream_window: u64,
+    conn_window: u64,
+    max_streams: Option<u32>,
+    initial_mtu: Option<u16>,
+    mtu_discovery: bool,
+}
+
+impl Hy2Quic {
+    fn from_config(cfg: &OutboundConfig) -> Result<Self> {
+        let dur = |raw: &Option<String>, field: &str, default: Duration| -> Result<Duration> {
+            match raw.as_deref() {
+                Some(r) => {
+                    let d = crate::direct::parse_go_duration_strict(r, field)?;
+                    Ok(if d.is_zero() { default } else { d })
+                }
+                None => Ok(default),
+            }
+        };
+        let window = |v: Option<awgm_proto::bytes::MemoryBytes>, default: u64| match v {
+            Some(m) if m.0 != 0 => m.0,
+            _ => default,
+        };
+        Ok(Self {
+            idle: dur(&cfg.idle_timeout, "idle_timeout", Duration::from_secs(30))?,
+            keep_alive: dur(
+                &cfg.keep_alive_period,
+                "keep_alive_period",
+                Duration::from_secs(10),
+            )?,
+            stream_window: window(cfg.stream_receive_window, 8_388_608),
+            conn_window: window(cfg.connection_receive_window, 20_971_520),
+            max_streams: cfg.max_concurrent_streams.filter(|&n| n > 0),
+            initial_mtu: cfg.initial_packet_size.filter(|&n| n > 0),
+            mtu_discovery: !cfg.disable_path_mtu_discovery,
+        })
+    }
+
+    fn transport(&self) -> Result<TransportConfig> {
+        let mut t = TransportConfig::default();
+        t.max_idle_timeout(Some(self.idle.try_into()?));
+        t.keep_alive_interval(Some(self.keep_alive));
+        t.stream_receive_window(quinn::VarInt::from_u64(self.stream_window)?);
+        t.receive_window(quinn::VarInt::from_u64(self.conn_window)?);
+        if let Some(n) = self.max_streams {
+            t.max_concurrent_bidi_streams(n.into());
+        }
+        if let Some(mtu) = self.initial_mtu {
+            t.initial_mtu(mtu);
+        }
+        if !self.mtu_discovery {
+            t.mtu_discovery_config(None);
+        }
+        t.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        t.datagram_send_buffer_size(2 * 1024 * 1024);
+        Ok(t)
     }
 }
 
@@ -99,6 +170,14 @@ impl Hysteria2Outbound {
             }
         });
         let down_bps = cfg.down_mbps.unwrap_or(0) * 125_000;
+        if let Some(p) = cfg.bbr_profile.as_deref().filter(|p| !p.is_empty())
+            && !matches!(p, "standard" | "conservative" | "aggressive")
+        {
+            bail!("unsupported BBR profile: {p}");
+        }
+        let quic = Hy2Quic::from_config(cfg)?;
+        quic.transport()?;
+        let send_bps = cfg.up_mbps.unwrap_or(0) * 125_000;
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -110,6 +189,8 @@ impl Hysteria2Outbound {
             down_bps,
             salamander_psk,
             dial_opts,
+            quic,
+            send_bps,
             conn: Mutex::new(None),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
@@ -163,19 +244,18 @@ impl Hysteria2Outbound {
         epoch: u32,
     ) -> Result<Hy2Session> {
         let mut client_cfg = ClientConfig::new(quic_crypto);
-        let mut transport = TransportConfig::default();
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        let rate: crate::hy2_cc::BrutalRate = Arc::new(AtomicU64::new(0));
+        let mut transport = self.quic.transport()?;
+        transport.congestion_controller_factory(Arc::new(crate::hy2_cc::Hy2CcFactory {
+            rate: Arc::clone(&rate),
+        }));
         client_cfg.transport_config(Arc::new(transport));
 
         let mut last_err = None;
         let mut connected = None;
         for &server_sa in addrs {
             let res = async {
-                let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
-                let std_udp = tokio_udp.into_std()?;
+                let std_udp = open_quic_socket(server_sa, &self.dial_opts)?;
                 let ep_cfg = new_pure_endpoint_config()?;
                 let endpoint = if let Some(psk) = &self.salamander_psk {
                     let obfs_sock = SalamanderUdpSocket::new(std_udp, psk.clone())?;
@@ -229,7 +309,13 @@ impl Hysteria2Outbound {
             .await
             .context("hysteria2 auth response timeout")?
             .context("hysteria2 auth response read failed")?;
-        let (status, udp_enabled) = parse_hy2_auth_response(&resp_bytes)?;
+        let auth = parse_hy2_auth_response(&resp_bytes)?;
+        let (status, udp_enabled) = (auth.status, auth.udp_enabled);
+        if status == HY2_AUTH_OK_STATUS
+            && let Some(bps) = brutal_rate(&auth, self.send_bps)
+        {
+            rate.store(bps, Ordering::Relaxed);
+        }
         if status != HY2_AUTH_OK_STATUS {
             bail!(
                 "hysteria2 '{}' auth rejected with HTTP/3 status {status}",
@@ -799,7 +885,28 @@ fn qpack_read_str(d: &[u8], pos: &mut usize, bits: u8) -> Option<String> {
     }
 }
 
-fn parse_hy2_auth_response(data: &[u8]) -> Result<(u16, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hy2AuthResponse {
+    status: u16,
+    udp_enabled: bool,
+    rx: u64,
+    rx_auto: bool,
+}
+
+fn brutal_rate(auth: &Hy2AuthResponse, send_bps: u64) -> Option<u64> {
+    let tx = if auth.rx == 0 || auth.rx > send_bps {
+        send_bps
+    } else {
+        auth.rx
+    };
+    (!auth.rx_auto && tx > 0).then_some(tx)
+}
+
+fn go_parse_bool(v: &str) -> bool {
+    matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn parse_hy2_auth_response(data: &[u8]) -> Result<Hy2AuthResponse> {
     let mut off = 0usize;
     while off < data.len() {
         let Some((ftype, k1)) = get_varint(&data[off..]) else {
@@ -834,13 +941,15 @@ fn parse_hy2_auth_response(data: &[u8]) -> Result<(u16, bool)> {
     bail!("hysteria2 auth response missing HTTP/3 HEADERS frame")
 }
 
-fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
+fn decode_qpack_auth_headers(sec: &[u8]) -> Result<Hy2AuthResponse> {
     if sec.len() < 2 {
         bail!("short QPACK header section");
     }
     let mut pos = 2usize;
     let mut status: Option<u16> = None;
-    let mut udp = true;
+    let mut udp = false;
+    let mut rx = 0u64;
+    let mut rx_auto = false;
 
     while pos < sec.len() {
         let b = sec[pos];
@@ -880,7 +989,10 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
                     status = Some(code);
                 }
             } else if name == "hysteria-udp" {
-                udp = val != "false";
+                udp = go_parse_bool(&val);
+            } else if name == "hysteria-cc-rx" {
+                rx_auto = val == "auto";
+                rx = if rx_auto { 0 } else { val.parse().unwrap_or(0) };
             }
         } else {
             bail!("unsupported QPACK line prefix {b:#04x}");
@@ -888,7 +1000,12 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
     }
 
     let code = status.ok_or_else(|| anyhow::anyhow!("Hysteria2 auth response missing :status"))?;
-    Ok((code, udp))
+    Ok(Hy2AuthResponse {
+        status: code,
+        udp_enabled: udp,
+        rx,
+        rx_auto,
+    })
 }
 
 fn hpack_huff_decode(src: &[u8]) -> Option<String> {
@@ -1112,6 +1229,169 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quic_of(extra: serde_json::Value) -> Result<Hy2Quic> {
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        Hy2Quic::from_config(&serde_json::from_value(v).unwrap())
+    }
+
+    #[tokio::test]
+    async fn quic_socket_is_connected_to_the_server() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sa = server.local_addr().unwrap();
+        let sock = open_quic_socket(sa, &DialOptions::default()).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), sa);
+    }
+
+    fn auth_section(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut sec = vec![0, 0];
+        qpack_put_literal_field(&mut sec, ":status", "233");
+        for (n, v) in fields {
+            qpack_put_literal_field(&mut sec, n, v);
+        }
+        sec
+    }
+
+    fn auth(fields: &[(&str, &str)]) -> Hy2AuthResponse {
+        decode_qpack_auth_headers(&auth_section(fields)).unwrap()
+    }
+
+    #[test]
+    fn auth_response_reads_rx_and_udp() {
+        assert_eq!(
+            auth(&[("hysteria-udp", "true"), ("hysteria-cc-rx", "1250000")]),
+            Hy2AuthResponse {
+                status: 233,
+                udp_enabled: true,
+                rx: 1_250_000,
+                rx_auto: false,
+            }
+        );
+    }
+
+    #[test]
+    fn auth_response_rx_auto_requests_bandwidth_detection() {
+        let r = auth(&[("hysteria-cc-rx", "auto")]);
+        assert!(r.rx_auto);
+        assert_eq!(r.rx, 0);
+    }
+
+    #[test]
+    fn auth_response_udp_follows_go_parse_bool() {
+        assert!(!auth(&[]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "1")]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "T")]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "TRUE")]).udp_enabled);
+        assert!(!auth(&[("hysteria-udp", "yes")]).udp_enabled);
+        assert!(!auth(&[("hysteria-udp", "tRUE")]).udp_enabled);
+    }
+
+    #[test]
+    fn auth_response_bad_rx_is_zero() {
+        assert_eq!(auth(&[("hysteria-cc-rx", "12x")]).rx, 0);
+    }
+
+    fn resp(rx: u64, rx_auto: bool) -> Hy2AuthResponse {
+        Hy2AuthResponse {
+            status: 233,
+            udp_enabled: true,
+            rx,
+            rx_auto,
+        }
+    }
+
+    #[test]
+    fn brutal_rate_takes_the_lower_of_server_rx_and_up() {
+        assert_eq!(brutal_rate(&resp(500, false), 1000), Some(500));
+        assert_eq!(brutal_rate(&resp(2000, false), 1000), Some(1000));
+        assert_eq!(brutal_rate(&resp(0, false), 1000), Some(1000));
+    }
+
+    #[test]
+    fn brutal_rate_is_off_for_rx_auto_or_nothing_to_send() {
+        assert_eq!(brutal_rate(&resp(500, true), 1000), None);
+        assert_eq!(brutal_rate(&resp(0, false), 0), None);
+        assert_eq!(brutal_rate(&resp(500, false), 0), None);
+    }
+
+    #[test]
+    fn unknown_bbr_profile_is_rejected_like_sing_quic() {
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+        v["bbr_profile"] = "fast".into();
+        let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+        let err = Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "unsupported BBR profile: fast");
+        for ok in ["standard", "conservative", "aggressive"] {
+            let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+            v["bbr_profile"] = ok.into();
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            assert!(Hysteria2Outbound::from_config(&cfg, DialOptions::default()).is_ok());
+        }
+    }
+
+    #[test]
+    fn quic_defaults_follow_sing_quic() {
+        assert_eq!(
+            quic_of(serde_json::json!({})).unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(30),
+                keep_alive: Duration::from_secs(10),
+                stream_window: 8_388_608,
+                conn_window: 20_971_520,
+                max_streams: None,
+                initial_mtu: None,
+                mtu_discovery: true,
+            }
+        );
+    }
+
+    #[test]
+    fn quic_options_override_defaults() {
+        assert_eq!(
+            quic_of(serde_json::json!({
+                "idle_timeout": "1m30s",
+                "keep_alive_period": "250ms",
+                "stream_receive_window": "1MB",
+                "connection_receive_window": 3145728,
+                "max_concurrent_streams": 7,
+                "initial_packet_size": 1350,
+                "disable_path_mtu_discovery": true
+            }))
+            .unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(90),
+                keep_alive: Duration::from_millis(250),
+                stream_window: 1_048_576,
+                conn_window: 3_145_728,
+                max_streams: Some(7),
+                initial_mtu: Some(1350),
+                mtu_discovery: false,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_quic_options_keep_defaults() {
+        let q = quic_of(serde_json::json!({
+            "idle_timeout": "0s",
+            "keep_alive_period": "0s",
+            "stream_receive_window": 0,
+            "max_concurrent_streams": 0,
+            "initial_packet_size": 0
+        }))
+        .unwrap();
+        assert_eq!(q, quic_of(serde_json::json!({})).unwrap());
+    }
+
+    #[test]
+    fn bad_quic_duration_is_rejected() {
+        assert!(quic_of(serde_json::json!({"idle_timeout": "30x"})).is_err());
+    }
 
     #[test]
     fn qpack_read_str_rejects_huge_integer_without_panic() {

@@ -638,8 +638,58 @@ fn parse_vmess_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
     })
 }
 
+fn hy2_port_list(spec: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let (a, b) = item.split_once('-').unwrap_or((item, item));
+        let (a, b) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
+        if a == 0 || b < a {
+            return None;
+        }
+        out.push(format!("{a}:{b}"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn hy2_split_ports(rest: &str) -> (String, Vec<String>) {
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth_start = rest[..end].rfind('@').map_or(0, |i| i + 1);
+    let host_end = rest[auth_start..end]
+        .rfind(']')
+        .map_or(auth_start, |i| auth_start + i);
+    let Some(colon) = rest[host_end..end].rfind(':').map(|i| host_end + i) else {
+        return (rest.to_string(), Vec::new());
+    };
+    let spec = &rest[colon + 1..end];
+    if !spec.contains(['-', ',']) {
+        return (rest.to_string(), Vec::new());
+    }
+    match hy2_port_list(spec) {
+        Some(list) => {
+            let first = list[0].split(':').next().unwrap_or_default().to_string();
+            (format!("{}{first}{}", &rest[..=colon], &rest[end..]), list)
+        }
+        None => (rest.to_string(), Vec::new()),
+    }
+}
+
+fn hy2_hop_interval(spec: &str) -> Option<(String, String)> {
+    let (a, b) = spec.split_once('-').unwrap_or((spec, spec));
+    let (a, b) = (a.parse::<u16>().ok()?, b.parse::<u16>().ok()?);
+    let (a, b) = (a.min(b), a.max(b));
+    (a >= 5).then(|| (format!("{a}s"), format!("{b}s")))
+}
+
 fn parse_hysteria2_link(rest: &str) -> Result<ParsedLink> {
-    let u = split_uri(rest, 443)?;
+    let (rest, mut ports) = hy2_split_ports(rest);
+    let u = split_uri(&rest, 443)?;
+    if let Some(extra) = param(&u.params, "mport").and_then(hy2_port_list) {
+        if ports.is_empty() {
+            ports.push(format!("{0}:{0}", u.port));
+        }
+        ports.extend(extra);
+    }
+    let hop = param(&u.params, "hop").and_then(hy2_hop_interval);
     let password = percent_decode(u.userinfo);
     if password.is_empty() {
         bail!("hysteria2 link missing auth password");
@@ -669,6 +719,9 @@ fn parse_hysteria2_link(rest: &str) -> Result<ParsedLink> {
             obfs,
             up_mbps,
             down_mbps,
+            server_ports: StringOrVec(ports),
+            hop_interval: hop.as_ref().map(|h| h.0.clone()),
+            hop_interval_max: hop.map(|h| h.1),
             tls: Some(TlsConfig {
                 enabled: true,
                 server_name: sni,
@@ -1737,6 +1790,42 @@ fn parse_desync_link(rest: &str) -> Result<ParsedLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hy2(link: &str) -> OutboundConfig {
+        parse_proxy_link(link, None).unwrap().remove(0).outbound
+    }
+
+    #[test]
+    fn hysteria2_port_range_in_the_authority_becomes_server_ports() {
+        let ob = hy2("hysteria2://pw@1.2.3.4:20000-20009?sni=a.test&hop=5-5#H");
+        assert_eq!(ob.server, Some("1.2.3.4".into()));
+        assert_eq!(ob.server_port, Some(20000));
+        assert_eq!(ob.server_ports.0, vec!["20000:20009"]);
+        assert_eq!(ob.hop_interval.as_deref(), Some("5s"));
+        assert_eq!(ob.hop_interval_max.as_deref(), Some("5s"));
+        assert_eq!(ob.tls.unwrap().server_name.as_deref(), Some("a.test"));
+    }
+
+    #[test]
+    fn hysteria2_port_list_and_mport_merge_with_the_main_port() {
+        let ob = hy2("hy2://pw@[::1]:443,8443-8444#H");
+        assert_eq!(ob.server_port, Some(443));
+        assert_eq!(ob.server_ports.0, vec!["443:443", "8443:8444"]);
+        let ob = hy2("hy2://pw@h.test:443?mport=1000-1002,2000#H");
+        assert_eq!(ob.server_port, Some(443));
+        assert_eq!(ob.server_ports.0, vec!["443:443", "1000:1002", "2000:2000"]);
+    }
+
+    #[test]
+    fn hysteria2_without_hopping_keeps_a_single_port() {
+        let ob = hy2("hy2://pw@h.test:443?hop=30#H");
+        assert!(ob.server_ports.0.is_empty());
+        let ob = hy2("hy2://pw@h.test:443?mport=9-3&hop=20-10#H");
+        assert!(ob.server_ports.0.is_empty());
+        assert_eq!(ob.hop_interval.as_deref(), Some("10s"));
+        assert_eq!(ob.hop_interval_max.as_deref(), Some("20s"));
+        assert_eq!(hy2("hy2://pw@h.test:443?hop=4#H").hop_interval, None);
+    }
 
     const VL: &str =
         "vless://8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124@10.0.0.1:443?type=tcp&security=none";

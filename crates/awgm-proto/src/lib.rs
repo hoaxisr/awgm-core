@@ -6,6 +6,7 @@ pub mod firc;
 pub mod link;
 pub mod stats;
 pub mod traits;
+pub mod xhttp;
 
 pub use addr::{Network, TargetAddr};
 pub use config::Config;

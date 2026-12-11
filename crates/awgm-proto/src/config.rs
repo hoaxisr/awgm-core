@@ -1284,6 +1284,8 @@ pub struct TransportConfig {
     pub early_data_header_name: Option<String>,
     #[serde(default)]
     pub method: Option<String>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1977,6 +1979,11 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
 impl OutboundConfig {
     pub fn validate(&self) -> Result<()> {
         let ob = self;
+        if let Some(tr) = ob.transport.as_ref().and_then(TransportField::as_config)
+            && tr.transport_type == "xhttp"
+        {
+            crate::xhttp::XhttpOptions::from_transport(tr)?;
+        }
         match ob.outbound_type.as_str() {
             "direct" | "block" | "dns" => {}
             "shadowsocks" => {
@@ -2814,6 +2821,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhttp_transport_options_are_checked_at_load() {
+        let bad = r#"{"outbounds":[{"type":"vless","tag":"v","server":"a.test","server_port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","transport":{"type":"xhttp","mode":"stream-one","download":{"path":"/d"}}}]}"#;
+        let e = Config::from_json_str(bad).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(r#"can not use "download" in "stream-one" mode"#),
+            "{e:#}"
+        );
+    }
 
     #[test]
     fn hysteria2_with_server_ports_needs_no_server_port() {

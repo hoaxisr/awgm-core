@@ -537,6 +537,11 @@ impl Outbound for Hysteria2Outbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.conn.try_lock()
+            && let Some(sess) = guard.take()
+        {
+            sess.conn.close(0u32.into(), b"network changed");
+        }
     }
 }
 

@@ -514,6 +514,8 @@ pub struct OutboundConfig {
     pub connect_timeout: Option<String>,
     #[serde(default)]
     pub tcp_fast_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalmask: Option<crate::finalmask::FinalMaskConfig>,
 
     // Shadowsocks / Naive / Mieru credentials
     #[serde(default)]
@@ -1122,6 +1124,8 @@ pub struct RealityConfig {
     pub public_key: String,
     #[serde(default)]
     pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_x25519mlkem768: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1952,6 +1956,445 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
     Ok(())
 }
 
+impl OutboundConfig {
+    pub fn validate(&self) -> Result<()> {
+        let ob = self;
+        match ob.outbound_type.as_str() {
+            "direct" | "block" | "dns" => {}
+            "shadowsocks" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("shadowsocks outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("shadowsocks outbound '{}' missing server_port", ob.tag);
+                }
+                if ob.method.as_deref().unwrap_or("").is_empty() {
+                    bail!("shadowsocks outbound '{}' missing method", ob.tag);
+                }
+                if ob.password.is_none() {
+                    bail!("shadowsocks outbound '{}' missing password", ob.tag);
+                }
+            }
+            "vless" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("vless outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("vless outbound '{}' missing server_port", ob.tag);
+                }
+                let u = ob.uuid.as_deref().unwrap_or("");
+                if uuid::Uuid::parse_str(u).is_err() {
+                    bail!("vless outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                }
+                if let Some(tf) = &ob.transport
+                    && tf.as_config().is_none()
+                {
+                    bail!(
+                        "vless outbound '{}' transport must be a transport object",
+                        ob.tag
+                    );
+                }
+                if ob.multiplex.as_ref().is_some_and(|m| m.enabled)
+                    && ob
+                        .flow
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|f| !f.is_empty())
+                {
+                    bail!(
+                        "vless outbound '{}' cannot combine flow with multiplex",
+                        ob.tag
+                    );
+                }
+                if let Some(pe) = ob
+                    .packet_encoding
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !pe.eq_ignore_ascii_case("xudp")
+                {
+                    bail!(
+                        "vless outbound '{}' unsupported packet_encoding '{}' (expected xudp)",
+                        ob.tag,
+                        pe
+                    );
+                }
+            }
+            "vmess" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("vmess outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("vmess outbound '{}' missing server_port", ob.tag);
+                }
+                let u = ob.uuid.as_deref().unwrap_or("");
+                if uuid::Uuid::parse_str(u).is_err() {
+                    bail!("vmess outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                }
+                if ob.alter_id.unwrap_or(0) != 0 {
+                    bail!(
+                        "vmess outbound '{}' legacy alter_id != 0 is deprecated/insecure; use AEAD (alter_id = 0)",
+                        ob.tag
+                    );
+                }
+                if let Some(sec) = ob
+                    .security
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match sec.to_ascii_lowercase().as_str() {
+                        "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero" => {}
+                        other => bail!(
+                            "vmess outbound '{}' unsupported security '{}'",
+                            ob.tag,
+                            other
+                        ),
+                    }
+                }
+                if let Some(pe) = ob
+                    .packet_encoding
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match pe.to_ascii_lowercase().as_str() {
+                        "xudp" | "packetaddr" => {}
+                        other => bail!(
+                            "vmess outbound '{}' unsupported packet_encoding '{}' (expected xudp or packetaddr)",
+                            ob.tag,
+                            other
+                        ),
+                    }
+                }
+                if let Some(tf) = &ob.transport
+                    && tf.as_config().is_none()
+                {
+                    bail!(
+                        "vmess outbound '{}' transport must be a transport object",
+                        ob.tag
+                    );
+                }
+            }
+            "hysteria2" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("hysteria2 outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("hysteria2 outbound '{}' missing server_port", ob.tag);
+                }
+            }
+            "tuic" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("tuic outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("tuic outbound '{}' missing server_port", ob.tag);
+                }
+                let u = ob.uuid.as_deref().unwrap_or("");
+                if uuid::Uuid::parse_str(u).is_err() {
+                    bail!("tuic outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                }
+            }
+            "naive" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("naive outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("naive outbound '{}' missing server_port", ob.tag);
+                }
+                validate_http_extra_headers(&ob.extra_headers)
+                    .map_err(|e| anyhow::anyhow!("naive outbound '{}': {e}", ob.tag))?;
+            }
+            "mieru" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("mieru outbound '{}' missing server", ob.tag);
+                }
+                let has_port = ob.server_port.unwrap_or(0) != 0;
+                let range_opt = ob
+                    .port_range
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_server_ports = !ob.server_ports.0.is_empty();
+                if !has_port && range_opt.is_none() && !has_server_ports {
+                    bail!(
+                        "mieru outbound '{}' requires server_port/port, port_range, or server_ports",
+                        ob.tag
+                    );
+                }
+                if range_opt.is_some() && (has_port || has_server_ports) {
+                    bail!(
+                        "mieru outbound '{}' cannot combine port_range with server_port or server_ports",
+                        ob.tag
+                    );
+                }
+                if let Some(range) = range_opt {
+                    parse_port_range(range)
+                        .map_err(|e| anyhow::anyhow!("mieru outbound '{}': {e}", ob.tag))?;
+                }
+                for spec in &ob.server_ports.0 {
+                    parse_port_spec_item(spec)
+                        .map_err(|e| anyhow::anyhow!("mieru outbound '{}': {e}", ob.tag))?;
+                }
+                let user = ob.username.as_deref().unwrap_or("");
+                if user.is_empty() {
+                    bail!("mieru outbound '{}' missing username", ob.tag);
+                }
+                if user.len() > 64 {
+                    bail!(
+                        "mieru outbound '{}' username exceeds 64 bytes ({})",
+                        ob.tag,
+                        user.len()
+                    );
+                }
+                if ob.password.as_deref().unwrap_or("").is_empty() {
+                    bail!("mieru outbound '{}' missing password", ob.tag);
+                }
+                if let Some(tf) = &ob.transport {
+                    let tname = tf.as_name().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "mieru outbound '{}' transport must be \"TCP\" or \"UDP\"",
+                            ob.tag
+                        )
+                    })?;
+                    if !tname.eq_ignore_ascii_case("TCP") && !tname.eq_ignore_ascii_case("UDP") {
+                        bail!(
+                            "mieru outbound '{}' unsupported transport '{}' (expected TCP or UDP)",
+                            ob.tag,
+                            tname
+                        );
+                    }
+                }
+            }
+            "trojan" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("trojan outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("trojan outbound '{}' missing server_port", ob.tag);
+                }
+                if ob.password.as_deref().unwrap_or("").is_empty() {
+                    bail!("trojan outbound '{}' missing password", ob.tag);
+                }
+                if let Some(tf) = &ob.transport
+                    && tf.as_config().is_none()
+                {
+                    bail!(
+                        "trojan outbound '{}' transport must be a transport object",
+                        ob.tag
+                    );
+                }
+            }
+            "anytls" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("anytls outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("anytls outbound '{}' missing server_port", ob.tag);
+                }
+                if ob.password.as_deref().unwrap_or("").is_empty() {
+                    bail!("anytls outbound '{}' missing password", ob.tag);
+                }
+            }
+            "socks" | "socks5" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("socks outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("socks outbound '{}' missing server_port", ob.tag);
+                }
+                if let Some(ver) = ob
+                    .version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && ver != "5"
+                {
+                    bail!(
+                        "socks outbound '{}' unsupported SOCKS version '{}' (only version '5' is supported)",
+                        ob.tag,
+                        ver
+                    );
+                }
+            }
+            "http" => {
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("http outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("http outbound '{}' missing server_port", ob.tag);
+                }
+            }
+            "trusttunnel" => {
+                if ob.quic {
+                    bail!(
+                        "trusttunnel outbound '{}' does not support quic=true (HTTP/2 only)",
+                        ob.tag
+                    );
+                }
+                if ob.server.as_deref().unwrap_or("").is_empty() {
+                    bail!("trusttunnel outbound '{}' missing server", ob.tag);
+                }
+                if ob.server_port.unwrap_or(0) == 0 {
+                    bail!("trusttunnel outbound '{}' missing server_port", ob.tag);
+                }
+                if ob.username.as_deref().unwrap_or("").is_empty()
+                    || ob.password.as_deref().unwrap_or("").is_empty()
+                {
+                    bail!(
+                        "trusttunnel outbound '{}' missing username or password",
+                        ob.tag
+                    );
+                }
+            }
+            "selector" | "urltest" | "fallback" => {
+                if ob.outbounds.is_empty() {
+                    bail!(
+                        "{} outbound '{}' has empty member list",
+                        ob.outbound_type,
+                        ob.tag
+                    );
+                }
+            }
+            "wireguard" | "awg" | "masque" => {
+                if ob.outbound_type == "masque"
+                    && let Some(tf) = &ob.transport
+                    && tf.as_name().is_none()
+                {
+                    bail!(
+                        "masque outbound '{}' transport must be a string ('h3' or 'h2')",
+                        ob.tag
+                    );
+                }
+                validate_endpoint_config(&ob.to_endpoint_config())?;
+            }
+            "desync" => {
+                if let Some(ttl) = ob.ttl
+                    && !(1..=255).contains(&ttl)
+                {
+                    bail!(
+                        "desync outbound '{}': ttl and udp_ttl must be 1..255 (got ttl={ttl})",
+                        ob.tag
+                    );
+                }
+                if let Some(udp_ttl) = ob.udp_ttl
+                    && !(1..=255).contains(&udp_ttl)
+                {
+                    bail!(
+                        "desync outbound '{}': ttl and udp_ttl must be 1..255 (got udp_ttl={udp_ttl})",
+                        ob.tag
+                    );
+                }
+                if let Some(r) = ob.repeats
+                    && r > 16
+                {
+                    bail!(
+                        "desync outbound '{}': repeats must be 0..=16 (got {r})",
+                        ob.tag
+                    );
+                }
+                if let Some(r) = ob.udp_repeats
+                    && r > 16
+                {
+                    bail!(
+                        "desync outbound '{}': udp_repeats must be 0..=16 (got {r})",
+                        ob.tag
+                    );
+                }
+                if let Some(r) = ob.quic_repeats
+                    && r > 16
+                {
+                    bail!(
+                        "desync outbound '{}': quic_repeats must be 0..=16 (got {r})",
+                        ob.tag
+                    );
+                }
+                if let Some(ad) = &ob.adaptive {
+                    if ad.max_buffer == Some(0) {
+                        bail!(
+                            "desync outbound '{}': adaptive.max_buffer must be > 0",
+                            ob.tag
+                        );
+                    }
+                    if let Some(ma) = ad.max_attempts
+                        && !(1..=64).contains(&ma)
+                    {
+                        bail!(
+                            "desync outbound '{}': adaptive.max_attempts must be 1..=64 (got {ma})",
+                            ob.tag
+                        );
+                    }
+                    if let Some(mc) = ad.max_concurrent
+                        && !(1..=64).contains(&mc)
+                    {
+                        bail!(
+                            "desync outbound '{}': adaptive.max_concurrent must be 1..=64 (got {mc})",
+                            ob.tag
+                        );
+                    }
+                    if let Some(me) = ad.max_entries
+                        && !(1..=16384).contains(&me)
+                    {
+                        bail!(
+                            "desync outbound '{}': adaptive.max_entries must be 1..=16384 (got {me})",
+                            ob.tag
+                        );
+                    }
+                }
+            }
+            other => {
+                bail!("unknown outbound type: {other}");
+            }
+        }
+        if let Some(mux) = &ob.multiplex
+            && mux.enabled
+        {
+            if !matches!(
+                ob.outbound_type.as_str(),
+                "vless" | "vmess" | "trojan" | "shadowsocks"
+            ) {
+                bail!(
+                    "outbound '{}' ({}) does not support multiplex",
+                    ob.tag,
+                    ob.outbound_type
+                );
+            }
+            if let Some(proto) = mux
+                .protocol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !matches!(
+                    proto.to_ascii_lowercase().as_str(),
+                    "h2mux" | "smux" | "yamux"
+                )
+            {
+                bail!(
+                    "outbound '{}' unsupported multiplex protocol '{}' (expected h2mux, smux, or yamux)",
+                    ob.tag,
+                    proto
+                );
+            }
+            if mux.brutal.as_ref().is_some_and(|b| b.enabled) {
+                bail!(
+                    "outbound '{}' multiplex.brutal requires kernel TCP Brutal module and is not supported",
+                    ob.tag
+                );
+            }
+            if mux.max_streams.unwrap_or(0) > 0
+                && (mux.max_connections.unwrap_or(0) > 0 || mux.min_streams.unwrap_or(0) > 0)
+            {
+                bail!(
+                    "outbound '{}' multiplex cannot combine max_streams with max_connections or min_streams",
+                    ob.tag
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn from_json_str(s: &str) -> Result<Self> {
         let cfg: Config = serde_json::from_str(s)?;
@@ -1968,439 +2411,7 @@ impl Config {
             if !outbound_tags.insert(ob.tag.as_str()) {
                 bail!("duplicate outbound tag '{}'", ob.tag);
             }
-            match ob.outbound_type.as_str() {
-                "direct" | "block" | "dns" => {}
-                "shadowsocks" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("shadowsocks outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("shadowsocks outbound '{}' missing server_port", ob.tag);
-                    }
-                    if ob.method.as_deref().unwrap_or("").is_empty() {
-                        bail!("shadowsocks outbound '{}' missing method", ob.tag);
-                    }
-                    if ob.password.is_none() {
-                        bail!("shadowsocks outbound '{}' missing password", ob.tag);
-                    }
-                }
-                "vless" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("vless outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("vless outbound '{}' missing server_port", ob.tag);
-                    }
-                    let u = ob.uuid.as_deref().unwrap_or("");
-                    if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("vless outbound '{}' has invalid uuid '{}'", ob.tag, u);
-                    }
-                    if let Some(tf) = &ob.transport
-                        && tf.as_config().is_none()
-                    {
-                        bail!(
-                            "vless outbound '{}' transport must be a transport object",
-                            ob.tag
-                        );
-                    }
-                    if ob.multiplex.as_ref().is_some_and(|m| m.enabled)
-                        && ob
-                            .flow
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|f| !f.is_empty())
-                    {
-                        bail!(
-                            "vless outbound '{}' cannot combine flow with multiplex",
-                            ob.tag
-                        );
-                    }
-                    if let Some(pe) = ob
-                        .packet_encoding
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && !pe.eq_ignore_ascii_case("xudp")
-                    {
-                        bail!(
-                            "vless outbound '{}' unsupported packet_encoding '{}' (expected xudp)",
-                            ob.tag,
-                            pe
-                        );
-                    }
-                }
-                "vmess" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("vmess outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("vmess outbound '{}' missing server_port", ob.tag);
-                    }
-                    let u = ob.uuid.as_deref().unwrap_or("");
-                    if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("vmess outbound '{}' has invalid uuid '{}'", ob.tag, u);
-                    }
-                    if ob.alter_id.unwrap_or(0) != 0 {
-                        bail!(
-                            "vmess outbound '{}' legacy alter_id != 0 is deprecated/insecure; use AEAD (alter_id = 0)",
-                            ob.tag
-                        );
-                    }
-                    if let Some(sec) = ob
-                        .security
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match sec.to_ascii_lowercase().as_str() {
-                            "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero" => {}
-                            other => bail!(
-                                "vmess outbound '{}' unsupported security '{}'",
-                                ob.tag,
-                                other
-                            ),
-                        }
-                    }
-                    if let Some(pe) = ob
-                        .packet_encoding
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        match pe.to_ascii_lowercase().as_str() {
-                            "xudp" | "packetaddr" => {}
-                            other => bail!(
-                                "vmess outbound '{}' unsupported packet_encoding '{}' (expected xudp or packetaddr)",
-                                ob.tag,
-                                other
-                            ),
-                        }
-                    }
-                    if let Some(tf) = &ob.transport
-                        && tf.as_config().is_none()
-                    {
-                        bail!(
-                            "vmess outbound '{}' transport must be a transport object",
-                            ob.tag
-                        );
-                    }
-                }
-                "hysteria2" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("hysteria2 outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("hysteria2 outbound '{}' missing server_port", ob.tag);
-                    }
-                }
-                "tuic" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("tuic outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("tuic outbound '{}' missing server_port", ob.tag);
-                    }
-                    let u = ob.uuid.as_deref().unwrap_or("");
-                    if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("tuic outbound '{}' has invalid uuid '{}'", ob.tag, u);
-                    }
-                }
-                "naive" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("naive outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("naive outbound '{}' missing server_port", ob.tag);
-                    }
-                    validate_http_extra_headers(&ob.extra_headers)
-                        .map_err(|e| anyhow::anyhow!("naive outbound '{}': {e}", ob.tag))?;
-                }
-                "mieru" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("mieru outbound '{}' missing server", ob.tag);
-                    }
-                    let has_port = ob.server_port.unwrap_or(0) != 0;
-                    let range_opt = ob
-                        .port_range
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let has_server_ports = !ob.server_ports.0.is_empty();
-                    if !has_port && range_opt.is_none() && !has_server_ports {
-                        bail!(
-                            "mieru outbound '{}' requires server_port/port, port_range, or server_ports",
-                            ob.tag
-                        );
-                    }
-                    if range_opt.is_some() && (has_port || has_server_ports) {
-                        bail!(
-                            "mieru outbound '{}' cannot combine port_range with server_port or server_ports",
-                            ob.tag
-                        );
-                    }
-                    if let Some(range) = range_opt {
-                        parse_port_range(range)
-                            .map_err(|e| anyhow::anyhow!("mieru outbound '{}': {e}", ob.tag))?;
-                    }
-                    for spec in &ob.server_ports.0 {
-                        parse_port_spec_item(spec)
-                            .map_err(|e| anyhow::anyhow!("mieru outbound '{}': {e}", ob.tag))?;
-                    }
-                    let user = ob.username.as_deref().unwrap_or("");
-                    if user.is_empty() {
-                        bail!("mieru outbound '{}' missing username", ob.tag);
-                    }
-                    if user.len() > 64 {
-                        bail!(
-                            "mieru outbound '{}' username exceeds 64 bytes ({})",
-                            ob.tag,
-                            user.len()
-                        );
-                    }
-                    if ob.password.as_deref().unwrap_or("").is_empty() {
-                        bail!("mieru outbound '{}' missing password", ob.tag);
-                    }
-                    if let Some(tf) = &ob.transport {
-                        let tname = tf.as_name().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "mieru outbound '{}' transport must be \"TCP\" or \"UDP\"",
-                                ob.tag
-                            )
-                        })?;
-                        if !tname.eq_ignore_ascii_case("TCP") && !tname.eq_ignore_ascii_case("UDP")
-                        {
-                            bail!(
-                                "mieru outbound '{}' unsupported transport '{}' (expected TCP or UDP)",
-                                ob.tag,
-                                tname
-                            );
-                        }
-                    }
-                }
-                "trojan" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("trojan outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("trojan outbound '{}' missing server_port", ob.tag);
-                    }
-                    if ob.password.as_deref().unwrap_or("").is_empty() {
-                        bail!("trojan outbound '{}' missing password", ob.tag);
-                    }
-                    if let Some(tf) = &ob.transport
-                        && tf.as_config().is_none()
-                    {
-                        bail!(
-                            "trojan outbound '{}' transport must be a transport object",
-                            ob.tag
-                        );
-                    }
-                }
-                "anytls" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("anytls outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("anytls outbound '{}' missing server_port", ob.tag);
-                    }
-                    if ob.password.as_deref().unwrap_or("").is_empty() {
-                        bail!("anytls outbound '{}' missing password", ob.tag);
-                    }
-                }
-                "socks" | "socks5" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("socks outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("socks outbound '{}' missing server_port", ob.tag);
-                    }
-                    if let Some(ver) = ob
-                        .version
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && ver != "5"
-                    {
-                        bail!(
-                            "socks outbound '{}' unsupported SOCKS version '{}' (only version '5' is supported)",
-                            ob.tag,
-                            ver
-                        );
-                    }
-                }
-                "http" => {
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("http outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("http outbound '{}' missing server_port", ob.tag);
-                    }
-                }
-                "trusttunnel" => {
-                    if ob.quic {
-                        bail!(
-                            "trusttunnel outbound '{}' does not support quic=true (HTTP/2 only)",
-                            ob.tag
-                        );
-                    }
-                    if ob.server.as_deref().unwrap_or("").is_empty() {
-                        bail!("trusttunnel outbound '{}' missing server", ob.tag);
-                    }
-                    if ob.server_port.unwrap_or(0) == 0 {
-                        bail!("trusttunnel outbound '{}' missing server_port", ob.tag);
-                    }
-                    if ob.username.as_deref().unwrap_or("").is_empty()
-                        || ob.password.as_deref().unwrap_or("").is_empty()
-                    {
-                        bail!(
-                            "trusttunnel outbound '{}' missing username or password",
-                            ob.tag
-                        );
-                    }
-                }
-                "selector" | "urltest" | "fallback" => {
-                    if ob.outbounds.is_empty() {
-                        bail!(
-                            "{} outbound '{}' has empty member list",
-                            ob.outbound_type,
-                            ob.tag
-                        );
-                    }
-                }
-                "wireguard" | "awg" | "masque" => {
-                    if ob.outbound_type == "masque"
-                        && let Some(tf) = &ob.transport
-                        && tf.as_name().is_none()
-                    {
-                        bail!(
-                            "masque outbound '{}' transport must be a string ('h3' or 'h2')",
-                            ob.tag
-                        );
-                    }
-                    validate_endpoint_config(&ob.to_endpoint_config())?;
-                }
-                "desync" => {
-                    if let Some(ttl) = ob.ttl
-                        && !(1..=255).contains(&ttl)
-                    {
-                        bail!(
-                            "desync outbound '{}': ttl and udp_ttl must be 1..255 (got ttl={ttl})",
-                            ob.tag
-                        );
-                    }
-                    if let Some(udp_ttl) = ob.udp_ttl
-                        && !(1..=255).contains(&udp_ttl)
-                    {
-                        bail!(
-                            "desync outbound '{}': ttl and udp_ttl must be 1..255 (got udp_ttl={udp_ttl})",
-                            ob.tag
-                        );
-                    }
-                    if let Some(r) = ob.repeats
-                        && r > 16
-                    {
-                        bail!(
-                            "desync outbound '{}': repeats must be 0..=16 (got {r})",
-                            ob.tag
-                        );
-                    }
-                    if let Some(r) = ob.udp_repeats
-                        && r > 16
-                    {
-                        bail!(
-                            "desync outbound '{}': udp_repeats must be 0..=16 (got {r})",
-                            ob.tag
-                        );
-                    }
-                    if let Some(r) = ob.quic_repeats
-                        && r > 16
-                    {
-                        bail!(
-                            "desync outbound '{}': quic_repeats must be 0..=16 (got {r})",
-                            ob.tag
-                        );
-                    }
-                    if let Some(ad) = &ob.adaptive {
-                        if ad.max_buffer == Some(0) {
-                            bail!(
-                                "desync outbound '{}': adaptive.max_buffer must be > 0",
-                                ob.tag
-                            );
-                        }
-                        if let Some(ma) = ad.max_attempts
-                            && !(1..=64).contains(&ma)
-                        {
-                            bail!(
-                                "desync outbound '{}': adaptive.max_attempts must be 1..=64 (got {ma})",
-                                ob.tag
-                            );
-                        }
-                        if let Some(mc) = ad.max_concurrent
-                            && !(1..=64).contains(&mc)
-                        {
-                            bail!(
-                                "desync outbound '{}': adaptive.max_concurrent must be 1..=64 (got {mc})",
-                                ob.tag
-                            );
-                        }
-                        if let Some(me) = ad.max_entries
-                            && !(1..=16384).contains(&me)
-                        {
-                            bail!(
-                                "desync outbound '{}': adaptive.max_entries must be 1..=16384 (got {me})",
-                                ob.tag
-                            );
-                        }
-                    }
-                }
-                other => {
-                    bail!("unsupported outbound type '{}' (tag '{}')", other, ob.tag);
-                }
-            }
-            if let Some(mux) = &ob.multiplex
-                && mux.enabled
-            {
-                if !matches!(
-                    ob.outbound_type.as_str(),
-                    "vless" | "vmess" | "trojan" | "shadowsocks"
-                ) {
-                    bail!(
-                        "outbound '{}' ({}) does not support multiplex",
-                        ob.tag,
-                        ob.outbound_type
-                    );
-                }
-                if let Some(proto) = mux
-                    .protocol
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !matches!(
-                        proto.to_ascii_lowercase().as_str(),
-                        "h2mux" | "smux" | "yamux"
-                    )
-                {
-                    bail!(
-                        "outbound '{}' unsupported multiplex protocol '{}' (expected h2mux, smux, or yamux)",
-                        ob.tag,
-                        proto
-                    );
-                }
-                if mux.brutal.as_ref().is_some_and(|b| b.enabled) {
-                    bail!(
-                        "outbound '{}' multiplex.brutal requires kernel TCP Brutal module and is not supported",
-                        ob.tag
-                    );
-                }
-                if mux.max_streams.unwrap_or(0) > 0
-                    && (mux.max_connections.unwrap_or(0) > 0 || mux.min_streams.unwrap_or(0) > 0)
-                {
-                    bail!(
-                        "outbound '{}' multiplex cannot combine max_streams with max_connections or min_streams",
-                        ob.tag
-                    );
-                }
-            }
+            ob.validate()?;
         }
 
         for ep in &self.endpoints {

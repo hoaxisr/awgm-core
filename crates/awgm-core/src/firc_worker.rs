@@ -20,9 +20,7 @@ use awgm_inbound::relay::{InboundRuntime, normalize_sockaddr, relay_tcp_forced};
 use awgm_inbound::run_tun_channel_with_ready;
 use awgm_outbound::block::BlockOutbound;
 use awgm_outbound::direct::DialOptions;
-use awgm_outbound::{
-    OutboundRegistry, build_leaf_outbound, probe_outbound_delay, probe_outbound_delay_timed,
-};
+use awgm_outbound::{OutboundRegistry, build_leaf_outbound, probe_builtin_targets};
 use awgm_proto::config::{
     Config, InboundConfig, InboundUser, OutboundConfig, RouteConfig, StringOrVec, TunChannelConfig,
 };
@@ -40,7 +38,6 @@ const STANDALONE_ACTIVE_MAX: usize = 64;
 const CTL_MAP_MAX: usize = 65_536;
 const CTL_ASK_MAX: usize = 256;
 const FIRC_LINE_MAX_BYTES: usize = 1023; // `fircd` `FIRC_TUN_LINE_MAX = 1024` including '\n'
-const PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 const MISS_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 const NO_NODE_RETRY_SECS: u32 = 5;
 
@@ -1150,6 +1147,7 @@ fn make_dial_opts(args: &FircArgs) -> DialOptions {
         domain_resolver_tag: None,
         domain_strategy: None,
         tcp_fast_open: false,
+        finalmask: None,
     }
 }
 
@@ -1359,6 +1357,12 @@ fn build_probe_entries(lines: &[String], args: &FircArgs) -> Vec<ProbeEntry> {
     entries
 }
 
+async fn probe_node(ob: awgm_proto::OutboundRef, timeout_ms: u64) -> Result<u32> {
+    probe_builtin_targets(ob, timeout_ms)
+        .await
+        .map(|(_, ttfb)| ttfb)
+}
+
 /// Probes all expanded endpoints for a single input node index and returns exactly ONE result:
 /// fastest succeeding endpoint if any answers, or the last error if all fail.
 async fn probe_node_group(
@@ -1368,14 +1372,13 @@ async fn probe_node_group(
     let idx = nodes[0].index;
     let name = nodes[0].name.clone();
     if nodes.len() == 1 {
-        let res =
-            probe_outbound_delay_timed(Arc::clone(&nodes[0].outbound), PROBE_URL, timeout_ms).await;
+        let res = probe_builtin_targets(Arc::clone(&nodes[0].outbound), timeout_ms).await;
         return (idx, name, res);
     }
     let mut inner = JoinSet::new();
     for n in nodes {
         inner.spawn(async move {
-            let r = probe_outbound_delay_timed(n.outbound, PROBE_URL, timeout_ms).await;
+            let r = probe_builtin_targets(n.outbound, timeout_ms).await;
             (n.name, r)
         });
     }
@@ -1599,7 +1602,7 @@ async fn select_active_nodes(
         if active_indices.contains(&node.index) {
             continue;
         }
-        if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
+        if probe_node(Arc::clone(&node.outbound), timeout_ms)
             .await
             .is_ok()
         {
@@ -2520,7 +2523,7 @@ async fn run_health_check_bg(
             changed = true;
             continue;
         };
-        match probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms).await {
+        match probe_node(Arc::clone(&node.outbound), timeout_ms).await {
             Ok(_) => surviving.push(idx),
             Err(e) => {
                 changed = true;
@@ -2552,7 +2555,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
+            if probe_node(Arc::clone(&node.outbound), timeout_ms)
                 .await
                 .is_ok()
             {
@@ -2584,7 +2587,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
+            if probe_node(Arc::clone(&node.outbound), timeout_ms)
                 .await
                 .is_ok()
             {
@@ -2622,7 +2625,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_outbound_delay(Arc::clone(&node.outbound), PROBE_URL, timeout_ms)
+            if probe_node(Arc::clone(&node.outbound), timeout_ms)
                 .await
                 .is_ok()
             {

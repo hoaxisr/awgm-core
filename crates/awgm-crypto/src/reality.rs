@@ -54,6 +54,7 @@ pub struct RealityClientConfig {
     pub short_id: Vec<u8>,
     pub fingerprint: Fingerprint,
     pub alpn: Vec<String>,
+    pub support_x25519mlkem768: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,7 +240,7 @@ struct ClientHelloOut {
     record: Vec<u8>,
     ephemeral_secret: StaticSecret,
     pq_x25519_secret: StaticSecret,
-    pq_mlkem_dk: Box<DecapsulationKey<MlKem768Params>>,
+    pq_mlkem_dk: Option<Box<DecapsulationKey<MlKem768Params>>>,
     authkey: [u8; 32],
     offered_suites: &'static [u16],
 }
@@ -254,8 +255,9 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     random_bytes(&mut pq_x_bytes)?;
     let pq_x25519_secret = StaticSecret::from(pq_x_bytes);
     let pq_x25519_pub = PublicKey::from(&pq_x25519_secret);
-    let (pq_mlkem_dk, pq_mlkem_ek) = MlKem768::generate(&mut OsRng);
-    let pq_mlkem_ek_bytes = pq_mlkem_ek.as_bytes();
+    let pq_mlkem = cfg
+        .support_x25519mlkem768
+        .then(|| MlKem768::generate(&mut OsRng));
 
     let server_static_pub = PublicKey::from(cfg.public_key);
     let static_shared = ephemeral_secret.diffie_hellman(&server_static_pub);
@@ -336,13 +338,18 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     push_ext(&mut rec, 0xff01, &[0x00])?;
 
     // 3. supported_groups (0x000a): X25519MLKEM768 (PQ), x25519, secp256r1, secp384r1
-    let groups: &[u16] = match cfg.fingerprint {
+    let all_groups: &[u16] = match cfg.fingerprint {
         Fingerprint::Firefox => &[GROUP_X25519_MLKEM768, GROUP_X25519, 0x0017, 0x0018, 0x0019],
         Fingerprint::Chrome => &[GROUP_X25519_MLKEM768, GROUP_X25519, 0x0017, 0x0018],
     };
+    let groups: Vec<u16> = all_groups
+        .iter()
+        .copied()
+        .filter(|&g| g != GROUP_X25519_MLKEM768 || pq_mlkem.is_some())
+        .collect();
     let mut gbuf = Vec::with_capacity(2 + groups.len() * 2);
     gbuf.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-    for &g in groups {
+    for &g in &groups {
         gbuf.extend_from_slice(&g.to_be_bytes());
     }
     push_ext(&mut rec, 0x000a, &gbuf)?;
@@ -352,9 +359,15 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     push_ext(&mut rec, 0x0023, &[])?;
 
     // 5. ALPN (0x0010)
-    if !cfg.alpn.is_empty() {
+    let default_alpn = ["h2".to_string(), "http/1.1".to_string()];
+    let alpn: &[String] = if cfg.alpn.is_empty() {
+        &default_alpn
+    } else {
+        &cfg.alpn
+    };
+    {
         let mut list = Vec::new();
-        for p in &cfg.alpn {
+        for p in alpn {
             let pb = p.as_bytes();
             if pb.is_empty() || pb.len() > 255 {
                 continue;
@@ -407,13 +420,19 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     // REALITY derives its authkey from the 0x001d X25519 share, while TLS 1.3 key exchange
     // can negotiate either post-quantum X25519MLKEM768 (modern servers) or classic X25519.
     let pq_entry_len = MLKEM768_EK_LEN + 32;
-    let ks_list_len = (4 + pq_entry_len) + (4 + 32);
+    let ks_list_len = if pq_mlkem.is_some() {
+        4 + pq_entry_len
+    } else {
+        0
+    } + (4 + 32);
     let mut ks = Vec::with_capacity(2 + ks_list_len);
     ks.extend_from_slice(&(ks_list_len as u16).to_be_bytes());
-    ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
-    ks.extend_from_slice(&(pq_entry_len as u16).to_be_bytes());
-    ks.extend_from_slice(pq_mlkem_ek_bytes.as_slice());
-    ks.extend_from_slice(pq_x25519_pub.as_bytes());
+    if let Some((_, ek)) = &pq_mlkem {
+        ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+        ks.extend_from_slice(&(pq_entry_len as u16).to_be_bytes());
+        ks.extend_from_slice(ek.as_bytes().as_slice());
+        ks.extend_from_slice(pq_x25519_pub.as_bytes());
+    }
     ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
     ks.extend_from_slice(&32u16.to_be_bytes());
     ks.extend_from_slice(ephemeral_pub.as_bytes());
@@ -466,7 +485,7 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
         record: rec,
         ephemeral_secret,
         pq_x25519_secret,
-        pq_mlkem_dk: Box::new(pq_mlkem_dk),
+        pq_mlkem_dk: pq_mlkem.map(|(dk, _)| Box::new(dk)),
         authkey,
         offered_suites: suites,
     })
@@ -604,6 +623,10 @@ fn compute_reality_shared_secret(
                 .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 ciphertext"))?;
             let pq_ss = ch
                 .pq_mlkem_dk
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("server selected X25519MLKEM768, which was not offered")
+                })?
                 .decapsulate(&ct)
                 .map_err(|_| anyhow::anyhow!("ML-KEM-768 decapsulation failed"))?;
             let mut srv_x = [0u8; 32];
@@ -1095,13 +1118,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             .context("write Client Finished")?;
         stream.flush().await?;
 
-        Ok(Self {
-            io: stream,
-            read_cipher,
-            read_iv,
+        Ok(Self::from_traffic_keys(
+            stream,
+            (read_cipher, read_iv),
+            (write_cipher, write_iv),
+        ))
+    }
+}
+
+impl<S> Tls13Stream<S> {
+    pub(crate) fn from_traffic_keys(
+        io: S,
+        read: (AeadCipher, [u8; AEAD_NONCE_LEN]),
+        write: (AeadCipher, [u8; AEAD_NONCE_LEN]),
+    ) -> Self {
+        Self {
+            io,
+            read_cipher: read.0,
+            read_iv: read.1,
             read_seq: 0,
-            write_cipher,
-            write_iv,
+            write_cipher: write.0,
+            write_iv: write.1,
             write_seq: 0,
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
@@ -1114,11 +1151,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
-        })
+        }
     }
-}
 
-impl<S> Tls13Stream<S> {
     /// Enables or disables multi-record coalescing within a single `poll_read`.
     /// Must be disabled while `xtls-rprx-vision` is scanning for `VISION_CMD_DIRECT`
     /// so a coalesced raw inner TLS record is not decrypted with the outer cipher.
@@ -1546,6 +1581,7 @@ mod tests {
             short_id: vec![0xab, 0xcd, 0xef, 0x01],
             fingerprint: Fingerprint::Chrome,
             alpn: vec![],
+            support_x25519mlkem768: true,
         };
         let out = build_reality_client_hello(&cfg).unwrap();
         assert_eq!(out.record[0], 0x16);
@@ -1580,6 +1616,129 @@ mod tests {
         assert_eq!(&plain[8..12], &[0xab, 0xcd, 0xef, 0x01]);
     }
 
+    fn hello_ext(record: &[u8], ty: u16) -> Option<Vec<u8>> {
+        let hs = &record[5..];
+        let mut p = 39 + hs[38] as usize;
+        p += 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 1 + hs[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2;
+        while p + 4 <= end {
+            let et = u16::from_be_bytes([hs[p], hs[p + 1]]);
+            let el = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+            if et == ty {
+                return Some(hs[p + 4..p + 4 + el].to_vec());
+            }
+            p += 4 + el;
+        }
+        None
+    }
+
+    #[test]
+    fn reality_client_hello_without_configured_alpn_offers_h2_and_http11() {
+        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+            let cfg = RealityClientConfig {
+                server_name: "example.com".to_string(),
+                public_key: PublicKey::from(&StaticSecret::from([0x22u8; 32])).to_bytes(),
+                short_id: vec![1, 2],
+                fingerprint,
+                alpn: vec![],
+                support_x25519mlkem768: true,
+            };
+            let out = build_reality_client_hello(&cfg).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x0c\x02h2\x08http/1.1"[..])
+            );
+            let only_h2 = RealityClientConfig {
+                alpn: vec!["h2".to_string()],
+                ..cfg
+            };
+            let out = build_reality_client_hello(&only_h2).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x03\x02h2"[..])
+            );
+        }
+    }
+
+    #[test]
+    fn reality_client_hello_without_mlkem_offers_only_x25519() {
+        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+            let server_pub = PublicKey::from(&StaticSecret::from([0x22u8; 32]));
+            let cfg = RealityClientConfig {
+                server_name: "example.com".to_string(),
+                public_key: server_pub.to_bytes(),
+                short_id: vec![0x01, 0x02, 0x03, 0x04],
+                fingerprint,
+                alpn: vec!["h2".to_string()],
+                support_x25519mlkem768: false,
+            };
+            let out = build_reality_client_hello(&cfg).unwrap();
+            assert!(out.pq_mlkem_dk.is_none());
+            assert!(out.record.len() < 1460, "{}", out.record.len());
+
+            let hs = &out.record[5..];
+            let sid_len = hs[38] as usize;
+            let mut p = 39 + sid_len;
+            let cs_len = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+            p += 2 + cs_len;
+            let comp_len = hs[p] as usize;
+            p += 1 + comp_len;
+            let exts_len = u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+            p += 2;
+            let exts_end = p + exts_len;
+            let mut groups = Vec::new();
+            let mut shares = Vec::new();
+            while p + 4 <= exts_end {
+                let et = u16::from_be_bytes([hs[p], hs[p + 1]]);
+                let el = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+                let ed = &hs[p + 4..p + 4 + el];
+                if et == 0x000a {
+                    groups = ed[2..]
+                        .chunks(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                }
+                if et == 0x0033 {
+                    let mut kp = 2;
+                    while kp + 4 <= ed.len() {
+                        let grp = u16::from_be_bytes([ed[kp], ed[kp + 1]]);
+                        let kl = u16::from_be_bytes([ed[kp + 2], ed[kp + 3]]) as usize;
+                        shares.push((grp, ed[kp + 4..kp + 4 + kl].to_vec()));
+                        kp += 4 + kl;
+                    }
+                }
+                p += 4 + el;
+            }
+            assert!(!groups.is_empty());
+            assert!(!groups.contains(&0x11ec), "{groups:x?}");
+            assert_eq!(groups[0], 0x001d);
+            assert_eq!(shares.len(), 1);
+            assert_eq!(shares[0].0, 0x001d);
+            assert_eq!(
+                shares[0].1.as_slice(),
+                PublicKey::from(&out.ephemeral_secret).as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn reality_rejects_server_choosing_unoffered_mlkem_group() {
+        let server_pub = PublicKey::from(&StaticSecret::from([0x22u8; 32]));
+        let cfg = RealityClientConfig {
+            server_name: "example.com".to_string(),
+            public_key: server_pub.to_bytes(),
+            short_id: vec![1, 2, 3, 4],
+            fingerprint: Fingerprint::Chrome,
+            alpn: vec![],
+            support_x25519mlkem768: false,
+        };
+        let out = build_reality_client_hello(&cfg).unwrap();
+        let share = ServerKeyShare::X25519MlKem768(vec![0u8; MLKEM768_CT_LEN + 32]);
+        assert!(compute_reality_shared_secret(&out, &share).is_err());
+    }
+
     #[test]
     fn reality_client_hello_includes_pq_mlkem768_and_decapsulates_server_share() {
         use ml_kem::kem::{Encapsulate, EncapsulationKey};
@@ -1592,6 +1751,7 @@ mod tests {
             short_id: vec![0x01, 0x02, 0x03, 0x04],
             fingerprint: Fingerprint::Firefox,
             alpn: vec!["h2".to_string()],
+            support_x25519mlkem768: true,
         };
         let out = build_reality_client_hello(&cfg).unwrap();
 
@@ -1691,6 +1851,7 @@ mod tests {
             short_id: vec![],
             fingerprint: Fingerprint::Chrome,
             alpn: vec![],
+            support_x25519mlkem768: true,
         };
         assert!(build_reality_client_hello(&bad_sni).is_err());
 
@@ -1701,6 +1862,7 @@ mod tests {
             short_id: vec![],
             fingerprint: Fingerprint::Chrome,
             alpn: vec!["x".repeat(200); 80],
+            support_x25519mlkem768: true,
         };
         assert!(build_reality_client_hello(&huge_alpn).is_err());
 

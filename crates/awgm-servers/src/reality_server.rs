@@ -3925,6 +3925,7 @@ mod tests {
             short_id: short_id.to_vec(),
             fingerprint: Fingerprint::Chrome,
             alpn: vec![],
+            support_x25519mlkem768: true,
         };
 
         // 1. Authenticated PQ (X25519MLKEM768) REALITY -> VLESS TCP echo
@@ -4116,6 +4117,7 @@ mod tests {
             short_id: short_id.to_vec(),
             fingerprint: Fingerprint::Firefox,
             alpn: vec![],
+            support_x25519mlkem768: true,
         };
 
         // 1. Private IP 127.0.0.1 blocked when acl.allow_private = false -> EOF without echo.
@@ -4306,6 +4308,7 @@ mod tests {
             short_id: short_id.to_vec(),
             fingerprint: Fingerprint::Firefox,
             alpn: vec![],
+            support_x25519mlkem768: true,
         };
 
         // 3. Enabled XTLS-Vision round-trip (verifying VisionState wrap/unwrap when allow_vision=true).
@@ -4631,6 +4634,7 @@ mod tests {
             short_id: vec![0xde, 0xad, 0xbe, 0xef],
             fingerprint: Fingerprint::Firefox,
             alpn: Vec::new(),
+            support_x25519mlkem768: true,
         };
         let tcp = TcpStream::connect(srv_addr).await.unwrap();
         let mut tls = awgm_crypto::reality::Tls13Stream::connect_reality(tcp, &cli_cfg)
@@ -4859,6 +4863,7 @@ mod tests {
             short_id: vec![0x11, 0x22, 0x33, 0x44],
             fingerprint: Fingerprint::Chrome,
             alpn: Vec::new(),
+            support_x25519mlkem768: true,
         };
         let tcp = TcpStream::connect(srv_addr).await.unwrap();
         let tls = Tls13Stream::connect_reality(tcp, &cli_cfg).await.unwrap();

@@ -2475,10 +2475,10 @@ fn decrypt_tls13_record(
 /// Performs a full TLS 1.3 handshake over any async TCP/transport stream using native `uTLS`,
 /// optional real `ECH` (RFC 9849), Post-Quantum `X25519MLKEM768`, and optional ClientHello record
 /// fragmentation.
-pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
+async fn utls_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: UtlsClientConfig,
-) -> Result<UtlsStream<S>> {
+) -> Result<(S, UtlsTls13Engine)> {
     let record_fragment = cfg.record_fragment;
     let mut engine = UtlsTls13Engine::new(cfg, false, None)?;
 
@@ -2614,6 +2614,29 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    Ok((stream, engine))
+}
+
+pub async fn connect_utls_tls13<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    cfg: UtlsClientConfig,
+) -> Result<crate::reality::Tls13Stream<S>> {
+    let (stream, mut engine) = utls_handshake(stream, cfg).await?;
+    let app_keys = engine
+        .take_application_keys()
+        .ok_or_else(|| anyhow::anyhow!("missing 1-RTT application keys"))?;
+    let write = derive_traffic_keys(app_keys.suite, &app_keys.client_secret)?;
+    let read = derive_traffic_keys(app_keys.suite, &app_keys.server_secret)?;
+    Ok(crate::reality::Tls13Stream::from_traffic_keys(
+        stream, read, write,
+    ))
+}
+
+pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    cfg: UtlsClientConfig,
+) -> Result<UtlsStream<S>> {
+    let (stream, mut engine) = utls_handshake(stream, cfg).await?;
     let app_keys = engine
         .take_application_keys()
         .ok_or_else(|| anyhow::anyhow!("missing 1-RTT application keys"))?;
@@ -3373,6 +3396,65 @@ mod tests {
                 .any(|w| w == b"secret.internal.example"),
             "decrypted inner ClientHello must contain the real inner SNI"
         );
+    }
+
+    fn rustls_test_acceptor() -> tokio_rustls::TlsAcceptor {
+        let mut scalar = [0u8; 32];
+        scalar[31] = 11;
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(scalar);
+        let sk = parse_ec_p256_private_key(&raw_b64).unwrap();
+        let cert = generate_self_signed_p256_cert(&sk).unwrap();
+        let mut sec1 = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1.extend_from_slice(&scalar);
+        sec1.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                rustls::pki_types::PrivateKeyDer::Sec1(sec1.into()),
+            )
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg))
+    }
+
+    #[tokio::test]
+    async fn utls_handshake_hands_over_to_tls13_stream_past_session_tickets() {
+        let acceptor = rustls_test_acceptor();
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let srv_task = tokio::spawn(async move {
+            let mut tls = acceptor.accept(server_io).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = tls.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping-tls13");
+            tls.write_all(b"pong-tls13").await.unwrap();
+            tls.flush().await.unwrap();
+            let n = tls.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"again");
+        });
+        let utls_cfg = UtlsClientConfig {
+            fingerprint: UtlsFingerprint::Chrome,
+            server_name: "test.local".to_string(),
+            disable_sni: false,
+            alpn: vec!["http/1.1".to_string()],
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: true,
+            record_fragment: false,
+        };
+        let mut cli = connect_utls_tls13(client_io, utls_cfg).await.unwrap();
+        cli.write_all(b"ping-tls13").await.unwrap();
+        cli.flush().await.unwrap();
+        let mut reply = [0u8; 64];
+        let n = cli.read(&mut reply).await.unwrap();
+        assert_eq!(&reply[..n], b"pong-tls13");
+        cli.write_all(b"again").await.unwrap();
+        cli.flush().await.unwrap();
+        srv_task.await.unwrap();
     }
 
     #[tokio::test]

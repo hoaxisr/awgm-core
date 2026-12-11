@@ -92,10 +92,22 @@ pub fn build_quic_client_config_with_ca(
 
 pub fn root_cert_store() -> Arc<RootCertStore> {
     Arc::clone(ROOT_STORE.get_or_init(|| {
-        let mut store = RootCertStore::empty();
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(store)
+        let pem = std::env::var_os("SSL_CERT_FILE")
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        Arc::new(roots_from_bundle(pem.as_deref()))
     }))
+}
+
+fn roots_from_bundle(pem: Option<&str>) -> RootCertStore {
+    let mut store = RootCertStore::empty();
+    if let Some(certs) = pem.and_then(|p| parse_pem_certificates(p).ok()) {
+        store.add_parsable_certificates(certs);
+    }
+    if store.is_empty() {
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    store
 }
 
 #[derive(Debug)]
@@ -227,7 +239,68 @@ pub fn build_server_cert_verifier(
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
         .build()
         .context("failed to build WebPKI server certificate verifier")?;
-    Ok(verifier)
+    let mut anchors = Vec::new();
+    for pem in extra_ca_pems {
+        anchors.extend(parse_pem_certificates(pem)?);
+    }
+    if anchors.is_empty() {
+        return Ok(verifier);
+    }
+    Ok(Arc::new(AnchoredLeafVerifier {
+        inner: verifier,
+        anchors,
+    }))
+}
+
+#[derive(Debug)]
+struct AnchoredLeafVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    anchors: Vec<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for AnchoredLeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if self
+            .anchors
+            .iter()
+            .any(|a| a.as_ref() == end_entity.as_ref())
+        {
+            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            rustls::client::verify_server_name(&parsed, server_name)?;
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Builds a dynamic self-signed ECDSA P-256 client certificate resolver (for MASQUE mTLS over uTLS).
@@ -279,28 +352,14 @@ pub fn build_tls_client_config_with_ca(
             .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier { provider }))
             .with_no_client_auth()
     } else if !extra_ca_pems.is_empty() {
-        let mut store = RootCertStore::empty();
-        let mut added = 0usize;
-        for pem in extra_ca_pems {
-            let parsed = parse_pem_certificates(pem)?;
-            if parsed.is_empty() {
-                bail!("custom TLS certificate entry contained no valid PEM CERTIFICATE blocks");
-            }
-            let (ok, ignored) = store.add_parsable_certificates(parsed);
-            if ignored > 0 {
-                log::warn!(
-                    "ignored {ignored} unparsable root certificate(s) in custom CA bundle ({ok} added)"
-                );
-            }
-            if ok == 0 {
-                bail!("custom TLS certificate entry contained no usable X.509 CA certificates");
-            }
-            added += ok;
-        }
-        if added == 0 {
-            bail!("custom TLS certificate list contained no valid PEM CERTIFICATE blocks");
-        }
-        builder.with_root_certificates(store).with_no_client_auth()
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(build_server_cert_verifier(
+                false,
+                extra_ca_pems,
+                None,
+            )?)
+            .with_no_client_auth()
     } else {
         builder
             .with_root_certificates(root_cert_store())
@@ -1251,6 +1310,85 @@ pub async fn probe_tls_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verify_with_ca(ca: &str, presented: &str, name: &str) -> Result<(), TlsError> {
+        let v = build_server_cert_verifier(false, &[ca.to_string()], None).unwrap();
+        let ee = parse_pem_certificates(presented).unwrap().remove(0);
+        let name = ServerName::try_from(name.to_string()).unwrap();
+        v.verify_server_cert(&ee, &[], &name, &[], rustls::pki_types::UnixTime::now())
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn rustls_client_with_ca_accepts_a_server_presenting_that_leaf() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pem = include_str!("testdata/anchor.pem");
+        let cert = parse_pem_certificates(pem).unwrap().remove(0);
+        let mut sec1 = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1.extend_from_slice(&[0u8; 31]);
+        sec1.push(11);
+        sec1.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                rustls::pki_types::PrivateKeyDer::Sec1(sec1.into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let (c, s) = tokio::io::duplex(65_536);
+        let srv = tokio::spawn(async move {
+            let mut tls = acceptor.accept(s).await.unwrap();
+            tls.write_all(b"ok").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let cfg = build_tls_client_config_with_ca(&[], false, &[pem.to_string()]).unwrap();
+        let name = ServerName::try_from("anchor.test".to_string()).unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(name, c)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn cert_file_bundle_replaces_the_builtin_roots() {
+        let store = roots_from_bundle(Some(include_str!("testdata/anchor.pem")));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn missing_or_empty_cert_file_keeps_the_builtin_roots() {
+        let builtin = webpki_roots::TLS_SERVER_ROOTS.len();
+        assert_eq!(roots_from_bundle(None).len(), builtin);
+        assert_eq!(roots_from_bundle(Some("no pem here")).len(), builtin);
+    }
+
+    #[test]
+    fn leaf_listed_as_ca_is_trusted_for_its_own_name() {
+        let anchor = include_str!("testdata/anchor.pem");
+        assert!(verify_with_ca(anchor, anchor, "anchor.test").is_ok());
+    }
+
+    #[test]
+    fn leaf_listed_as_ca_still_needs_a_matching_name() {
+        let anchor = include_str!("testdata/anchor.pem");
+        assert!(verify_with_ca(anchor, anchor, "other.test").is_err());
+    }
+
+    #[test]
+    fn leaf_not_in_the_ca_list_is_refused() {
+        let anchor = include_str!("testdata/anchor.pem");
+        let other = include_str!("testdata/other.pem");
+        assert!(verify_with_ca(anchor, other, "other.test").is_err());
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]

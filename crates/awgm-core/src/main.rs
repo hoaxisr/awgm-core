@@ -68,6 +68,10 @@ impl log::Log for SimpleLogger {
     fn flush(&self) {}
 }
 
+fn firc_log_level(trace: bool) -> &'static str {
+    if trace { "debug" } else { "warn" }
+}
+
 fn init_logger(level_str: &str, disabled: bool) {
     let filter = if disabled {
         LevelFilter::Off
@@ -390,19 +394,43 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file '{}'", path.display()))?;
         let val: Value = serde_json::from_str(&raw)
-            .with_context(|| format!("invalid JSON in '{}'", path.display()))?;
+            .with_context(|| format!("decode config at {}", path.display()))?;
         let Value::Object(obj) = val else {
             bail!(
                 "config file '{}' must contain a JSON object",
                 path.display()
             );
         };
+        if let Some(Value::Array(obs)) = obj.get("outbounds") {
+            for (i, v) in obs.iter().enumerate() {
+                decode_outbound(v).with_context(|| {
+                    format!("decode config at {}: outbounds[{i}]", path.display())
+                })?;
+            }
+        }
         merge_config_object(&mut merged, obj);
     }
     let cfg: Config =
         serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+fn decode_outbound(v: &Value) -> Result<()> {
+    let ob: awgm_proto::config::OutboundConfig =
+        serde_json::from_value(strip_null_object_fields(v.clone()))?;
+    ob.validate()
+}
+
+fn fatal_line(e: &anyhow::Error) -> String {
+    format!("FATAL[0000] {e:#}")
+}
+
+fn is_sing_box_subcommand(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("run" | "check" | "tun-mux" | "rule-set")
+    )
 }
 
 fn load_config_from_args(args: &[String]) -> Result<Config> {
@@ -908,7 +936,7 @@ fn build_fakeip_pool(cfg: &Config) -> Result<Option<Arc<FakeIpPool>>> {
     Ok(Some(Arc::new(FakeIpPool::from_config(&fip)?)))
 }
 
-async fn cmd_run(cfg: Config) -> Result<()> {
+async fn start_instance(cfg: Config) -> Result<()> {
     if let Some(log_cfg) = &cfg.log {
         init_logger(&log_cfg.level, log_cfg.disabled);
     } else {
@@ -1053,15 +1081,104 @@ async fn cmd_run(cfg: Config) -> Result<()> {
         cfg.endpoints.len()
     );
 
-    wait_for_shutdown_signal().await;
-    log::info!("shutdown signal received, stopping awgm-core...");
-    for h in inbound_handles {
-        h.abort();
+    drop((inbound_handles, bg_tasks));
+    Ok(())
+}
+
+enum RunSignal {
+    Reload,
+    Stop,
+}
+
+#[cfg(unix)]
+struct RunSignals {
+    term: tokio::signal::unix::Signal,
+    hup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl RunSignals {
+    fn install() -> Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+        })
     }
-    for h in bg_tasks {
-        h.abort();
+
+    async fn next(&mut self) -> RunSignal {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => RunSignal::Stop,
+            _ = self.term.recv() => RunSignal::Stop,
+            _ = self.hup.recv() => RunSignal::Reload,
+        }
+    }
+}
+
+fn check_config(cfg: &Config) -> Result<()> {
+    let fakeip = build_fakeip_pool(cfg)?;
+    let router = Router::from_config(cfg, fakeip.clone())?;
+    let outbounds = OutboundRegistry::from_config(cfg)?;
+    if let Some(dns_cfg) = &cfg.dns {
+        let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
+        let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
+        let srv = Arc::new(DnsServer::from_config_with_deps(
+            dns_cfg,
+            fakeip,
+            default_mark,
+            router.rule_sets(),
+            Some(Arc::downgrade(&ob_lookup)),
+        )?);
+        outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn run_with_reload(args: &[String]) -> Result<()> {
+    let control = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut signals = control.block_on(async { RunSignals::install() })?;
+    let mut cfg = load_config_from_args(args)?;
+    loop {
+        let instance = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        instance.block_on(start_instance(cfg))?;
+        let next = loop {
+            match control.block_on(signals.next()) {
+                RunSignal::Stop => break None,
+                RunSignal::Reload => {
+                    match load_config_from_args(args).and_then(|c| check_config(&c).map(|()| c)) {
+                        Ok(c) => break Some(c),
+                        Err(e) => log::error!("reload service: {e:#}"),
+                    }
+                }
+            }
+        };
+        instance.shutdown_timeout(std::time::Duration::from_secs(5));
+        match next {
+            Some(c) => cfg = c,
+            None => {
+                log::info!("shutdown signal received, stopping awgm-core...");
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_with_reload(args: &[String]) -> Result<()> {
+    let cfg = load_config_from_args(args)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        start_instance(cfg).await?;
+        wait_for_shutdown_signal().await;
+        Ok(())
+    })
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1087,6 +1204,35 @@ fn is_direct_warpscout_invocation(argv0: &str) -> bool {
         .is_some_and(|n| n.to_ascii_lowercase().contains("warpscout"))
 }
 
+const AWGM_BOX_BUILD: u16 = 27;
+
+fn strip_global_flags(args: Vec<String>) -> Vec<String> {
+    args.into_iter()
+        .filter(|a| a != "--disable-color")
+        .collect()
+}
+
+fn is_awgm_box_invocation(argv0: &str) -> bool {
+    std::path::Path::new(argv0)
+        .file_name()
+        .is_some_and(|n| n == "awgm-box")
+}
+
+fn awgm_box_version_text(name_only: bool) -> String {
+    let version = format!("{VERSION}-awgm.{AWGM_BOX_BUILD}");
+    if name_only {
+        return format!("{version}\n");
+    }
+    let mut caps: Vec<&str> = Vec::new();
+    if cfg!(feature = "desync") {
+        caps.push("forkop-desync-v1");
+    }
+    format!(
+        "awgm-box version {version}\nbased on awgm-core {VERSION}\n\nCapabilities: {}\n",
+        caps.join(" ")
+    )
+}
+
 fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
     let invoked_as_tunvless = std::path::Path::new(argv0)
         .file_name()
@@ -1098,9 +1244,21 @@ fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
             .is_some_and(|a| a == "--control" || a == "--probe")
 }
 
-fn main() -> Result<()> {
+fn main() {
+    let args = strip_global_flags(std::env::args().skip(1).collect());
+    if let Err(e) = real_main(&args) {
+        if is_sing_box_subcommand(&args) {
+            eprintln!("{}", fatal_line(&e));
+        } else {
+            eprintln!("Error: {e:?}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn real_main(args: &[String]) -> Result<()> {
     let argv0 = std::env::args().next().unwrap_or_default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = args.to_vec();
 
     // Drop-in `awgm-warpscout` symlink mode: enter `scout` directly when argv[0] basename
     // contains `warpscout` (preserving exact exit codes 0/1/2/3 and stdin/stdout NDJSON).
@@ -1135,7 +1293,10 @@ fn main() -> Result<()> {
     // argv[0] basename contains `tunvless`, or when fircd passes `--control` / `--probe`
     // directly as the first argument (without intercepting `awgm-core firc-worker --control`).
     if is_direct_firc_worker_invocation(&argv0, &args) {
-        init_logger("warn", false);
+        init_logger(
+            firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
+            false,
+        );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -1149,11 +1310,19 @@ fn main() -> Result<()> {
 
     match args[0].as_str() {
         "firc-worker" => {
-            init_logger("warn", false);
+            init_logger(
+                firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
+                false,
+            );
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(firc_worker::run_firc_worker(&args[1..], VERSION))
+        }
+        "version" | "-v" | "--version" if is_awgm_box_invocation(&argv0) => {
+            let name_only = args[1..].iter().any(|a| a == "-n" || a == "--name");
+            print!("{}", awgm_box_version_text(name_only));
+            Ok(())
         }
         "version" | "-v" | "--version" => {
             cmd_version(&args[1..]);
@@ -1163,30 +1332,7 @@ fn main() -> Result<()> {
         "rule-set" => cmd_rule_set(&args[1..]),
         "check" => {
             let cfg = load_config_from_args(&args[1..])?;
-            let fakeip = build_fakeip_pool(&cfg)?;
-            let router = Router::from_config(&cfg, fakeip.clone())?;
-            let outbounds = OutboundRegistry::from_config(&cfg)?;
-            if let Some(dns_cfg) = &cfg.dns {
-                let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
-                let ob_lookup: Arc<dyn OutboundLookup> =
-                    Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-                let srv = Arc::new(DnsServer::from_config_with_deps(
-                    dns_cfg,
-                    fakeip,
-                    default_mark,
-                    router.rule_sets(),
-                    Some(Arc::downgrade(&ob_lookup)),
-                )?);
-                outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
-            }
-            let rules_n = cfg.route.as_ref().map(|r| r.rules.len()).unwrap_or(0);
-            println!(
-                "OK: {} inbounds, {} outbounds, {} endpoints, {} route rules",
-                cfg.inbounds.len(),
-                cfg.outbounds.len(),
-                cfg.endpoints.len(),
-                rules_n
-            );
+            check_config(&cfg)?;
             Ok(())
         }
         "probe-tls" => {
@@ -1195,20 +1341,7 @@ fn main() -> Result<()> {
                 .build()?;
             rt.block_on(cmd_probe_tls(&args[1..]))
         }
-        "run" => {
-            let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(cmd_run(cfg))
-        }
-        "tun-mux" => {
-            let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(cmd_run(cfg))
-        }
+        "run" | "tun-mux" => run_with_reload(&args[1..]),
         #[cfg(feature = "servers")]
         "servers" => servers_cmd::cmd_servers_sync(&args[1..], VERSION),
         #[cfg(not(feature = "servers"))]
@@ -1233,6 +1366,137 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firc_worker_logs_debug_only_under_steer_tun_trace() {
+        assert_eq!(firc_log_level(true), "debug");
+        assert_eq!(firc_log_level(false), "warn");
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn load_err(name: &str, files: &[(&str, &str)]) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("awgm-decode-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for (f, body) in files {
+            std::fs::write(dir.join(f), body).unwrap();
+            paths.push(dir.join(f));
+        }
+        let err = format!("{:#}", load_config_files(&paths).unwrap_err());
+        (dir, err)
+    }
+
+    #[test]
+    fn unknown_outbound_type_is_attributed_to_file_and_local_index() {
+        let (dir, err) = load_err(
+            "type",
+            &[
+                (
+                    "00-a.json",
+                    r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#,
+                ),
+                (
+                    "10-b.json",
+                    r#"{"outbounds":[{"type":"direct","tag":"e"},{"type":"nosuch","tag":"x"}]}"#,
+                ),
+            ],
+        );
+        let want = format!(
+            "decode config at {}: outbounds[1]: unknown outbound type: nosuch",
+            dir.join("10-b.json").display()
+        );
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[test]
+    fn mistyped_outbound_field_is_attributed_to_file_and_local_index() {
+        let (dir, err) = load_err(
+            "field",
+            &[(
+                "00-a.json",
+                r#"{"outbounds":[{"type":"trojan","tag":"t","server":"h","server_port":"x","password":"p"}]}"#,
+            )],
+        );
+        let want = format!(
+            "decode config at {}: outbounds[0]",
+            dir.join("00-a.json").display()
+        );
+        assert!(err.starts_with(&want), "{err}");
+        assert!(matches!(err.as_bytes()[want.len()], b'.' | b':'), "{err}");
+    }
+
+    #[test]
+    fn invalid_json_is_attributed_to_file() {
+        let (dir, err) = load_err("json", &[("00-a.json", r#"{"outbounds":["#)]);
+        let want = format!("decode config at {}: ", dir.join("00-a.json").display());
+        assert!(err.starts_with(&want), "{err}");
+    }
+
+    #[test]
+    fn sing_box_mode_errors_use_fatal_prefix() {
+        assert_eq!(
+            fatal_line(&anyhow::anyhow!("inner").context("outer")),
+            "FATAL[0000] outer: inner"
+        );
+    }
+
+    #[test]
+    fn disable_color_is_dropped_wherever_it_appears() {
+        assert_eq!(
+            strip_global_flags(strs(&["--disable-color", "desync", "profiles"])),
+            strs(&["desync", "profiles"])
+        );
+        assert_eq!(
+            strip_global_flags(strs(&["desync", "--disable-color", "check"])),
+            strs(&["desync", "check"])
+        );
+        assert_eq!(
+            strip_global_flags(strs(&["run", "-C", "/x/config.d"])),
+            strs(&["run", "-C", "/x/config.d"])
+        );
+    }
+
+    #[test]
+    fn awgm_box_invocation_matches_basename_exactly() {
+        assert!(is_awgm_box_invocation(
+            "/opt/etc/awg-manager/singbox/awgm-box"
+        ));
+        assert!(is_awgm_box_invocation("awgm-box"));
+        assert!(!is_awgm_box_invocation("/opt/bin/awgm-core"));
+        assert!(!is_awgm_box_invocation("/opt/bin/awgm-box-old"));
+        assert!(!is_awgm_box_invocation(""));
+    }
+
+    #[test]
+    fn awgm_box_version_is_parsed_by_awg_manager_as_build_27() {
+        let text = awgm_box_version_text(false);
+        let first = text.lines().next().unwrap();
+        let v = first.strip_prefix("awgm-box version ").unwrap();
+        assert_eq!(v, format!("{}-awgm.27", env!("CARGO_PKG_VERSION")));
+        let build: u16 = v.rsplit("-awgm.").next().unwrap().parse().unwrap();
+        assert!(build < 28);
+        assert_eq!(awgm_box_version_text(true), format!("{v}\n"));
+    }
+
+    #[test]
+    fn awgm_box_capabilities_list_only_implemented_features() {
+        let text = awgm_box_version_text(false);
+        let caps: Vec<&str> = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Capabilities:"))
+            .map(|r| r.split_whitespace().collect())
+            .unwrap_or_default();
+        let expected: Vec<&str> = if cfg!(feature = "desync") {
+            vec!["forkop-desync-v1"]
+        } else {
+            vec![]
+        };
+        assert_eq!(caps, expected);
+    }
 
     #[test]
     fn merges_config_directory_in_sorted_order_ignoring_non_json() {

@@ -294,43 +294,36 @@ fn parse_alpn(params: &HashMap<String, String>) -> StringOrVec {
     StringOrVec(items)
 }
 
-fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
-    let u = split_uri(rest, 443)?;
-    let uuid = percent_decode(u.userinfo);
-    if uuid.is_empty() {
-        bail!("vless link missing UUID");
-    }
-    let name = if u.fragment.is_empty() {
-        format!("{}:{}", u.host, u.port)
-    } else {
-        u.fragment
-    };
-    let security = param(&u.params, "security")
+fn link_tls(
+    params: &HashMap<String, String>,
+    default_fp: Option<&str>,
+) -> Result<Option<TlsConfig>> {
+    let security = param(params, "security")
         .unwrap_or("none")
         .to_ascii_lowercase();
-    let sni = param(&u.params, "sni")
-        .or_else(|| param(&u.params, "servername"))
+    let sni = param(params, "sni")
+        .or_else(|| param(params, "servername"))
         .map(str::to_string);
-    let insecure = param_bool(&u.params, "allowinsecure") || param_bool(&u.params, "insecure");
-    let fragment = param_fragment(&u.params);
+    let insecure = param_bool(params, "allowinsecure") || param_bool(params, "insecure");
+    let fragment = param_fragment(params);
     let fp = default_fp
-        .or_else(|| param(&u.params, "fp"))
+        .or_else(|| param(params, "fp"))
         .unwrap_or("chrome")
         .to_string();
 
-    let tls = match security.as_str() {
+    Ok(match security.as_str() {
         "reality" => {
-            let pbk = param(&u.params, "pbk")
+            let pbk = param(params, "pbk")
                 .ok_or_else(|| anyhow::anyhow!("vless reality link missing pbk"))?
                 .to_string();
-            let sid = param(&u.params, "sid").unwrap_or("").to_string();
+            let sid = param(params, "sid").unwrap_or("").to_string();
             Some(TlsConfig {
                 enabled: true,
                 server_name: sni,
                 // REALITY authenticates via X25519 AuthKey, not X.509; ignore panel `allowInsecure=1`.
                 insecure: false,
                 fragment,
-                alpn: parse_alpn(&u.params),
+                alpn: parse_alpn(params),
                 utls: Some(UtlsConfig {
                     enabled: true,
                     fingerprint: fp,
@@ -349,7 +342,7 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
             server_name: sni,
             insecure,
             fragment,
-            alpn: parse_alpn(&u.params),
+            alpn: parse_alpn(params),
             utls: Some(UtlsConfig {
                 enabled: true,
                 fingerprint: fp,
@@ -357,10 +350,189 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
             ..Default::default()
         }),
         _ => None,
+    })
+}
+
+fn xray_stream_params(ds: &serde_json::Value, default_host: &str) -> HashMap<String, String> {
+    let mut v = HashMap::new();
+    let get = |o: &serde_json::Value, k: &str| {
+        o.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
     };
+    let mut network = get(ds, "network").to_ascii_lowercase();
+    if network == "splithttp" {
+        network = "xhttp".into();
+    }
+    if !network.is_empty() {
+        v.insert("type".into(), network.clone());
+    }
+    if network == "xhttp" {
+        let raw = ds
+            .get("xhttpSettings")
+            .filter(|x| !x.is_null())
+            .or_else(|| ds.get("splithttpSettings"));
+        if let Some(serde_json::Value::Object(settings)) = raw {
+            let mut settings = settings.clone();
+            if let Some(serde_json::Value::Object(extra)) = settings.remove("extra") {
+                settings.extend(extra);
+            }
+            for key in ["path", "host", "mode"] {
+                if let Some(serde_json::Value::String(x)) = settings.remove(key)
+                    && !x.is_empty()
+                {
+                    v.insert(key.into(), x);
+                }
+            }
+            v.insert(
+                "extra".into(),
+                serde_json::Value::Object(settings).to_string(),
+            );
+        }
+    }
+    match get(ds, "security").to_ascii_lowercase().as_str() {
+        "reality" => {
+            if let Some(rs) = ds.get("realitySettings").filter(|x| x.is_object()) {
+                v.insert("security".into(), "reality".into());
+                v.insert("sni".into(), get(rs, "serverName"));
+                v.insert("pbk".into(), get(rs, "publicKey"));
+                v.insert("sid".into(), get(rs, "shortId"));
+                v.insert("fp".into(), get(rs, "fingerprint"));
+            }
+        }
+        "tls" | "true" => {
+            v.insert("security".into(), "tls".into());
+            if let Some(ts) = ds.get("tlsSettings").filter(|x| x.is_object()) {
+                let sni = get(ts, "serverName");
+                v.insert(
+                    "sni".into(),
+                    if sni.is_empty() {
+                        default_host.into()
+                    } else {
+                        sni
+                    },
+                );
+                v.insert("fp".into(), get(ts, "fingerprint"));
+                if ts.get("allowInsecure").and_then(|x| x.as_bool()) == Some(true) {
+                    v.insert("insecure".into(), "1".into());
+                }
+                if let Some(alpn) = ts.get("alpn").and_then(|x| x.as_array())
+                    && !alpn.is_empty()
+                {
+                    let alpn: Vec<&str> = alpn.iter().filter_map(|x| x.as_str()).collect();
+                    v.insert("alpn".into(), alpn.join(","));
+                }
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+fn xhttp_download(
+    params: &HashMap<String, String>,
+    default_fp: Option<&str>,
+) -> Result<Option<serde_json::Value>> {
+    let Some(raw) = param(params, "extra") else {
+        return Ok(None);
+    };
+    let Ok(serde_json::Value::Object(extra)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return Ok(None);
+    };
+    let Some(ds) = extra.get("downloadSettings").filter(|d| !d.is_null()) else {
+        return Ok(None);
+    };
+    if param(params, "mode") == Some("stream-one") {
+        bail!("xhttp downloadSettings in stream-one mode");
+    }
+    if !ds.is_object() {
+        bail!("invalid xhttp downloadSettings");
+    }
+    let address = ds.get("address").and_then(|x| x.as_str()).unwrap_or("");
+    let port = ds
+        .get("port")
+        .and_then(|x| x.as_u64())
+        .filter(|p| (1..=65535).contains(p));
+    let (address, Some(port)) = (address, port) else {
+        bail!("xhttp downloadSettings without address or port");
+    };
+    if address.is_empty() {
+        bail!("xhttp downloadSettings without address or port");
+    }
+    let network = ds
+        .get("network")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if network != "xhttp" && network != "splithttp" {
+        bail!("xhttp downloadSettings network {network:?} is not xhttp");
+    }
+    if ds.get("finalmask").is_some_and(|f| !f.is_null()) {
+        bail!("finalmask in xhttp downloadSettings is not supported");
+    }
+    let mut q = xray_stream_params(ds, address);
+    if let Some(inner) = q.get_mut("extra")
+        && let Ok(serde_json::Value::Object(mut m)) =
+            serde_json::from_str::<serde_json::Value>(inner)
+    {
+        m.remove("downloadSettings");
+        *inner = serde_json::Value::Object(m).to_string();
+    }
+    let Some(TransportField::Config(t)) = build_transport_from_params(&q) else {
+        bail!("invalid xhttp downloadSettings");
+    };
+    let mut d = t.rest;
+    d.remove("mode");
+    if let Some(h) = t.host.0.first() {
+        d.insert("host".into(), h.clone().into());
+    }
+    if let Some(p) = t.path {
+        d.insert("path".into(), p.into());
+    }
+    if !t.headers.is_empty() {
+        let h: serde_json::Map<String, serde_json::Value> = t
+            .headers
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.0.first()?.clone().into())))
+            .collect();
+        d.insert("headers".into(), h.into());
+    }
+    d.insert("server".into(), address.into());
+    d.insert("server_port".into(), port.into());
+    if let Some(tls) = link_tls(&q, default_fp)? {
+        d.insert("tls".into(), serde_json::to_value(tls)?);
+    }
+    Ok(Some(serde_json::Value::Object(d)))
+}
+
+fn transport_from_params(
+    params: &HashMap<String, String>,
+    default_fp: Option<&str>,
+) -> Result<Option<TransportField>> {
+    let mut t = build_transport_from_params(params);
+    if let Some(TransportField::Config(c)) = &mut t
+        && c.transport_type == "xhttp"
+        && let Some(d) = xhttp_download(params, default_fp)?
+    {
+        c.rest.insert("download".into(), d);
+    }
+    Ok(t)
+}
+
+fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
+    let u = split_uri(rest, 443)?;
+    let uuid = percent_decode(u.userinfo);
+    if uuid.is_empty() {
+        bail!("vless link missing UUID");
+    }
+    let name = if u.fragment.is_empty() {
+        format!("{}:{}", u.host, u.port)
+    } else {
+        u.fragment
+    };
+    let tls = link_tls(&u.params, default_fp)?;
 
     let flow = param(&u.params, "flow").map(str::to_string);
-    let transport = build_transport_from_params(&u.params);
+    let transport = transport_from_params(&u.params, default_fp)?;
     let finalmask = match param(&u.params, "fm") {
         Some(raw) => serde_json::from_str(raw).context("invalid fm")?,
         None => None,
@@ -418,7 +590,7 @@ fn parse_vmess_uri_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLi
     {
         params.insert("type".to_string(), net);
     }
-    let transport = build_transport_from_params(&params);
+    let transport = transport_from_params(&params, default_fp)?;
 
     let tls_mode = param(&params, "security")
         .or_else(|| param(&params, "tls"))
@@ -613,7 +785,7 @@ fn parse_vmess_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
     if !alpn_s.is_empty() {
         params.insert("alpn".to_string(), alpn_s.to_string());
     }
-    let transport = build_transport_from_params(&params);
+    let transport = transport_from_params(&params, default_fp)?;
 
     let tls = if tls_s.eq_ignore_ascii_case("tls") {
         let sni = if !sni_s.is_empty() {
@@ -774,7 +946,7 @@ fn parse_trojan_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink>
         .or_else(|| param(&u.params, "fp"))
         .unwrap_or("chrome")
         .to_string();
-    let transport = build_transport_from_params(&u.params);
+    let transport = transport_from_params(&u.params, default_fp)?;
 
     Ok(ParsedLink {
         name: name.clone(),
@@ -1836,6 +2008,103 @@ mod tests {
         let o = crate::xhttp::XhttpOptions::from_transport(tr).unwrap();
         assert_eq!(o.base.seq_key, "X-Seq");
         assert_eq!(o.mode, "packet-up");
+    }
+
+    fn enc(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    fn dl_link(mode: &str, ds: serde_json::Value) -> Result<Vec<ParsedLink>> {
+        let extra = serde_json::json!({"xPaddingBytes": "1-2", "downloadSettings": ds}).to_string();
+        parse_proxy_link(
+            &format!(
+                "vless://b831381d-6324-4d53-ad4f-8cda48b30811@up.test:443?type=xhttp&security=tls&sni=up.test&path=%2Fu&mode={mode}&extra={}#V",
+                enc(&extra)
+            ),
+            None,
+        )
+    }
+
+    #[test]
+    fn xray_download_settings_become_the_reference_download_object() {
+        let ds = serde_json::json!({
+            "address": "dl.test", "port": 8443, "network": "xhttp", "security": "reality",
+            "realitySettings": {"serverName": "cover.test", "publicKey": "PBK", "shortId": "ab", "fingerprint": "firefox"},
+            "xhttpSettings": {"path": "/d", "host": "cdn.test", "mode": "stream-one", "xPaddingBytes": "5-6",
+                "extra": {"xPaddingBytes": "7-8", "headers": {"X-D": "1"}, "downloadSettings": {"address": "x"}}}
+        });
+        let ob = dl_link("stream-up", ds).unwrap().remove(0).outbound;
+        let tr = ob.transport.as_ref().unwrap().as_config().unwrap();
+        let d = tr.rest.get("download").unwrap();
+        assert_eq!(d["server"], "dl.test");
+        assert_eq!(d["server_port"], 8443);
+        assert_eq!(d["path"], "/d");
+        assert_eq!(d["host"], "cdn.test");
+        assert_eq!(d["x_padding_bytes"], "7-8");
+        assert_eq!(d["headers"]["X-D"], "1");
+        assert!(d.get("mode").is_none());
+        assert!(d.get("download").is_none());
+        let tls: TlsConfig = serde_json::from_value(d["tls"].clone()).unwrap();
+        assert_eq!(tls.server_name.as_deref(), Some("cover.test"));
+        let r = tls.reality.unwrap();
+        assert_eq!((r.public_key.as_str(), r.short_id.as_str()), ("PBK", "ab"));
+        assert_eq!(tls.utls.unwrap().fingerprint, "firefox");
+        assert_eq!(tr.rest["x_padding_bytes"], "1-2");
+        let o = crate::xhttp::XhttpOptions::from_transport(tr).unwrap();
+        let dl = o.download.unwrap();
+        assert_eq!(dl.target.server.as_deref(), Some("dl.test"));
+        assert_eq!(dl.base.path, "/d");
+
+        let ds = serde_json::json!({"address": "dl.test", "port": 443, "network": "splithttp", "security": "tls",
+            "tlsSettings": {"alpn": ["h2", "http/1.1"], "allowInsecure": true}});
+        let ob = dl_link("packet-up", ds).unwrap().remove(0).outbound;
+        let d = &ob.transport.as_ref().unwrap().as_config().unwrap().rest["download"];
+        let tls: TlsConfig = serde_json::from_value(d["tls"].clone()).unwrap();
+        assert_eq!(tls.server_name.as_deref(), Some("dl.test"));
+        assert_eq!(tls.alpn.0, vec!["h2", "http/1.1"]);
+        assert!(tls.insecure);
+        assert!(tls.reality.is_none());
+    }
+
+    #[test]
+    fn xray_download_settings_the_reference_would_reject_fail_the_node() {
+        let ok = serde_json::json!({"address": "dl.test", "port": 443, "network": "xhttp"});
+        let err = |mode: &str, ds: serde_json::Value| dl_link(mode, ds).unwrap_err().to_string();
+        assert!(
+            err("stream-one", ok.clone()).contains("stream-one"),
+            "{}",
+            err("stream-one", ok.clone())
+        );
+        assert!(
+            err(
+                "auto",
+                serde_json::json!({"address": "dl.test", "network": "xhttp"})
+            )
+            .contains("address or port")
+        );
+        assert!(
+            err(
+                "auto",
+                serde_json::json!({"address": "", "port": 1, "network": "xhttp"})
+            )
+            .contains("address or port")
+        );
+        assert!(
+            err(
+                "auto",
+                serde_json::json!({"address": "a", "port": 1, "network": "ws"})
+            )
+            .contains("is not xhttp")
+        );
+        assert!(err("auto", serde_json::json!({"address": "a", "port": 1, "network": "xhttp", "finalmask": {"tcp": []}})).contains("finalmask"));
+        assert!(dl_link("auto", ok).is_ok());
     }
 
     #[test]

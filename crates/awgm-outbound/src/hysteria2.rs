@@ -109,7 +109,7 @@ impl Hy2Quic {
                 "keep_alive_period",
                 Duration::from_secs(10),
             )?,
-            stream_window: window(cfg.stream_receive_window, 8_388_608),
+            stream_window: window(cfg.stream_receive_window, 2_097_152),
             conn_window: window(cfg.connection_receive_window, 20_971_520),
             max_streams: cfg.max_concurrent_streams.filter(|&n| n > 0),
             initial_mtu: cfg.initial_packet_size.filter(|&n| n > 0),
@@ -1340,13 +1340,13 @@ mod tests {
     }
 
     #[test]
-    fn quic_defaults_follow_sing_quic() {
+    fn quic_defaults_follow_sing_quic_except_a_2mib_stream_window() {
         assert_eq!(
             quic_of(serde_json::json!({})).unwrap(),
             Hy2Quic {
                 idle: Duration::from_secs(30),
                 keep_alive: Duration::from_secs(10),
-                stream_window: 8_388_608,
+                stream_window: 2_097_152,
                 conn_window: 20_971_520,
                 max_streams: None,
                 initial_mtu: None,

@@ -2,7 +2,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
@@ -23,6 +23,8 @@ use crate::xhttp_req::{
 
 const MAX_INFLIGHT_XHTTP_POSTS: usize = 16;
 const MAX_H2_BATCH_FRAMES: usize = 32;
+const XHTTP_IDLE_CONN_SECS: u32 = 300;
+const XHTTP_PING_TIMEOUT_SECS: u64 = 15;
 #[cfg(target_pointer_width = "64")]
 const XHTTP_H2_STREAM_WINDOW: u32 = 1_048_576;
 #[cfg(target_pointer_width = "64")]
@@ -70,6 +72,8 @@ impl Xmux {
         let c = Arc::new(XmuxClient {
             conn: tokio::sync::OnceCell::new(),
             broken: Arc::new(AtomicBool::new(false)),
+            streams: Arc::new(AtomicI32::new(0)),
+            keep_alive: self.opts.h_keep_alive_period,
             open_usage: AtomicI32::new(0),
             left_usage: AtomicI32::new(if reuse > 0 { reuse - 1 } else { -1 }),
             left_requests: AtomicI32::new(if requests > 0 { requests } else { i32::MAX }),
@@ -114,6 +118,8 @@ impl Xmux {
 pub(crate) struct XmuxClient {
     conn: tokio::sync::OnceCell<(SendRequest<Bytes>, Arc<PeerLimit>)>,
     broken: Arc<AtomicBool>,
+    streams: Arc<AtomicI32>,
+    keep_alive: i64,
     open_usage: AtomicI32,
     left_usage: AtomicI32,
     left_requests: AtomicI32,
@@ -140,25 +146,38 @@ impl XmuxClient {
             .get_or_try_init(|| async {
                 let stream = dial().await?;
                 let limit = Arc::new(PeerLimit::default());
+                let reads = Arc::new(AtomicU32::new(0));
                 let sniff = SettingsSniff {
                     inner: stream,
                     head: Vec::new(),
                     done: false,
                     out: Arc::clone(&limit),
+                    reads: Arc::clone(&reads),
                 };
-                let (send, conn) = h2::client::Builder::new()
+                let (send, mut conn) = h2::client::Builder::new()
                     .initial_window_size(XHTTP_H2_STREAM_WINDOW)
                     .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
                     .handshake(sniff)
                     .await
                     .context("XHTTP HTTP/2 handshake failed")?;
+                let ping = conn.ping_pong();
                 let broken = Arc::clone(&self.broken);
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     if let Err(e) = conn.await {
                         log::debug!("XHTTP H2 connection ended: {e}");
                     }
                     broken.store(true, Ordering::Release);
                 });
+                if let Some(ping) = ping {
+                    tokio::spawn(keep_conn(
+                        ping,
+                        reads,
+                        Arc::clone(&self.streams),
+                        Arc::clone(&self.broken),
+                        self.keep_alive,
+                        task.abort_handle(),
+                    ));
+                }
                 Ok::<_, anyhow::Error>((send, limit))
             })
             .await;
@@ -172,18 +191,85 @@ impl XmuxClient {
     }
 }
 
-struct Usage(Arc<XmuxClient>);
+async fn keep_conn(
+    mut ping: h2::PingPong,
+    reads: Arc<AtomicU32>,
+    streams: Arc<AtomicI32>,
+    broken: Arc<AtomicBool>,
+    keep_alive: i64,
+    conn: tokio::task::AbortHandle,
+) {
+    let period = match keep_alive {
+        0 => 45,
+        p if p < 0 => 0,
+        p => p as u32,
+    };
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.tick().await;
+    let (mut last, mut quiet, mut idle) = (reads.load(Ordering::Acquire), 0u32, 0u32);
+    loop {
+        tick.tick().await;
+        if broken.load(Ordering::Acquire) {
+            return;
+        }
+        let now = reads.load(Ordering::Acquire);
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+        idle = if streams.load(Ordering::Acquire) > 0 {
+            0
+        } else {
+            idle + 1
+        };
+        let mut dead = idle >= XHTTP_IDLE_CONN_SECS;
+        if !dead && period > 0 && quiet >= period {
+            let pong = tokio::time::timeout(
+                std::time::Duration::from_secs(XHTTP_PING_TIMEOUT_SECS),
+                ping.ping(h2::Ping::opaque()),
+            )
+            .await;
+            dead = !matches!(pong, Ok(Ok(_)));
+            quiet = 0;
+            last = reads.load(Ordering::Acquire);
+        }
+        if dead {
+            broken.store(true, Ordering::Release);
+            conn.abort();
+            return;
+        }
+    }
+}
+
+struct Active(Arc<AtomicI32>);
+
+impl Active {
+    fn new(c: &Arc<AtomicI32>) -> Self {
+        c.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(c))
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Usage {
+    client: Arc<XmuxClient>,
+    _active: Active,
+}
 
 impl Usage {
     fn new(c: Arc<XmuxClient>) -> Self {
         c.open_usage.fetch_add(1, Ordering::AcqRel);
-        Self(c)
+        let _active = Active::new(&c.streams);
+        Self { client: c, _active }
     }
 }
 
 impl Drop for Usage {
     fn drop(&mut self) {
-        self.0.open_usage.fetch_sub(1, Ordering::AcqRel);
+        self.client.open_usage.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -301,7 +387,7 @@ async fn connect_packet_up(
     let opts = Arc::clone(&cfg.opts);
     let url = cfg.url.clone();
     let xmux = Arc::clone(&cfg.xmux);
-    let mut cur = Arc::clone(&usage.0);
+    let mut cur = Arc::clone(&usage.client);
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_XHTTP_POSTS));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_up = Arc::clone(&failed);
@@ -410,8 +496,10 @@ async fn connect_packet_up(
             }
             let failed_task = Arc::clone(&failed_up);
             let post_client = Arc::clone(&cur);
+            let active = Active::new(&cur.streams);
             tasks.spawn(async move {
                 let _p = permit;
+                let _a = active;
                 match resp_f.await {
                     Ok(resp) if resp.status().is_success() => {
                         let mut body = resp.into_body();
@@ -505,6 +593,7 @@ struct SettingsSniff {
     head: Vec<u8>,
     done: bool,
     out: Arc<PeerLimit>,
+    reads: Arc<AtomicU32>,
 }
 
 fn peer_max_header_list(head: &[u8]) -> Option<Option<u32>> {
@@ -530,6 +619,9 @@ impl AsyncRead for SettingsSniff {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+        }
         if !self.done {
             let me = &mut *self;
             me.head.extend_from_slice(&buf.filled()[before..]);
@@ -924,6 +1016,7 @@ mod tests {
             head: Vec::new(),
             done: false,
             out: Arc::clone(&limit),
+            reads: Arc::new(AtomicU32::new(0)),
         };
         let reader = tokio::spawn(async move {
             let mut b = [0u8; 64];
@@ -1093,6 +1186,88 @@ mod tests {
             s.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"ok");
         }
+    }
+
+    struct Kept {
+        _send: SendRequest<Bytes>,
+        reads: Arc<AtomicU32>,
+        streams: Arc<AtomicI32>,
+        broken: Arc<AtomicBool>,
+    }
+
+    async fn kept(keep_alive: i64) -> Kept {
+        let (cli, srv) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut s = h2::server::handshake(srv).await.unwrap();
+            while let Some(Ok(_)) = s.accept().await {}
+        });
+        let reads = Arc::new(AtomicU32::new(0));
+        let sniff = SettingsSniff {
+            inner: Box::new(cli),
+            head: Vec::new(),
+            done: false,
+            out: Arc::new(PeerLimit::default()),
+            reads: Arc::clone(&reads),
+        };
+        let (send, mut conn) = h2::client::handshake(sniff).await.unwrap();
+        let ping = conn.ping_pong().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let b = Arc::clone(&broken);
+        let task = tokio::spawn(async move {
+            let _ = conn.await;
+            b.store(true, Ordering::Release);
+        });
+        let streams = Arc::new(AtomicI32::new(0));
+        tokio::spawn(keep_conn(
+            ping,
+            Arc::clone(&reads),
+            Arc::clone(&streams),
+            Arc::clone(&broken),
+            keep_alive,
+            task.abort_handle(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Kept {
+            _send: send,
+            reads,
+            streams,
+            broken,
+        }
+    }
+
+    async fn pongs_in(k: &Kept, secs: u64) -> u32 {
+        let r0 = k.reads.load(Ordering::Acquire);
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        k.reads.load(Ordering::Acquire) - r0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_pings_a_quiet_connection_each_period() {
+        let k = kept(2).await;
+        k.streams.store(1, Ordering::Release);
+        let n = pongs_in(&k, 10).await;
+        assert!((4..=5).contains(&n), "{n}");
+        let k = kept(-1).await;
+        k.streams.store(1, Ordering::Release);
+        assert_eq!(pongs_in(&k, 100).await, 0);
+        let k = kept(0).await;
+        k.streams.store(1, Ordering::Release);
+        assert_eq!(pongs_in(&k, 44).await, 0);
+        assert_eq!(pongs_in(&k, 2).await, 1);
+        assert!(!k.broken.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_without_streams_closes_after_300_s() {
+        let k = kept(-1).await;
+        tokio::time::sleep(std::time::Duration::from_secs(299)).await;
+        assert!(!k.broken.load(Ordering::Acquire));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(k.broken.load(Ordering::Acquire));
+        let k = kept(-1).await;
+        k.streams.store(1, Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_secs(400)).await;
+        assert!(!k.broken.load(Ordering::Acquire));
     }
 
     #[tokio::test]

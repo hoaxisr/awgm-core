@@ -48,3 +48,6 @@ log.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
 awgm-desync = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -1118,13 +1118,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             .context("write Client Finished")?;
         stream.flush().await?;
 
-        Ok(Self {
-            io: stream,
-            read_cipher,
-            read_iv,
+        Ok(Self::from_traffic_keys(
+            stream,
+            (read_cipher, read_iv),
+            (write_cipher, write_iv),
+        ))
+    }
+}
+
+impl<S> Tls13Stream<S> {
+    pub(crate) fn from_traffic_keys(
+        io: S,
+        read: (AeadCipher, [u8; AEAD_NONCE_LEN]),
+        write: (AeadCipher, [u8; AEAD_NONCE_LEN]),
+    ) -> Self {
+        Self {
+            io,
+            read_cipher: read.0,
+            read_iv: read.1,
             read_seq: 0,
-            write_cipher,
-            write_iv,
+            write_cipher: write.0,
+            write_iv: write.1,
             write_seq: 0,
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
@@ -1137,11 +1151,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
-        })
+        }
     }
-}
 
-impl<S> Tls13Stream<S> {
     /// Enables or disables multi-record coalescing within a single `poll_read`.
     /// Must be disabled while `xtls-rprx-vision` is scanning for `VISION_CMD_DIRECT`
     /// so a coalesced raw inner TLS record is not decrypted with the outer cipher.

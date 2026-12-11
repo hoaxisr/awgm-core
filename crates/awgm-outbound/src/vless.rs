@@ -7,8 +7,6 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
-use awgm_crypto::reality::Tls13Stream;
-use awgm_crypto::tls::FragmentedTlsStream;
 use awgm_crypto::vision::VisionTls13Stream;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -63,14 +61,17 @@ impl VlessOutbound {
         };
         let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host)
             .with_context(|| format!("vless '{}' transport config invalid", cfg.tag))?;
-        let security = StreamSecurity::from_config(cfg.tls.as_ref(), host, &transport)
-            .with_context(|| format!("vless '{}' TLS/REALITY config invalid", cfg.tag))?;
+        let security = StreamSecurity::from_config_with(
+            cfg.tls.as_ref(),
+            host,
+            &transport,
+            vision && transport.is_none(),
+        )
+        .with_context(|| format!("vless '{}' TLS/REALITY config invalid", cfg.tag))?;
 
-        // H10: Only advertise `xtls-rprx-vision` when running directly over REALITY Tls13Stream
-        // without an intermediate stream transport (ws/grpc/xhttp/httpupgrade).
-        if vision && (!security.is_reality() || !transport.is_none()) {
+        if vision && (matches!(security, StreamSecurity::None) || !transport.is_none()) {
             log::warn!(
-                "vless '{}': xtls-rprx-vision requires direct REALITY stream without transport; disabling flow addon",
+                "vless '{}': xtls-rprx-vision requires TLS or REALITY without transport; disabling flow addon",
                 cfg.tag
             );
             vision = false;
@@ -152,25 +153,19 @@ impl VlessOutbound {
         let req_hdr = self.build_request_header(cmd, target, use_vision)?;
         let hs_timeout = self.dial_opts.connect_timeout;
 
-        if use_vision && let StreamSecurity::Reality { cfg: rc, fragment } = &self.security {
-            let wire: ProxyStream = if *fragment {
-                Box::new(FragmentedTlsStream::new(tcp))
-            } else {
-                tcp
-            };
-            let tls_stream =
-                tokio::time::timeout(hs_timeout, Tls13Stream::connect_reality(wire, rc))
-                    .await
-                    .context("vless REALITY handshake timeout")?
-                    .with_context(|| format!("vless '{}' REALITY handshake failed", self.tag))?;
-            // Only TCP streams may enter XTLS direct-copy splice; XUDP (cmd=0x03) stays over outer TLS.
+        let label = format!("vless '{}'", self.tag);
+        if use_vision {
+            let tls_stream = self
+                .security
+                .connect_tls13(tcp, Some(&self.dial_opts), hs_timeout, &label)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("{label}: Vision needs a TLS 1.3 stream"))?;
             let may_direct = cmd == VLESS_CMD_TCP;
             return Ok(Box::new(VisionTls13Stream::new(
                 tls_stream, self.uuid, req_hdr, may_direct,
             )));
         }
 
-        let label = format!("vless '{}'", self.tag);
         let secured = self
             .security
             .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
@@ -523,6 +518,45 @@ mod tests {
         stream.read_to_end(&mut got).await.unwrap();
         writer.await.unwrap();
         assert_eq!(got, vec![0x00, 0x05, b'h', b'e', b'l', b'l', b'o']);
+    }
+
+    fn vision_outbound(extra: serde_json::Value) -> VlessOutbound {
+        let mut v = serde_json::json!({
+            "type": "vless",
+            "tag": "vis",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision"
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+        VlessOutbound::from_config(&cfg, DialOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn vision_over_plain_tls_stays_on_and_uses_a_tls13_capable_client() {
+        let ob =
+            vision_outbound(serde_json::json!({"tls": {"enabled": true, "server_name": "a.test"}}));
+        assert!(ob.vision);
+        assert!(matches!(ob.security, StreamSecurity::Utls { .. }));
+    }
+
+    #[test]
+    fn vision_without_tls_is_dropped() {
+        assert!(!vision_outbound(serde_json::json!({})).vision);
+    }
+
+    #[test]
+    fn vision_under_a_transport_is_dropped_and_tls_keeps_rustls() {
+        let ob = vision_outbound(serde_json::json!({
+            "tls": {"enabled": true, "server_name": "a.test"},
+            "transport": {"type": "ws", "path": "/"}
+        }));
+        assert!(!ob.vision);
+        assert!(matches!(ob.security, StreamSecurity::Tls { .. }));
     }
 
     #[test]

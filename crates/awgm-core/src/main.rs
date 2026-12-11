@@ -68,6 +68,10 @@ impl log::Log for SimpleLogger {
     fn flush(&self) {}
 }
 
+fn firc_log_level(trace: bool) -> &'static str {
+    if trace { "debug" } else { "warn" }
+}
+
 fn init_logger(level_str: &str, disabled: bool) {
     let filter = if disabled {
         LevelFilter::Off
@@ -1289,7 +1293,10 @@ fn real_main(args: &[String]) -> Result<()> {
     // argv[0] basename contains `tunvless`, or when fircd passes `--control` / `--probe`
     // directly as the first argument (without intercepting `awgm-core firc-worker --control`).
     if is_direct_firc_worker_invocation(&argv0, &args) {
-        init_logger("warn", false);
+        init_logger(
+            firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
+            false,
+        );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -1303,7 +1310,10 @@ fn real_main(args: &[String]) -> Result<()> {
 
     match args[0].as_str() {
         "firc-worker" => {
-            init_logger("warn", false);
+            init_logger(
+                firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
+                false,
+            );
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -1356,6 +1366,12 @@ fn real_main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firc_worker_logs_debug_only_under_steer_tun_trace() {
+        assert_eq!(firc_log_level(true), "debug");
+        assert_eq!(firc_log_level(false), "warn");
+    }
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

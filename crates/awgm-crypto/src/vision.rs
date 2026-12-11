@@ -569,6 +569,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
                             )));
                         }
                         if !this.inner.is_read_direct() {
+                            log::debug!("server switched to direct copy");
                             this.inner.enable_read_direct();
                         }
                     }
@@ -625,6 +626,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
         if this.state.tx_switch_direct {
             this.state.tx_switch_direct = false;
             this.pending_tx_direct = true;
+            log::debug!("client switched to direct copy");
         }
 
         let _ = this.flush_tx_buf(cx)?;

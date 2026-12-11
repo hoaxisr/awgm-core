@@ -1110,16 +1110,34 @@ fn read_block<R: BufRead>(
 }
 
 fn apply_worker_overrides(ob: &mut OutboundConfig, args: &FircArgs) -> Result<()> {
-    if let Some(tls) = ob.tls.as_mut()
-        && tls.enabled
+    let kind = ob.outbound_type.clone();
+    if let Some(tls) = ob.tls.as_mut() {
+        apply_worker_tls(tls, &kind, args)?;
+    }
+    if let Some(awgm_proto::config::TransportField::Config(t)) = ob.transport.as_mut()
+        && let Some(dl) = t.rest.get_mut("download")
+        && let Some(raw) = dl.get("tls").cloned()
     {
+        let mut tls: awgm_proto::config::TlsConfig = serde_json::from_value(raw)?;
+        apply_worker_tls(&mut tls, &kind, args)?;
+        dl["tls"] = serde_json::to_value(tls)?;
+    }
+    Ok(())
+}
+
+fn apply_worker_tls(
+    tls: &mut awgm_proto::config::TlsConfig,
+    kind: &str,
+    args: &FircArgs,
+) -> Result<()> {
+    if tls.enabled {
         // Match C `tunvless` security policy (`sublink.c:1008-1017`): untrusted subscription
         // share links must not disable TLS certificate verification unless `--insecure` was
         // explicitly passed (TrustTunnel and AnyTLS follow their own link policy).
         if tls.insecure
             && !args.insecure
             && !tls.reality.as_ref().is_some_and(|r| r.enabled)
-            && !matches!(ob.outbound_type.as_str(), "trusttunnel" | "anytls")
+            && !matches!(kind, "trusttunnel" | "anytls")
         {
             bail!("allowInsecure/insecure link requires --insecure");
         }
@@ -3015,6 +3033,56 @@ mod tests {
             ib.stats.close_all();
             ib.handle.abort();
         }
+    }
+
+    #[test]
+    fn download_tls_gets_the_same_ca_and_insecure_policy_as_the_node() {
+        let ob = |ds: serde_json::Value| {
+            let extra = serde_json::json!({"downloadSettings": ds}).to_string();
+            let enc: String = extra
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            awgm_proto::link::parse_proxy_link(
+                &format!("vless://b831381d-6324-4d53-ad4f-8cda48b30811@up.test:443?type=xhttp&security=tls&mode=packet-up&extra={enc}#V"),
+                None,
+            )
+            .unwrap()
+            .remove(0)
+            .outbound
+        };
+        let dl_tls = |ob: &OutboundConfig| -> awgm_proto::config::TlsConfig {
+            let t = ob.transport.as_ref().unwrap().as_config().unwrap();
+            serde_json::from_value(t.rest["download"]["tls"].clone()).unwrap()
+        };
+        let tls_ds = serde_json::json!({"address": "dl.test", "port": 443, "network": "xhttp", "security": "tls", "tlsSettings": {"serverName": "dl.test"}});
+        let args = FircArgs {
+            ca_path: Some("/ca.pem".into()),
+            ..FircArgs::default()
+        };
+        let mut o = ob(tls_ds.clone());
+        apply_worker_overrides(&mut o, &args).unwrap();
+        assert_eq!(dl_tls(&o).certificate_path.as_deref(), Some("/ca.pem"));
+        assert_eq!(o.tls.unwrap().certificate_path.as_deref(), Some("/ca.pem"));
+
+        let mut ins = tls_ds.clone();
+        ins["tlsSettings"]["allowInsecure"] = true.into();
+        let mut o = ob(ins.clone());
+        let e = apply_worker_overrides(&mut o, &FircArgs::default()).unwrap_err();
+        assert!(e.to_string().contains("requires --insecure"), "{e}");
+        let mut o = ob(ins);
+        let args = FircArgs {
+            insecure: true,
+            ..FircArgs::default()
+        };
+        apply_worker_overrides(&mut o, &args).unwrap();
+        assert!(dl_tls(&o).insecure);
     }
 
     #[tokio::test]

@@ -253,12 +253,7 @@ fn check_base(mode: &str, o: &mut XhttpBase) -> Result<()> {
         if !o.session_id_table.is_ascii() {
             bail!("session_id_table must contain only ASCII characters");
         }
-        let base = o.session_id_table.len() as u128;
-        let mut room: u128 = 0;
-        for k in o.session_id_length.from..=o.session_id_length.to {
-            room = room.saturating_add(base.saturating_pow(k as u32));
-        }
-        if room < 1 << 31 {
+        if session_room(&o.session_id_table, o.session_id_length) < 1 << 31 {
             bail!("session_id_table or session_id_length is too small");
         }
     }
@@ -271,6 +266,222 @@ fn check_base(mode: &str, o: &mut XhttpBase) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn session_room(table: &str, len: XrayRange) -> u128 {
+    let base = table.len() as u128;
+    (len.from..=len.to).fold(0u128, |room, k| {
+        room.saturating_add(base.saturating_pow(k.max(0) as u32))
+    })
+}
+
+const EXTRA_FIELDS: &[(&str, &str, Kind)] = &[
+    ("headers", "headers", Kind::Headers),
+    ("xPaddingBytes", "x_padding_bytes", Kind::PositiveRange),
+    ("noGRPCHeader", "no_grpc_header", Kind::Bool),
+    ("noSSEHeader", "no_sse_header", Kind::Bool),
+    ("xPaddingObfsMode", "x_padding_obfs_mode", Kind::Bool),
+    ("xPaddingKey", "x_padding_key", Kind::Str),
+    ("xPaddingHeader", "x_padding_header", Kind::Str),
+    (
+        "xPaddingPlacement",
+        "x_padding_placement",
+        Kind::Enum(&["cookie", "header", "query", "queryInHeader"]),
+    ),
+    (
+        "xPaddingMethod",
+        "x_padding_method",
+        Kind::Enum(&["repeat-x", "tokenish"]),
+    ),
+    ("uplinkHTTPMethod", "uplink_http_method", Kind::Str),
+    (
+        "sessionIDPlacement",
+        "session_placement",
+        Kind::Enum(&["path", "cookie", "header", "query"]),
+    ),
+    ("sessionIDKey", "session_key", Kind::Str),
+    (
+        "seqPlacement",
+        "seq_placement",
+        Kind::Enum(&["path", "cookie", "header", "query"]),
+    ),
+    ("seqKey", "seq_key", Kind::Str),
+    (
+        "uplinkDataPlacement",
+        "uplink_data_placement",
+        Kind::Enum(&["auto", "body", "cookie", "header"]),
+    ),
+    ("uplinkDataKey", "uplink_data_key", Kind::Str),
+    ("uplinkChunkSize", "uplink_chunk_size", Kind::Range),
+    (
+        "scMaxEachPostBytes",
+        "sc_max_each_post_bytes",
+        Kind::PositiveRange,
+    ),
+    (
+        "scMinPostsIntervalMs",
+        "sc_min_posts_interval_ms",
+        Kind::PositiveRange,
+    ),
+    ("scMaxBufferedPosts", "sc_max_buffered_posts", Kind::Int),
+    (
+        "scStreamUpServerSecs",
+        "sc_stream_up_server_secs",
+        Kind::PositiveRange,
+    ),
+    ("sessionIDTable", "session_id_table", Kind::Str),
+    ("sessionIDLength", "session_id_length", Kind::Range),
+];
+
+const XMUX_FIELDS: &[(&str, &str, bool)] = &[
+    ("maxConcurrency", "max_concurrency", true),
+    ("maxConnections", "max_connections", true),
+    ("cMaxReuseTimes", "c_max_reuse_times", true),
+    ("hMaxRequestTimes", "h_max_request_times", true),
+    ("hMaxReusableSecs", "h_max_reusable_secs", true),
+    ("hKeepAlivePeriod", "h_keep_alive_period", false),
+];
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Range,
+    PositiveRange,
+    Bool,
+    Int,
+    Headers,
+    Str,
+    Enum(&'static [&'static str]),
+}
+
+fn whole(v: &Value) -> Option<i64> {
+    let n = v.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=i32::MAX as f64).contains(&n)).then_some(n as i64)
+}
+
+fn bounds(v: &Value) -> Option<(i64, i64)> {
+    match v {
+        Value::Number(_) => whole(v).map(|n| (n, n)),
+        Value::String(s) => {
+            let (lo, hi) = s
+                .split_once('-')
+                .map_or((s.as_str(), None), |(a, b)| (a, Some(b)));
+            let lo: i64 = lo.parse::<i32>().ok()?.into();
+            if lo < 0 {
+                return None;
+            }
+            let Some(hi) = hi else {
+                return Some((lo, lo));
+            };
+            let hi: i64 = hi.parse::<i32>().ok()?.into();
+            (hi >= lo).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
+pub fn from_xray_extra(raw: &str, mode: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Ok(Value::Object(mut extra)) = serde_json::from_str::<Value>(raw.trim()) else {
+        return out;
+    };
+    for (old, cur) in [
+        ("sessionPlacement", "sessionIDPlacement"),
+        ("sessionKey", "sessionIDKey"),
+    ] {
+        if let Some(v) = extra.remove(old) {
+            extra.entry(cur).or_insert(v);
+        }
+    }
+    for (camel, key, kind) in EXTRA_FIELDS {
+        let Some(v) = extra.get(*camel) else { continue };
+        let keep = match kind {
+            Kind::Range => bounds(v).is_some(),
+            Kind::PositiveRange => bounds(v).is_some_and(|(lo, _)| lo > 0),
+            Kind::Bool => v.is_boolean(),
+            Kind::Int => whole(v).is_some(),
+            Kind::Str => v.as_str().is_some_and(|s| !s.is_empty()),
+            Kind::Enum(allowed) => v.as_str().is_some_and(|s| allowed.contains(&s)),
+            Kind::Headers => {
+                let h: Map<String, Value> = v
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, val)| val.is_string() && !k.eq_ignore_ascii_case("host"))
+                    .map(|(k, val)| (k.clone(), val.clone()))
+                    .collect();
+                if !h.is_empty() {
+                    out.insert((*key).into(), Value::Object(h));
+                }
+                false
+            }
+        };
+        if keep {
+            out.insert((*key).into(), v.clone());
+        }
+    }
+    let table_ok = out
+        .get("session_id_table")
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            let t = SESSION_ID_TABLES
+                .iter()
+                .find(|(k, _)| *k == t)
+                .map_or(t, |(_, v)| *v);
+            out.get("session_id_length")
+                .and_then(bounds)
+                .is_some_and(|(lo, hi)| {
+                    lo > 0
+                        && t.is_ascii()
+                        && session_room(
+                            t,
+                            XrayRange {
+                                from: lo as i32,
+                                to: hi as i32,
+                            },
+                        ) >= 1 << 31
+                })
+        });
+    if !table_ok {
+        out.remove("session_id_table");
+        out.remove("session_id_length");
+    }
+    if mode != "packet-up" {
+        if out
+            .get("uplink_http_method")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+        {
+            out.remove("uplink_http_method");
+        }
+        if matches!(
+            out.get("uplink_data_placement").and_then(Value::as_str),
+            Some("cookie" | "header")
+        ) {
+            out.remove("uplink_data_placement");
+        }
+    }
+    if let Some(Value::Object(raw)) = extra.get("xmux") {
+        let mut xmux = Map::new();
+        for (camel, key, is_range) in XMUX_FIELDS {
+            if let Some(v) = raw.get(*camel)
+                && (if *is_range {
+                    bounds(v).is_some()
+                } else {
+                    whole(v).is_some()
+                })
+            {
+                xmux.insert((*key).into(), v.clone());
+            }
+        }
+        let upper = |k: &str| xmux.get(k).and_then(bounds).map_or(0, |b| b.1);
+        if upper("max_concurrency") > 0 && upper("max_connections") > 0 {
+            xmux.remove("max_connections");
+        }
+        if !xmux.is_empty() {
+            out.insert("xmux".into(), Value::Object(xmux));
+        }
+    }
+    out
 }
 
 fn default_xmux() -> XhttpXmux {
@@ -411,6 +622,41 @@ mod tests {
     fn an_empty_download_object_is_dropped_like_the_reference_does() {
         let o = opts(serde_json::json!({"mode": "stream-one", "download": {}})).unwrap();
         assert!(o.download.is_none());
+    }
+
+    #[test]
+    fn xray_extra_maps_to_reference_keys_and_drops_what_it_would_reject() {
+        let m = from_xray_extra(
+            r#"{"xPaddingBytes":"10-20","noGRPCHeader":true,"sessionPlacement":"cookie","sessionKey":"sk","seqPlacement":"bogus","uplinkDataPlacement":"header","uplinkHTTPMethod":"GET","scMaxEachPostBytes":"0-100","scMinPostsIntervalMs":5,"headers":{"Host":"x","A":"1","B":2},"sessionIDTable":"hex","sessionIDLength":"1-7","xmux":{"maxConcurrency":"4-8","maxConnections":2,"hKeepAlivePeriod":1.5,"cMaxReuseTimes":"3"},"unknownKey":1}"#,
+            "stream-up",
+        );
+        let want = serde_json::json!({
+            "x_padding_bytes": "10-20",
+            "no_grpc_header": true,
+            "session_placement": "cookie",
+            "session_key": "sk",
+            "sc_min_posts_interval_ms": 5,
+            "headers": {"A": "1"},
+            "xmux": {"max_concurrency": "4-8", "c_max_reuse_times": "3"}
+        });
+        assert_eq!(Value::Object(m), want);
+        let m = from_xray_extra(
+            r#"{"uplinkDataPlacement":"header","uplinkHTTPMethod":"get","sessionIDTable":"hex","sessionIDLength":8}"#,
+            "packet-up",
+        );
+        assert_eq!(
+            Value::Object(m),
+            serde_json::json!({"uplink_data_placement": "header", "uplink_http_method": "get", "session_id_table": "hex", "session_id_length": 8})
+        );
+        assert!(from_xray_extra("not json", "auto").is_empty());
+        assert!(
+            from_xray_extra(
+                r#"{"sessionIDPlacement":"query","sessionPlacement":"cookie"}"#,
+                "auto"
+            )
+            .get("session_placement")
+                == Some(&Value::from("query"))
+        );
     }
 
     #[test]

@@ -214,6 +214,18 @@ fn param_fragment(m: &HashMap<String, String>) -> bool {
     param_bool(m, "record_fragment") || param_bool(m, "anti_dpi") || param_bool(m, "fragment")
 }
 
+fn xhttp_extra_headers(
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+) -> HashMap<String, StringOrVec> {
+    match extra.remove("headers") {
+        Some(serde_json::Value::Object(h)) => h
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, StringOrVec(vec![v.as_str()?.to_string()]))))
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
 fn build_transport_from_params(params: &HashMap<String, String>) -> Option<TransportField> {
     let net_type = param(params, "type").unwrap_or("tcp").to_ascii_lowercase();
     match net_type.as_str() {
@@ -248,15 +260,23 @@ fn build_transport_from_params(params: &HashMap<String, String>) -> Option<Trans
             ),
             ..Default::default()
         }))),
-        "xhttp" | "splithttp" => Some(TransportField::Config(Box::new(TransportConfig {
-            transport_type: "xhttp".to_string(),
-            host: param(params, "host")
-                .map(|h| StringOrVec(vec![h.to_string()]))
-                .unwrap_or_default(),
-            path: Some(param(params, "path").unwrap_or("/").to_string()),
-            mode: param(params, "mode").map(str::to_string),
-            ..Default::default()
-        }))),
+        "xhttp" | "splithttp" => {
+            let mode = param(params, "mode").unwrap_or("auto");
+            let mut extra = param(params, "extra")
+                .map(|e| crate::xhttp::from_xray_extra(e, mode))
+                .unwrap_or_default();
+            Some(TransportField::Config(Box::new(TransportConfig {
+                transport_type: "xhttp".to_string(),
+                host: param(params, "host")
+                    .map(|h| StringOrVec(vec![h.to_string()]))
+                    .unwrap_or_default(),
+                path: Some(param(params, "path").unwrap_or("/").to_string()),
+                mode: param(params, "mode").map(str::to_string),
+                headers: xhttp_extra_headers(&mut extra),
+                rest: extra,
+                ..Default::default()
+            })))
+        }
         _ => None,
     }
 }
@@ -1793,6 +1813,29 @@ mod tests {
 
     fn hy2(link: &str) -> OutboundConfig {
         parse_proxy_link(link, None).unwrap().remove(0).outbound
+    }
+
+    #[test]
+    fn vless_xhttp_extra_lands_in_the_transport_as_reference_keys() {
+        let link = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.test:443?type=xhttp&security=tls&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%2210-20%22%2C%22seqPlacement%22%3A%22header%22%2C%22headers%22%3A%7B%22X-A%22%3A%221%22%7D%7D#V";
+        let ob = parse_proxy_link(link, None).unwrap().remove(0).outbound;
+        let tr = ob.transport.unwrap();
+        let tr = tr.as_config().unwrap();
+        assert_eq!(
+            tr.rest.get("x_padding_bytes"),
+            Some(&serde_json::Value::from("10-20"))
+        );
+        assert_eq!(
+            tr.rest.get("seq_placement"),
+            Some(&serde_json::Value::from("header"))
+        );
+        assert_eq!(
+            tr.headers.get("X-A").map(|v| v.0.clone()),
+            Some(vec!["1".to_string()])
+        );
+        let o = crate::xhttp::XhttpOptions::from_transport(tr).unwrap();
+        assert_eq!(o.base.seq_key, "X-Seq");
+        assert_eq!(o.mode, "packet-up");
     }
 
     #[test]

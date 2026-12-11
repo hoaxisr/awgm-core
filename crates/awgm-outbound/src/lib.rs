@@ -25,6 +25,7 @@ pub mod vless;
 pub mod vmess;
 pub mod wireguard;
 pub mod xhttp;
+mod xhttp_h1;
 mod xhttp_req;
 
 pub use registry::{

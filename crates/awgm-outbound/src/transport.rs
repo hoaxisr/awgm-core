@@ -198,7 +198,13 @@ fn xhttp_download(d: awgm_proto::xhttp::XhttpDownload) -> Result<crate::xhttp::X
     opts.path = pq;
     let security = StreamSecurity::from_config(tls.as_ref(), &server, &StreamTransport::None)?;
     Ok(crate::xhttp::XhttpDownloadCfg {
-        cfg: XhttpConfig::new(xhost, xpath, String::new(), opts, tls.is_some()),
+        cfg: XhttpConfig::new(
+            xhost,
+            xpath,
+            String::new(),
+            opts,
+            tls.as_ref().map(|t| t.alpn.0.as_slice()),
+        ),
         server: (!server.is_empty() && t.server_port.is_some())
             .then(|| awgm_proto::TargetAddr::from_host_port(&server, t.server_port.unwrap_or(0))),
         security,
@@ -262,8 +268,8 @@ impl StreamTransport {
                 {
                     opts.no_grpc_header = true;
                 }
-                let tls_on = tls.is_some_and(|t| t.enabled);
-                let mut cfg = XhttpConfig::new(xhost, xpath, xo.mode, opts, tls_on);
+                let alpn = tls.filter(|t| t.enabled).map(|t| t.alpn.0.as_slice());
+                let mut cfg = XhttpConfig::new(xhost, xpath, xo.mode, opts, alpn);
                 cfg.download = xo.download.map(xhttp_download).transpose()?.map(Arc::new);
                 Ok(StreamTransport::Xhttp(cfg))
             }

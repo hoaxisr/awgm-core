@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{OwnedPermit, Sender};
 use awgm_proto::ProxyStream;
 use awgm_proto::xhttp::{XhttpBase, XhttpXmux};
 
+use crate::xhttp_h1::{ChunkedWriter, Framing, H1Reader, encode_head};
 use crate::xhttp_req::{
     XhttpUrl, max_each_post, packet_cap, packet_request, post_interval, rand_between, session_id,
     stream_request,
@@ -43,6 +44,24 @@ pub struct XhttpConfig {
     pub(crate) url: XhttpUrl,
     pub(crate) xmux: Arc<Xmux>,
     pub(crate) download: Option<Arc<XhttpDownloadCfg>>,
+    pub(crate) version: HttpVersion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpVersion {
+    H1,
+    H2,
+    H3,
+}
+
+impl HttpVersion {
+    pub(crate) fn decide(alpn: Option<&[String]>) -> Self {
+        match alpn.map(|a| a.first().map_or("h2", String::as_str)) {
+            None | Some("http/1.1") => HttpVersion::H1,
+            Some("h3") => HttpVersion::H3,
+            _ => HttpVersion::H2,
+        }
+    }
 }
 
 pub(crate) struct XhttpDownloadCfg {
@@ -91,6 +110,7 @@ impl Xmux {
             conn: tokio::sync::OnceCell::new(),
             broken: Arc::new(AtomicBool::new(false)),
             streams: Arc::new(AtomicI32::new(0)),
+            h1_posts: H1Pool::default(),
             keep_alive: self.opts.h_keep_alive_period,
             open_usage: AtomicI32::new(0),
             left_usage: AtomicI32::new(if reuse > 0 { reuse - 1 } else { -1 }),
@@ -137,6 +157,7 @@ pub(crate) struct XmuxClient {
     conn: tokio::sync::OnceCell<(SendRequest<Bytes>, Arc<PeerLimit>)>,
     broken: Arc<AtomicBool>,
     streams: Arc<AtomicI32>,
+    h1_posts: H1Pool,
     keep_alive: i64,
     open_usage: AtomicI32,
     left_usage: AtomicI32,
@@ -272,6 +293,137 @@ impl Drop for Active {
     }
 }
 
+#[derive(Default)]
+struct H1Pool(std::sync::Mutex<Vec<ProxyStream>>);
+
+impl std::fmt::Debug for H1Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("H1Pool")
+    }
+}
+
+impl XmuxClient {
+    async fn h1_dial(&self, dial: &XhttpDialer, mark: bool) -> Result<ProxyStream> {
+        let res = dial().await;
+        if res.is_err() && mark {
+            self.broken.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    async fn post_h1(&self, dial: &XhttpDialer, wire: Vec<u8>) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let pooled = self
+                .h1_posts
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            let fresh = pooled.is_none();
+            let mut conn = match pooled {
+                Some(c) => c,
+                None => self.h1_dial(dial, false).await?,
+            };
+            if !fresh {
+                let mut sink = Vec::new();
+                if let Err(e) = H1Reader::new(&mut conn).read_to_end(&mut sink).await {
+                    self.broken.store(true, Ordering::Release);
+                    return Err(anyhow::Error::new(e).context("XHTTP POST response"));
+                }
+            }
+            let sent = async {
+                conn.write_all(&wire).await?;
+                conn.flush().await
+            }
+            .await;
+            match sent {
+                Ok(()) => {
+                    self.h1_posts
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(conn);
+                    return Ok(());
+                }
+                Err(e) if fresh => return Err(e.into()),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+enum DownRead {
+    H2(H2ReadState),
+    H1(Box<H1Reader<Box<dyn AsyncRead + Send + Unpin>>>),
+}
+
+impl DownRead {
+    fn poll_read(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self {
+            DownRead::H2(s) => s.poll_read(cx, buf),
+            DownRead::H1(r) => Pin::new(&mut **r).poll_read(cx, buf),
+        }
+    }
+}
+
+enum UpWrite {
+    H2(SendStream<Bytes>),
+    H1(ChunkedWriter),
+}
+
+async fn open_down(
+    c: &XmuxClient,
+    dial: &XhttpDialer,
+    dcfg: &XhttpConfig,
+    sid: &str,
+) -> Result<DownRead> {
+    use tokio::io::AsyncWriteExt;
+    let req = stream_request(&dcfg.opts, &dcfg.url, sid, false)?;
+    if dcfg.version == HttpVersion::H1 {
+        let mut s = c.h1_dial(dial, true).await?;
+        s.write_all(&encode_head(&req, None, true)).await?;
+        s.flush().await?;
+        return Ok(DownRead::H1(Box::new(H1Reader::new(Box::new(s)))));
+    }
+    let (h2, _) = c.h2(dial).await?;
+    let mut ready = h2.ready().await.context("XHTTP H2 GET not ready")?;
+    let (resp, _) = ready.send_request(req, true).context("XHTTP GET failed")?;
+    Ok(DownRead::H2(H2ReadState::new(resp)))
+}
+
+async fn open_stream(
+    c: &XmuxClient,
+    dial: &XhttpDialer,
+    cfg: &XhttpConfig,
+    sid: &str,
+    mark: bool,
+) -> Result<(UpWrite, DownRead)> {
+    use tokio::io::AsyncWriteExt;
+    let req = stream_request(&cfg.opts, &cfg.url, sid, true)?;
+    if cfg.version == HttpVersion::H1 {
+        let mut s = c.h1_dial(dial, mark).await?;
+        s.write_all(&encode_head(&req, Some(Framing::Chunked), true))
+            .await?;
+        s.flush().await?;
+        let (r, w) = tokio::io::split(s);
+        return Ok((
+            UpWrite::H1(ChunkedWriter::new(Box::new(w))),
+            DownRead::H1(Box::new(H1Reader::new(Box::new(r)))),
+        ));
+    }
+    let (h2, _) = c.h2(dial).await?;
+    let mut ready = h2.ready().await.context("XHTTP H2 not ready")?;
+    let (resp, send) = ready
+        .send_request(req, false)
+        .context("XHTTP send_request failed")?;
+    Ok((UpWrite::H2(send), DownRead::H2(H2ReadState::new(resp))))
+}
+
 struct Usage {
     client: Arc<XmuxClient>,
     _active: Active,
@@ -302,9 +454,9 @@ impl XhttpConfig {
         path: String,
         mode: String,
         opts: XhttpBase,
-        tls: bool,
+        alpn: Option<&[String]>,
     ) -> Self {
-        let url = XhttpUrl::new(tls, &host, &opts);
+        let url = XhttpUrl::new(alpn.is_some(), &host, &opts);
         let xmux = Arc::new(Xmux::new(opts.xmux.clone().unwrap_or_default()));
         Self {
             host,
@@ -314,6 +466,7 @@ impl XhttpConfig {
             url,
             xmux,
             download: None,
+            version: HttpVersion::decide(alpn),
         }
     }
 }
@@ -345,20 +498,42 @@ pub(crate) async fn connect_xhttp(
         up: usage,
         _down: usage2,
     };
+    if cfg.version == HttpVersion::H3 || down_cfg.version == HttpVersion::H3 {
+        anyhow::bail!("XHTTP over HTTP/3 is not supported");
+    }
     let res = async {
         if mode == "stream-one" {
             client.left_requests.fetch_sub(1, Ordering::AcqRel);
-            let (h2, _) = client.h2(&dial).await?;
-            return connect_stream_one(h2, cfg, usages).await;
+            let (send, read) = open_stream(&client, &dial, cfg, "", true).await?;
+            return Ok(Box::new(XhttpStream {
+                send,
+                read,
+                _usage: usages,
+            }) as ProxyStream);
         }
+        let sid = session_id(&cfg.opts);
         down_client.left_requests.fetch_sub(1, Ordering::AcqRel);
-        let (down_h2, _) = down_client.h2(&down_dial).await?;
+        let down = open_down(&down_client, &down_dial, down_cfg, &sid).await?;
         if mode == "stream-up" {
             client.left_requests.fetch_sub(1, Ordering::AcqRel);
-            let (up_h2, _) = client.h2(&dial).await?;
-            connect_stream_up(up_h2, down_h2, cfg, down_cfg, usages).await
+            let (send, mut resp) = open_stream(&client, &dial, cfg, &sid, false).await?;
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                loop {
+                    let mut rb = ReadBuf::new(&mut b);
+                    match std::future::poll_fn(|cx| resp.poll_read(cx, &mut rb)).await {
+                        Ok(()) if !rb.filled().is_empty() => {}
+                        _ => break,
+                    }
+                }
+            });
+            Ok(Box::new(XhttpStream {
+                send,
+                read: down,
+                _usage: usages,
+            }) as ProxyStream)
         } else {
-            connect_packet_up(down_h2, cfg, down_cfg, usages, dial).await
+            connect_packet_up(down, cfg, usages, dial, sid).await
         }
     }
     .await;
@@ -368,27 +543,6 @@ pub(crate) async fn connect_xhttp(
     res
 }
 
-async fn connect_stream_one(
-    h2_send: SendRequest<Bytes>,
-    cfg: &XhttpConfig,
-    usage: Usages,
-) -> Result<ProxyStream> {
-    let mut ready = h2_send
-        .ready()
-        .await
-        .context("XHTTP stream-one H2 not ready")?;
-    let req = stream_request(&cfg.opts, &cfg.url, "", true)?;
-    let (resp_fut, send_stream) = ready
-        .send_request(req, false)
-        .context("XHTTP stream-one send_request failed")?;
-
-    Ok(Box::new(H2StreamOne {
-        send: send_stream,
-        read: H2ReadState::new(resp_fut),
-        _usage: usage,
-    }) as ProxyStream)
-}
-
 fn resolve_mode(mode: &str, reality: bool, download: bool) -> &str {
     match mode {
         "auto" | "" if !reality => "packet-up",
@@ -396,46 +550,6 @@ fn resolve_mode(mode: &str, reality: bool, download: bool) -> &str {
         "auto" | "" => "stream-one",
         m => m,
     }
-}
-
-async fn connect_stream_up(
-    up_h2: SendRequest<Bytes>,
-    down_h2: SendRequest<Bytes>,
-    cfg: &XhttpConfig,
-    down_cfg: &XhttpConfig,
-    usage: Usages,
-) -> Result<ProxyStream> {
-    let sid = session_id(&cfg.opts);
-    let mut ready = down_h2
-        .ready()
-        .await
-        .context("XHTTP stream-up H2 GET not ready")?;
-    let (down, _) = ready
-        .send_request(
-            stream_request(&down_cfg.opts, &down_cfg.url, &sid, false)?,
-            true,
-        )
-        .context("XHTTP stream-up GET failed")?;
-    let mut ready = up_h2
-        .ready()
-        .await
-        .context("XHTTP stream-up H2 POST not ready")?;
-    let (up, send) = ready
-        .send_request(stream_request(&cfg.opts, &cfg.url, &sid, true)?, false)
-        .context("XHTTP stream-up POST failed")?;
-    tokio::spawn(async move {
-        if let Ok(resp) = up.await {
-            let mut body = resp.into_body();
-            while let Some(Ok(d)) = body.data().await {
-                let _ = body.flow_control().release_capacity(d.len());
-            }
-        }
-    });
-    Ok(Box::new(H2StreamOne {
-        send,
-        read: H2ReadState::new(down),
-        _usage: usage,
-    }) as ProxyStream)
 }
 
 async fn send_all_h2_body(body_tx: &mut SendStream<Bytes>, mut data: Bytes) -> Result<()> {
@@ -459,21 +573,13 @@ async fn send_all_h2_body(body_tx: &mut SendStream<Bytes>, mut data: Bytes) -> R
 }
 
 async fn connect_packet_up(
-    down_h2: SendRequest<Bytes>,
+    down: DownRead,
     cfg: &XhttpConfig,
-    down_cfg: &XhttpConfig,
     usage: Usages,
     dial: XhttpDialer,
+    sid: String,
 ) -> Result<ProxyStream> {
-    let sid = session_id(&cfg.opts);
-    let mut ready = down_h2
-        .ready()
-        .await
-        .context("XHTTP packet-up H2 GET not ready")?;
-    let req = stream_request(&down_cfg.opts, &down_cfg.url, &sid, false)?;
-    let (resp_fut, _) = ready
-        .send_request(req, true)
-        .context("XHTTP packet-up GET failed")?;
+    let h1 = cfg.version == HttpVersion::H1;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     let opts = Arc::clone(&cfg.opts);
@@ -510,14 +616,22 @@ async fn connect_packet_up(
             if !cur.take_request() {
                 cur = xmux.get();
             }
-            let Ok((h2_send, peer_hdr_list)) = cur.h2(&dial).await else {
-                errored = true;
-                break;
-            };
-            let peer = if matches!(opts.uplink_data_placement.as_str(), "header" | "cookie") {
-                peer_hdr_list.get(std::time::Duration::from_secs(5)).await as usize
+            let h2 = if h1 {
+                None
             } else {
-                0
+                let Ok(h2) = cur.h2(&dial).await else {
+                    errored = true;
+                    break;
+                };
+                Some(h2)
+            };
+            let peer = match &h2 {
+                Some((_, limit))
+                    if matches!(opts.uplink_data_placement.as_str(), "header" | "cookie") =>
+                {
+                    limit.get(std::time::Duration::from_secs(5)).await as usize
+                }
+                _ => 0,
             };
             let own = if opts.server_max_header_bytes > 0 {
                 opts.server_max_header_bytes as usize
@@ -563,6 +677,37 @@ async fn connect_packet_up(
             if errored {
                 break;
             }
+            let Some((h2_send, _)) = h2 else {
+                let Ok((req, body)) = packet_request(&opts, &url, &sid, &seq.to_string(), chunk)
+                else {
+                    errored = true;
+                    break;
+                };
+                seq += 1;
+                let len = body.as_ref().map_or(0, Bytes::len);
+                let mut wire = encode_head(&req, Some(Framing::Length(len)), false);
+                if let Some(b) = body {
+                    wire.extend_from_slice(&b);
+                }
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    errored = true;
+                    break;
+                };
+                let post_client = Arc::clone(&cur);
+                let active = Active::new(&cur.streams);
+                let dial = Arc::clone(&dial);
+                let failed_task = Arc::clone(&failed_up);
+                tasks.spawn(async move {
+                    let _p = permit;
+                    let _a = active;
+                    let ok = post_client.post_h1(&dial, wire).await.is_ok();
+                    if !ok {
+                        failed_task.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    ok
+                });
+                continue;
+            };
             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                 errored = true;
                 break;
@@ -652,7 +797,7 @@ async fn connect_packet_up(
         reserve_fut: None,
         uploader: Some(uploader),
         failed,
-        read: H2ReadState::new(resp_fut),
+        read: down,
         _usage: usage,
     }) as ProxyStream)
 }
@@ -760,13 +905,13 @@ impl AsyncWrite for SettingsSniff {
     }
 }
 
-struct H2StreamOne {
-    send: SendStream<Bytes>,
-    read: H2ReadState,
+struct XhttpStream {
+    send: UpWrite,
+    read: DownRead,
     _usage: Usages,
 }
 
-impl AsyncRead for H2StreamOne {
+impl AsyncRead for XhttpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -776,7 +921,7 @@ impl AsyncRead for H2StreamOne {
     }
 }
 
-impl AsyncWrite for H2StreamOne {
+impl AsyncWrite for XhttpStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -786,10 +931,14 @@ impl AsyncWrite for H2StreamOne {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        let send = match &mut this.send {
+            UpWrite::H1(w) => return Pin::new(w).poll_write(cx, buf),
+            UpWrite::H2(s) => s,
+        };
         let chunk_len = buf.len().min(16_384);
         loop {
-            this.send.reserve_capacity(chunk_len);
-            match this.send.poll_capacity(cx) {
+            send.reserve_capacity(chunk_len);
+            match send.poll_capacity(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     return Poll::Ready(Err(io::Error::new(
@@ -806,8 +955,7 @@ impl AsyncWrite for H2StreamOne {
                 Poll::Ready(Some(Ok(0))) => continue,
                 Poll::Ready(Some(Ok(cap))) => {
                     let n = cap.min(chunk_len);
-                    this.send
-                        .send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                    send.send_data(Bytes::copy_from_slice(&buf[..n]), false)
                         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
                     return Poll::Ready(Ok(n));
                 }
@@ -815,13 +963,21 @@ impl AsyncWrite for H2StreamOne {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().send {
+            UpWrite::H1(w) => Pin::new(w).poll_flush(cx),
+            UpWrite::H2(_) => Poll::Ready(Ok(())),
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let _ = self.as_mut().get_mut().send.send_data(Bytes::new(), true);
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match &mut self.get_mut().send {
+            UpWrite::H1(w) => Pin::new(w).poll_shutdown(cx),
+            UpWrite::H2(s) => {
+                let _ = s.send_data(Bytes::new(), true);
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
@@ -841,7 +997,7 @@ struct H2PacketUp {
     reserve_fut: Option<ReserveFuture>,
     uploader: Option<tokio::task::JoinHandle<()>>,
     failed: Arc<std::sync::atomic::AtomicBool>,
-    read: H2ReadState,
+    read: DownRead,
     _usage: Usages,
 }
 
@@ -1269,7 +1425,7 @@ mod tests {
             awgm_proto::xhttp::XhttpOptions::from_transport(&t)
                 .unwrap()
                 .base,
-            true,
+            Some(&[]),
         );
         let dial = once(Box::new(cli_io));
         for _ in 0..3 {
@@ -1365,6 +1521,143 @@ mod tests {
     }
 
     #[test]
+    fn http_version_follows_tls_and_the_first_alpn() {
+        let v = |a: Option<&[&str]>| {
+            let a: Option<Vec<String>> = a.map(|a| a.iter().map(|s| s.to_string()).collect());
+            HttpVersion::decide(a.as_deref())
+        };
+        assert_eq!(v(None), HttpVersion::H1);
+        assert_eq!(v(Some(&[])), HttpVersion::H2);
+        assert_eq!(v(Some(&["h2", "http/1.1"])), HttpVersion::H2);
+        assert_eq!(v(Some(&["http/1.1", "h2"])), HttpVersion::H1);
+        assert_eq!(v(Some(&["h3"])), HttpVersion::H3);
+        assert_eq!(
+            xcfg(serde_json::json!({"type": "xhttp"})).version,
+            HttpVersion::H1
+        );
+    }
+
+    fn dialer() -> (
+        XhttpDialer,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::io::DuplexStream>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let d: XhttpDialer = Arc::new(move || {
+            let (c, s) = tokio::io::duplex(64 * 1024);
+            let _ = tx.send(s);
+            Box::pin(async move { Ok(Box::new(c) as ProxyStream) })
+        });
+        (d, rx)
+    }
+
+    async fn head_of<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(r.read_line(&mut line).await.unwrap() > 0, "{head}");
+            head.push_str(&line);
+            if line == "\r\n" {
+                return head;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h1_stream_one_posts_chunks_and_reads_the_chunked_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cfg = xcfg(
+            serde_json::json!({"type": "xhttp", "mode": "stream-one", "host": "h.test", "path": "/x", "headers": {"User-Agent": "golang"}}),
+        );
+        let (dial, mut conns) = dialer();
+        let mut s = connect_xhttp(dial, None, &cfg, false).await.unwrap();
+        s.write_all(b"ping").await.unwrap();
+        s.flush().await.unwrap();
+        let mut srv = tokio::io::BufReader::new(conns.recv().await.unwrap());
+        let head = head_of(&mut srv).await;
+        assert!(
+            head.starts_with(
+                "POST /x/ HTTP/1.1\r\nHost: h.test\r\nUser-Agent: Go-http-client/1.1\r\nTransfer-Encoding: chunked\r\n"
+            ),
+            "{head}"
+        );
+        assert!(
+            head.ends_with("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n"),
+            "{head}"
+        );
+        let mut b = [0u8; 9];
+        srv.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"4\r\nping\r\n");
+        srv.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n")
+            .await
+            .unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"pong");
+        s.shutdown().await.unwrap();
+        let mut b = [0u8; 5];
+        srv.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"0\r\n\r\n");
+        assert!(conns.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn h1_packet_up_reads_the_last_response_before_reusing_a_post_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cfg = xcfg(
+            serde_json::json!({"type": "xhttp", "mode": "packet-up", "path": "/x", "headers": {"User-Agent": "golang"}}),
+        );
+        let (dial, mut conns) = dialer();
+        let mut s = connect_xhttp(dial, None, &cfg, false).await.unwrap();
+        let mut down = tokio::io::BufReader::new(conns.recv().await.unwrap());
+        let get = head_of(&mut down).await;
+        assert!(get.starts_with("GET /x/"), "{get}");
+        let sid = get[7..].split(' ').next().unwrap().to_string();
+        assert!(get.contains("Connection: close\r\n"), "{get}");
+        down.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndown\r\n")
+            .await
+            .unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"down");
+
+        s.write_all(b"a").await.unwrap();
+        s.flush().await.unwrap();
+        let mut up = tokio::io::BufReader::new(conns.recv().await.unwrap());
+        let first = head_of(&mut up).await;
+        assert!(
+            first.starts_with(&format!(
+                "POST /x/{sid}/0 HTTP/1.1\r\nHost: main.test\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: 1\r\nReferer: "
+            )),
+            "{first}"
+        );
+        assert!(!first.contains("Connection:"), "{first}");
+        let mut b = [0u8; 1];
+        up.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"a");
+
+        s.write_all(b"b").await.unwrap();
+        s.flush().await.unwrap();
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(200), up.read(&mut b)).await;
+        assert!(early.is_err(), "{early:?}");
+        up.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let second = head_of(&mut up).await;
+        assert!(
+            second.starts_with(&format!("POST /x/{sid}/1 HTTP/1.1\r\n")),
+            "{second}"
+        );
+        up.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"b");
+        assert!(conns.try_recv().is_err());
+    }
+
+    #[test]
     fn auto_mode_resolves_like_the_reference() {
         assert_eq!(resolve_mode("auto", false, true), "packet-up");
         assert_eq!(resolve_mode("auto", true, false), "stream-one");
@@ -1425,7 +1718,7 @@ mod tests {
             awgm_proto::xhttp::XhttpOptions::from_transport(&t)
                 .unwrap()
                 .base,
-            true,
+            Some(&[]),
         );
         let mut s = connect_xhttp(once(Box::new(cli_io)), None, &cfg, false)
             .await
@@ -1527,10 +1820,11 @@ mod tests {
         let (c2, s2) = tokio::io::duplex(64 * 1024);
         serve(s1, main_tx);
         serve(s2, dl_tx);
-        let cfg = xcfg(
+        let mut cfg = xcfg(
             serde_json::json!({"type": "xhttp", "mode": "packet-up", "path": "/up",
-            "download": {"server": "dl.test", "server_port": 443, "path": "/dl"}}),
+            "download": {"server": "dl.test", "server_port": 443, "path": "/dl", "tls": {"enabled": true}}}),
         );
+        cfg.version = HttpVersion::H2;
         let mut s = connect_xhttp(once(Box::new(c1)), Some(once(Box::new(c2))), &cfg, false)
             .await
             .unwrap();
@@ -1620,7 +1914,7 @@ mod tests {
             })
             .unwrap()
             .base,
-            true,
+            Some(&[]),
         );
         let mut s = connect_xhttp(once(Box::new(cli_io)), None, &cfg, false)
             .await
@@ -1824,7 +2118,7 @@ mod tests {
             })
             .unwrap()
             .base,
-            true,
+            Some(&[]),
         );
         let mut s = connect_xhttp(once(Box::new(obs1)), None, &cfg, true)
             .await
@@ -1901,7 +2195,7 @@ mod tests {
             reserve_fut: None,
             uploader: None,
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            read: H2ReadState::new(resp_fut),
+            read: DownRead::H2(H2ReadState::new(resp_fut)),
             _usage: Usages {
                 up: Usage::new(Xmux::new(XhttpXmux::default()).get()),
                 _down: None,
@@ -1941,7 +2235,7 @@ mod tests {
         let mut out = [0u8; 32];
         let n_dl = pu.read(&mut out).await.unwrap();
         assert_eq!(&out[..n_dl], b"dl1-dl2");
-        assert!(pu.read.pending_err.is_some());
+        assert!(matches!(&pu.read, DownRead::H2(r) if r.pending_err.is_some()));
         let err = pu.read(&mut out).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         // Polling again after stream error deterministically returns EOF (0 bytes).

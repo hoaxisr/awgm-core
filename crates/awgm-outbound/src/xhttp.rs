@@ -299,25 +299,18 @@ pub(crate) async fn connect_xhttp(
     cfg: &XhttpConfig,
     is_reality: bool,
 ) -> Result<ProxyStream> {
+    let mode = resolve_mode(&cfg.mode, is_reality, false);
     let client = cfg.xmux.get();
     let usage = Usage::new(Arc::clone(&client));
     client.left_requests.fetch_sub(1, Ordering::AcqRel);
+    if mode == "stream-up" {
+        client.left_requests.fetch_sub(1, Ordering::AcqRel);
+    }
     let (h2_send, _) = client.h2(&dial).await?;
-    let mode = match cfg.mode.as_str() {
-        "stream-one" => "stream-one",
-        "packet-up" => "packet-up",
-        _ => {
-            if is_reality {
-                "stream-one"
-            } else {
-                "packet-up"
-            }
-        }
-    };
-    let res = if mode == "stream-one" {
-        connect_stream_one(h2_send, cfg, usage).await
-    } else {
-        connect_packet_up(h2_send, cfg, usage, dial).await
+    let res = match mode {
+        "stream-one" => connect_stream_one(h2_send, cfg, usage).await,
+        "stream-up" => connect_stream_up(h2_send, cfg, usage).await,
+        _ => connect_packet_up(h2_send, cfg, usage, dial).await,
     };
     if res.is_err() {
         client.broken.store(true, Ordering::Release);
@@ -342,6 +335,51 @@ async fn connect_stream_one(
     Ok(Box::new(H2StreamOne {
         send: send_stream,
         read: H2ReadState::new(resp_fut),
+        _usage: usage,
+    }) as ProxyStream)
+}
+
+fn resolve_mode(mode: &str, reality: bool, download: bool) -> &str {
+    match mode {
+        "auto" | "" if !reality => "packet-up",
+        "auto" | "" if download => "stream-up",
+        "auto" | "" => "stream-one",
+        m => m,
+    }
+}
+
+async fn connect_stream_up(
+    h2_send: SendRequest<Bytes>,
+    cfg: &XhttpConfig,
+    usage: Usage,
+) -> Result<ProxyStream> {
+    let sid = session_id(&cfg.opts);
+    let mut ready = h2_send
+        .clone()
+        .ready()
+        .await
+        .context("XHTTP stream-up H2 GET not ready")?;
+    let (down, _) = ready
+        .send_request(stream_request(&cfg.opts, &cfg.url, &sid, false)?, true)
+        .context("XHTTP stream-up GET failed")?;
+    let mut ready = h2_send
+        .ready()
+        .await
+        .context("XHTTP stream-up H2 POST not ready")?;
+    let (up, send) = ready
+        .send_request(stream_request(&cfg.opts, &cfg.url, &sid, true)?, false)
+        .context("XHTTP stream-up POST failed")?;
+    tokio::spawn(async move {
+        if let Ok(resp) = up.await {
+            let mut body = resp.into_body();
+            while let Some(Ok(d)) = body.data().await {
+                let _ = body.flow_control().release_capacity(d.len());
+            }
+        }
+    });
+    Ok(Box::new(H2StreamOne {
+        send,
+        read: H2ReadState::new(down),
         _usage: usage,
     }) as ProxyStream)
 }
@@ -1268,6 +1306,90 @@ mod tests {
         k.streams.store(1, Ordering::Release);
         tokio::time::sleep(std::time::Duration::from_secs(400)).await;
         assert!(!k.broken.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn auto_mode_resolves_like_the_reference() {
+        assert_eq!(resolve_mode("auto", false, true), "packet-up");
+        assert_eq!(resolve_mode("auto", true, false), "stream-one");
+        assert_eq!(resolve_mode("auto", true, true), "stream-up");
+        assert_eq!(resolve_mode("", true, false), "stream-one");
+        assert_eq!(resolve_mode("stream-up", false, false), "stream-up");
+        assert_eq!(resolve_mode("packet-up", true, false), "packet-up");
+    }
+
+    #[tokio::test]
+    async fn stream_up_downloads_on_a_get_and_uploads_on_one_post_of_the_same_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut srv = h2::server::handshake(srv_io).await.unwrap();
+            let mut seen = Vec::new();
+            let mut _down = None;
+            let mut seen_tx = Some(seen_tx);
+            while let Some(Ok((req, mut respond))) = srv.accept().await {
+                let line = (req.method().clone(), req.uri().path().to_string());
+                if req.method() == http::Method::GET {
+                    seen.push((line, Vec::new()));
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut s = respond.send_response(resp, false).unwrap();
+                    s.send_data(Bytes::from_static(b"down"), false).unwrap();
+                    _down = Some(s);
+                    continue;
+                }
+                let mut seen = std::mem::take(&mut seen);
+                let seen_tx = seen_tx.take().unwrap();
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let mut got = Vec::new();
+                    while got.len() < 2 {
+                        let d = body.data().await.unwrap().unwrap();
+                        let _ = body.flow_control().release_capacity(d.len());
+                        got.extend_from_slice(&d);
+                    }
+                    seen.push((line, got));
+                    let _ = seen_tx.send(seen);
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let _keep = respond.send_response(resp, false).unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let mut t = awgm_proto::config::TransportConfig {
+            transport_type: "xhttp".into(),
+            mode: Some("stream-up".into()),
+            ..Default::default()
+        };
+        t.path = Some("/x".into());
+        let cfg = XhttpConfig::new(
+            "h".into(),
+            "/x".into(),
+            "stream-up".into(),
+            awgm_proto::xhttp::XhttpOptions::from_transport(&t)
+                .unwrap()
+                .base,
+            true,
+        );
+        let mut s = connect_xhttp(once(Box::new(cli_io)), &cfg, false)
+            .await
+            .unwrap();
+        s.write_all(b"up").await.unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"down");
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen.len(), 2);
+        let ((m0, p0), _) = &seen[0];
+        let ((m1, p1), up) = &seen[1];
+        assert_eq!(m0, http::Method::GET);
+        assert_eq!(m1, http::Method::POST);
+        assert!(p0.starts_with("/x/") && p0.len() > 3, "{p0}");
+        assert_eq!(p0, p1);
+        assert_eq!(up, b"up");
     }
 
     #[tokio::test]

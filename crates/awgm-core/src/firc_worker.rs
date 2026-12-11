@@ -1587,12 +1587,12 @@ async fn select_active_nodes(
     candidates: &[PoolNode],
     max_active: usize,
     timeout_s: u64,
-    no_probe: bool,
+    skip_probe: bool,
 ) -> Vec<usize> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    if no_probe || candidates.len() == 1 {
+    if skip_probe {
         return select_unique_index_prefix(candidates, max_active);
     }
     let timeout_ms = timeout_s * 1000;
@@ -1992,8 +1992,13 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     let mut probe_task: Option<ActiveProbe> = None;
     let mut initial_emitted_sync = false;
     if cfg.no_retry || cfg.no_probe || all_nodes.len() <= 1 {
-        let initial_active =
-            select_active_nodes(&all_nodes, cfg.active, cfg.timeout_s, cfg.no_probe).await;
+        let initial_active = select_active_nodes(
+            &all_nodes,
+            cfg.active,
+            cfg.timeout_s,
+            cfg.no_probe || (!cfg.no_retry && all_nodes.len() <= 1),
+        )
+        .await;
         if cfg.no_retry && initial_active.is_empty() {
             bail!("no proxy candidate answered at startup (--no-retry)");
         }
@@ -2213,7 +2218,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         probe_task = Some(ActiveProbe {
             is_select: true,
             handle: tokio::spawn(async move {
-                let active = select_active_nodes(&cands, max_act, timeout_s, false).await;
+                let active =
+                    select_active_nodes(&cands, max_act, timeout_s, cands.len() == 1).await;
                 ProbeOutcome::Select { generation, active }
             }),
         });
@@ -2389,7 +2395,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                 is_select: true,
                                 handle: tokio::spawn(async move {
                                     let active =
-                                        select_active_nodes(&new_nodes, max_act, timeout_s, false)
+                                        select_active_nodes(&new_nodes, max_act, timeout_s, new_nodes.len() == 1)
                                             .await;
                                     ProbeOutcome::Select { generation, active }
                                 }),
@@ -2440,7 +2446,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                     is_select: true,
                                     handle: tokio::spawn(async move {
                                         let active =
-                                            select_active_nodes(&cands, max_act, timeout_s, false)
+                                            select_active_nodes(&cands, max_act, timeout_s, cands.len() == 1)
                                                 .await;
                                         ProbeOutcome::Select { generation, active }
                                     }),
@@ -3109,6 +3115,43 @@ mod tests {
             ProbeEntry::Skipped { idx: 0, .. }
         ));
         assert!(matches!(probe_entries[1], ProbeEntry::Ready { idx: 1, .. }));
+    }
+
+    #[tokio::test]
+    async fn a_lone_dead_node_is_probed_unless_probing_is_skipped() {
+        struct Dead;
+        impl Outbound for Dead {
+            fn tag(&self) -> &str {
+                "dead"
+            }
+            fn kind(&self) -> &'static str {
+                "Mock"
+            }
+            fn dial_tcp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<ProxyStream>> {
+                Box::pin(async move { bail!("refused") })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                Box::pin(async move { bail!("refused") })
+            }
+        }
+        let node = PoolNode {
+            index: 0,
+            key: "k0".to_string(),
+            name: "X".to_string(),
+            kind: "Mock",
+            server: "s".to_string(),
+            outbound: Arc::new(Dead),
+            v6: false,
+        };
+        let nodes = [node];
+        assert!(select_active_nodes(&nodes, 1, 1, false).await.is_empty());
+        assert_eq!(select_active_nodes(&nodes, 1, 1, true).await, vec![0]);
     }
 
     #[tokio::test]

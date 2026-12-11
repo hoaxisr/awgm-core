@@ -21,7 +21,7 @@ use awgm_crypto::random_bytes;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream};
+use crate::direct::DialOptions;
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
 use crate::transport::{StreamSecurity, StreamTransport};
 
@@ -1657,24 +1657,16 @@ impl VmessOutbound {
     }
 
     async fn dial_underlay(&self, early_hdr: &[u8]) -> Result<(ProxyStream, usize)> {
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("vmess '{}' dial server {}", self.tag, self.server))?;
-        let hs_timeout = self.dial_opts.connect_timeout;
         let label = format!("vmess '{}'", self.tag);
-        let secured = self
-            .stream_security
-            .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
-            .await?;
         self.transport
-            .wrap(
-                secured,
-                self.stream_security.is_reality(),
+            .dial(
+                &self.server,
+                &self.stream_security,
+                &self.dial_opts,
+                &label,
                 Some(early_hdr),
-                hs_timeout,
             )
             .await
-            .with_context(|| format!("vmess '{}' transport handshake failed", self.tag))
     }
 
     async fn dial_raw_vmess_stream(&self, cmd: u8, target: &TargetAddr) -> Result<ProxyStream> {

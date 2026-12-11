@@ -145,16 +145,15 @@ impl VlessOutbound {
     }
 
     async fn dial_transport_stream(&self, target: &TargetAddr, cmd: u8) -> Result<ProxyStream> {
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("vless '{}' dial server {}", self.tag, self.server))?;
-
         let use_vision = self.vision && (cmd == VLESS_CMD_TCP || cmd == VLESS_CMD_MUX);
         let req_hdr = self.build_request_header(cmd, target, use_vision)?;
         let hs_timeout = self.dial_opts.connect_timeout;
 
         let label = format!("vless '{}'", self.tag);
         if use_vision {
+            let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
+                .await
+                .with_context(|| format!("{label} dial server {}", self.server))?;
             let tls_stream = self
                 .security
                 .connect_tls13(tcp, Some(&self.dial_opts), hs_timeout, &label)
@@ -166,20 +165,16 @@ impl VlessOutbound {
             )));
         }
 
-        let secured = self
-            .security
-            .wrap_stream_with_resolver(tcp, Some(&self.dial_opts), hs_timeout, &label)
-            .await?;
         let (stream, consumed) = self
             .transport
-            .wrap(
-                secured,
-                self.security.is_reality(),
+            .dial(
+                &self.server,
+                &self.security,
+                &self.dial_opts,
+                &label,
                 Some(&req_hdr),
-                hs_timeout,
             )
-            .await
-            .with_context(|| format!("vless '{}' transport handshake failed", self.tag))?;
+            .await?;
         let remaining_hdr = req_hdr[consumed..].to_vec();
         Ok(Box::new(VlessPlainStream::new(stream, remaining_hdr)))
     }

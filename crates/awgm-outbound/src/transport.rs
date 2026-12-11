@@ -28,7 +28,7 @@ use awgm_crypto::{decode_reality_key, decode_short_id};
 use awgm_proto::ProxyStream;
 use awgm_proto::config::{TlsConfig, TransportConfig};
 
-use crate::xhttp::{XhttpConfig, connect_xhttp};
+use crate::xhttp::{XhttpConfig, XhttpDialer, connect_xhttp};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_UPGRADE_HDR: usize = 16_384;
@@ -303,23 +303,58 @@ impl StreamTransport {
         }
     }
 
-    /// Wraps an already-established TLS/REALITY/TCP stream with the configured transport layer.
-    /// Returns `(stream, early_data_bytes_consumed)`.
-    pub async fn wrap(
+    pub async fn dial(
+        &self,
+        server: &awgm_proto::TargetAddr,
+        security: &StreamSecurity,
+        opts: &crate::direct::DialOptions,
+        label: &str,
+        early_data: Option<&[u8]>,
+    ) -> Result<(ProxyStream, usize)> {
+        let timeout = opts.connect_timeout;
+        if let StreamTransport::Xhttp(cfg) = self {
+            let (server, sec, o, l) = (
+                server.clone(),
+                security.clone(),
+                opts.clone(),
+                label.to_owned(),
+            );
+            let dial: XhttpDialer = Arc::new(move || {
+                let (server, sec, o, l) = (server.clone(), sec.clone(), o.clone(), l.clone());
+                Box::pin(async move {
+                    let tcp = crate::direct::dial_tcp_stream(&server, &o)
+                        .await
+                        .with_context(|| format!("{l} dial server {server}"))?;
+                    sec.wrap_stream_with_resolver(tcp, Some(&o), o.connect_timeout, &l)
+                        .await
+                })
+            });
+            let s = tokio::time::timeout(timeout, connect_xhttp(dial, cfg, security.is_reality()))
+                .await
+                .context("XHTTP handshake timeout")?
+                .with_context(|| format!("{label} transport handshake failed"))?;
+            return Ok((s, 0));
+        }
+        let tcp = crate::direct::dial_tcp_stream(server, opts)
+            .await
+            .with_context(|| format!("{label} dial server {server}"))?;
+        let secured = security
+            .wrap_stream_with_resolver(tcp, Some(opts), timeout, label)
+            .await?;
+        self.wrap(secured, early_data, timeout)
+            .await
+            .with_context(|| format!("{label} transport handshake failed"))
+    }
+
+    async fn wrap(
         &self,
         stream: ProxyStream,
-        is_reality: bool,
         early_data: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<(ProxyStream, usize)> {
         match self {
             StreamTransport::None => Ok((stream, 0)),
-            StreamTransport::Xhttp(cfg) => {
-                let s = tokio::time::timeout(timeout, connect_xhttp(stream, cfg, is_reality))
-                    .await
-                    .context("XHTTP handshake timeout")??;
-                Ok((s, 0))
-            }
+            StreamTransport::Xhttp(_) => bail!("xhttp is dialed through its pool"),
             StreamTransport::Ws(cfg) => {
                 tokio::time::timeout(timeout, connect_ws(stream, cfg, early_data))
                     .await

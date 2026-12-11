@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
@@ -13,7 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{OwnedPermit, Sender};
 
 use awgm_proto::ProxyStream;
-use awgm_proto::xhttp::XhttpBase;
+use awgm_proto::xhttp::{XhttpBase, XhttpXmux};
 
 use crate::xhttp_req::{
     XhttpUrl, max_each_post, packet_cap, packet_request, post_interval, rand_between, session_id,
@@ -38,6 +39,152 @@ pub struct XhttpConfig {
     pub mode: String,
     pub(crate) opts: Arc<XhttpBase>,
     pub(crate) url: XhttpUrl,
+    pub(crate) xmux: Arc<Xmux>,
+}
+
+pub(crate) type XhttpDialer =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<ProxyStream>> + Send>> + Send + Sync>;
+
+#[derive(Debug)]
+pub(crate) struct Xmux {
+    opts: XhttpXmux,
+    concurrency: i32,
+    connections: i32,
+    clients: std::sync::Mutex<Vec<Arc<XmuxClient>>>,
+}
+
+impl Xmux {
+    fn new(opts: XhttpXmux) -> Self {
+        Self {
+            concurrency: rand_between(opts.max_concurrency) as i32,
+            connections: rand_between(opts.max_connections) as i32,
+            opts,
+            clients: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn new_client(&self, clients: &mut Vec<Arc<XmuxClient>>) -> Arc<XmuxClient> {
+        let reuse = rand_between(self.opts.c_max_reuse_times) as i32;
+        let requests = rand_between(self.opts.h_max_request_times) as i32;
+        let secs = rand_between(self.opts.h_max_reusable_secs);
+        let c = Arc::new(XmuxClient {
+            conn: tokio::sync::OnceCell::new(),
+            broken: Arc::new(AtomicBool::new(false)),
+            open_usage: AtomicI32::new(0),
+            left_usage: AtomicI32::new(if reuse > 0 { reuse - 1 } else { -1 }),
+            left_requests: AtomicI32::new(if requests > 0 { requests } else { i32::MAX }),
+            unreusable_at: (secs > 0)
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(secs as u64)),
+        });
+        clients.push(Arc::clone(&c));
+        c
+    }
+
+    fn get(&self) -> Arc<XmuxClient> {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        clients.retain(|c| c.reusable(now) && c.left_usage.load(Ordering::Acquire) != 0);
+        if clients.is_empty() || (self.connections > 0 && (clients.len() as i32) < self.connections)
+        {
+            return self.new_client(&mut clients);
+        }
+        let free: Vec<&Arc<XmuxClient>> = clients
+            .iter()
+            .filter(|c| {
+                self.concurrency <= 0 || c.open_usage.load(Ordering::Acquire) < self.concurrency
+            })
+            .collect();
+        if free.is_empty() {
+            return self.new_client(&mut clients);
+        }
+        let c = Arc::clone(
+            free[rand_between(awgm_proto::finalmask::XrayRange {
+                from: 0,
+                to: free.len() as i32,
+            }) as usize],
+        );
+        if c.left_usage.load(Ordering::Acquire) > 0 {
+            c.left_usage.fetch_sub(1, Ordering::AcqRel);
+        }
+        c
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct XmuxClient {
+    conn: tokio::sync::OnceCell<(SendRequest<Bytes>, Arc<PeerLimit>)>,
+    broken: Arc<AtomicBool>,
+    open_usage: AtomicI32,
+    left_usage: AtomicI32,
+    left_requests: AtomicI32,
+    unreusable_at: Option<std::time::Instant>,
+}
+
+impl XmuxClient {
+    fn reusable(&self, now: std::time::Instant) -> bool {
+        !self.broken.load(Ordering::Acquire)
+            && self.left_requests.load(Ordering::Acquire) > 0
+            && self.unreusable_at.is_none_or(|t| now <= t)
+    }
+
+    fn take_request(&self) -> bool {
+        self.left_requests.fetch_sub(1, Ordering::AcqRel) - 1 > 0
+            && self
+                .unreusable_at
+                .is_none_or(|t| std::time::Instant::now() <= t)
+    }
+
+    async fn h2(&self, dial: &XhttpDialer) -> Result<(SendRequest<Bytes>, Arc<PeerLimit>)> {
+        let res = self
+            .conn
+            .get_or_try_init(|| async {
+                let stream = dial().await?;
+                let limit = Arc::new(PeerLimit::default());
+                let sniff = SettingsSniff {
+                    inner: stream,
+                    head: Vec::new(),
+                    done: false,
+                    out: Arc::clone(&limit),
+                };
+                let (send, conn) = h2::client::Builder::new()
+                    .initial_window_size(XHTTP_H2_STREAM_WINDOW)
+                    .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
+                    .handshake(sniff)
+                    .await
+                    .context("XHTTP HTTP/2 handshake failed")?;
+                let broken = Arc::clone(&self.broken);
+                tokio::spawn(async move {
+                    if let Err(e) = conn.await {
+                        log::debug!("XHTTP H2 connection ended: {e}");
+                    }
+                    broken.store(true, Ordering::Release);
+                });
+                Ok::<_, anyhow::Error>((send, limit))
+            })
+            .await;
+        match res {
+            Ok((send, limit)) => Ok((send.clone(), Arc::clone(limit))),
+            Err(e) => {
+                self.broken.store(true, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+}
+
+struct Usage(Arc<XmuxClient>);
+
+impl Usage {
+    fn new(c: Arc<XmuxClient>) -> Self {
+        c.open_usage.fetch_add(1, Ordering::AcqRel);
+        Self(c)
+    }
+}
+
+impl Drop for Usage {
+    fn drop(&mut self) {
+        self.0.open_usage.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl XhttpConfig {
@@ -49,43 +196,27 @@ impl XhttpConfig {
         tls: bool,
     ) -> Self {
         let url = XhttpUrl::new(tls, &host, &opts);
+        let xmux = Arc::new(Xmux::new(opts.xmux.clone().unwrap_or_default()));
         Self {
             host,
             path,
             mode,
             opts: Arc::new(opts),
             url,
+            xmux,
         }
     }
 }
 
-/// Establishes an XHTTP (`stream-one` or `packet-up`) transport stream over an already-connected
-/// TLS / REALITY / TCP `ProxyStream` using HTTP/2 (`h2`).
-pub async fn connect_xhttp(
-    transport: ProxyStream,
+pub(crate) async fn connect_xhttp(
+    dial: XhttpDialer,
     cfg: &XhttpConfig,
     is_reality: bool,
 ) -> Result<ProxyStream> {
-    let peer_hdr_list = Arc::new(PeerLimit::default());
-    let transport = SettingsSniff {
-        inner: transport,
-        head: Vec::new(),
-        done: false,
-        out: Arc::clone(&peer_hdr_list),
-    };
-    let (h2_send, conn) = h2::client::Builder::new()
-        .initial_window_size(XHTTP_H2_STREAM_WINDOW)
-        .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
-        .handshake(transport)
-        .await
-        .context("XHTTP HTTP/2 handshake failed")?;
-
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            log::debug!("XHTTP H2 connection ended: {e}");
-        }
-    });
-
+    let client = cfg.xmux.get();
+    let usage = Usage::new(Arc::clone(&client));
+    client.left_requests.fetch_sub(1, Ordering::AcqRel);
+    let (h2_send, _) = client.h2(&dial).await?;
     let mode = match cfg.mode.as_str() {
         "stream-one" => "stream-one",
         "packet-up" => "packet-up",
@@ -97,15 +228,22 @@ pub async fn connect_xhttp(
             }
         }
     };
-
-    if mode == "stream-one" {
-        connect_stream_one(h2_send, cfg).await
+    let res = if mode == "stream-one" {
+        connect_stream_one(h2_send, cfg, usage).await
     } else {
-        connect_packet_up(h2_send, cfg, peer_hdr_list).await
+        connect_packet_up(h2_send, cfg, usage, dial).await
+    };
+    if res.is_err() {
+        client.broken.store(true, Ordering::Release);
     }
+    res
 }
 
-async fn connect_stream_one(h2_send: SendRequest<Bytes>, cfg: &XhttpConfig) -> Result<ProxyStream> {
+async fn connect_stream_one(
+    h2_send: SendRequest<Bytes>,
+    cfg: &XhttpConfig,
+    usage: Usage,
+) -> Result<ProxyStream> {
     let mut ready = h2_send
         .ready()
         .await
@@ -118,6 +256,7 @@ async fn connect_stream_one(h2_send: SendRequest<Bytes>, cfg: &XhttpConfig) -> R
     Ok(Box::new(H2StreamOne {
         send: send_stream,
         read: H2ReadState::new(resp_fut),
+        _usage: usage,
     }) as ProxyStream)
 }
 
@@ -144,7 +283,8 @@ async fn send_all_h2_body(body_tx: &mut SendStream<Bytes>, mut data: Bytes) -> R
 async fn connect_packet_up(
     h2_send: SendRequest<Bytes>,
     cfg: &XhttpConfig,
-    peer_hdr_list: Arc<PeerLimit>,
+    usage: Usage,
+    dial: XhttpDialer,
 ) -> Result<ProxyStream> {
     let sid = session_id(&cfg.opts);
     let mut ready = h2_send
@@ -160,6 +300,8 @@ async fn connect_packet_up(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
     let opts = Arc::clone(&cfg.opts);
     let url = cfg.url.clone();
+    let xmux = Arc::clone(&cfg.xmux);
+    let mut cur = Arc::clone(&usage.0);
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_XHTTP_POSTS));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_up = Arc::clone(&failed);
@@ -180,6 +322,20 @@ async fn connect_packet_up(
                     None => break,
                 },
             };
+            if interval.from > 0
+                && let Some(last) = last_write
+            {
+                let wait = std::time::Duration::from_millis(rand_between(interval) as u64);
+                tokio::time::sleep_until(last + wait).await;
+            }
+            last_write = Some(tokio::time::Instant::now());
+            if !cur.take_request() {
+                cur = xmux.get();
+            }
+            let Ok((h2_send, peer_hdr_list)) = cur.h2(&dial).await else {
+                errored = true;
+                break;
+            };
             let peer = if matches!(opts.uplink_data_placement.as_str(), "header" | "cookie") {
                 peer_hdr_list.get(std::time::Duration::from_secs(5)).await as usize
             } else {
@@ -196,13 +352,6 @@ async fn connect_packet_up(
                 break;
             };
             let cap = cap.min(max_upload);
-            if interval.from > 0
-                && let Some(last) = last_write
-            {
-                let wait = std::time::Duration::from_millis(rand_between(interval) as u64);
-                tokio::time::sleep_until(last + wait).await;
-            }
-            last_write = Some(tokio::time::Instant::now());
             let chunk = if chunk.len() < cap && !rx.is_empty() {
                 let mut buf = bytes::BytesMut::from(&chunk[..]);
                 while buf.len() < cap {
@@ -260,6 +409,7 @@ async fn connect_packet_up(
                 break;
             }
             let failed_task = Arc::clone(&failed_up);
+            let post_client = Arc::clone(&cur);
             tasks.spawn(async move {
                 let _p = permit;
                 match resp_f.await {
@@ -278,7 +428,12 @@ async fn connect_packet_up(
                         }
                         true
                     }
-                    _ => {
+                    Ok(_) => {
+                        failed_task.store(true, std::sync::atomic::Ordering::Release);
+                        false
+                    }
+                    Err(_) => {
+                        post_client.broken.store(true, Ordering::Release);
                         failed_task.store(true, std::sync::atomic::Ordering::Release);
                         false
                     }
@@ -318,10 +473,11 @@ async fn connect_packet_up(
         uploader: Some(uploader),
         failed,
         read: H2ReadState::new(resp_fut),
+        _usage: usage,
     }) as ProxyStream)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PeerLimit {
     value: std::sync::atomic::AtomicU32,
     known: tokio::sync::Notify,
@@ -423,6 +579,7 @@ impl AsyncWrite for SettingsSniff {
 struct H2StreamOne {
     send: SendStream<Bytes>,
     read: H2ReadState,
+    _usage: Usage,
 }
 
 impl AsyncRead for H2StreamOne {
@@ -501,6 +658,7 @@ struct H2PacketUp {
     uploader: Option<tokio::task::JoinHandle<()>>,
     failed: Arc<std::sync::atomic::AtomicBool>,
     read: H2ReadState,
+    _usage: Usage,
 }
 
 impl Drop for H2PacketUp {
@@ -748,6 +906,14 @@ impl H2ReadState {
 mod tests {
     use super::*;
 
+    fn once(s: ProxyStream) -> XhttpDialer {
+        let slot = Arc::new(std::sync::Mutex::new(Some(s)));
+        Arc::new(move || {
+            let s = slot.lock().unwrap().take();
+            Box::pin(async move { s.ok_or_else(|| anyhow::anyhow!("dialed twice")) })
+        })
+    }
+
     #[tokio::test]
     async fn settings_sniff_waits_through_partial_and_pending_reads() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -805,6 +971,128 @@ mod tests {
             peer_max_header_list(&[0, 0, 0, 1, 0, 0, 0, 0, 1]),
             Some(None)
         );
+    }
+
+    fn r(n: i32) -> awgm_proto::finalmask::XrayRange {
+        awgm_proto::finalmask::XrayRange { from: n, to: n }
+    }
+
+    fn distinct(cs: &[Arc<XmuxClient>]) -> usize {
+        let mut v: Vec<*const XmuxClient> = cs.iter().map(Arc::as_ptr).collect();
+        v.sort();
+        v.dedup();
+        v.len()
+    }
+
+    #[test]
+    fn xmux_opens_max_connections_clients_then_reuses_them() {
+        let m = Xmux::new(XhttpXmux {
+            max_connections: r(3),
+            ..Default::default()
+        });
+        let first: Vec<_> = (0..3).map(|_| m.get()).collect();
+        assert_eq!(distinct(&first), 3);
+        let more: Vec<_> = (0..20).map(|_| m.get()).collect();
+        let mut all = first.clone();
+        all.extend(more);
+        assert_eq!(distinct(&all), 3);
+    }
+
+    #[test]
+    fn xmux_concurrency_counts_open_streams() {
+        let m = Xmux::new(XhttpXmux {
+            max_concurrency: r(2),
+            ..Default::default()
+        });
+        let a = m.get();
+        let u1 = Usage::new(Arc::clone(&a));
+        assert!(Arc::ptr_eq(&m.get(), &a));
+        let u2 = Usage::new(Arc::clone(&a));
+        let b = m.get();
+        assert!(!Arc::ptr_eq(&b, &a));
+        drop((u1, u2));
+        assert_eq!(a.open_usage.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn xmux_retires_clients_by_reuse_requests_age_and_breakage() {
+        let m = Xmux::new(XhttpXmux {
+            max_concurrency: r(100),
+            c_max_reuse_times: r(2),
+            ..Default::default()
+        });
+        let a = m.get();
+        assert!(Arc::ptr_eq(&m.get(), &a));
+        assert!(!Arc::ptr_eq(&m.get(), &a));
+
+        let m = Xmux::new(XhttpXmux {
+            max_concurrency: r(100),
+            h_max_request_times: r(2),
+            ..Default::default()
+        });
+        let a = m.get();
+        assert!(a.take_request());
+        assert!(!a.take_request());
+        assert!(!Arc::ptr_eq(&m.get(), &a));
+
+        let m = Xmux::new(XhttpXmux {
+            max_concurrency: r(100),
+            ..Default::default()
+        });
+        let a = m.get();
+        assert_eq!(a.left_requests.load(Ordering::Acquire), i32::MAX);
+        assert!(a.unreusable_at.is_none());
+        a.broken.store(true, Ordering::Release);
+        assert!(!Arc::ptr_eq(&m.get(), &a));
+
+        let m = Xmux::new(XhttpXmux {
+            max_concurrency: r(100),
+            h_max_reusable_secs: r(1800),
+            ..Default::default()
+        });
+        let at = m.get().unreusable_at.unwrap();
+        let left = at - std::time::Instant::now();
+        assert!(
+            left > std::time::Duration::from_secs(1799)
+                && left <= std::time::Duration::from_secs(1800)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_one_dials_reuse_one_pooled_connection() {
+        use tokio::io::AsyncReadExt;
+        let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut srv = h2::server::handshake(srv_io).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = srv.accept().await {
+                let resp = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(Bytes::from_static(b"ok"), true).unwrap();
+            }
+        });
+        let mut t = awgm_proto::config::TransportConfig {
+            transport_type: "xhttp".into(),
+            mode: Some("stream-one".into()),
+            ..Default::default()
+        };
+        t.rest
+            .insert("xmux".into(), serde_json::json!({"max_connections": 1}));
+        let cfg = XhttpConfig::new(
+            "h".into(),
+            "/x".into(),
+            "stream-one".into(),
+            awgm_proto::xhttp::XhttpOptions::from_transport(&t)
+                .unwrap()
+                .base,
+            true,
+        );
+        let dial = once(Box::new(cli_io));
+        for _ in 0..3 {
+            let mut s = connect_xhttp(Arc::clone(&dial), &cfg, false).await.unwrap();
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ok");
+        }
     }
 
     #[tokio::test]
@@ -872,7 +1160,9 @@ mod tests {
             .base,
             true,
         );
-        let mut s = connect_xhttp(Box::new(cli_io), &cfg, false).await.unwrap();
+        let mut s = connect_xhttp(once(Box::new(cli_io)), &cfg, false)
+            .await
+            .unwrap();
         for i in 0..10u8 {
             if i == 5 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1074,7 +1364,9 @@ mod tests {
             .base,
             true,
         );
-        let mut s = connect_xhttp(Box::new(obs1), &cfg, true).await.unwrap();
+        let mut s = connect_xhttp(once(Box::new(obs1)), &cfg, true)
+            .await
+            .unwrap();
         s.write_all(b"REQ-XHTTP").await.unwrap();
         s.shutdown().await.unwrap();
         wait_for(&n1, || {
@@ -1090,6 +1382,7 @@ mod tests {
         assert_eq!(&coalesced[..n], b"a-bbb-ccc");
         assert_eq!(s.read(&mut coalesced).await.unwrap(), 0);
         drop(s);
+        drop(cfg);
         srv_task.await.unwrap();
 
         // 2. Packet-up fast-path `try_reserve()`, full-channel fallback, and real H2 RST_STREAM deferral
@@ -1147,6 +1440,7 @@ mod tests {
             uploader: None,
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read: H2ReadState::new(resp_fut),
+            _usage: Usage::new(Xmux::new(XhttpXmux::default()).get()),
         };
         // First write hits `try_reserve()` fast path (capacity 1 -> full).
         assert_eq!(pu.write(b"first").await.unwrap(), 5);

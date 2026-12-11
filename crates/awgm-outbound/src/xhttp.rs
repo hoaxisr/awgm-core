@@ -42,6 +42,24 @@ pub struct XhttpConfig {
     pub(crate) opts: Arc<XhttpBase>,
     pub(crate) url: XhttpUrl,
     pub(crate) xmux: Arc<Xmux>,
+    pub(crate) download: Option<Arc<XhttpDownloadCfg>>,
+}
+
+pub(crate) struct XhttpDownloadCfg {
+    pub(crate) cfg: XhttpConfig,
+    pub(crate) server: Option<awgm_proto::TargetAddr>,
+    pub(crate) security: crate::transport::StreamSecurity,
+    pub(crate) detour: Option<String>,
+}
+
+impl std::fmt::Debug for XhttpDownloadCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XhttpDownloadCfg")
+            .field("cfg", &self.cfg)
+            .field("server", &self.server)
+            .field("detour", &self.detour)
+            .finish()
+    }
 }
 
 pub(crate) type XhttpDialer =
@@ -267,6 +285,11 @@ impl Usage {
     }
 }
 
+struct Usages {
+    up: Usage,
+    _down: Option<Usage>,
+}
+
 impl Drop for Usage {
     fn drop(&mut self) {
         self.client.open_usage.fetch_sub(1, Ordering::AcqRel);
@@ -290,29 +313,56 @@ impl XhttpConfig {
             opts: Arc::new(opts),
             url,
             xmux,
+            download: None,
         }
     }
 }
 
 pub(crate) async fn connect_xhttp(
     dial: XhttpDialer,
+    dial2: Option<XhttpDialer>,
     cfg: &XhttpConfig,
     is_reality: bool,
 ) -> Result<ProxyStream> {
-    let mode = resolve_mode(&cfg.mode, is_reality, false);
+    let mode = resolve_mode(&cfg.mode, is_reality, cfg.download.is_some());
     let client = cfg.xmux.get();
     let usage = Usage::new(Arc::clone(&client));
-    client.left_requests.fetch_sub(1, Ordering::AcqRel);
-    if mode == "stream-up" {
-        client.left_requests.fetch_sub(1, Ordering::AcqRel);
-    }
-    let (h2_send, _) = client.h2(&dial).await?;
-    let res = match mode {
-        "stream-one" => connect_stream_one(h2_send, cfg, usage).await,
-        "stream-up" => connect_stream_up(h2_send, cfg, usage).await,
-        _ => connect_packet_up(h2_send, cfg, usage, dial).await,
+    let split = cfg
+        .download
+        .as_ref()
+        .zip(dial2)
+        .filter(|_| mode != "stream-one");
+    let split_on = split.is_some();
+    let (down_cfg, down_client, down_dial, usage2) = match split {
+        Some((d, dial2)) => {
+            let c2 = d.cfg.xmux.get();
+            let u2 = Usage::new(Arc::clone(&c2));
+            (&d.cfg, c2, dial2, Some(u2))
+        }
+        None => (cfg, Arc::clone(&client), Arc::clone(&dial), None),
     };
-    if res.is_err() {
+    let usages = Usages {
+        up: usage,
+        _down: usage2,
+    };
+    let res = async {
+        if mode == "stream-one" {
+            client.left_requests.fetch_sub(1, Ordering::AcqRel);
+            let (h2, _) = client.h2(&dial).await?;
+            return connect_stream_one(h2, cfg, usages).await;
+        }
+        down_client.left_requests.fetch_sub(1, Ordering::AcqRel);
+        let (down_h2, _) = down_client.h2(&down_dial).await?;
+        if mode == "stream-up" {
+            client.left_requests.fetch_sub(1, Ordering::AcqRel);
+            let (up_h2, _) = client.h2(&dial).await?;
+            connect_stream_up(up_h2, down_h2, cfg, down_cfg, usages).await
+        } else {
+            connect_packet_up(down_h2, cfg, down_cfg, usages, dial).await
+        }
+    }
+    .await;
+    if res.is_err() && !split_on {
         client.broken.store(true, Ordering::Release);
     }
     res
@@ -321,7 +371,7 @@ pub(crate) async fn connect_xhttp(
 async fn connect_stream_one(
     h2_send: SendRequest<Bytes>,
     cfg: &XhttpConfig,
-    usage: Usage,
+    usage: Usages,
 ) -> Result<ProxyStream> {
     let mut ready = h2_send
         .ready()
@@ -349,20 +399,24 @@ fn resolve_mode(mode: &str, reality: bool, download: bool) -> &str {
 }
 
 async fn connect_stream_up(
-    h2_send: SendRequest<Bytes>,
+    up_h2: SendRequest<Bytes>,
+    down_h2: SendRequest<Bytes>,
     cfg: &XhttpConfig,
-    usage: Usage,
+    down_cfg: &XhttpConfig,
+    usage: Usages,
 ) -> Result<ProxyStream> {
     let sid = session_id(&cfg.opts);
-    let mut ready = h2_send
-        .clone()
+    let mut ready = down_h2
         .ready()
         .await
         .context("XHTTP stream-up H2 GET not ready")?;
     let (down, _) = ready
-        .send_request(stream_request(&cfg.opts, &cfg.url, &sid, false)?, true)
+        .send_request(
+            stream_request(&down_cfg.opts, &down_cfg.url, &sid, false)?,
+            true,
+        )
         .context("XHTTP stream-up GET failed")?;
-    let mut ready = h2_send
+    let mut ready = up_h2
         .ready()
         .await
         .context("XHTTP stream-up H2 POST not ready")?;
@@ -405,18 +459,18 @@ async fn send_all_h2_body(body_tx: &mut SendStream<Bytes>, mut data: Bytes) -> R
 }
 
 async fn connect_packet_up(
-    h2_send: SendRequest<Bytes>,
+    down_h2: SendRequest<Bytes>,
     cfg: &XhttpConfig,
-    usage: Usage,
+    down_cfg: &XhttpConfig,
+    usage: Usages,
     dial: XhttpDialer,
 ) -> Result<ProxyStream> {
     let sid = session_id(&cfg.opts);
-    let mut ready = h2_send
-        .clone()
+    let mut ready = down_h2
         .ready()
         .await
         .context("XHTTP packet-up H2 GET not ready")?;
-    let req = stream_request(&cfg.opts, &cfg.url, &sid, false)?;
+    let req = stream_request(&down_cfg.opts, &down_cfg.url, &sid, false)?;
     let (resp_fut, _) = ready
         .send_request(req, true)
         .context("XHTTP packet-up GET failed")?;
@@ -425,7 +479,7 @@ async fn connect_packet_up(
     let opts = Arc::clone(&cfg.opts);
     let url = cfg.url.clone();
     let xmux = Arc::clone(&cfg.xmux);
-    let mut cur = Arc::clone(&usage.client);
+    let mut cur = Arc::clone(&usage.up.client);
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_XHTTP_POSTS));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_up = Arc::clone(&failed);
@@ -709,7 +763,7 @@ impl AsyncWrite for SettingsSniff {
 struct H2StreamOne {
     send: SendStream<Bytes>,
     read: H2ReadState,
-    _usage: Usage,
+    _usage: Usages,
 }
 
 impl AsyncRead for H2StreamOne {
@@ -788,7 +842,7 @@ struct H2PacketUp {
     uploader: Option<tokio::task::JoinHandle<()>>,
     failed: Arc<std::sync::atomic::AtomicBool>,
     read: H2ReadState,
-    _usage: Usage,
+    _usage: Usages,
 }
 
 impl Drop for H2PacketUp {
@@ -1219,7 +1273,9 @@ mod tests {
         );
         let dial = once(Box::new(cli_io));
         for _ in 0..3 {
-            let mut s = connect_xhttp(Arc::clone(&dial), &cfg, false).await.unwrap();
+            let mut s = connect_xhttp(Arc::clone(&dial), None, &cfg, false)
+                .await
+                .unwrap();
             let mut b = [0u8; 2];
             s.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"ok");
@@ -1371,7 +1427,7 @@ mod tests {
                 .base,
             true,
         );
-        let mut s = connect_xhttp(once(Box::new(cli_io)), &cfg, false)
+        let mut s = connect_xhttp(once(Box::new(cli_io)), None, &cfg, false)
             .await
             .unwrap();
         s.write_all(b"up").await.unwrap();
@@ -1390,6 +1446,115 @@ mod tests {
         assert!(p0.starts_with("/x/") && p0.len() > 3, "{p0}");
         assert_eq!(p0, p1);
         assert_eq!(up, b"up");
+    }
+
+    fn xcfg(t: serde_json::Value) -> XhttpConfig {
+        let t: awgm_proto::config::TransportConfig = serde_json::from_value(t).unwrap();
+        match crate::transport::StreamTransport::from_config(Some(&t), None, "main.test").unwrap() {
+            crate::transport::StreamTransport::Xhttp(c) => c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn download_takes_host_from_its_options_then_sni_then_server() {
+        let d = |dl: serde_json::Value| {
+            let c = xcfg(serde_json::json!({"type": "xhttp", "mode": "packet-up", "download": dl}));
+            let d = c.download.clone().unwrap();
+            (d.cfg.url.clone(), d.server.clone())
+        };
+        let (u, srv) = d(
+            serde_json::json!({"server": "dl.test", "server_port": 8443, "host": "cdn.test", "path": "/d", "tls": {"enabled": true, "server_name": "sni.test"}}),
+        );
+        assert_eq!(
+            stream_request(&XhttpBase::default(), &u, "", false)
+                .unwrap()
+                .uri()
+                .to_string(),
+            "https://cdn.test/d/"
+        );
+        assert_eq!(
+            srv,
+            Some(awgm_proto::TargetAddr::from_host_port("dl.test", 8443))
+        );
+        let (u, _) = d(
+            serde_json::json!({"server": "dl.test", "server_port": 8443, "tls": {"enabled": true, "server_name": "sni.test"}}),
+        );
+        assert_eq!(u.host, "sni.test");
+        assert_eq!(u.path, "/");
+        let (u, _) = d(serde_json::json!({"server": "dl.test", "server_port": 80}));
+        assert_eq!((u.scheme, u.host.as_str()), ("http", "dl.test"));
+        let (_, srv) = d(serde_json::json!({"path": "/d"}));
+        assert_eq!(srv, None);
+    }
+
+    #[tokio::test]
+    async fn packet_up_with_download_gets_from_the_download_server_and_posts_to_the_main_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        fn serve(
+            io: tokio::io::DuplexStream,
+            tx: tokio::sync::mpsc::UnboundedSender<(http::Method, String, Vec<u8>)>,
+        ) {
+            tokio::spawn(async move {
+                let mut srv = h2::server::handshake(io).await.unwrap();
+                while let Some(Ok((req, mut respond))) = srv.accept().await {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let (m, path) = (req.method().clone(), req.uri().path().to_string());
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        if m == http::Method::GET {
+                            let mut s = respond.send_response(resp, false).unwrap();
+                            s.send_data(Bytes::from_static(b"down"), false).unwrap();
+                            let _ = tx.send((m, path, Vec::new()));
+                            std::future::pending::<()>().await;
+                        } else {
+                            let mut body = req.into_body();
+                            let mut got = Vec::new();
+                            while let Some(Ok(d)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(d.len());
+                                got.extend_from_slice(&d);
+                            }
+                            respond.send_response(resp, true).unwrap();
+                            let _ = tx.send((m, path, got));
+                        }
+                    });
+                }
+            });
+        }
+        let (main_tx, mut main_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dl_tx, mut dl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        serve(s1, main_tx);
+        serve(s2, dl_tx);
+        let cfg = xcfg(
+            serde_json::json!({"type": "xhttp", "mode": "packet-up", "path": "/up",
+            "download": {"server": "dl.test", "server_port": 443, "path": "/dl"}}),
+        );
+        let mut s = connect_xhttp(once(Box::new(c1)), Some(once(Box::new(c2))), &cfg, false)
+            .await
+            .unwrap();
+        s.write_all(b"hello").await.unwrap();
+        s.flush().await.unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"down");
+        let wait = std::time::Duration::from_secs(5);
+        let (m, dpath, _) = tokio::time::timeout(wait, dl_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m, http::Method::GET);
+        let (m, upath, body) = tokio::time::timeout(wait, main_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m, http::Method::POST);
+        assert_eq!(body, b"hello");
+        let sid = dpath.strip_prefix("/dl/").unwrap();
+        assert!(!sid.is_empty());
+        assert_eq!(upath, format!("/up/{sid}/0"));
+        assert!(dl_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1457,7 +1622,7 @@ mod tests {
             .base,
             true,
         );
-        let mut s = connect_xhttp(once(Box::new(cli_io)), &cfg, false)
+        let mut s = connect_xhttp(once(Box::new(cli_io)), None, &cfg, false)
             .await
             .unwrap();
         for i in 0..10u8 {
@@ -1661,7 +1826,7 @@ mod tests {
             .base,
             true,
         );
-        let mut s = connect_xhttp(once(Box::new(obs1)), &cfg, true)
+        let mut s = connect_xhttp(once(Box::new(obs1)), None, &cfg, true)
             .await
             .unwrap();
         s.write_all(b"REQ-XHTTP").await.unwrap();
@@ -1737,7 +1902,10 @@ mod tests {
             uploader: None,
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read: H2ReadState::new(resp_fut),
-            _usage: Usage::new(Xmux::new(XhttpXmux::default()).get()),
+            _usage: Usages {
+                up: Usage::new(Xmux::new(XhttpXmux::default()).get()),
+                _down: None,
+            },
         };
         // First write hits `try_reserve()` fast path (capacity 1 -> full).
         assert_eq!(pu.write(b"first").await.unwrap(), 5);

@@ -125,6 +125,87 @@ pub enum StreamTransport {
     Grpc(GrpcConfig),
 }
 
+fn xhttp_endpoint(raw_host: &str, raw_path: &str) -> Result<(String, String, String)> {
+    fn trim_ows(s: &str) -> &str {
+        s.trim_matches([' ', '\t'])
+    }
+    validate_header_val("Host", raw_host)?;
+    let xhost = format_uri_host(raw_host);
+    let auth: http::uri::Authority = xhost
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid XHTTP host authority '{raw_host}'"))?;
+    let auth_host = auth.host();
+    let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
+        && auth_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_none_or(|inner| inner.parse::<std::net::Ipv6Addr>().is_err());
+    if auth_host.is_empty() || xhost.contains('@') || invalid_brackets {
+        bail!("invalid XHTTP host authority '{raw_host}'");
+    }
+    let raw_path = trim_ows(raw_path);
+    if raw_path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        bail!("invalid whitespace or control char in XHTTP path '{raw_path}'");
+    }
+    let xpath = normalize_http_path(raw_path)?;
+    let pq = xpath
+        .split_once('#')
+        .map_or(xpath.as_str(), |(before, _)| before);
+    let has_illegal_uri_char = pq.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+    });
+    if has_illegal_uri_char
+        || pq.parse::<http::uri::PathAndQuery>().is_err()
+        || format!("https://{xhost}{pq}").parse::<http::Uri>().is_err()
+    {
+        bail!("invalid XHTTP path '{raw_path}'");
+    }
+    let pq = pq.to_string();
+    Ok((xhost, xpath, pq))
+}
+
+fn xhttp_download(d: awgm_proto::xhttp::XhttpDownload) -> Result<crate::xhttp::XhttpDownloadCfg> {
+    let t = d.target;
+    let server = t.server.clone().unwrap_or_default();
+    let tls = t.tls.filter(|t| t.enabled).map(|mut t| {
+        if t.alpn.0.is_empty() {
+            t.alpn.0 = vec!["h2".into()];
+        }
+        t
+    });
+    let sni = tls
+        .as_ref()
+        .and_then(|t| t.server_name.clone())
+        .filter(|s| !s.is_empty());
+    let raw_host = Some(d.base.host.clone())
+        .filter(|h| !h.is_empty())
+        .or(sni)
+        .unwrap_or_else(|| server.clone());
+    let path = if d.base.path.is_empty() {
+        "/"
+    } else {
+        d.base.path.as_str()
+    };
+    let (xhost, xpath, pq) = if raw_host.is_empty() {
+        (String::new(), path.to_string(), path.to_string())
+    } else {
+        xhttp_endpoint(&raw_host, path)?
+    };
+    let mut opts = d.base;
+    opts.path = pq;
+    let security = StreamSecurity::from_config(tls.as_ref(), &server, &StreamTransport::None)?;
+    Ok(crate::xhttp::XhttpDownloadCfg {
+        cfg: XhttpConfig::new(xhost, xpath, String::new(), opts, tls.is_some()),
+        server: (!server.is_empty() && t.server_port.is_some())
+            .then(|| awgm_proto::TargetAddr::from_host_port(&server, t.server_port.unwrap_or(0))),
+        security,
+        detour: t.detour,
+    })
+}
+
 impl StreamTransport {
     pub fn is_none(&self) -> bool {
         matches!(self, StreamTransport::None)
@@ -167,43 +248,11 @@ impl StreamTransport {
                     .filter(|s| !s.is_empty())
                     .or(sni_host)
                     .unwrap_or_else(|| trim_ows(default_host));
-                validate_header_val("Host", raw_host)?;
-                let xhost = format_uri_host(raw_host);
-                let auth: http::uri::Authority = xhost
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid XHTTP host authority '{raw_host}'"))?;
-                let auth_host = auth.host();
-                let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
-                    && auth_host
-                        .strip_prefix('[')
-                        .and_then(|s| s.strip_suffix(']'))
-                        .is_none_or(|inner| inner.parse::<std::net::Ipv6Addr>().is_err());
-                if auth_host.is_empty() || xhost.contains('@') || invalid_brackets {
-                    bail!("invalid XHTTP host authority '{raw_host}'");
-                }
-                let raw_path = trim_ows(tr.path.as_deref().unwrap_or("/"));
-                if raw_path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-                    bail!("invalid whitespace or control char in XHTTP path '{raw_path}'");
-                }
-                let xpath = normalize_http_path(raw_path)?;
-                let pq = xpath
-                    .split_once('#')
-                    .map_or(xpath.as_str(), |(before, _)| before);
-                let has_illegal_uri_char = pq.bytes().any(|b| {
-                    matches!(
-                        b,
-                        b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
-                    )
-                });
-                if has_illegal_uri_char
-                    || pq.parse::<http::uri::PathAndQuery>().is_err()
-                    || format!("https://{xhost}{pq}").parse::<http::Uri>().is_err()
-                {
-                    bail!("invalid XHTTP path '{raw_path}'");
-                }
+                let (xhost, xpath, pq) =
+                    xhttp_endpoint(raw_host, tr.path.as_deref().unwrap_or("/"))?;
                 let xo = awgm_proto::xhttp::XhttpOptions::from_transport(tr)?;
                 let mut opts = xo.base;
-                opts.path = pq.to_string();
+                opts.path = pq;
                 if tr
                     .extra
                     .as_ref()
@@ -214,9 +263,9 @@ impl StreamTransport {
                     opts.no_grpc_header = true;
                 }
                 let tls_on = tls.is_some_and(|t| t.enabled);
-                Ok(StreamTransport::Xhttp(XhttpConfig::new(
-                    xhost, xpath, xo.mode, opts, tls_on,
-                )))
+                let mut cfg = XhttpConfig::new(xhost, xpath, xo.mode, opts, tls_on);
+                cfg.download = xo.download.map(xhttp_download).transpose()?.map(Arc::new);
+                Ok(StreamTransport::Xhttp(cfg))
             }
             "ws" | "websocket" => {
                 let (hdr_host, custom_headers) = extract_headers(&tr.headers)?;
@@ -329,10 +378,48 @@ impl StreamTransport {
                         .await
                 })
             });
-            let s = tokio::time::timeout(timeout, connect_xhttp(dial, cfg, security.is_reality()))
-                .await
-                .context("XHTTP handshake timeout")?
-                .with_context(|| format!("{label} transport handshake failed"))?;
+            let dial2 = match &cfg.download {
+                None => None,
+                Some(d) => {
+                    let (server, sec, o, l) = (
+                        d.server.clone(),
+                        d.security.clone(),
+                        opts.clone(),
+                        label.to_owned(),
+                    );
+                    let detour = d.detour.clone();
+                    let dial: XhttpDialer = Arc::new(move || {
+                        let (server, sec, o, l, detour) = (
+                            server.clone(),
+                            sec.clone(),
+                            o.clone(),
+                            l.clone(),
+                            detour.clone(),
+                        );
+                        Box::pin(async move {
+                            if let Some(tag) = detour {
+                                bail!("{l} xhttp download detour '{tag}' is not supported");
+                            }
+                            let Some(server) = server else {
+                                bail!("{l} xhttp download server is not set");
+                            };
+                            let tcp = crate::direct::dial_tcp_stream(&server, &o)
+                                .await
+                                .with_context(|| format!("{l} dial download server {server}"))?;
+                            sec.wrap_stream_with_resolver(tcp, Some(&o), o.connect_timeout, &l)
+                                .await
+                        })
+                    });
+                    Some(dial)
+                }
+            };
+            let s = tokio::time::timeout(
+                timeout,
+                connect_xhttp(dial, dial2, cfg, security.is_reality()),
+            )
+            .await
+            .context("XHTTP handshake timeout")?
+            .with_context(|| format!("{label} transport handshake failed"))?;
             return Ok((s, 0));
         }
         let tcp = crate::direct::dial_tcp_stream(server, opts)

@@ -201,19 +201,22 @@ impl StreamTransport {
                 {
                     bail!("invalid XHTTP path '{raw_path}'");
                 }
-                let xmode = tr.mode.clone().unwrap_or_else(|| "auto".to_string());
-                let no_grpc = tr
+                let xo = awgm_proto::xhttp::XhttpOptions::from_transport(tr)?;
+                let mut opts = xo.base;
+                opts.path = pq.to_string();
+                if tr
                     .extra
                     .as_ref()
                     .and_then(|v| v.get("noGRPCHeader"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                Ok(StreamTransport::Xhttp(XhttpConfig {
-                    host: xhost,
-                    path: xpath,
-                    mode: xmode,
-                    no_grpc,
-                }))
+                    .unwrap_or(false)
+                {
+                    opts.no_grpc_header = true;
+                }
+                let tls_on = tls.is_some_and(|t| t.enabled);
+                Ok(StreamTransport::Xhttp(XhttpConfig::new(
+                    xhost, xpath, xo.mode, opts, tls_on,
+                )))
             }
             "ws" | "websocket" => {
                 let (hdr_host, custom_headers) = extract_headers(&tr.headers)?;

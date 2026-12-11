@@ -8,15 +8,17 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
-use http::{Method, Request};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{OwnedPermit, Sender};
 
-use awgm_crypto::random_bytes;
 use awgm_proto::ProxyStream;
+use awgm_proto::xhttp::XhttpBase;
 
-use crate::transport::format_uri_host;
+use crate::xhttp_req::{
+    XhttpUrl, max_each_post, packet_cap, packet_request, post_interval, rand_between, session_id,
+    stream_request,
+};
 
 const MAX_INFLIGHT_XHTTP_POSTS: usize = 16;
 const MAX_H2_BATCH_FRAMES: usize = 32;
@@ -33,56 +35,27 @@ const XHTTP_H2_CONN_WINDOW: u32 = 1_048_576;
 pub struct XhttpConfig {
     pub host: String,
     pub path: String,
-    pub mode: String, // "stream-one" | "packet-up" | "auto"
-    pub no_grpc: bool,
+    pub mode: String,
+    pub(crate) opts: Arc<XhttpBase>,
+    pub(crate) url: XhttpUrl,
 }
 
-fn make_xpadding(lo: usize, hi: usize) -> String {
-    let mut r = [0u8; 2];
-    let _ = random_bytes(&mut r);
-    let span = hi.saturating_sub(lo).max(1);
-    let len = lo + (u16::from_be_bytes(r) as usize) % span;
-    "X".repeat(len)
-}
-
-/// Normalizes an XHTTP path to match Xray-core's `splithttp.Config.GetNormalizedPath()`:
-/// trims surrounding whitespace, strips any `#fragment`, always starts and ends with `/`,
-/// and keeps any inline `?query` separate so it is appended after the trailing slash.
-fn normalized_path_and_query(p: &str) -> (String, Option<String>) {
-    let clean = p.trim();
-    let without_frag = clean.split_once('#').map_or(clean, |(before, _)| before);
-    let (raw_path, raw_query) = match without_frag.split_once('?') {
-        Some((path, q)) => (path, (!q.is_empty()).then(|| q.to_string())),
-        None => (without_frag, None),
-    };
-    let mut path = if raw_path.is_empty() {
-        "/".to_string()
-    } else if raw_path.starts_with('/') {
-        raw_path.to_string()
-    } else {
-        format!("/{raw_path}")
-    };
-    if !path.ends_with('/') {
-        path.push('/');
-    }
-    (path, raw_query)
-}
-
-fn format_xhttp_uri_and_referer(
-    uri_host: &str,
-    path: &str,
-    query: Option<&str>,
-    pad: &str,
-) -> (String, String) {
-    match query {
-        Some(q) => (
-            format!("https://{uri_host}{path}?{q}"),
-            format!("https://{uri_host}{path}?{q}&x_padding={pad}"),
-        ),
-        None => (
-            format!("https://{uri_host}{path}"),
-            format!("https://{uri_host}{path}?x_padding={pad}"),
-        ),
+impl XhttpConfig {
+    pub(crate) fn new(
+        host: String,
+        path: String,
+        mode: String,
+        opts: XhttpBase,
+        tls: bool,
+    ) -> Self {
+        let url = XhttpUrl::new(tls, &host, &opts);
+        Self {
+            host,
+            path,
+            mode,
+            opts: Arc::new(opts),
+            url,
+        }
     }
 }
 
@@ -93,6 +66,13 @@ pub async fn connect_xhttp(
     cfg: &XhttpConfig,
     is_reality: bool,
 ) -> Result<ProxyStream> {
+    let peer_hdr_list = Arc::new(PeerLimit::default());
+    let transport = SettingsSniff {
+        inner: transport,
+        head: Vec::new(),
+        done: false,
+        out: Arc::clone(&peer_hdr_list),
+    };
     let (h2_send, conn) = h2::client::Builder::new()
         .initial_window_size(XHTTP_H2_STREAM_WINDOW)
         .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
@@ -118,45 +98,19 @@ pub async fn connect_xhttp(
         }
     };
 
-    let (base_path, base_query) = normalized_path_and_query(&cfg.path);
     if mode == "stream-one" {
-        connect_stream_one(
-            h2_send,
-            &cfg.host,
-            &base_path,
-            base_query.as_deref(),
-            cfg.no_grpc,
-        )
-        .await
+        connect_stream_one(h2_send, cfg).await
     } else {
-        connect_packet_up(h2_send, &cfg.host, &base_path, base_query).await
+        connect_packet_up(h2_send, cfg, peer_hdr_list).await
     }
 }
 
-async fn connect_stream_one(
-    h2_send: SendRequest<Bytes>,
-    host: &str,
-    path: &str,
-    query: Option<&str>,
-    no_grpc: bool,
-) -> Result<ProxyStream> {
+async fn connect_stream_one(h2_send: SendRequest<Bytes>, cfg: &XhttpConfig) -> Result<ProxyStream> {
     let mut ready = h2_send
         .ready()
         .await
         .context("XHTTP stream-one H2 not ready")?;
-    let uri_host = format_uri_host(host);
-    let pad = make_xpadding(100, 1000);
-    let (uri, referer) = format_xhttp_uri_and_referer(&uri_host, path, query, &pad);
-
-    let mut req_b = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .header("referer", referer)
-        .header("user-agent", "Mozilla/5.0");
-    if !no_grpc {
-        req_b = req_b.header("content-type", "application/grpc");
-    }
-    let req = req_b.body(())?;
+    let req = stream_request(&cfg.opts, &cfg.url, "", true)?;
     let (resp_fut, send_stream) = ready
         .send_request(req, false)
         .context("XHTTP stream-one send_request failed")?;
@@ -189,37 +143,23 @@ async fn send_all_h2_body(body_tx: &mut SendStream<Bytes>, mut data: Bytes) -> R
 
 async fn connect_packet_up(
     h2_send: SendRequest<Bytes>,
-    host: &str,
-    base_path: &str,
-    base_query: Option<String>,
+    cfg: &XhttpConfig,
+    peer_hdr_list: Arc<PeerLimit>,
 ) -> Result<ProxyStream> {
-    let sid = uuid::Uuid::new_v4().to_string();
-    // `base_path` is guaranteed to end with `/` by `normalized_path_and_query`
-    let dl_path = format!("{base_path}{sid}");
-    let uri_host = format_uri_host(host);
-    let pad = make_xpadding(100, 1000);
-    let (dl_uri, referer) =
-        format_xhttp_uri_and_referer(&uri_host, &dl_path, base_query.as_deref(), &pad);
-
+    let sid = session_id(&cfg.opts);
     let mut ready = h2_send
         .clone()
         .ready()
         .await
         .context("XHTTP packet-up H2 GET not ready")?;
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri(dl_uri)
-        .header("referer", referer)
-        .header("user-agent", "Mozilla/5.0")
-        .body(())?;
+    let req = stream_request(&cfg.opts, &cfg.url, &sid, false)?;
     let (resp_fut, _) = ready
         .send_request(req, true)
         .context("XHTTP packet-up GET failed")?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
-    let up_host = uri_host;
-    let up_base = dl_path.clone();
-    let up_query = base_query;
+    let opts = Arc::clone(&cfg.opts);
+    let url = cfg.url.clone();
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_XHTTP_POSTS));
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_up = Arc::clone(&failed);
@@ -228,7 +168,60 @@ async fn connect_packet_up(
         let mut seq: u64 = 0;
         let mut tasks: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
         let mut errored = false;
-        while let Some(chunk) = rx.recv().await {
+        let mut pending: Option<Bytes> = None;
+        let max_upload = rand_between(max_each_post(&opts)).max(1) as usize;
+        let interval = post_interval(&opts);
+        let mut last_write: Option<tokio::time::Instant> = None;
+        loop {
+            let chunk = match pending.take() {
+                Some(p) => p,
+                None => match rx.recv().await {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+            let peer = if matches!(opts.uplink_data_placement.as_str(), "header" | "cookie") {
+                peer_hdr_list.get(std::time::Duration::from_secs(5)).await as usize
+            } else {
+                0
+            };
+            let own = if opts.server_max_header_bytes > 0 {
+                opts.server_max_header_bytes as usize
+            } else {
+                8192
+            };
+            let budget = if peer == 0 { own } else { own.min(peer) };
+            let Ok(cap) = packet_cap(&opts, &url, &sid, &seq.to_string(), budget) else {
+                errored = true;
+                break;
+            };
+            let cap = cap.min(max_upload);
+            if interval.from > 0
+                && let Some(last) = last_write
+            {
+                let wait = std::time::Duration::from_millis(rand_between(interval) as u64);
+                tokio::time::sleep_until(last + wait).await;
+            }
+            last_write = Some(tokio::time::Instant::now());
+            let chunk = if chunk.len() < cap && !rx.is_empty() {
+                let mut buf = bytes::BytesMut::from(&chunk[..]);
+                while buf.len() < cap {
+                    match rx.try_recv() {
+                        Ok(c) => buf.extend_from_slice(&c),
+                        Err(_) => break,
+                    }
+                }
+                buf.freeze()
+            } else {
+                chunk
+            };
+            let chunk = if chunk.len() > cap {
+                let mut head = chunk;
+                pending = Some(head.split_off(cap));
+                head
+            } else {
+                chunk
+            };
             if failed_up.load(std::sync::atomic::Ordering::Acquire) {
                 errored = true;
                 break;
@@ -251,27 +244,18 @@ async fn connect_packet_up(
                 errored = true;
                 break;
             };
-            let up_path = format!("{up_base}/{seq}");
+            let Ok((req, body)) = packet_request(&opts, &url, &sid, &seq.to_string(), chunk) else {
+                errored = true;
+                break;
+            };
             seq += 1;
-            let pad = make_xpadding(100, 1000);
-            let (up_uri, referer) =
-                format_xhttp_uri_and_referer(&up_host, &up_path, up_query.as_deref(), &pad);
-            let Ok(req) = Request::builder()
-                .method(Method::POST)
-                .uri(up_uri)
-                .header("referer", referer)
-                .header("content-type", "application/octet-stream")
-                .header("user-agent", "Mozilla/5.0")
-                .body(())
-            else {
+            let Ok((resp_f, mut body_tx)) = r.send_request(req, body.is_none()) else {
                 errored = true;
                 break;
             };
-            let Ok((resp_f, mut body_tx)) = r.send_request(req, false) else {
-                errored = true;
-                break;
-            };
-            if send_all_h2_body(&mut body_tx, chunk).await.is_err() {
+            if let Some(body) = body
+                && send_all_h2_body(&mut body_tx, body).await.is_err()
+            {
                 errored = true;
                 break;
             }
@@ -335,6 +319,105 @@ async fn connect_packet_up(
         failed,
         read: H2ReadState::new(resp_fut),
     }) as ProxyStream)
+}
+
+#[derive(Default)]
+struct PeerLimit {
+    value: std::sync::atomic::AtomicU32,
+    known: tokio::sync::Notify,
+}
+
+impl PeerLimit {
+    fn set(&self, v: u32) {
+        self.value.store(v, std::sync::atomic::Ordering::Release);
+        self.known.notify_waiters();
+    }
+
+    async fn get(&self, wait: std::time::Duration) -> u32 {
+        let known = self.known.notified();
+        let v = self.value.load(std::sync::atomic::Ordering::Acquire);
+        if v != 0 {
+            return v;
+        }
+        let _ = tokio::time::timeout(wait, known).await;
+        self.value.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct SettingsSniff {
+    inner: ProxyStream,
+    head: Vec<u8>,
+    done: bool,
+    out: Arc<PeerLimit>,
+}
+
+fn peer_max_header_list(head: &[u8]) -> Option<Option<u32>> {
+    let hdr = head.get(..9)?;
+    let len = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]) as usize;
+    if hdr[3] != 4 {
+        return Some(None);
+    }
+    let payload = head.get(9..9 + len)?;
+    Some(
+        payload
+            .chunks_exact(6)
+            .find(|e| u16::from_be_bytes([e[0], e[1]]) == 6)
+            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]])),
+    )
+}
+
+impl AsyncRead for SettingsSniff {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.done {
+            let me = &mut *self;
+            me.head.extend_from_slice(&buf.filled()[before..]);
+            let found = peer_max_header_list(&me.head);
+            let eof = matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() == before;
+            let failed = matches!(res, Poll::Ready(Err(_)));
+            if found.is_some() || me.head.len() > 4096 || eof || failed {
+                me.out.set(found.flatten().unwrap_or(u32::MAX));
+                me.done = true;
+                me.head = Vec::new();
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for SettingsSniff {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 struct H2StreamOne {
@@ -665,66 +748,150 @@ impl H2ReadState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn normalized_path_and_query_appends_trailing_slash() {
-        assert_eq!(normalized_path_and_query(""), ("/".to_string(), None));
-        assert_eq!(normalized_path_and_query("/"), ("/".to_string(), None));
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid"),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query("c123-uuid"),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid/"),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid?foo=bar"),
-            ("/c123-uuid/".to_string(), Some("foo=bar".to_string()))
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid/?foo=bar"),
-            ("/c123-uuid/".to_string(), Some("foo=bar".to_string()))
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid?"),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query(" /c123-uuid "),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid#frag"),
-            ("/c123-uuid/".to_string(), None)
-        );
-        assert_eq!(
-            normalized_path_and_query("/c123-uuid?foo=bar#frag"),
-            ("/c123-uuid/".to_string(), Some("foo=bar".to_string()))
-        );
-        assert_eq!(
-            normalized_path_and_query("#onlyfrag"),
-            ("/".to_string(), None)
-        );
-        assert_eq!(format_uri_host(" example.com "), "example.com");
-        assert_eq!(format_uri_host(" ::1 "), "[::1]");
-        assert_eq!(format_uri_host("[2001:db8::1]:8443"), "[2001:db8::1]:8443");
-        assert_eq!(format_uri_host(" [::1]:443 "), "[::1]:443");
+    #[tokio::test]
+    async fn settings_sniff_waits_through_partial_and_pending_reads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cli, mut srv) = tokio::io::duplex(1024);
+        let limit = Arc::new(PeerLimit::default());
+        let mut sniff = SettingsSniff {
+            inner: Box::new(cli),
+            head: Vec::new(),
+            done: false,
+            out: Arc::clone(&limit),
+        };
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let mut n = 0;
+            while n < 21 {
+                n += sniff.read(&mut b).await.unwrap();
+            }
+        });
+        let frame = [
+            0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 6, 0, 0, 0x11, 0x40,
+        ];
+        srv.write_all(&frame[..5]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(limit.get(std::time::Duration::from_millis(1)).await, 0);
+        srv.write_all(&frame[5..]).await.unwrap();
+        reader.await.unwrap();
+        assert_eq!(limit.get(std::time::Duration::from_millis(1)).await, 0x1140);
+    }
+
+    #[tokio::test]
+    async fn peer_limit_waits_for_the_server_settings() {
+        let l = Arc::new(PeerLimit::default());
+        let short = std::time::Duration::from_millis(20);
+        assert_eq!(l.get(short).await, 0);
+        let l2 = Arc::clone(&l);
+        let waiter = tokio::spawn(async move { l2.get(std::time::Duration::from_secs(5)).await });
+        tokio::time::sleep(short).await;
+        l.set(4416);
+        assert_eq!(waiter.await.unwrap(), 4416);
+        assert_eq!(l.get(short).await, 4416);
     }
 
     #[test]
-    fn format_xhttp_uri_and_referer_preserves_query_and_padding() {
-        let (uri, referer) = format_xhttp_uri_and_referer("example.com", "/abc/", None, "XXXX");
-        assert_eq!(uri, "https://example.com/abc/");
-        assert_eq!(referer, "https://example.com/abc/?x_padding=XXXX");
+    fn peer_max_header_list_is_read_from_the_first_settings_frame() {
+        let frame = [
+            0, 0, 12, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100, 0, 6, 0, 0, 0x11, 0x40,
+        ];
+        assert_eq!(peer_max_header_list(&frame), Some(Some(0x1140)));
+        assert_eq!(peer_max_header_list(&frame[..15]), None);
+        assert_eq!(
+            peer_max_header_list(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100]),
+            Some(None)
+        );
+        assert_eq!(
+            peer_max_header_list(&[0, 0, 0, 1, 0, 0, 0, 0, 1]),
+            Some(None)
+        );
+    }
 
-        let (uri_q, ref_q) =
-            format_xhttp_uri_and_referer("example.com", "/abc/", Some("ed=2048"), "YYYY");
-        assert_eq!(uri_q, "https://example.com/abc/?ed=2048");
-        assert_eq!(ref_q, "https://example.com/abc/?ed=2048&x_padding=YYYY");
+    #[tokio::test]
+    async fn packet_up_coalesces_writes_buffered_during_the_post_interval() {
+        use tokio::io::AsyncWriteExt;
+        let (cli_io, srv_io) = tokio::io::duplex(256 * 1024);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (post_tx, mut post_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+        tokio::spawn(async move {
+            let mut srv = h2::server::handshake(srv_io).await.unwrap();
+            let mut _down = None;
+            while let Some(Ok((req, mut respond))) = srv.accept().await {
+                if req.method() == http::Method::GET {
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    _down = Some(respond.send_response(resp, false).unwrap());
+                    continue;
+                }
+                let seq: u64 = req
+                    .uri()
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let post_tx = post_tx.clone();
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let mut got = Vec::new();
+                    while let Some(d) = body.data().await {
+                        let d = d.unwrap();
+                        let _ = body.flow_control().release_capacity(d.len());
+                        got.extend_from_slice(&d);
+                    }
+                    respond
+                        .send_response(
+                            http::Response::builder().status(200).body(()).unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                    let _ = post_tx.send((seq, got));
+                });
+            }
+        });
+        tokio::spawn(async move {
+            let mut posts = std::collections::BTreeMap::new();
+            while let Some((seq, got)) = post_rx.recv().await {
+                posts.insert(seq, got);
+                if posts.values().map(Vec::len).sum::<usize>() == 100 {
+                    let _ = done_tx.send(posts.into_values().collect::<Vec<_>>());
+                    break;
+                }
+            }
+        });
+        let cfg = XhttpConfig::new(
+            "h".into(),
+            "/x".into(),
+            "packet-up".into(),
+            awgm_proto::xhttp::XhttpOptions::from_transport(&awgm_proto::config::TransportConfig {
+                transport_type: "xhttp".into(),
+                mode: Some("packet-up".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .base,
+            true,
+        );
+        let mut s = connect_xhttp(Box::new(cli_io), &cfg, false).await.unwrap();
+        for i in 0..10u8 {
+            if i == 5 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            s.write_all(&[i; 10]).await.unwrap();
+            s.flush().await.unwrap();
+        }
+        let posts = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            posts.len(),
+            2,
+            "{:?}",
+            posts.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        let all: Vec<u8> = posts.concat();
+        assert_eq!(all, (0..10u8).flat_map(|i| [i; 10]).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -894,12 +1061,19 @@ mod tests {
             }
         });
 
-        let cfg = XhttpConfig {
-            host: "xhttp.example.com".to_string(),
-            path: "/x".to_string(),
-            mode: "stream-one".to_string(),
-            no_grpc: false,
-        };
+        let cfg = XhttpConfig::new(
+            "xhttp.example.com".to_string(),
+            "/x".to_string(),
+            "stream-one".to_string(),
+            awgm_proto::xhttp::XhttpOptions::from_transport(&awgm_proto::config::TransportConfig {
+                transport_type: "xhttp".into(),
+                path: Some("/x".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .base,
+            true,
+        );
         let mut s = connect_xhttp(Box::new(obs1), &cfg, true).await.unwrap();
         s.write_all(b"REQ-XHTTP").await.unwrap();
         s.shutdown().await.unwrap();
@@ -960,8 +1134,8 @@ mod tests {
         let conn2_task = tokio::spawn(async move {
             let _ = conn2.await;
         });
-        let get_req = Request::builder()
-            .method(Method::GET)
+        let get_req = http::Request::builder()
+            .method(http::Method::GET)
             .uri("https://example.com/sid")
             .body(())
             .unwrap();

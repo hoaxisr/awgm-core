@@ -396,7 +396,11 @@ impl WanEventFilter {
                     let ifa_scope = payload[3];
                     let ifa_index =
                         u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                    if ifa_index != 0 && ifa_scope != RT_SCOPE_HOST && ifa_scope != RT_SCOPE_NOWHERE
+                    let v6_link_local = ifa_family == AF_INET6_U8 && ifa_scope == RT_SCOPE_LINK;
+                    if ifa_index != 0
+                        && ifa_scope != RT_SCOPE_HOST
+                        && ifa_scope != RT_SCOPE_NOWHERE
+                        && !v6_link_local
                     {
                         let (flags, local_opt, peer_opt) =
                             parse_ifaddr_attrs(&payload[IFADDRMSG_LEN..], ifa_flags);
@@ -510,7 +514,11 @@ impl WanEventFilter {
                     let ifa_scope = payload[3];
                     let ifa_index =
                         u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                    if ifa_index != 0 && ifa_scope != RT_SCOPE_HOST && ifa_scope != RT_SCOPE_NOWHERE
+                    let v6_link_local = ifa_family == AF_INET6_U8 && ifa_scope == RT_SCOPE_LINK;
+                    if ifa_index != 0
+                        && ifa_scope != RT_SCOPE_HOST
+                        && ifa_scope != RT_SCOPE_NOWHERE
+                        && !v6_link_local
                     {
                         #[cfg(target_os = "linux")]
                         if !self.ignored_ifindices.contains(&ifa_index) {
@@ -1405,6 +1413,29 @@ mod tests {
         assert!(filter.process_datagram(&build_ifinfo_msg(RTM_DELLINK, 15, 0, 0, Some("ppp0"),)));
         // Truncated/corrupt buffer does not panic
         assert!(!filter.process_datagram(&[0u8; 20]));
+    }
+
+    #[test]
+    fn wan_event_filter_ignores_ipv6_link_local_addresses() {
+        let mut filter = WanEventFilter::new(vec!["vl".to_string()]);
+        filter.mark_addrs_seeded();
+        let ll: [u8; 16] = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+        let global: [u8; 16] = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+        let msg = |scope, addr: &[u8]| {
+            build_ifaddr_msg_ext(
+                RTM_NEWADDR,
+                AF_INET6_U8,
+                64,
+                0,
+                scope,
+                2,
+                None,
+                Some(addr),
+                None,
+            )
+        };
+        assert!(!filter.process_datagram(&msg(RT_SCOPE_LINK, &ll)));
+        assert!(filter.process_datagram(&msg(RT_SCOPE_UNIVERSE, &global)));
     }
 
     #[test]

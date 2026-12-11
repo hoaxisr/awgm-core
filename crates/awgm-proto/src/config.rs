@@ -731,6 +731,8 @@ pub struct OutboundConfig {
     pub hop_interval: Option<String>,
     #[serde(default)]
     pub hop_interval_max: Option<String>,
+    #[serde(default)]
+    pub brutal_debug: bool,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]

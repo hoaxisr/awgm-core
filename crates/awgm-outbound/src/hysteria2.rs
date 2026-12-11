@@ -1,23 +1,16 @@
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
-use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
 use bytes::Bytes;
-use quinn::udp::{RecvMeta, Transmit};
-use quinn::{
-    AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig,
-    UdpPoller,
-};
+use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
@@ -49,6 +42,8 @@ pub struct Hysteria2Outbound {
     dial_opts: DialOptions,
     quic: Hy2Quic,
     send_bps: u64,
+    ports: Arc<[u16]>,
+    hop: (Duration, Duration),
     conn: Mutex<Option<Arc<Hy2Session>>>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
@@ -68,6 +63,37 @@ impl Drop for Hy2Session {
     fn drop(&mut self) {
         self.demux_task.abort();
     }
+}
+
+fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = random_bytes(&mut b);
+    u64::from_le_bytes(b)
+}
+
+fn pick_port(ports: &[u16]) -> u16 {
+    ports[(rand_u64() % ports.len() as u64) as usize]
+}
+
+fn spawn_hop(
+    sock: std::sync::Weak<crate::hy2_socket::Hy2Socket>,
+    server: SocketAddr,
+    ports: Arc<[u16]>,
+    (min, max): (Duration, Duration),
+    opts: DialOptions,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::hy2_socket::next_hop_interval(min, max, rand_u64())).await;
+            let Some(sock) = sock.upgrade() else {
+                return;
+            };
+            let next = SocketAddr::new(server.ip(), pick_port(&ports));
+            if let Ok(fresh) = open_quic_socket(next, &opts) {
+                let _ = sock.hop_to(fresh);
+            }
+        }
+    });
 }
 
 fn open_quic_socket(server: SocketAddr, opts: &DialOptions) -> Result<std::net::UdpSocket> {
@@ -147,9 +173,22 @@ impl Hysteria2Outbound {
             .server
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?;
-        let port = cfg
-            .server_port
-            .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server_port", cfg.tag))?;
+        let ports: Arc<[u16]> = crate::hy2_socket::parse_ports(&cfg.server_ports.0)?.into();
+        let port = match cfg.server_port {
+            Some(p) => p,
+            None if !ports.is_empty() => 0,
+            None => bail!("hysteria2 '{}' missing server_port", cfg.tag),
+        };
+        let hop_dur = |raw: &Option<String>, field: &str| -> Result<Duration> {
+            raw.as_deref()
+                .map(|r| crate::direct::parse_go_duration_strict(r, field))
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        let hop = (
+            hop_dur(&cfg.hop_interval, "hop_interval")?,
+            hop_dur(&cfg.hop_interval_max, "hop_interval_max")?,
+        );
         let password = cfg.password.clone().unwrap_or_default();
         let sni = cfg
             .tls
@@ -191,6 +230,8 @@ impl Hysteria2Outbound {
             dial_opts,
             quic,
             send_bps,
+            ports,
+            hop,
             conn: Mutex::new(None),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
@@ -255,14 +296,36 @@ impl Hysteria2Outbound {
         let mut connected = None;
         for &server_sa in addrs {
             let res = async {
+                let hop = if self.ports.is_empty() {
+                    None
+                } else {
+                    Some(crate::hy2_socket::hop_intervals(self.hop.0, self.hop.1)?)
+                };
+                let server_sa = match hop {
+                    Some(_) => SocketAddr::new(server_sa.ip(), pick_port(&self.ports)),
+                    None => server_sa,
+                };
                 let std_udp = open_quic_socket(server_sa, &self.dial_opts)?;
                 let ep_cfg = new_pure_endpoint_config()?;
-                let endpoint = if let Some(psk) = &self.salamander_psk {
-                    let obfs_sock = SalamanderUdpSocket::new(std_udp, psk.clone())?;
+                let endpoint = if hop.is_some() || self.salamander_psk.is_some() {
+                    let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
+                        std_udp,
+                        server_sa,
+                        self.salamander_psk.clone(),
+                    )?);
+                    if let Some((min, max)) = hop {
+                        spawn_hop(
+                            Arc::downgrade(&sock),
+                            server_sa,
+                            Arc::clone(&self.ports),
+                            (min, max),
+                            self.dial_opts.clone(),
+                        );
+                    }
                     Endpoint::new_with_abstract_socket(
                         ep_cfg,
                         None,
-                        Arc::new(obfs_sock),
+                        sock,
                         Arc::new(quinn::TokioRuntime),
                     )?
                 } else {
@@ -1120,117 +1183,6 @@ fn hpack_huff_decode(src: &[u8]) -> Option<String> {
 
 // ---- Salamander UDP obfuscation socket wrapper for quinn ----
 
-struct SalamanderUdpSocket {
-    inner: Arc<tokio::net::UdpSocket>,
-    psk: Vec<u8>,
-    // H7: heap-allocated scratch buffer (avoids 64 KiB stack allocation on musl/MIPS).
-    rx_scratch: StdMutex<Vec<u8>>,
-}
-
-impl fmt::Debug for SalamanderUdpSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SalamanderUdpSocket").finish()
-    }
-}
-
-impl SalamanderUdpSocket {
-    fn new(std_sock: std::net::UdpSocket, psk: Vec<u8>) -> Result<Self> {
-        std_sock.set_nonblocking(true)?;
-        Ok(Self {
-            inner: Arc::new(tokio::net::UdpSocket::from_std(std_sock)?),
-            psk,
-            rx_scratch: StdMutex::new(vec![0u8; 65_535]),
-        })
-    }
-
-    fn key_for_salt(&self, salt: &[u8]) -> [u8; 32] {
-        let mut h = Blake2b::<U32>::new();
-        h.update(&self.psk);
-        h.update(salt);
-        h.finalize().into()
-    }
-}
-
-struct SalamanderPoller {
-    sock: Arc<tokio::net::UdpSocket>,
-}
-
-impl fmt::Debug for SalamanderPoller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SalamanderPoller").finish()
-    }
-}
-
-impl UdpPoller for SalamanderPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.sock.poll_send_ready(cx)
-    }
-}
-
-impl AsyncUdpSocket for SalamanderUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(SalamanderPoller {
-            sock: Arc::clone(&self.inner),
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let mut salt = [0u8; 8];
-        let _ = random_bytes(&mut salt);
-        let key = self.key_for_salt(&salt);
-        let mut obfs = Vec::with_capacity(8 + transmit.contents.len());
-        obfs.extend_from_slice(&salt);
-        for (i, &b) in transmit.contents.iter().enumerate() {
-            obfs.push(b ^ key[i % 32]);
-        }
-        self.inner.try_send_to(&obfs, transmit.destination)?;
-        Ok(())
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut TaskContext<'_>,
-        bufs: &mut [io::IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let mut raw = self.rx_scratch.lock().unwrap();
-        // H7: Loop on runt packets (< 9 bytes) so epoll readiness is always re-armed cleanly.
-        loop {
-            let mut rbuf = ReadBuf::new(&mut raw);
-            match self.inner.poll_recv_from(cx, &mut rbuf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(addr)) => {
-                    let filled = rbuf.filled();
-                    if filled.len() < 9 {
-                        continue;
-                    }
-                    let key = self.key_for_salt(&filled[..8]);
-                    let plain_len = (filled.len() - 8).min(bufs[0].len());
-                    for i in 0..plain_len {
-                        bufs[0][i] = filled[8 + i] ^ key[i % 32];
-                    }
-                    meta[0] = RecvMeta {
-                        addr,
-                        len: plain_len,
-                        stride: plain_len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    return Poll::Ready(Ok(1));
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1320,6 +1272,34 @@ mod tests {
         assert_eq!(brutal_rate(&resp(500, true), 1000), None);
         assert_eq!(brutal_rate(&resp(0, false), 0), None);
         assert_eq!(brutal_rate(&resp(500, false), 0), None);
+    }
+
+    fn build(v: serde_json::Value) -> Result<Hysteria2Outbound> {
+        let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+        Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+    }
+
+    #[test]
+    fn server_ports_stand_in_for_server_port() {
+        let ob = build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["20000:20002"], "hop_interval": "10s"})).unwrap();
+        assert_eq!(&*ob.ports, &[20000, 20001, 20002]);
+        assert_eq!(ob.hop, (Duration::from_secs(10), Duration::ZERO));
+        assert!(
+            build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bad_server_ports_or_hop_interval_fail_the_outbound() {
+        let e = build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": "443"})).err().unwrap();
+        assert_eq!(e.to_string(), "bad port range: 443");
+        assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "ten"})).is_err());
+    }
+
+    #[test]
+    fn hop_interval_limits_are_checked_at_dial_not_at_build() {
+        assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "1s"})).is_ok());
     }
 
     #[test]

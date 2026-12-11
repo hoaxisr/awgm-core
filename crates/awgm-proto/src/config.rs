@@ -727,6 +727,10 @@ pub struct OutboundConfig {
     pub disable_path_mtu_discovery: bool,
     #[serde(default)]
     pub bbr_profile: Option<String>,
+    #[serde(default)]
+    pub hop_interval: Option<String>,
+    #[serde(default)]
+    pub hop_interval_max: Option<String>,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]
@@ -2092,7 +2096,7 @@ impl OutboundConfig {
                 if ob.server.as_deref().unwrap_or("").is_empty() {
                     bail!("hysteria2 outbound '{}' missing server", ob.tag);
                 }
-                if ob.server_port.unwrap_or(0) == 0 {
+                if ob.server_port.unwrap_or(0) == 0 && ob.server_ports.0.is_empty() {
                     bail!("hysteria2 outbound '{}' missing server_port", ob.tag);
                 }
             }
@@ -2808,6 +2812,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hysteria2_with_server_ports_needs_no_server_port() {
+        let ok = r#"{"outbounds":[{"type":"hysteria2","tag":"h","server":"a.test","server_ports":["20000:20009"]}]}"#;
+        assert!(Config::from_json_str(ok).is_ok());
+        let bad = r#"{"outbounds":[{"type":"hysteria2","tag":"h","server":"a.test"}]}"#;
+        assert!(Config::from_json_str(bad).is_err());
+    }
 
     #[test]
     fn parses_singbox_style_config() {

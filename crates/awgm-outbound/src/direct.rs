@@ -785,9 +785,8 @@ fn apply_tcp_silence_options(stream: &TcpStream, opts: &DialOptions) {
     const LINUX_TCP_USER_TIMEOUT: libc::c_int = 18;
     let fd = stream.as_raw_fd();
     let ms = secs.saturating_mul(1000).min(i32::MAX as u64) as libc::c_uint;
-    let idle = (secs / 2).max(5).min(i32::MAX as u64) as libc::c_int;
-    let intvl = (secs / 4).max(2).min(i32::MAX as u64) as libc::c_int;
-    let cnt: libc::c_int = 3;
+    let idle = secs.min(i32::MAX as u64) as libc::c_int;
+    let intvl = (secs / 4).max(1).min(i32::MAX as u64) as libc::c_int;
     let one: libc::c_int = 1;
     unsafe {
         let _ = libc::setsockopt(
@@ -816,13 +815,6 @@ fn apply_tcp_silence_options(stream: &TcpStream, opts: &DialOptions) {
             libc::IPPROTO_TCP,
             libc::TCP_KEEPINTVL,
             (&intvl as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPCNT,
-            (&cnt as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
@@ -1096,6 +1088,44 @@ impl PacketStream for DirectPacketStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn silence_sets_the_reference_keepalive_on_the_node_socket() {
+        use std::os::fd::AsRawFd;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let get = |fd: i32, level: i32, name: i32| {
+            let mut v: libc::c_int = -1;
+            let mut n = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: v and n are valid for writes of the sizes given.
+            unsafe {
+                libc::getsockopt(fd, level, name, (&mut v as *mut libc::c_int).cast(), &mut n)
+            };
+            v
+        };
+        for (silence, intvl) in [(20u64, 5), (3, 1)] {
+            let s = TcpStream::connect(addr).await.unwrap();
+            let opts = DialOptions {
+                tcp_user_timeout: Some(Duration::from_secs(silence)),
+                ..DialOptions::default()
+            };
+            apply_tcp_silence_options(&s, &opts);
+            let fd = s.as_raw_fd();
+            assert_eq!(get(fd, libc::IPPROTO_TCP, 18), silence as i32 * 1000);
+            assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+            assert_eq!(
+                get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE),
+                silence as i32
+            );
+            assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), intvl);
+            let plain = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
+                get(plain.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_KEEPCNT)
+            );
+        }
+    }
     use std::sync::RwLock;
 
     struct FailingResolver;

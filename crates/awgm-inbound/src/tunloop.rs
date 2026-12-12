@@ -1,14 +1,11 @@
 use std::collections::HashMap;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -28,7 +25,7 @@ const PROBE_EVERY: Duration = Duration::from_secs(30);
 const SHRINK_AFTER: Duration = Duration::from_secs(5);
 const SNIFF_WAIT: Duration = Duration::from_millis(120);
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
-const TICK: Duration = Duration::from_millis(50);
+pub(crate) const TICK: Duration = Duration::from_millis(50);
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
@@ -37,9 +34,9 @@ const ACK: u8 = 0x10;
 
 type Key = (SocketAddrV4, SocketAddrV4);
 
-struct Ready {
+pub(crate) struct Ready {
     ids: Mutex<Vec<u32>>,
-    notify: Notify,
+    pub(crate) notify: Notify,
 }
 
 struct FlowWaker {
@@ -340,168 +337,221 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
     })
 }
 
-pub(crate) async fn run(
-    fd: AsyncFd<std::os::fd::OwnedFd>,
-    mtu: usize,
+pub(crate) struct Engine {
+    raw: i32,
+    mss: usize,
+    wait: Duration,
     opts: Opts,
     rt: Arc<InboundRuntime>,
-) -> Result<()> {
-    let wait = if opts.sniff {
-        SNIFF_WAIT
-    } else {
-        EARLY_DATA_WAIT
-    };
-    let raw = fd.as_raw_fd();
-    let mss = mtu.saturating_sub(40).max(536);
-    let ready = Arc::new(Ready {
-        ids: Mutex::new(Vec::new()),
-        notify: Notify::new(),
-    });
-    let mut flows: HashMap<u32, Flow> = HashMap::new();
-    let mut by_key: HashMap<Key, u32> = HashMap::new();
-    let mut next_id: u32 = 1;
-    let mut iss_seed: u32 = 0x5a17_9b23;
-    let mut rx = vec![0u8; mtu + 128 + VNET_LEN];
-    let mut tick = tokio::time::interval(TICK);
-    let mut touched: Vec<u32> = Vec::new();
-    loop {
-        tokio::select! {
-            r = fd.readable() => {
-                let mut g = r?;
-                loop {
-                    let n = unsafe { libc::read(raw, rx.as_mut_ptr().cast(), rx.len()) };
-                    if n < 0 {
-                        let e = io::Error::last_os_error();
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            g.clear_ready();
-                            break;
-                        }
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(e.into());
-                    }
-                    if (n as usize) <= VNET_LEN {
-                        continue;
-                    }
-                    let Some(s) = parse(&rx[VNET_LEN..n as usize]) else { continue };
-                    let mut tx = Tx { fd: raw };
-                    if s.flags & SYN != 0 && s.flags & ACK == 0 {
-                        if by_key.contains_key(&s.key) {
-                            continue;
-                        }
-                        let id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        iss_seed = iss_seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                        let waker = Waker::from(Arc::new(FlowWaker { id, ready: Arc::clone(&ready) }));
-                        flows.insert(id, Flow {
-                            key: s.key,
-                            conn: Conn::Waiting(Box::pin(tokio::time::sleep(wait))),
-                            waker,
-                            rcv_nxt: s.seq.wrapping_add(1),
-                            iss: iss_seed,
-                            snd_una: iss_seed,
-                            snd_nxt: iss_seed.wrapping_add(1),
-                            synack_acked: false,
-                            client_win: u32::from(s.win),
-                            wscale: s.wscale.unwrap_or(0),
-                            ring: Vec::new(),
-                            mss: s.mss.map_or(536, usize::from).clamp(64, mss),
-                            live: Liveness::new(Instant::now()),
-                            probe_win: false,
-                            start: 0,
-                            end: 0,
-                            up: Vec::new(),
-                            out_eof: false,
-                            fin_sent: false,
-                            fin_acked: false,
-                            client_fin: false,
-                            shut: false,
-                            dup_acks: 0,
-                            rto: RTO_MIN,
-                            rto_at: None,
-                            ack_due: false,
-                            last_win: 0,
-                            dead: false,
-                            stat: None,
-                        });
-                        by_key.insert(s.key, id);
-                        touched.push(id);
-                        continue;
-                    }
-                    let Some(&id) = by_key.get(&s.key) else {
-                        if s.flags & RST == 0 {
-                            let seq = if s.flags & ACK != 0 { s.ack } else { 0 };
-                            tx.send(&s.key, seq, s.seq.wrapping_add(s.data.len() as u32), RST | ACK, 0, &[], &[], mss);
-                        }
-                        continue;
-                    };
-                    let Some(f) = flows.get_mut(&id) else { continue };
-                    if s.flags & RST != 0 {
-                        by_key.remove(&s.key);
-                        flows.remove(&id);
-                        continue;
-                    }
-                    f.live.heard(Instant::now());
-                    on_segment(f, &s);
-                    touched.push(id);
+    ready: Arc<Ready>,
+    flows: HashMap<u32, Flow>,
+    by_key: HashMap<Key, u32>,
+    next_id: u32,
+    iss_seed: u32,
+    touched: Vec<u32>,
+}
+
+impl Engine {
+    pub(crate) fn new(raw: i32, mtu: usize, opts: Opts, rt: Arc<InboundRuntime>) -> Self {
+        Self {
+            raw,
+            mss: mtu.saturating_sub(40).max(536),
+            wait: if opts.sniff {
+                SNIFF_WAIT
+            } else {
+                EARLY_DATA_WAIT
+            },
+            opts,
+            rt,
+            ready: Arc::new(Ready {
+                ids: Mutex::new(Vec::new()),
+                notify: Notify::new(),
+            }),
+            flows: HashMap::new(),
+            by_key: HashMap::new(),
+            next_id: 1,
+            iss_seed: 0x5a17_9b23,
+            touched: Vec::new(),
+        }
+    }
+
+    pub(crate) fn existing(&mut self, ip: &[u8]) -> bool {
+        let Some(s) = parse(ip) else { return false };
+        let Some(&id) = self.by_key.get(&s.key) else {
+            return false;
+        };
+        self.segment(id, &s);
+        true
+    }
+
+    fn segment(&mut self, id: u32, s: &Seg<'_>) {
+        if s.flags & SYN != 0 && s.flags & ACK == 0 {
+            return;
+        }
+        let Some(f) = self.flows.get_mut(&id) else {
+            return;
+        };
+        if s.flags & RST != 0 {
+            self.by_key.remove(&s.key);
+            self.flows.remove(&id);
+            return;
+        }
+        f.live.heard(Instant::now());
+        on_segment(f, s);
+        self.touched.push(id);
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
+    pub(crate) fn ready(&self) -> Arc<Ready> {
+        Arc::clone(&self.ready)
+    }
+
+    pub(crate) fn woken(&mut self) {
+        self.touched
+            .append(&mut self.ready.ids.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub(crate) fn packet(&mut self, ip: &[u8]) {
+        let Some(s) = parse(ip) else { return };
+        let mss = self.mss;
+        let mut tx = Tx { fd: self.raw };
+        if s.flags & SYN != 0 && s.flags & ACK == 0 {
+            if self.by_key.contains_key(&s.key) {
+                return;
+            }
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.iss_seed = self
+                .iss_seed
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(12345);
+            let iss = self.iss_seed;
+            let waker = Waker::from(Arc::new(FlowWaker {
+                id,
+                ready: Arc::clone(&self.ready),
+            }));
+            self.flows.insert(
+                id,
+                Flow {
+                    key: s.key,
+                    conn: Conn::Waiting(Box::pin(tokio::time::sleep(self.wait))),
+                    waker,
+                    rcv_nxt: s.seq.wrapping_add(1),
+                    iss,
+                    snd_una: iss,
+                    snd_nxt: iss.wrapping_add(1),
+                    synack_acked: false,
+                    client_win: u32::from(s.win),
+                    wscale: s.wscale.unwrap_or(0),
+                    ring: Vec::new(),
+                    mss: s.mss.map_or(536, usize::from).clamp(64, mss),
+                    live: Liveness::new(Instant::now()),
+                    probe_win: false,
+                    start: 0,
+                    end: 0,
+                    up: Vec::new(),
+                    out_eof: false,
+                    fin_sent: false,
+                    fin_acked: false,
+                    client_fin: false,
+                    shut: false,
+                    dup_acks: 0,
+                    rto: RTO_MIN,
+                    rto_at: None,
+                    ack_due: false,
+                    last_win: 0,
+                    dead: false,
+                    stat: None,
+                },
+            );
+            self.by_key.insert(s.key, id);
+            self.touched.push(id);
+            return;
+        }
+        let Some(&id) = self.by_key.get(&s.key) else {
+            if s.flags & RST == 0 {
+                let seq = if s.flags & ACK != 0 { s.ack } else { 0 };
+                let ack = s.seq.wrapping_add(s.data.len() as u32);
+                tx.send(&s.key, seq, ack, RST | ACK, 0, &[], &[], mss);
+            }
+            return;
+        };
+        self.segment(id, &s);
+    }
+
+    pub(crate) fn tick(&mut self) {
+        let now = Instant::now();
+        let mss = self.mss;
+        let mut gone = Vec::new();
+        for (id, f) in self.flows.iter_mut() {
+            if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed()) {
+                f.dead = true;
+                self.touched.push(*id);
+            }
+            if f.rto_at.is_some_and(|t| t <= now) {
+                f.snd_nxt = f.snd_una;
+                if f.fin_sent && !f.fin_acked {
+                    f.fin_sent = false;
+                }
+                f.rto = (f.rto * 2).min(RTO_MAX);
+                f.rto_at = None;
+                f.probe_win = true;
+                self.touched.push(*id);
+            }
+            let mut tx = Tx { fd: self.raw };
+            match f.live.check(now) {
+                Live::Ok => {}
+                Live::Probe => {
+                    let win = f.our_win();
+                    tx.send(
+                        &f.key,
+                        f.snd_una.wrapping_sub(1),
+                        f.rcv_nxt,
+                        ACK,
+                        win,
+                        &[],
+                        &[],
+                        mss,
+                    )
+                }
+                Live::Dead => {
+                    tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
+                    gone.push(*id);
                 }
             }
-            _ = ready.notify.notified() => {
-                touched.append(&mut ready.ids.lock().unwrap_or_else(|e| e.into_inner()));
-            }
-            _ = tick.tick() => {
-                let now = Instant::now();
-                let mut gone = Vec::new();
-                for (id, f) in flows.iter_mut() {
-                    if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed()) {
-                        f.dead = true;
-                        touched.push(*id);
-                    }
-                    if f.rto_at.is_some_and(|t| t <= now) {
-                        f.snd_nxt = f.snd_una;
-                        if f.fin_sent && !f.fin_acked {
-                            f.fin_sent = false;
-                        }
-                        f.rto = (f.rto * 2).min(RTO_MAX);
-                        f.rto_at = None;
-                        f.probe_win = true;
-                        touched.push(*id);
-                    }
-                    let mut tx = Tx { fd: raw };
-                    match f.live.check(now) {
-                        Live::Ok => {}
-                        Live::Probe => tx.send(&f.key, f.snd_una.wrapping_sub(1), f.rcv_nxt, ACK, f.our_win(), &[], &[], mss),
-                        Live::Dead => {
-                            tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
-                            gone.push(*id);
-                        }
-                    }
-                    if f.start == f.end && f.up.is_empty() && !f.ring.is_empty() && now.duration_since(f.live.heard) > SHRINK_AFTER {
-                        f.ring = Vec::new();
-                        f.start = 0;
-                        f.end = 0;
-                        f.up = Vec::new();
-                    }
-                }
-                for id in gone {
-                    if let Some(f) = flows.remove(&id) {
-                        by_key.remove(&f.key);
-                    }
-                }
+            if f.start == f.end
+                && f.up.is_empty()
+                && !f.ring.is_empty()
+                && now.duration_since(f.live.heard) > SHRINK_AFTER
+            {
+                f.ring = Vec::new();
+                f.start = 0;
+                f.end = 0;
+                f.up = Vec::new();
             }
         }
-        touched.sort_unstable();
-        touched.dedup();
-        for id in touched.drain(..) {
-            let Some(f) = flows.get_mut(&id) else {
+        for id in gone {
+            if let Some(f) = self.flows.remove(&id) {
+                self.by_key.remove(&f.key);
+            }
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        for id in std::mem::take(&mut self.touched) {
+            let Some(f) = self.flows.get_mut(&id) else {
                 continue;
             };
-            let mut tx = Tx { fd: raw };
-            drive(f, &mut tx, mss, &rt, &opts);
+            let mut tx = Tx { fd: self.raw };
+            drive(f, &mut tx, self.mss, &self.rt, &self.opts);
             if f.dead || (f.fin_acked && f.client_fin && f.shut) {
-                by_key.remove(&f.key);
-                flows.remove(&id);
+                self.by_key.remove(&f.key);
+                self.flows.remove(&id);
             }
         }
     }
@@ -848,6 +898,8 @@ mod tests {
     }
 
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct Peer {
@@ -966,7 +1018,7 @@ mod tests {
             sniff_override: false,
             forced: None,
         };
-        tokio::spawn(run(ours, 1500, opts, Arc::clone(&rt)));
+        tokio::spawn(crate::tun::serve(ours, 1500, opts, Arc::clone(&rt), None));
         let SocketAddr::V4(dst) = listen else {
             unreachable!()
         };
@@ -1202,5 +1254,54 @@ mod tests {
             d.data.len() - 2
         );
         assert_eq!((&d.data[2..4], d.data[5] & 0x0f), (&[0x12, 0x34][..], 5));
+    }
+
+    #[tokio::test]
+    async fn a_udp_datagram_is_relayed_and_answered_through_the_same_tun() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let peer = start(addr).await;
+        let srv = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let (n, from) = echo.recv_from(&mut b).await.unwrap();
+            echo.send_to(&[&b"re:"[..], &b[..n]].concat(), from)
+                .await
+                .unwrap();
+            b[..n].to_vec()
+        });
+        let client = SocketAddr::V4(peer.key.0);
+        let pkt = crate::tun::build_ip_udp_packet(
+            client.ip(),
+            client.port(),
+            addr.ip(),
+            addr.port(),
+            b"ping",
+        )
+        .unwrap();
+        let framed = [&[0u8; VNET_LEN][..], &pkt].concat();
+        let w = unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+        assert_eq!(w as usize, framed.len());
+        assert_eq!(within(srv).await.unwrap(), b"ping");
+        let mut b = vec![0u8; 2000];
+        let n = within(async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await;
+        let ip = &b[VNET_LEN..n];
+        assert_eq!((ip[0] >> 4, ip[9]), (4, 17));
+        assert_eq!(
+            (&ip[12..16], &ip[16..20]),
+            (&[127, 0, 0, 1][..], &[192, 0, 2, 1][..])
+        );
+        assert_eq!(u16::from_be_bytes([ip[20], ip[21]]), addr.port());
+        assert_eq!(u16::from_be_bytes([ip[22], ip[23]]), 40000);
+        assert_eq!(&ip[28..], b"re:ping");
     }
 }

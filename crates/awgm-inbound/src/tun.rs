@@ -27,6 +27,8 @@ use awgm_router::{MatchContext, RouteAction};
 
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
 use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp, relay_tcp_forced};
+#[cfg(target_os = "linux")]
+use crate::tunloop::Engine;
 
 const MAX_TUN_TCP_FLOWS: usize = 1024;
 const MAX_TUN_UDP_FLOWS: usize = 1024;
@@ -205,7 +207,7 @@ async fn run_tun_loop(
     emit_firc: Option<FircEventSink>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
-    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::io::{FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
     let (raw_fd, actual_name) =
@@ -246,15 +248,37 @@ async fn run_tun_loop(
         let _ = tx.send(Ok(actual_name.clone()));
     }
 
-    if std::env::var_os("AWGM_TUNLOOP").is_some() {
-        let opts = crate::tunloop::Opts {
+    serve(
+        async_fd,
+        mtu,
+        crate::tunloop::Opts {
             tag,
             sniff,
             sniff_override,
             forced: forced_outbound,
-        };
-        return crate::tunloop::run(async_fd, mtu, opts, rt).await;
-    }
+        },
+        rt,
+        emit_firc,
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn serve(
+    async_fd: tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>,
+    mtu: usize,
+    opts: crate::tunloop::Opts,
+    rt: Arc<InboundRuntime>,
+    emit_firc: Option<FircEventSink>,
+) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let tag = opts.tag.clone();
+    let sniff = opts.sniff;
+    let sniff_override = opts.sniff_override;
+    let forced_outbound = opts.forced.clone();
+    let mut engine = Engine::new(async_fd.as_raw_fd(), mtu, opts, Arc::clone(&rt));
+    let engine_ready = engine.ready();
+    let mut engine_tick = tokio::time::interval(crate::tunloop::TICK);
     let mut device = VirtualTunDevice::new_direct(mtu, async_fd.as_raw_fd());
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     iface_cfg.random_seed = 0x51a7_9b23;
@@ -291,6 +315,7 @@ async fn run_tun_loop(
     tokio::pin!(loop_sleep);
 
     loop {
+        engine.flush();
         let was_tx_full = device.tx_queue.len() >= MAX_TUN_TX_BACKLOG;
         device.flush_tx_queue();
         if was_tx_full && device.tx_queue.len() < MAX_TUN_TX_BACKLOG {
@@ -498,6 +523,8 @@ async fn run_tun_loop(
                 loop_sleep.as_mut().reset(next_sleep_at);
             }
             _ = wake_notify.notified() => {}
+            _ = engine_ready.notify.notified() => engine.woken(),
+            _ = engine_tick.tick(), if engine.busy() => engine.tick(),
             Some((leaf_tag, open_res)) = l3_mgr.ready_rx.recv() => {
                 l3_mgr.handle_open_result(leaf_tag, open_res, async_fd.as_raw_fd(), &tx_bytes);
                 l3_mgr.drain_ready(async_fd.as_raw_fd(), &tx_bytes);
@@ -519,6 +546,9 @@ async fn run_tun_loop(
                 let mut guard = readable?;
                 let fd = async_fd.as_raw_fd();
                 drain_fd(fd, &mut pkt_buf, |pkt| {
+                    if engine.existing(pkt) {
+                        return;
+                    }
                     handle_incoming_ip_packet(
                         pkt,
                         fd,
@@ -538,6 +568,7 @@ async fn run_tun_loop(
                         &wake_notify,
                         &udp_tx_pkt,
                         &tx_bytes,
+                        &mut engine,
                     );
                 })?;
                 guard.clear_ready();
@@ -1149,6 +1180,7 @@ fn handle_incoming_ip_packet(
     wake_notify: &Arc<Notify>,
     udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
     tx_bytes: &Arc<AtomicU64>,
+    engine: &mut Engine,
 ) {
     let Some(parsed) = parse_ip_packet(pkt) else {
         return;
@@ -1277,6 +1309,11 @@ fn handle_incoming_ip_packet(
                     l3_mgr.remove_nat_flow(prev, 6, key);
                 }
 
+                if !parsed.is_v6 {
+                    engine.packet(ip_pkt);
+                    return;
+                }
+
                 // Fallback: L4 userspace TCP termination in smoltcp (for VLESS/Trojan/Hy2/FakeIP/SNI sniff)
                 // Flush any queued packets from earlier in the current 128-packet batch and reap
                 // any sockets reverted to Listen (by a peer RST in SynReceived) or Closed BEFORE
@@ -1370,6 +1407,10 @@ fn handle_incoming_ip_packet(
                         log::debug!("tun tcp {} -> {} error: {e:#}", key.src, key.dst);
                     }
                 });
+                return;
+            }
+            if !parsed.is_v6 {
+                engine.packet(ip_pkt);
                 return;
             }
             device.push_rx(ip_pkt);
@@ -2003,7 +2044,7 @@ fn poll_smoltcp_burst(
     }
 }
 
-fn build_ip_udp_packet(
+pub(crate) fn build_ip_udp_packet(
     src_ip: IpAddr,
     src_port: u16,
     dst_ip: IpAddr,

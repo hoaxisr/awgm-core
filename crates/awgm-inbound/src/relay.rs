@@ -15,7 +15,9 @@ use tokio::net::TcpStream;
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
 use awgm_proto::{Network, OutboundRef, ProxyStream, TargetAddr};
-use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
+use awgm_router::{DnsServer, MatchContext, RouteAction, RouteStep, Router};
+
+use crate::sniff::{self, Peek};
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
@@ -74,42 +76,49 @@ pub(crate) struct TcpDial {
     pub rule_payload: String,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) enum Planned {
+    Ready(TcpPlan),
+    Wait(Duration),
+}
+
 pub(crate) fn plan_tcp(
     rt: &InboundRuntime,
     inbound_tag: &str,
     peer_addr: SocketAddr,
-    mut target: TargetAddr,
-    pre_buf: &[u8],
-    sniff: bool,
-    sniff_override: bool,
-) -> Result<TcpPlan> {
-    let mut sniffed_proto: Option<String> = None;
-    let mut sniffed_domain: Option<String> = None;
-    if sniff && !pre_buf.is_empty() {
-        if let Some(sni) = sniff_tls_sni(pre_buf) {
-            sniffed_proto = Some("tls".to_string());
-            sniffed_domain = Some(sni.clone());
-            if sniff_override {
-                target = TargetAddr::Domain(sni, target.port());
-            }
-        } else if let Some(host) = sniff_http_host(pre_buf) {
-            sniffed_proto = Some("http".to_string());
-            sniffed_domain = Some(host.clone());
-            if sniff_override {
-                target = TargetAddr::Domain(host, target.port());
-            }
-        }
-    }
-
-    let decision = rt.router.route(&MatchContext {
+    target: TargetAddr,
+    data: &[u8],
+    expired: bool,
+) -> Result<Planned> {
+    let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
         network: Network::Tcp,
         source_ip: Some(peer_addr.ip()),
         target: target.clone(),
-        protocol: sniffed_proto,
-        sniffed_domain,
-    });
+        protocol: None,
+        sniffed_domain: None,
+    };
+    let mut start = 0;
+    let decision = loop {
+        match rt.router.route_from(&ctx, start) {
+            RouteStep::Done(d) => break d,
+            RouteStep::Sniff(req) => {
+                start = req.resume;
+                if sniff::skip(target.port()) || !sniff::has_stream(&req.sniffers) {
+                    continue;
+                }
+                match sniff::stream(data, &req.sniffers) {
+                    Peek::Found(protocol, domain) => {
+                        ctx.protocol = Some(protocol.to_string());
+                        ctx.sniffed_domain = domain;
+                    }
+                    Peek::More if !expired => {
+                        return Ok(Planned::Wait(req.timeout.unwrap_or(sniff::TIMEOUT)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
 
     match decision.action {
         RouteAction::Reject => {
@@ -119,17 +128,17 @@ pub(crate) fn plan_tcp(
                 target,
                 decision.rule_name
             );
-            Ok(TcpPlan::Reject)
+            Ok(Planned::Ready(TcpPlan::Reject))
         }
         RouteAction::HijackDns => match &rt.dns {
-            Some(dns) => Ok(TcpPlan::Dns(Arc::clone(dns))),
+            Some(dns) => Ok(Planned::Ready(TcpPlan::Dns(Arc::clone(dns)))),
             None => {
                 log::debug!(
                     "hijack-dns matched tcp {} -> {} but no DnsServer configured; dropping",
                     peer_addr,
                     target
                 );
-                Ok(TcpPlan::Reject)
+                Ok(Planned::Ready(TcpPlan::Reject))
             }
         },
         RouteAction::Route => {
@@ -137,14 +146,14 @@ pub(crate) fn plan_tcp(
                 Some(real_domain) => TargetAddr::Domain(real_domain, target.port()),
                 None => target.clone(),
             };
-            Ok(TcpPlan::Dial(TcpDial {
+            Ok(Planned::Ready(TcpPlan::Dial(TcpDial {
                 ob: outbound(rt, &decision.outbound)?,
                 target,
                 dial_target,
                 outbound_tag: decision.outbound,
                 rule_name: decision.rule_name,
                 rule_payload: decision.rule_payload,
-            }))
+            })))
         }
     }
 }
@@ -205,33 +214,36 @@ pub async fn relay_tcp<S>(
     mut client: S,
     target: TargetAddr,
     initial_data: Option<Vec<u8>>,
-    sniff: bool,
-    sniff_override: bool,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut pre_buf = initial_data.unwrap_or_default();
-    if sniff && target.domain().is_none() && pre_buf.is_empty() {
-        let mut peek = vec![0u8; 2048];
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(Duration::from_millis(120), client.read(&mut peek)).await
-            && n > 0
-        {
-            peek.truncate(n);
-            pre_buf = peek;
+    let started = tokio::time::Instant::now();
+    let mut expired = false;
+    let plan = loop {
+        match plan_tcp(
+            &rt,
+            inbound_tag,
+            peer_addr,
+            target.clone(),
+            &pre_buf,
+            expired,
+        )? {
+            Planned::Ready(p) => break p,
+            Planned::Wait(limit) => {
+                let mut chunk = [0u8; 4096];
+                match tokio::time::timeout_at(started + limit, client.read(&mut chunk)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        pre_buf.extend_from_slice(&chunk[..n]);
+                        expired = pre_buf.len() >= 16 * 1024;
+                    }
+                    _ => expired = true,
+                }
+            }
         }
-    }
-    let sniff = sniff && target.domain().is_none();
-    match plan_tcp(
-        &rt,
-        inbound_tag,
-        peer_addr,
-        target,
-        &pre_buf,
-        sniff,
-        sniff_override,
-    )? {
+    };
+    match plan {
         TcpPlan::Reject => Ok(()),
         TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns).await,
         TcpPlan::Dial(dial) => {
@@ -590,59 +602,6 @@ where
     }
 }
 
-/// Extracts TLS ClientHello SNI hostname if `data` starts with a TLS Handshake ClientHello.
-pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
-    if data.len() < 43 || data[0] != 0x16 || data[5] != 0x01 {
-        return None;
-    }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    let end = (5 + rec_len).min(data.len());
-    let mut pos = 5 + 4 + 2 + 32;
-    if pos >= end {
-        return None;
-    }
-    let sid_len = data[pos] as usize;
-    pos += 1 + sid_len;
-    if pos + 2 > end {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    if pos >= end {
-        return None;
-    }
-    let comp_len = data[pos] as usize;
-    pos += 1 + comp_len;
-    if pos + 2 > end {
-        return None;
-    }
-    let exts_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2;
-    let exts_end = (pos + exts_len).min(end);
-    while pos + 4 <= exts_end {
-        let etype = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let elen = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos + elen > exts_end {
-            break;
-        }
-        if etype == 0x0000 && elen >= 5 {
-            let sni = &data[pos..pos + elen];
-            let list_len = u16::from_be_bytes([sni[0], sni[1]]) as usize;
-            if list_len + 2 <= sni.len() && sni[2] == 0x00 {
-                let hlen = u16::from_be_bytes([sni[3], sni[4]]) as usize;
-                if 5 + hlen <= sni.len()
-                    && let Ok(host) = std::str::from_utf8(&sni[5..5 + hlen])
-                {
-                    return validate_sniffed_hostname(host);
-                }
-            }
-        }
-        pos += elen;
-    }
-    None
-}
-
 /// Answers RFC 1035 TCP DNS (2-byte BE length-prefixed messages) via `DnsServer`.
 pub(crate) async fn handle_hijacked_tcp_dns<S>(
     mut client: S,
@@ -687,100 +646,64 @@ where
     }
 }
 
-/// Validates a sniffed hostname so empty strings, >255-byte strings, control/whitespace bytes,
-/// and IPv4/IPv6 literals never pollute `TargetAddr::Domain` when `sniff_override_destination` is on.
-fn validate_sniffed_hostname(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return None;
-    }
-    if trimmed
-        .bytes()
-        .any(|b| b <= 0x20 || b >= 0x7f || b == b'/' || b == b'[' || b == b']')
-    {
-        return None;
-    }
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    Some(trimmed.to_ascii_lowercase())
-}
-
-/// Extracts HTTP/1.x `Host:` header value if `data` begins with an HTTP method.
-/// Scans only the header section (up to `\r\n\r\n`) at byte level so binary POST/PUT bodies
-/// inside the initial peek buffer never break UTF-8 decoding.
-pub fn sniff_http_host(data: &[u8]) -> Option<String> {
-    let methods: &[&[u8]] = &[
-        b"GET ",
-        b"POST ",
-        b"HEAD ",
-        b"PUT ",
-        b"DELETE ",
-        b"OPTIONS ",
-        b"PATCH ",
-    ];
-    if !methods.iter().any(|m| data.starts_with(m)) {
-        return None;
-    }
-    let header_bytes = match data.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(end) => &data[..end],
-        None => data,
-    };
-    let mut lines = header_bytes.split(|&b| b == b'\n');
-    lines.next()?;
-    for raw_line in lines {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() {
-            break;
-        }
-        if let Some(colon) = line.iter().position(|&b| b == b':')
-            && line[..colon].eq_ignore_ascii_case(b"host")
-            && let Ok(val) = std::str::from_utf8(&line[colon + 1..])
-        {
-            let host = val.trim();
-            // Bracketed IPv6 literal (`[2001:db8::1]` or `[2001:db8::1]:8080`) is not a domain.
-            if host.starts_with('[') {
-                return None;
-            }
-            let clean = host
-                .rsplit_once(':')
-                .and_then(|(h, p)| {
-                    if p.parse::<u16>().is_ok() {
-                        Some(h)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(host);
-            return validate_sniffed_hostname(clean);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn sniff_http_host_handles_binary_post_body() {
-        let mut req =
-            b"POST /upload HTTP/1.1\r\nHost: api.example.com:8080\r\nContent-Length: 4\r\n\r\n"
-                .to_vec();
-        req.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x80]); // non-UTF-8 binary body
-        assert_eq!(sniff_http_host(&req).as_deref(), Some("api.example.com"));
+    fn sniff_rt(rules: &str) -> Arc<InboundRuntime> {
+        let cfg = awgm_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":{rules},"final":"direct"}}}}"#
+        ))
+        .unwrap();
+        Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: StatsRegistry::new(),
+        })
+    }
 
-        // L2: Reject bracketed IPv6, IPv4 literals, empty, and >255-byte hostnames
+    async fn send_split_hello(sni: &str) -> Option<Vec<u8>> {
+        let rt = sniff_rt(r#"[{"action":"sniff"},{"domain":["blocked.test"],"action":"reject"}]"#);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(l.local_addr().unwrap());
+        let (mut ours, theirs) = tokio::io::duplex(65536);
+        let relay = tokio::spawn(async move {
+            relay_tcp(
+                rt,
+                "in",
+                "socks",
+                "10.0.0.2:5000".parse().unwrap(),
+                theirs,
+                target,
+                None,
+            )
+            .await
+        });
+        let ch = crate::sniff::client_hello(Some(sni));
+        ours.write_all(&ch[..20]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ours.write_all(&ch[20..]).await.unwrap();
+        let got = match tokio::time::timeout(Duration::from_millis(600), l.accept()).await {
+            Ok(Ok((mut c, _))) => {
+                let mut b = vec![0u8; ch.len()];
+                c.read_exact(&mut b).await.unwrap();
+                Some(b)
+            }
+            _ => None,
+        };
+        drop(ours);
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
+        got
+    }
+
+    #[tokio::test]
+    async fn relay_sniffs_a_client_hello_split_over_two_reads() {
+        assert_eq!(send_split_hello("blocked.test").await, None);
         assert_eq!(
-            sniff_http_host(b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n"),
-            None
+            send_split_hello("fine.test").await,
+            Some(crate::sniff::client_hello(Some("fine.test")))
         );
-        assert_eq!(
-            sniff_http_host(b"GET / HTTP/1.1\r\nHost: 1.2.3.4:80\r\n\r\n"),
-            None
-        );
-        let long_host = format!("GET / HTTP/1.1\r\nHost: {}.com\r\n\r\n", "a".repeat(256));
-        assert_eq!(sniff_http_host(long_host.as_bytes()), None);
     }
 
     #[cfg(target_os = "linux")]

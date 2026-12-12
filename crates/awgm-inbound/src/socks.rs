@@ -110,18 +110,7 @@ pub async fn handle_socks5_stream(
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            relay_tcp(
-                rt,
-                &cfg.tag,
-                "socks",
-                peer,
-                stream,
-                target,
-                None,
-                cfg.sniff,
-                cfg.sniff_override_destination,
-            )
-            .await
+            relay_tcp(rt, &cfg.tag, "socks", peer, stream, target, None).await
         }
         0x03 => handle_socks5_udp_associate(stream, peer, cfg, rt).await,
         other => {

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
@@ -48,6 +49,51 @@ pub struct RouteDecision {
     pub needs_sniff: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniffer {
+    Tls,
+    Http,
+    Quic,
+    Dns,
+    Stun,
+    BitTorrent,
+    Dtls,
+    Ssh,
+    Rdp,
+    Ntp,
+}
+
+impl Sniffer {
+    fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "tls" => Self::Tls,
+            "http" => Self::Http,
+            "quic" => Self::Quic,
+            "dns" => Self::Dns,
+            "stun" => Self::Stun,
+            "bittorrent" => Self::BitTorrent,
+            "dtls" => Self::Dtls,
+            "ssh" => Self::Ssh,
+            "rdp" => Self::Rdp,
+            "ntp" => Self::Ntp,
+            other => bail!("unknown sniffer: {other}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniffRequest {
+    pub resume: usize,
+    pub sniffers: Vec<Sniffer>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteStep {
+    Done(RouteDecision),
+    Sniff(SniffRequest),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleInfo {
     #[serde(rename = "type")]
@@ -92,6 +138,7 @@ struct SimplePredicate {
 struct CompiledRule {
     predicate: RulePredicate,
     invert: bool,
+    sniff: Option<(Vec<Sniffer>, Option<Duration>)>,
     action: RouteAction,
     outbound: String,
     summary_type: String,
@@ -290,9 +337,31 @@ impl CompiledRule {
         }
         // Top-level sing-box 1.11+ modifier actions (`sniff`, `route-options`, `resolve`) do not
         // select an outbound; skipping them prevents short-circuiting subsequent route rules.
-        if depth == 0 && is_non_terminating_action(r.action.as_deref()) {
+        let is_sniff = depth == 0
+            && r.action
+                .as_deref()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("sniff"));
+        if depth == 0 && !is_sniff && is_non_terminating_action(r.action.as_deref()) {
             return Ok(None);
         }
+        let sniff = if is_sniff {
+            let sniffers = r
+                .sniffer
+                .0
+                .iter()
+                .map(|n| Sniffer::parse(n))
+                .collect::<Result<Vec<_>>>()
+                .context("action")?;
+            let timeout = r
+                .timeout
+                .as_deref()
+                .map(|t| awgm_proto::duration::parse_go_duration_strict(t, "timeout"))
+                .transpose()?
+                .filter(|d| !d.is_zero());
+            Some((sniffers, timeout))
+        } else {
+            None
+        };
 
         let rule_type_norm = r
             .rule_type
@@ -448,6 +517,7 @@ impl CompiledRule {
         Ok(Some(Self {
             predicate,
             invert: r.invert,
+            sniff,
             action,
             outbound,
             summary_type,
@@ -735,6 +805,10 @@ impl Router {
         self.route_inner(ctx, true)
     }
 
+    pub fn route_from(&self, ctx: &MatchContext, start: usize) -> RouteStep {
+        self.evaluate(ctx, start, true, true)
+    }
+
     /// Evaluates routing rules identically to [`Router::route`] without mutating Autolist hit
     /// counters or LRU recency (intended for speculative L3-bypass probes).
     pub fn route_peek(&self, ctx: &MatchContext) -> RouteDecision {
@@ -742,6 +816,19 @@ impl Router {
     }
 
     fn route_inner(&self, ctx: &MatchContext, record_hit: bool) -> RouteDecision {
+        match self.evaluate(ctx, 0, record_hit, false) {
+            RouteStep::Done(d) => d,
+            RouteStep::Sniff(_) => unreachable!(),
+        }
+    }
+
+    fn evaluate(
+        &self,
+        ctx: &MatchContext,
+        start: usize,
+        record_hit: bool,
+        stop_at_sniff: bool,
+    ) -> RouteStep {
         let socket_ip = ctx.target.ip().map(unwrap_v4_mapped);
         let mut resolved_domain: Option<String> = None;
         let domain_owned: Option<String> = match &ctx.target {
@@ -771,7 +858,26 @@ impl Router {
 
         let mut skipped_sniff_rule = false;
         let mut static_decision: Option<RouteDecision> = None;
-        for rule in &self.rules {
+        for (index, rule) in self.rules.iter().enumerate().skip(start) {
+            if let Some((sniffers, timeout)) = &rule.sniff {
+                if stop_at_sniff
+                    && ctx.protocol.is_none()
+                    && rule.matches(
+                        ctx,
+                        domain_owned.as_deref(),
+                        route_ip,
+                        socket_ip,
+                        &self.rule_sets,
+                    )
+                {
+                    return RouteStep::Sniff(SniffRequest {
+                        resume: index + 1,
+                        sniffers: sniffers.clone(),
+                        timeout: *timeout,
+                    });
+                }
+                continue;
+            }
             let could_flip = rule.could_match_after_sniff(
                 ctx,
                 domain_owned.as_deref(),
@@ -791,14 +897,14 @@ impl Router {
                 if matches!(rule.action, RouteAction::HijackDns | RouteAction::Reject)
                     || self.block_outbounds.contains(&rule.outbound)
                 {
-                    return RouteDecision {
+                    return RouteStep::Done(RouteDecision {
                         outbound: rule.outbound.clone(),
                         action: rule.action,
                         rule_name: rule.summary_type.clone(),
                         rule_payload: rule.summary_payload.clone(),
                         resolved_domain,
                         needs_sniff,
-                    };
+                    });
                 }
                 static_decision = Some(RouteDecision {
                     outbound: rule.outbound.clone(),
@@ -837,7 +943,7 @@ impl Router {
             )
         };
 
-        match autolist_check {
+        RouteStep::Done(match autolist_check {
             AutolistRouteCheck::Matched {
                 hit,
                 needs_sniff: autolist_needs_sniff,
@@ -866,7 +972,7 @@ impl Router {
             } => {
                 if let Some(mut dec) = static_decision {
                     dec.needs_sniff |= autolist_needs_sniff;
-                    return dec;
+                    return RouteStep::Done(dec);
                 }
                 RouteDecision {
                     outbound: self.final_outbound.clone(),
@@ -877,7 +983,7 @@ impl Router {
                     needs_sniff: skipped_sniff_rule || autolist_needs_sniff,
                 }
             }
-        }
+        })
     }
 
     pub fn rules_info(&self) -> Vec<RuleInfo> {
@@ -1496,5 +1602,119 @@ mod tests {
         assert_eq!(peek_dom.outbound, "vpn-alt");
         assert_eq!(peek_dom.rule_name, "Autolist");
         assert_eq!(r_vpn.autolist().snapshot().stats.total_route_hits, 0);
+    }
+
+    fn sniff_router(rules: &str) -> Result<Router> {
+        let raw = format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"direct","tag":"a"}},{{"type":"direct","tag":"b"}}],
+            "route":{{"rules":{rules},"final":"direct"}}}}"#
+        );
+        Router::from_config(&Config::from_json_str(&raw).unwrap(), None)
+    }
+
+    fn tcp_ctx(inbound: &str, protocol: Option<&str>, domain: Option<&str>) -> MatchContext {
+        MatchContext {
+            inbound: inbound.to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::from_host_port("93.184.216.34", 443),
+            protocol: protocol.map(str::to_string),
+            sniffed_domain: domain.map(str::to_string),
+        }
+    }
+
+    fn done(step: RouteStep) -> RouteDecision {
+        match step {
+            RouteStep::Done(d) => d,
+            RouteStep::Sniff(s) => panic!("expected a decision, got sniff {s:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sniff_rule_pauses_routing_and_resumes_after_it() {
+        let router = sniff_router(
+            r#"[{"inbound":["x"],"outbound":"a"},
+                {"action":"sniff"},
+                {"protocol":"tls","domain_suffix":["example.com"],"outbound":"b"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            done(router.route_from(&tcp_ctx("x", None, None), 0)).outbound,
+            "a"
+        );
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+            panic!("expected sniff");
+        };
+        assert_eq!(req.resume, 2);
+        assert!(req.sniffers.is_empty());
+        assert_eq!(req.timeout, None);
+        let sniffed = tcp_ctx("y", Some("tls"), Some("www.example.com"));
+        assert_eq!(done(router.route_from(&sniffed, req.resume)).outbound, "b");
+        let nothing = tcp_ctx("y", None, None);
+        assert_eq!(
+            done(router.route_from(&nothing, req.resume)).outbound,
+            "direct"
+        );
+    }
+
+    #[test]
+    fn rules_before_the_sniff_rule_do_not_see_the_sniffed_protocol() {
+        let router = sniff_router(
+            r#"[{"protocol":"tls","outbound":"a"},{"action":"sniff"},{"protocol":"tls","outbound":"b"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+            panic!("expected sniff");
+        };
+        let sniffed = tcp_ctx("y", Some("tls"), Some("www.example.com"));
+        assert_eq!(done(router.route_from(&sniffed, req.resume)).outbound, "b");
+    }
+
+    #[test]
+    fn a_flow_with_a_protocol_already_known_skips_further_sniffing() {
+        let router = sniff_router(
+            r#"[{"action":"sniff"},{"action":"sniff"},{"protocol":"http","outbound":"a"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+            panic!("expected sniff");
+        };
+        assert_eq!(req.resume, 1);
+        let sniffed = tcp_ctx("y", Some("http"), Some("example.com"));
+        assert_eq!(done(router.route_from(&sniffed, req.resume)).outbound, "a");
+    }
+
+    #[test]
+    fn the_sniffer_list_and_timeout_are_carried_to_the_caller() {
+        let router = sniff_router(
+            r#"[{"action":"sniff","network":"tcp","sniffer":["tls","bittorrent"],"timeout":"1s"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+            panic!("expected sniff");
+        };
+        assert_eq!(req.sniffers, vec![Sniffer::Tls, Sniffer::BitTorrent]);
+        assert_eq!(req.timeout, Some(Duration::from_secs(1)));
+        let mut udp = tcp_ctx("y", None, None);
+        udp.network = Network::Udp;
+        assert_eq!(done(router.route_from(&udp, 0)).outbound, "direct");
+    }
+
+    #[test]
+    fn an_unknown_sniffer_name_is_refused() {
+        let err = sniff_router(r#"[{"action":"sniff","sniffer":["tls","bogus"]}]"#)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("unknown sniffer: bogus"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn plain_route_steps_over_sniff_rules() {
+        let router =
+            sniff_router(r#"[{"action":"sniff"},{"inbound":["y"],"outbound":"a"}]"#).unwrap();
+        assert_eq!(router.route(&tcp_ctx("y", None, None)).outbound, "a");
     }
 }

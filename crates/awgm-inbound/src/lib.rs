@@ -3,6 +3,7 @@ pub mod l3_nat;
 pub mod manager;
 pub mod redirect;
 pub mod relay;
+mod sniff;
 pub mod socks;
 pub mod tproxy;
 pub mod tun;

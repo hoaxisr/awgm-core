@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use awgm_proto::config::InboundConfig;
 use awgm_proto::{L3Channel, Network, OutboundRef, TargetAddr};
-use awgm_router::{MatchContext, RouteAction};
+use awgm_router::{MatchContext, RouteAction, RouteStep};
 
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
 use crate::relay::{InboundRuntime, normalize_sockaddr};
@@ -65,8 +65,6 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         addrs,
         mtu,
         cfg.external_configuration,
-        cfg.sniff,
-        cfg.sniff_override_destination,
         rt,
         None,
     )
@@ -81,8 +79,6 @@ async fn run_tun_loop(
     _addrs: Vec<String>,
     _mtu: usize,
     _external_configuration: bool,
-    _sniff: bool,
-    _sniff_override: bool,
     _rt: Arc<InboundRuntime>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
@@ -101,8 +97,6 @@ async fn run_tun_loop(
     addrs: Vec<String>,
     mtu: usize,
     external_configuration: bool,
-    sniff: bool,
-    sniff_override: bool,
     rt: Arc<InboundRuntime>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
@@ -141,17 +135,7 @@ async fn run_tun_loop(
         let _ = tx.send(Ok(actual_name.clone()));
     }
 
-    serve(
-        async_fd,
-        mtu,
-        crate::tunloop::Opts {
-            tag,
-            sniff,
-            sniff_override,
-        },
-        rt,
-    )
-    .await
+    serve(async_fd, mtu, crate::tunloop::Opts { tag }, rt).await
 }
 
 #[cfg(target_os = "linux")]
@@ -163,8 +147,6 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tag = opts.tag.clone();
-    let sniff = opts.sniff;
-    let sniff_override = opts.sniff_override;
     let fd = async_fd.as_raw_fd();
     let mut engine = Engine::new(fd, mtu, opts, Arc::clone(&rt));
     let engine_ready = engine.ready();
@@ -215,8 +197,6 @@ pub(crate) async fn serve(
                         fd,
                         mtu,
                         &tag,
-                        sniff,
-                        sniff_override,
                         &rt,
                         &mut udp_flows,
                         &mut l3_mgr,
@@ -751,13 +731,10 @@ fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
 
 /// Evaluates whether a new TUN flow can bypass `smoltcp` and forward directly at L3 into a
 /// `wireguard`, `awg`, or `masque` endpoint without breaking FakeIP, HijackDns, Reject,
-/// `sniff_override_destination`, or domain/protocol SNI sniffing rules.
-#[allow(clippy::too_many_arguments)]
+/// or rules that need the flow sniffed first.
 fn select_l3_bypass_leaf(
     rt: &InboundRuntime,
     tag: &str,
-    sniff: bool,
-    sniff_override: bool,
     network: Network,
     src_ip: IpAddr,
     dst: SocketAddr,
@@ -766,18 +743,20 @@ fn select_l3_bypass_leaf(
     if rt.router.fakeip().is_some_and(|p| p.contains(dst.ip())) {
         return None;
     }
-    let dec = rt.router.route(&MatchContext {
-        inbound: tag.to_string(),
-        network,
-        source_ip: Some(src_ip),
-        target: TargetAddr::Ip(dst),
-        protocol: None,
-        sniffed_domain: None,
-    });
-    if dec.action != RouteAction::Route {
+    let RouteStep::Done(dec) = rt.router.route_from(
+        &MatchContext {
+            inbound: tag.to_string(),
+            network,
+            source_ip: Some(src_ip),
+            target: TargetAddr::Ip(dst),
+            protocol: None,
+            sniffed_domain: None,
+        },
+        0,
+    ) else {
         return None;
-    }
-    if network == Network::Tcp && sniff && (sniff_override || dec.needs_sniff) {
+    };
+    if dec.action != RouteAction::Route {
         return None;
     }
     let leaf = resolve_active_leaf_outbound(&rt.outbounds, &dec.outbound)?;
@@ -791,8 +770,6 @@ fn handle_incoming_ip_packet(
     tun_fd: libc::c_int,
     mtu: usize,
     tag: &str,
-    sniff: bool,
-    sniff_override: bool,
     rt: &Arc<InboundRuntime>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>,
     l3_mgr: &mut L3BypassManager,
@@ -859,15 +836,8 @@ fn handle_incoming_ip_packet(
 
             // 3. New TCP SYN -> prefer direct L3-bypass when targeting WG/AWG/MASQUE
             if is_syn {
-                if let Some(leaf_ob) = select_l3_bypass_leaf(
-                    rt,
-                    tag,
-                    sniff,
-                    sniff_override,
-                    Network::Tcp,
-                    src_ip,
-                    key.dst,
-                ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+                if let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Tcp, src_ip, key.dst)
+                    && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
                 {
                     if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
                         l3_mgr.prune_expired_if_due(now);
@@ -944,8 +914,7 @@ fn handle_incoming_ip_packet(
             }
 
             // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
-            if let Some(leaf_ob) =
-                select_l3_bypass_leaf(rt, tag, sniff, false, Network::Udp, src_ip, key.dst)
+            if let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
             {
                 if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
@@ -1089,30 +1058,18 @@ fn handle_incoming_ip_packet(
         }
         // Native ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128) via L3-bypass
         1 if !parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 8 => {
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
-                rt,
-                tag,
-                false,
-                false,
-                Network::Udp,
-                src_ip,
-                SocketAddr::new(dst_ip, 0),
-            ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), false, now)
+            if let Some(leaf_ob) =
+                select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, SocketAddr::new(dst_ip, 0))
+                && l3_mgr.can_use_l3(leaf_ob.as_ref(), false, now)
             {
                 let leaf_tag = leaf_ob.tag().to_string();
                 l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
             }
         }
         58 if parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 128 => {
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
-                rt,
-                tag,
-                false,
-                false,
-                Network::Udp,
-                src_ip,
-                SocketAddr::new(dst_ip, 0),
-            ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), true, now)
+            if let Some(leaf_ob) =
+                select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, SocketAddr::new(dst_ip, 0))
+                && l3_mgr.can_use_l3(leaf_ob.as_ref(), true, now)
             {
                 let leaf_tag = leaf_ob.tag().to_string();
                 l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
@@ -1569,7 +1526,7 @@ mod tests {
     }
 
     #[test]
-    fn l3_bypass_selection_respects_fakeip_and_sniff_rules() {
+    fn l3_bypass_selection_respects_fakeip_and_the_sniff_action() {
         let priv_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
         // RFC 7748 Curve25519 basepoint u=9
         let peer_pub = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -1594,6 +1551,7 @@ mod tests {
             "route": {{
                 "rules": [
                     {{ "ip_cidr": ["1.1.1.0/24"], "outbound": "sel" }},
+                    {{ "action": "sniff", "inbound": ["tun-in"] }},
                     {{ "domain_suffix": ["google.com"], "outbound": "direct" }}
                 ],
                 "final": "sel"
@@ -1618,13 +1576,11 @@ mod tests {
             stats: awgm_proto::StatsRegistry::new(),
         };
 
-        // 1. Matches IP rule BEFORE domain rule -> L3 bypass allowed when sniff_override=false,
+        // 1. Matches IP rule BEFORE the sniff rule -> L3 bypass allowed,
         //    resolves through Selector to wg0
         let leaf = select_l3_bypass_leaf(
             &rt,
             "tun-in",
-            true,
-            false,
             Network::Tcp,
             IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
             "1.1.1.1:443".parse().unwrap(),
@@ -1632,29 +1588,11 @@ mod tests {
         .expect("IP-matched flow before domain rule must use L3 bypass");
         assert_eq!(leaf.tag(), "wg0");
 
-        // 1b. Same IP-matched rule with sniff=true AND sniff_override_destination=true MUST fall back
-        //     to L4 relay_tcp so sniffed domain overrides TargetAddr::Ip before routing/dialing
+        // 2. Reaches the sniff rule -> must NOT L3-bypass (the flow has to be sniffed)
         assert!(
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                true,
-                true,
-                Network::Tcp,
-                IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
-                "1.1.1.1:443".parse().unwrap(),
-            )
-            .is_none(),
-            "sniff_override_destination must disable TCP L3-bypass when routing is active"
-        );
-
-        // 2. Falls past domain_suffix rule -> with sniff=true must NOT L3-bypass TCP (needs SNI sniff!)
-        assert!(
-            select_l3_bypass_leaf(
-                &rt,
-                "tun-in",
-                true,
-                false,
                 Network::Tcp,
                 IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
                 "8.8.8.8:443".parse().unwrap(),
@@ -1662,13 +1600,11 @@ mod tests {
             .is_none()
         );
 
-        // 3. Same IP with sniff=false -> L3 bypass allowed!
+        // 3. Same IP from an inbound the sniff rule does not cover -> L3 bypass allowed
         assert_eq!(
             select_l3_bypass_leaf(
                 &rt,
-                "tun-in",
-                false,
-                true,
+                "tun-other",
                 Network::Tcp,
                 IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
                 "8.8.8.8:443".parse().unwrap(),
@@ -1683,8 +1619,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                false,
-                false,
                 Network::Tcp,
                 IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
                 "198.18.0.10:443".parse().unwrap(),
@@ -1698,8 +1632,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                false,
-                false,
                 Network::Tcp,
                 IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
                 "1.1.1.1:443".parse().unwrap(),

@@ -211,18 +211,7 @@ async fn handle_http_stream(
         } else {
             Some(leftover)
         };
-        return relay_tcp(
-            rt,
-            &cfg.tag,
-            "http",
-            peer,
-            stream,
-            target,
-            init,
-            cfg.sniff,
-            cfg.sniff_override_destination,
-        )
-        .await;
+        return relay_tcp(rt, &cfg.tag, "http", peer, stream, target, init).await;
     }
 
     let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
@@ -274,18 +263,7 @@ async fn handle_http_stream(
         read_waker: None,
     };
 
-    relay_tcp(
-        rt,
-        &cfg.tag,
-        "http",
-        peer,
-        guarded,
-        target,
-        Some(rebuilt),
-        cfg.sniff,
-        cfg.sniff_override_destination,
-    )
-    .await
+    relay_tcp(rt, &cfg.tag, "http", peer, guarded, target, Some(rebuilt)).await
 }
 
 /// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,

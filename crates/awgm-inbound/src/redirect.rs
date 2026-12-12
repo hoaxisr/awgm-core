@@ -58,18 +58,8 @@ pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -
                         return;
                     }
                     let target = TargetAddr::Ip(orig);
-                    if let Err(e) = relay_tcp(
-                        rt_c,
-                        &cfg_c.tag,
-                        "redirect",
-                        peer,
-                        stream,
-                        target,
-                        None,
-                        cfg_c.sniff,
-                        cfg_c.sniff_override_destination,
-                    )
-                    .await
+                    if let Err(e) =
+                        relay_tcp(rt_c, &cfg_c.tag, "redirect", peer, stream, target, None).await
                     {
                         log::debug!("redirect {} -> {} error: {e:#}", peer, orig);
                     }

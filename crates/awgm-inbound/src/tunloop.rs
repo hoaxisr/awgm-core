@@ -12,7 +12,9 @@ use tokio::sync::Notify;
 use awgm_proto::stats::ActiveConnection;
 use awgm_proto::{BoxFuture, ProxyStream, TargetAddr};
 
-use crate::relay::{ConnGuard, InboundRuntime, TcpPlan, handle_hijacked_tcp_dns, plan_tcp, track};
+use crate::relay::{
+    ConnGuard, InboundRuntime, Planned, TcpPlan, handle_hijacked_tcp_dns, plan_tcp, track,
+};
 
 const RING_CAP: usize = 64 * 1024;
 const UP_CAP: usize = 65535;
@@ -23,7 +25,6 @@ const GSO_MAX: usize = 16384;
 const IDLE: Duration = Duration::from_secs(120);
 const PROBE_EVERY: Duration = Duration::from_secs(30);
 const SHRINK_AFTER: Duration = Duration::from_secs(5);
-const SNIFF_WAIT: Duration = Duration::from_millis(120);
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const FIN: u8 = 0x01;
@@ -60,8 +61,6 @@ impl Wake for FlowWaker {
 
 pub(crate) struct Opts {
     pub tag: String,
-    pub sniff: bool,
-    pub sniff_override: bool,
 }
 
 enum Conn {
@@ -100,6 +99,8 @@ struct Flow {
     last_win: u16,
     dead: bool,
     stat: Option<(Arc<ActiveConnection>, ConnGuard)>,
+    born: Instant,
+    sniff_until: Option<Instant>,
 }
 
 impl Flow {
@@ -406,7 +407,6 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
 pub(crate) struct Engine {
     raw: i32,
     mtu: usize,
-    wait: Duration,
     opts: Opts,
     rt: Arc<InboundRuntime>,
     ready: Arc<Ready>,
@@ -422,11 +422,6 @@ impl Engine {
         Self {
             raw,
             mtu,
-            wait: if opts.sniff {
-                SNIFF_WAIT
-            } else {
-                EARLY_DATA_WAIT
-            },
             opts,
             rt,
             ready: Arc::new(Ready {
@@ -503,7 +498,9 @@ impl Engine {
                 id,
                 Flow {
                     key: s.key,
-                    conn: Conn::Waiting(Box::pin(tokio::time::sleep(self.wait))),
+                    conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
+                    born: Instant::now(),
+                    sniff_until: None,
                     waker,
                     rcv_nxt: s.seq.wrapping_add(1),
                     iss,
@@ -682,28 +679,34 @@ fn on_segment(f: &mut Flow, s: &Seg<'_>) {
     }
 }
 
-fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts) -> Option<Conn> {
+enum Dial {
+    Go(Conn),
+    Wait(Duration),
+    Drop,
+}
+
+fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial {
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
-    let plan = plan_tcp(rt, &o.tag, peer, target, &f.up, o.sniff, o.sniff_override);
-    match plan {
+    match plan_tcp(rt, &o.tag, peer, target, &f.up, expired) {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
-            None
+            Dial::Drop
         }
-        Ok(TcpPlan::Reject) => None,
-        Ok(TcpPlan::Dns(dns)) => {
+        Ok(Planned::Wait(limit)) => Dial::Wait(limit),
+        Ok(Planned::Ready(TcpPlan::Reject)) => Dial::Drop,
+        Ok(Planned::Ready(TcpPlan::Dns(dns))) => {
             let (ours, theirs) = tokio::io::duplex(UP_CAP);
             tokio::spawn(async move {
                 let _ = handle_hijacked_tcp_dns(theirs, Vec::new(), &dns).await;
             });
-            Some(Conn::Dialing(Box::pin(async move {
+            Dial::Go(Conn::Dialing(Box::pin(async move {
                 Ok(Box::new(ours) as ProxyStream)
             })))
         }
-        Ok(TcpPlan::Dial(d)) => {
+        Ok(Planned::Ready(TcpPlan::Dial(d))) => {
             f.stat = Some(track(rt, &o.tag, "tun", peer, &d));
-            Some(Conn::Dialing(Box::pin(async move {
+            Dial::Go(Conn::Dialing(Box::pin(async move {
                 d.ob.dial_tcp(&d.dial_target).await
             })))
         }
@@ -745,12 +748,27 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
     let waker = f.waker.clone();
     let mut cx = Context::from_waker(&waker);
     if let Conn::Waiting(sleep) = &mut f.conn {
-        if f.up.is_empty() && !f.client_fin && sleep.as_mut().poll(&mut cx).is_pending() {
+        let fired = sleep.as_mut().poll(&mut cx).is_ready();
+        if f.up.is_empty() && !f.client_fin && !fired {
             return;
         }
-        match dial(f, rt, o) {
-            Some(c) => f.conn = c,
-            None => {
+        let now = Instant::now();
+        let expired =
+            f.client_fin || f.up.len() >= UP_CAP || f.sniff_until.is_some_and(|t| now >= t);
+        match dial(f, rt, o, expired) {
+            Dial::Go(c) => f.conn = c,
+            Dial::Wait(limit) => {
+                let until = f.born + limit;
+                if f.sniff_until != Some(until) {
+                    f.sniff_until = Some(until);
+                    let mut s = Box::pin(tokio::time::sleep_until(until.into()));
+                    let _ = s.as_mut().poll(&mut cx);
+                    f.conn = Conn::Waiting(s);
+                }
+                send_ack(f, tx, mss);
+                return;
+            }
+            Dial::Drop => {
                 f.dead = true;
                 tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
                 return;
@@ -1038,13 +1056,12 @@ mod tests {
         start_with(
             r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
             listen,
-            false,
         )
         .await
         .0
     }
 
-    async fn start_with(cfg: &str, listen: SocketAddr, sniff: bool) -> (Peer, Arc<InboundRuntime>) {
+    async fn start_with(cfg: &str, listen: SocketAddr) -> (Peer, Arc<InboundRuntime>) {
         let cfg = awgm_proto::Config::from_json_str(cfg).unwrap();
         let rt = Arc::new(InboundRuntime {
             router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
@@ -1055,10 +1072,10 @@ mod tests {
                 .map(|d| Arc::new(awgm_router::DnsServer::from_config(d, None, None).unwrap())),
             stats: awgm_proto::StatsRegistry::new(),
         });
-        (spawn(Arc::clone(&rt), listen, sniff), rt)
+        (spawn(Arc::clone(&rt), listen), rt)
     }
 
-    fn spawn(rt: Arc<InboundRuntime>, listen: SocketAddr, sniff: bool) -> Peer {
+    fn spawn(rt: Arc<InboundRuntime>, listen: SocketAddr) -> Peer {
         let mut fds = [0; 2];
         assert_eq!(
             unsafe {
@@ -1075,8 +1092,6 @@ mod tests {
         let ours = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[0])) }.unwrap();
         let opts = Opts {
             tag: "tun-in".into(),
-            sniff,
-            sniff_override: false,
         };
         tokio::spawn(crate::tun::serve(ours, 1500, opts, rt));
         Peer {
@@ -1243,9 +1258,9 @@ mod tests {
     #[tokio::test]
     async fn the_sniffed_http_host_decides_the_route() {
         let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
-            "route":{"rules":[{"domain":["blocked.test"],"action":"reject"}],"final":"direct"}}"#;
+            "route":{"rules":[{"action":"sniff"},{"domain":["blocked.test"],"action":"reject"}],"final":"direct"}}"#;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap(), true).await;
+        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap()).await;
         let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
         peer.send(
             cseq,
@@ -1277,6 +1292,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_hello_split_over_two_segments_is_sniffed_whole() {
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"sniff"},{"domain":["blocked.test"],"action":"reject"}],"final":"direct"}}"#;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap()).await;
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let ch = crate::sniff::client_hello(Some("blocked.test"));
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], &ch[..20])
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        peer.send(cseq + 20, sseq, ACK | PSH, 65535, &[], &ch[20..])
+            .await;
+        peer.until(|g| g.flags & RST != 0).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), l.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_client_is_dialed_once_the_sniff_timeout_passes() {
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"sniff","timeout":"400ms"}],"final":"direct"}}"#;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap()).await;
+        let t0 = Instant::now();
+        open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        within(l.accept()).await.unwrap();
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(350), "{waited:?}");
+    }
+
+    #[tokio::test]
     async fn a_server_that_speaks_first_is_reached_without_client_data() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = start(l.local_addr().unwrap()).await;
@@ -1297,7 +1346,6 @@ mod tests {
         let (peer, rt) = start_with(
             r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
             l.local_addr().unwrap(),
-            false,
         )
         .await;
         let srv = tokio::spawn(async move {
@@ -1346,7 +1394,7 @@ mod tests {
                 "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
             "outbounds":[{"type":"direct","tag":"direct"}],
             "route":{"rules":[{"port":53,"action":"hijack-dns"}],"final":"direct"}}"#;
-        let (peer, _rt) = start_with(cfg, "127.0.0.1:53".parse().unwrap(), false).await;
+        let (peer, _rt) = start_with(cfg, "127.0.0.1:53".parse().unwrap()).await;
         let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         q.extend_from_slice(b"\x03ads\x07blocked\x00\x00\x01\x00\x01");
@@ -1452,7 +1500,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (rt, fixed) = fixed_rt(l.local_addr().unwrap());
         let target: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
-        let peer = spawn(rt, target, false);
+        let peer = spawn(rt, target);
         let srv = tokio::spawn(async move {
             let (mut c, _) = l.accept().await.unwrap();
             let mut b = [0u8; 3];

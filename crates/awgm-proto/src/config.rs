@@ -1384,6 +1384,10 @@ pub struct RouteRuleConfig {
     pub action: Option<String>,
     #[serde(default)]
     pub outbound: Option<String>,
+    #[serde(default)]
+    pub sniffer: StringOrVec,
+    #[serde(default)]
+    pub timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

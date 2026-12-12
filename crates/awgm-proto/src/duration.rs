@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, bail};
 use std::time::Duration;
 
-/// Parses a Go/sing-box duration string (`"10s"`, `"1.5s"`, `"500ms"`, `"250us"`, `"24h"`, `"1m30s"`, `"5"`).
+/// Parses a Go/sing-box duration string (`"10s"`, `"1.5s"`, `"500ms"`, `"250us"`, `"24h"`, `"1m30s"`, `"0"`).
 pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -16,11 +16,8 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
             bail!("{field}: invalid duration '{raw}'");
         }
     }
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        let secs: u64 = s
-            .parse()
-            .map_err(|_| anyhow!("{field}: duration overflow in '{raw}'"))?;
-        return Ok(Duration::from_secs(secs));
+    if s == "0" {
+        return Ok(Duration::ZERO);
     }
 
     let mut total_ns: u128 = 0;
@@ -74,6 +71,7 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
             "m" => 60_000_000_000,
             "h" => 3_600_000_000_000,
             "d" => 86_400_000_000_000,
+            "" => bail!("{field}: missing unit in duration '{raw}'"),
             other => bail!("{field}: unsupported duration unit '{other}' in '{raw}'"),
         };
         let int_ns = int_val
@@ -96,4 +94,20 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
         .map_err(|_| anyhow!("{field}: duration overflow in '{raw}'"))?;
     let subsec_ns = (total_ns % 1_000_000_000) as u32;
     Ok(Duration::new(secs, subsec_ns))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_number_needs_a_unit_except_zero() {
+        assert_eq!(parse_go_duration_strict("0", "t").unwrap(), Duration::ZERO);
+        assert_eq!(parse_go_duration_strict("+0", "t").unwrap(), Duration::ZERO);
+        for bad in ["5", "00", "10", "1.5"] {
+            let e = parse_go_duration_strict(bad, "t").unwrap_err().to_string();
+            assert!(e.contains("missing unit"), "{bad}: {e}");
+        }
+        assert_eq!(parse_go_duration_strict("5s", "t").unwrap(), Duration::from_secs(5));
+    }
 }

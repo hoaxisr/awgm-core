@@ -2392,7 +2392,11 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         let (cands, _) = pool.snapshot_candidates();
         keep_server_out(&mut kept_routes, &cands, &route_specs, route_table);
     }
-    let route_guard = match crate::netlink::NetlinkRouteGuard::install(&actual_dev, &route_specs) {
+    let route_guard = match crate::netlink::NetlinkRouteGuard::install(
+        &actual_dev,
+        &route_specs,
+        cfg.table.is_some(),
+    ) {
         Ok(g) => g,
         Err(e) => {
             for h in bg_handles {

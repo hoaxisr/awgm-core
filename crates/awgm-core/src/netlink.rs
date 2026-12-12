@@ -46,6 +46,7 @@ const NLM_F_MATCH: u16 = 0x0200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 const NLM_F_EXCL: u16 = 0x0200;
 const NLM_F_CREATE: u16 = 0x0400;
+const NLM_F_REPLACE: u16 = 0x0100;
 
 const RTPROT_STATIC: u8 = 4;
 const RT_SCOPE_UNIVERSE: u8 = 0;
@@ -231,6 +232,38 @@ pub fn encode_rtm_route_msg(
     let total_len = buf.len() as u32;
     buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
     buf
+}
+
+pub fn install_each(
+    dev: &str,
+    routes: &[RouteSpec],
+    table_set: bool,
+    mut add: impl FnMut(&RouteSpec) -> std::result::Result<(), String>,
+) -> Vec<RouteSpec> {
+    let mut installed = Vec::new();
+    for r in routes {
+        match add(r) {
+            Ok(()) => installed.push(r.clone()),
+            Err(why) => log::warn!(
+                "route {}/{} into {dev} not added: {why}",
+                r.dst,
+                r.prefix_len
+            ),
+        }
+    }
+    if !routes.is_empty() {
+        log::info!(
+            "{dev}: {} of {} routes added{}",
+            installed.len(),
+            routes.len(),
+            if table_set {
+                " (table set with --table)"
+            } else {
+                ""
+            }
+        );
+    }
+    installed
 }
 
 pub fn encode_host_via(
@@ -902,79 +935,53 @@ mod linux_impl {
     }
 
     impl NetlinkRouteGuard {
-        pub fn install(dev: &str, routes: &[RouteSpec]) -> Result<Self> {
+        pub fn install(dev: &str, routes: &[RouteSpec], table_set: bool) -> Result<Self> {
+            let mut guard = Self {
+                dev: dev.to_string(),
+                oif_index: 0,
+                fd: None,
+                pid: 0,
+                seq: 0,
+                installed: Vec::new(),
+            };
             if routes.is_empty() {
-                return Ok(Self {
-                    dev: dev.to_string(),
-                    oif_index: 0,
-                    fd: None,
-                    pid: 0,
-                    seq: 0,
-                    installed: Vec::new(),
-                });
+                return Ok(guard);
             }
-
-            let oif_index = lookup_ifindex(dev)?;
-            let (fd, pid) = open_rtnetlink_socket(0, false)?;
-            let mut seq = 0u32;
-
-            // Deduplicate preserving order so rollback removes each route once.
-            let mut unique = Vec::with_capacity(routes.len());
-            let mut seen = HashSet::with_capacity(routes.len());
-            for r in routes {
-                if seen.insert(r.clone()) {
-                    unique.push(r.clone());
+            let setup = lookup_ifindex(dev)
+                .and_then(|oif| open_rtnetlink_socket(0, false).map(|(fd, pid)| (oif, fd, pid)));
+            let (oif_index, fd, pid) = match setup {
+                Ok(v) => v,
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    install_each(dev, routes, table_set, |_| Err(why.clone()));
+                    return Ok(guard);
                 }
-            }
-
-            let mut installed = Vec::with_capacity(unique.len());
-            for spec in unique {
+            };
+            let mut seq = 0u32;
+            let installed = install_each(dev, routes, table_set, |spec| {
                 seq = seq.wrapping_add(1).max(1);
                 let msg = encode_rtm_route_msg(
                     RTM_NEWROUTE,
-                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                    NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
                     seq,
                     pid,
-                    &spec,
+                    spec,
                     oif_index,
                 );
-                let res = send_and_await_ack(&fd, &msg, seq).and_then(|code| {
-                    if code == 0 {
-                        Ok(())
-                    } else {
-                        let os_err = std::io::Error::from_raw_os_error(code.saturating_neg());
-                        Err(anyhow::anyhow!(
-                            "rtnetlink RTM_NEWROUTE {}/{} dev {} table {} failed: {}",
-                            spec.dst,
-                            spec.prefix_len,
-                            dev,
-                            spec.table,
-                            os_err
-                        ))
+                match send_and_await_ack(&fd, &msg, seq) {
+                    Ok(0) => Ok(()),
+                    Ok(code) => {
+                        Err(std::io::Error::from_raw_os_error(code.saturating_neg()).to_string())
                     }
-                });
-                if let Err(e) = res {
-                    delete_routes_best_effort(&fd, pid, &mut seq, oif_index, &installed);
-                    return Err(e);
+                    Err(e) => Err(format!("{e:#}")),
                 }
-                log::info!(
-                    "rtnetlink: installed route {}/{} dev {} table {}",
-                    spec.dst,
-                    spec.prefix_len,
-                    dev,
-                    spec.table
-                );
-                installed.push(spec);
-            }
-
-            Ok(Self {
-                dev: dev.to_string(),
-                oif_index,
-                fd: Some(fd),
-                pid,
-                seq,
-                installed,
-            })
+            });
+            guard.oif_index = oif_index;
+            guard.fd = Some(fd);
+            guard.pid = pid;
+            guard.seq = seq;
+            guard.installed = installed;
+            Ok(guard)
         }
     }
 
@@ -1297,7 +1304,7 @@ mod non_linux_stub {
     pub struct NetlinkRouteGuard;
 
     impl NetlinkRouteGuard {
-        pub fn install(dev: &str, routes: &[RouteSpec]) -> Result<Self> {
+        pub fn install(dev: &str, routes: &[RouteSpec], _table_set: bool) -> Result<Self> {
             if routes.is_empty() {
                 return Ok(Self);
             }
@@ -1335,6 +1342,26 @@ mod tests {
 
     fn ne32(v: u32) -> [u8; 4] {
         v.to_ne_bytes()
+    }
+
+    #[test]
+    fn a_route_that_fails_is_skipped_and_the_rest_are_added() {
+        let r = |s: &str| parse_route_spec(s, 254).unwrap();
+        let routes = [r("10.0.0.0/8"), r("192.0.2.0/24"), r("198.51.100.0/24")];
+        let mut tried = Vec::new();
+        let got = install_each("tun0", &routes, false, |spec| {
+            tried.push(spec.clone());
+            if spec.prefix_len == 8 {
+                Ok(())
+            } else if spec.dst == "192.0.2.0".parse::<IpAddr>().unwrap() {
+                Err("File exists".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(tried, routes);
+        assert_eq!(got, [routes[0].clone(), routes[2].clone()]);
+        assert!(install_each("tun0", &[], true, |_| unreachable!()).is_empty());
     }
 
     #[test]

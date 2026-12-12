@@ -376,6 +376,24 @@ struct PoolNode {
     hosts: Vec<String>,
     outbound: OutboundRef,
     v6: bool,
+    fresh: Option<Fresh>,
+}
+
+type Fresh = Arc<dyn Fn() -> Option<OutboundRef> + Send + Sync>;
+
+impl PoolNode {
+    fn prober(&self) -> OutboundRef {
+        self.fresh
+            .as_ref()
+            .and_then(|f| f())
+            .unwrap_or_else(|| Arc::clone(&self.outbound))
+    }
+}
+
+fn fresh_of(conf: &awgm_proto::config::OutboundConfig, opts: &DialOptions) -> Fresh {
+    let conf = conf.clone();
+    let opts = opts.clone();
+    Arc::new(move || build_leaf_outbound(&conf, opts.clone()).ok().flatten())
 }
 
 fn node_hosts(ob: &awgm_proto::config::OutboundConfig) -> Vec<String> {
@@ -463,6 +481,7 @@ struct PoolState {
 type NodeId = (String, String);
 
 const PROBE6_GAP: i32 = 10;
+const LOST_GAP: Duration = Duration::from_secs(5);
 const PROBE6_TIMEOUT_MS: u64 = 4000;
 
 fn node_id(n: &PoolNode) -> NodeId {
@@ -489,6 +508,68 @@ pub struct FircPoolOutbound {
     state: RwLock<PoolState>,
     spread: SpreadMode,
     rr: AtomicUsize,
+    lost: StdMutex<Option<mpsc::UnboundedSender<NodeId>>>,
+}
+
+struct Watched {
+    inner: ProxyStream,
+    id: Option<NodeId>,
+    tx: Option<mpsc::UnboundedSender<NodeId>>,
+}
+
+impl Watched {
+    fn note<T>(&mut self, r: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(e) = &r
+            && matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::TimedOut
+            )
+            && let (Some(id), Some(tx)) = (self.id.take(), self.tx.as_ref())
+        {
+            let _ = tx.send(id);
+        }
+        r
+    }
+}
+
+impl tokio::io::AsyncRead for Watched {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_read(cx, buf));
+        std::task::Poll::Ready(self.note(r))
+    }
+}
+
+impl tokio::io::AsyncWrite for Watched {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_write(cx, buf));
+        std::task::Poll::Ready(self.note(r))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_flush(cx));
+        std::task::Poll::Ready(self.note(r))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 impl FircPoolOutbound {
@@ -503,6 +584,7 @@ impl FircPoolOutbound {
             }),
             spread,
             rr: AtomicUsize::new(0),
+            lost: StdMutex::new(None),
         })
     }
 
@@ -519,7 +601,7 @@ impl FircPoolOutbound {
         g.sync_v6();
     }
 
-    fn v6_due(&self) -> Vec<(NodeId, String, OutboundRef)> {
+    fn v6_due(&self) -> Vec<(NodeId, PoolNode)> {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         let mut due = Vec::new();
         for i in g.active.clone() {
@@ -527,7 +609,7 @@ impl FircPoolOutbound {
                 continue;
             };
             let id = node_id(n);
-            let (name, ob) = (n.name.clone(), Arc::clone(&n.outbound));
+            let node = n.clone();
             if g.inflight6.contains(&id) {
                 continue;
             }
@@ -537,7 +619,7 @@ impl FircPoolOutbound {
                 continue;
             }
             g.inflight6.insert(id.clone());
-            due.push((id, name, ob));
+            due.push((id, node));
         }
         due
     }
@@ -610,6 +692,14 @@ impl FircPoolOutbound {
     }
 
     fn pick_node(&self, target: &TargetAddr, client_ip: Option<IpAddr>) -> Option<OutboundRef> {
+        self.pick(target, client_ip).map(|(_, ob)| ob)
+    }
+
+    fn pick(
+        &self,
+        target: &TargetAddr,
+        client_ip: Option<IpAddr>,
+    ) -> Option<(NodeId, OutboundRef)> {
         let g = self.state.read().unwrap_or_else(|e| e.into_inner());
         let want6 = matches!(target, TargetAddr::Ip(sa) if sa.is_ipv6());
         let active: Vec<usize> = g
@@ -646,7 +736,9 @@ impl FircPoolOutbound {
             }
         };
         let idx = active[slot];
-        g.candidates.get(idx).map(|n| Arc::clone(&n.outbound))
+        g.candidates
+            .get(idx)
+            .map(|n| (node_id(n), Arc::clone(&n.outbound)))
     }
 }
 
@@ -680,10 +772,16 @@ impl Outbound for FircPoolOutbound {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let client_ip = awgm_proto::current_client_ip();
-            let ob = self
-                .pick_node(target, client_ip)
+            let (id, ob) = self
+                .pick(target, client_ip)
                 .ok_or_else(|| anyhow::anyhow!("firc-pool has no active healthy node"))?;
-            ob.dial_tcp(target).await
+            let inner = ob.dial_tcp(target).await?;
+            let tx = self.lost.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Ok(Box::new(Watched {
+                inner,
+                id: Some(id),
+                tx,
+            }) as ProxyStream)
         })
     }
 
@@ -1402,6 +1500,7 @@ fn build_nodes_from_lines(
                         hosts,
                         ob,
                         is_v6,
+                        fresh_of(&item.outbound, &dial_opts),
                     ));
                 }
                 Ok(None) => {}
@@ -1419,7 +1518,7 @@ fn build_nodes_from_lines(
                 i
             };
             accepted_links += 1;
-            for (name, kind, server, hosts, outbound, v6) in built_for_link {
+            for (name, kind, server, hosts, outbound, v6, fresh) in built_for_link {
                 nodes.push(PoolNode {
                     index: idx,
                     key: trimmed.to_string(),
@@ -1429,6 +1528,7 @@ fn build_nodes_from_lines(
                     hosts,
                     outbound,
                     v6,
+                    fresh: Some(fresh),
                 });
             }
         }
@@ -1526,6 +1626,7 @@ fn build_probe_entries(lines: &[String], args: &FircArgs) -> Vec<ProbeEntry> {
                         hosts: node_hosts(&item.outbound),
                         outbound: ob,
                         v6: false,
+                        fresh: None,
                     });
                 }
                 Ok(None) => last_err = Some("unsupported group outbound".to_string()),
@@ -1790,10 +1891,7 @@ async fn select_active_nodes(
         if active_indices.contains(&node.index) {
             continue;
         }
-        if probe_node(Arc::clone(&node.outbound), timeout_ms)
-            .await
-            .is_ok()
-        {
+        if probe_node(node.prober(), timeout_ms).await.is_ok() {
             active_indices.insert(node.index);
             active.push(idx);
             if active.len() >= max_active {
@@ -2105,11 +2203,11 @@ fn keep_server_out(
 type V6Result = (NodeId, String, Option<String>);
 
 fn spawn_probe6(pool: &FircPoolOutbound, tx: &tokio::sync::mpsc::UnboundedSender<V6Result>) {
-    for (id, name, ob) in pool.v6_due() {
+    for (id, node) in pool.v6_due() {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let r = awgm_outbound::probe6_builtin_targets(ob, PROBE6_TIMEOUT_MS).await;
-            let _ = tx.send((id, name, r.err().map(|e| format!("{e:#}"))));
+            let r = awgm_outbound::probe6_builtin_targets(node.prober(), PROBE6_TIMEOUT_MS).await;
+            let _ = tx.send((id, node.name, r.err().map(|e| format!("{e:#}"))));
         });
     }
 }
@@ -2599,6 +2697,9 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     let (v6_tx, mut v6_rx) = tokio::sync::mpsc::unbounded_channel::<V6Result>();
     let tun_v4: Option<Ipv4Addr> = cfg.addr.split('/').next().and_then(|a| a.parse().ok());
     let mut addr6_on = false;
+    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel::<NodeId>();
+    *pool.lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(lost_tx);
+    let mut last_check = tokio::time::Instant::now();
     spawn_probe6(&pool, &v6_tx);
     let (pin_tx, mut pin_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Vec<PoolNode>, usize, bool)>();
@@ -2737,7 +2838,23 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                 spawn_probe6(&pool, &v6_tx);
                 let (cand_len, _) = pool.counts();
                 if cand_len > 0 && probe_task.is_none() {
+                    last_check = tokio::time::Instant::now();
                     let (cands, act) = pool.snapshot_candidates();
+                    let cfg_c = cfg.clone();
+                    let generation = probe_gen;
+                    probe_task = Some(ActiveProbe {
+                        is_select: false,
+                        handle: tokio::spawn(async move {
+                            run_health_check_bg(cands, act, &cfg_c, None, generation, false).await
+                        }),
+                    });
+                }
+            }
+            Some(id) = lost_rx.recv() => {
+                let (cands, act) = pool.snapshot_candidates();
+                let live = act.iter().filter_map(|&i| cands.get(i)).any(|n| node_id(n) == id);
+                if live && probe_task.is_none() && last_check.elapsed() >= LOST_GAP {
+                    last_check = tokio::time::Instant::now();
                     let cfg_c = cfg.clone();
                     let generation = probe_gen;
                     probe_task = Some(ActiveProbe {
@@ -2933,7 +3050,7 @@ async fn run_health_check_bg(
             changed = true;
             continue;
         };
-        match probe_node(Arc::clone(&node.outbound), timeout_ms).await {
+        match probe_node(node.prober(), timeout_ms).await {
             Ok(_) => surviving.push(idx),
             Err(e) => {
                 changed = true;
@@ -2965,10 +3082,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_node(Arc::clone(&node.outbound), timeout_ms)
-                .await
-                .is_ok()
-            {
+            if probe_node(node.prober(), timeout_ms).await.is_ok() {
                 active_indices.insert(node.index);
                 surviving.push(idx);
                 changed = true;
@@ -2997,10 +3111,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_node(Arc::clone(&node.outbound), timeout_ms)
-                .await
-                .is_ok()
-            {
+            if probe_node(node.prober(), timeout_ms).await.is_ok() {
                 // If a lower-priority sibling endpoint (`s > idx`) of the same multi-address link
                 // is active, replace that sibling rather than duplicating `node.index`.
                 if let Some(sib_pos) = surviving
@@ -3035,10 +3146,7 @@ async fn run_health_check_bg(
             {
                 continue;
             }
-            if probe_node(Arc::clone(&node.outbound), timeout_ms)
-                .await
-                .is_ok()
-            {
+            if probe_node(node.prober(), timeout_ms).await.is_ok() {
                 active_indices.insert(node.index);
                 surviving.push(idx);
                 changed = true;
@@ -3277,6 +3385,7 @@ mod tests {
                 hosts: Vec::new(),
                 outbound: Arc::clone(&dummy_ob),
                 v6: false,
+                fresh: None,
             })
             .collect();
         let ev = build_bounded_active_event(&long_cands, &[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -3477,6 +3586,99 @@ mod tests {
         assert!(!covered(a, &r("::/0")));
     }
 
+    struct Fails(Option<std::io::ErrorKind>);
+
+    impl tokio::io::AsyncRead for Fails {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(match self.0 {
+                Some(k) => Err(k.into()),
+                None => Ok(()),
+            })
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Fails {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(match self.0 {
+                Some(k) => Err(k.into()),
+                None => Ok(0),
+            })
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn checks_dial_a_freshly_built_outbound_not_the_flows_one() {
+        let (nodes, _) = build_nodes_from_lines(
+            &["ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@192.0.2.44:8388#A".to_string()],
+            &FircArgs::default(),
+            &mut NodeIndexTable::default(),
+            true,
+        );
+        let n = &nodes[0];
+        let a = n.prober();
+        let b = n.prober();
+        assert!(!Arc::ptr_eq(&a, &n.outbound));
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(a.kind(), n.outbound.kind());
+        let bare = PoolNode {
+            fresh: None,
+            ..n.clone()
+        };
+        assert!(Arc::ptr_eq(&bare.prober(), &n.outbound));
+    }
+
+    #[tokio::test]
+    async fn a_cut_node_stream_reports_its_node_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let id: NodeId = ("k".into(), "s".into());
+        let watch = |kind| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (
+                Watched {
+                    inner: Box::new(Fails(kind)),
+                    id: Some(id.clone()),
+                    tx: Some(tx),
+                },
+                rx,
+            )
+        };
+        let mut b = [0u8; 4];
+        let (mut w, mut rx) = watch(Some(std::io::ErrorKind::ConnectionReset));
+        assert!(w.read(&mut b).await.is_err());
+        assert!(w.write(b"x").await.is_err());
+        assert_eq!(rx.try_recv().unwrap(), id);
+        assert!(rx.try_recv().is_err());
+        let (mut w, mut rx) = watch(Some(std::io::ErrorKind::BrokenPipe));
+        assert!(w.write(b"x").await.is_err());
+        assert_eq!(rx.try_recv().unwrap(), id);
+        let (mut w, mut rx) = watch(None);
+        assert_eq!(w.read(&mut b).await.unwrap(), 0);
+        assert!(rx.try_recv().is_err());
+        let (mut w, mut rx) = watch(Some(std::io::ErrorKind::PermissionDenied));
+        assert!(w.read(&mut b).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn ipv6_flows_go_only_to_active_nodes_that_carry_ipv6() {
         let ob: OutboundRef = Arc::new(BlockOutbound::new("b".to_string()));
@@ -3489,6 +3691,7 @@ mod tests {
             hosts: Vec::new(),
             outbound: Arc::clone(&ob),
             v6: false,
+            fresh: None,
         };
         let pool = FircPoolOutbound::new(SpreadMode::Connection);
         pool.set_candidates_and_active(vec![mk(0), mk(1), mk(2)], vec![0, 1]);
@@ -3618,6 +3821,7 @@ mod tests {
                 hosts: Vec::new(),
                 outbound: Arc::new(BlockOutbound::new(format!("b{i}"))) as OutboundRef,
                 v6: false,
+                fresh: None,
             })
             .collect();
         pool.set_candidates_and_active(cands, vec![0, 1, 2, 3]);
@@ -3709,6 +3913,7 @@ mod tests {
             hosts: Vec::new(),
             outbound: Arc::new(Dead),
             v6: false,
+            fresh: None,
         };
         let nodes = [node];
         assert!(select_active_nodes(&nodes, 1, 1, false).await.is_empty());
@@ -3758,6 +3963,7 @@ mod tests {
             hosts: Vec::new(),
             outbound: Arc::clone(&ok_ob),
             v6: false,
+            fresh: None,
         };
         let cfg = FircArgs {
             active: 2,

@@ -10,11 +10,11 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
+use awgm_proto::TargetAddr;
 use awgm_proto::config::InboundConfig;
-use awgm_proto::{Network, TargetAddr};
-use awgm_router::{MatchContext, RouteAction};
+use awgm_router::RouteAction;
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp, route_udp};
 
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
 const TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -223,6 +223,7 @@ async fn run_tproxy_udp(
         }
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+        let first = payload.clone();
         let _ = tx.try_send(payload);
         let last_active_secs = Arc::new(AtomicU64::new(now_secs));
         sessions.insert(
@@ -237,14 +238,7 @@ async fn run_tproxy_udp(
         let tag_s = cfg.tag.clone();
         tokio::spawn(async move {
             let target = TargetAddr::Ip(orig_dst);
-            let dec = rt_c.router.route(&MatchContext {
-                inbound: tag_s,
-                network: Network::Udp,
-                source_ip: Some(peer.ip()),
-                target: target.clone(),
-                protocol: None,
-                sniffed_domain: None,
-            });
+            let dec = route_udp(&rt_c.router, &tag_s, peer.ip(), &target, &first);
             if dec.action == RouteAction::Reject {
                 return;
             }

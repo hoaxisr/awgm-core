@@ -984,7 +984,8 @@ fn handle_incoming_ip_packet(
             }
 
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-            let _ = tx.try_send(payload.to_vec());
+            let first = payload.to_vec();
+            let _ = tx.try_send(first.clone());
             udp_flows.insert(
                 key,
                 UdpFlowEntry {
@@ -1002,14 +1003,7 @@ fn handle_incoming_ip_packet(
                 let target = TargetAddr::Ip(key.dst);
                 let (ob_tag, dial_target) = {
                     let dec = (!to_dns).then(|| {
-                        rt_c.router.route(&MatchContext {
-                            inbound: tag_s,
-                            network: Network::Udp,
-                            source_ip: Some(key.src.ip()),
-                            target: target.clone(),
-                            protocol: None,
-                            sniffed_domain: None,
-                        })
+                        crate::relay::route_udp(&rt_c.router, &tag_s, key.src.ip(), &target, &first)
                     });
                     if dec
                         .as_ref()

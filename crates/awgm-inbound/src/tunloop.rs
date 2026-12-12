@@ -1497,6 +1497,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sniffed_dns_datagram_to_any_port_is_hijacked_by_protocol() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
+                "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}],
+                "final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(
+                awgm_router::DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None).unwrap(),
+            )),
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let dst: SocketAddr = "192.0.2.77:5300".parse().unwrap();
+        let peer = spawn(rt, dst);
+        let client = peer.key.0;
+        let pkt = crate::tun::build_ip_udp_packet(
+            client.ip(),
+            client.port(),
+            dst.ip(),
+            dst.port(),
+            &ads_query(),
+        )
+        .unwrap();
+        let framed = [&[0u8; VNET_LEN][..], &pkt].concat();
+        let w = unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+        assert_eq!(w as usize, framed.len());
+        let mut b = vec![0u8; 2000];
+        let n = within(async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await;
+        let dns = &b[VNET_LEN + 28..n];
+        assert_eq!((&dns[..2], dns[3] & 0x0f), (&[0x12, 0x34][..], 5));
+    }
+
+    #[tokio::test]
     async fn a_udp_datagram_is_relayed_and_answered_through_the_same_tun() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = echo.local_addr().unwrap();

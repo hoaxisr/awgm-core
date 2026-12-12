@@ -12,7 +12,7 @@ use awgm_proto::config::{InboundConfig, InboundUser};
 use awgm_proto::{Network, PacketStream, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp, route_udp};
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 64;
@@ -224,14 +224,7 @@ async fn handle_socks5_udp_associate(
                 };
                 let payload = &buf[3 + consumed..n];
 
-                let decision = rt.router.route(&MatchContext {
-                    inbound: cfg.tag.clone(),
-                    network: Network::Udp,
-                    source_ip: Some(peer.ip()),
-                    target: target.clone(),
-                    protocol: None,
-                    sniffed_domain: None,
-                });
+                let decision = route_udp(&rt.router, &cfg.tag, peer.ip(), &target, payload);
                 if decision.action == RouteAction::Reject {
                     continue;
                 }

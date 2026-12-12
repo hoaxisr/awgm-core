@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
 use awgm_proto::{Network, OutboundRef, ProxyStream, TargetAddr};
-use awgm_router::{DnsServer, MatchContext, RouteAction, RouteStep, Router};
+use awgm_router::{DnsServer, MatchContext, RouteAction, RouteDecision, RouteStep, Router};
 
 use crate::sniff::{self, Peek};
 
@@ -79,6 +79,39 @@ pub(crate) struct TcpDial {
 pub(crate) enum Planned {
     Ready(TcpPlan),
     Wait(Duration),
+}
+
+pub(crate) fn route_udp(
+    router: &Router,
+    inbound_tag: &str,
+    source: IpAddr,
+    target: &TargetAddr,
+    packet: &[u8],
+) -> RouteDecision {
+    let mut ctx = MatchContext {
+        inbound: inbound_tag.to_string(),
+        network: Network::Udp,
+        source_ip: Some(source),
+        target: target.clone(),
+        protocol: None,
+        sniffed_domain: None,
+    };
+    let mut start = 0;
+    loop {
+        match router.route_from(&ctx, start) {
+            RouteStep::Done(d) => return d,
+            RouteStep::Sniff(req) => {
+                start = req.resume;
+                if sniff::skip(target.port()) || !sniff::has_packet(&req.sniffers) {
+                    continue;
+                }
+                if let Peek::Found(protocol, domain) = sniff::packet(packet, &req.sniffers) {
+                    ctx.protocol = Some(protocol.to_string());
+                    ctx.sniffed_domain = domain;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn plan_tcp(

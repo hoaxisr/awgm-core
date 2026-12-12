@@ -14,6 +14,15 @@ const STREAM_DEFAULT: &[Sniffer] = &[
     Sniffer::Rdp,
 ];
 
+const PACKET_DEFAULT: &[Sniffer] = &[
+    Sniffer::Dns,
+    Sniffer::Quic,
+    Sniffer::Stun,
+    Sniffer::BitTorrent,
+    Sniffer::Dtls,
+    Sniffer::Ntp,
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Peek {
     Found(&'static str, Option<String>),
@@ -60,6 +69,123 @@ pub(crate) fn stream(data: &[u8], list: &[Sniffer]) -> Peek {
         }
     }
     if more { Peek::More } else { Peek::Miss }
+}
+
+pub(crate) fn has_packet(list: &[Sniffer]) -> bool {
+    list.is_empty() || list.iter().any(|s| PACKET_DEFAULT.contains(s))
+}
+
+pub(crate) fn packet(data: &[u8], list: &[Sniffer]) -> Peek {
+    let list = if list.is_empty() {
+        PACKET_DEFAULT
+    } else {
+        list
+    };
+    for s in list {
+        let hit = match s {
+            Sniffer::Dns => dns_query(data).then_some("dns"),
+            Sniffer::Stun => stun(data).then_some("stun"),
+            Sniffer::BitTorrent => {
+                (utp(data).is_some() || udp_tracker(data) || dht(data)).then_some("bittorrent")
+            }
+            Sniffer::Dtls => dtls(data).then_some("dtls"),
+            Sniffer::Ntp => ntp(data).then_some("ntp"),
+            _ => None,
+        };
+        if let Some(p) = hit {
+            return Peek::Found(p, None);
+        }
+    }
+    Peek::Miss
+}
+
+fn stun(d: &[u8]) -> bool {
+    d.len() >= 20
+        && d[4..8] == [0x21, 0x12, 0xa4, 0x42]
+        && d.len() >= 20 + u16::from_be_bytes([d[2], d[3]]) as usize
+}
+
+fn utp(d: &[u8]) -> Option<()> {
+    if d.len() < 20 || d[0] & 0x0f != 1 || d[0] >> 4 > 4 {
+        return None;
+    }
+    let mut ext = d[1];
+    let mut pos = 20;
+    while ext != 0 {
+        ext = *d.get(pos)?;
+        if ext > 4 {
+            return None;
+        }
+        pos += 2 + *d.get(pos + 1)? as usize;
+    }
+    Some(())
+}
+
+fn udp_tracker(d: &[u8]) -> bool {
+    d.len() >= 16 && d[..8] == 0x417_2710_1980u64.to_be_bytes() && d[8..12] == [0; 4]
+}
+
+fn dtls(d: &[u8]) -> bool {
+    d.len() >= 13 && matches!(d[0], 20..=23 | 25) && d[1] == 0xfe && matches!(d[2], 0xff | 0xfd)
+}
+
+fn ntp(d: &[u8]) -> bool {
+    let at = |i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    d.len() >= 48
+        && matches!((d[0] >> 3) & 7, 3 | 4)
+        && d[0] & 7 == 3
+        && at(4) <= 16 << 16
+        && at(8) <= 16 << 16
+}
+
+fn dht(d: &[u8]) -> bool {
+    if d.first() != Some(&b'd') {
+        return false;
+    }
+    let (mut pos, mut y, mut t) = (1, None, false);
+    while d.get(pos).is_some_and(|&b| b != b'e') {
+        let Some(key_end) = bencode(d, pos, 0).filter(|_| d[pos].is_ascii_digit()) else {
+            return false;
+        };
+        let Some(end) = bencode(d, key_end, 0) else {
+            return false;
+        };
+        match &d[pos..key_end] {
+            b"1:y" => y = Some(&d[key_end..end]),
+            b"1:t" => t = true,
+            _ => {}
+        }
+        pos = end;
+    }
+    pos + 1 == d.len() && t && matches!(y, Some(b"1:q" | b"1:r" | b"1:e"))
+}
+
+fn bencode(d: &[u8], pos: usize, depth: u8) -> Option<usize> {
+    match *d.get(pos)? {
+        b'i' => {
+            let digits = pos + 1 + usize::from(d.get(pos + 1) == Some(&b'-'));
+            let n = d[digits..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            (n > 0 && d.get(digits + n) == Some(&b'e')).then_some(digits + n + 1)
+        }
+        b'0'..=b'9' => {
+            let n = d[pos..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let len: usize = std::str::from_utf8(&d[pos..pos + n]).ok()?.parse().ok()?;
+            let start = pos + n + 1;
+            (d.get(pos + n) == Some(&b':') && d.len() >= start.checked_add(len)?)
+                .then_some(start + len)
+        }
+        b'l' | b'd' if depth < 16 => {
+            let mut p = pos + 1;
+            while *d.get(p)? != b'e' {
+                p = bencode(d, p, depth + 1)?;
+            }
+            Some(p + 1)
+        }
+        _ => None,
+    }
 }
 
 fn tls(data: &[u8]) -> Peek {
@@ -514,6 +640,168 @@ mod tests {
             stream(&any_flags, &[Sniffer::Rdp]),
             Peek::Found("rdp", None)
         );
+    }
+
+    fn found(d: &[u8], list: &[Sniffer]) -> Option<&'static str> {
+        match packet(d, list) {
+            Peek::Found(p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_dns_query_datagram_is_dns() {
+        assert_eq!(found(&dns_query([0x01, 0x00]), &[]), Some("dns"));
+        assert_eq!(found(&dns_query([0x81, 0x80]), &[]), None);
+    }
+
+    #[test]
+    fn a_stun_message_is_stun() {
+        let mut m = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        m.extend_from_slice(&[9; 12]);
+        assert_eq!(found(&m, &[]), Some("stun"));
+        let mut long = m.clone();
+        long[3] = 8;
+        assert_eq!(found(&long, &[]), None);
+        long.extend_from_slice(&[0; 8]);
+        assert_eq!(found(&long, &[]), Some("stun"));
+        m[7] = 0x43;
+        assert_eq!(found(&m, &[]), None);
+        assert_eq!(found(&long[..19], &[]), None);
+    }
+
+    fn utp(first: u8, ext: u8, tail: &[u8]) -> Vec<u8> {
+        let mut p = vec![first, ext];
+        p.extend_from_slice(&[7; 18]);
+        p.extend_from_slice(tail);
+        p
+    }
+
+    #[test]
+    fn a_utp_packet_is_bittorrent() {
+        assert_eq!(found(&utp(0x41, 0, &[]), &[]), Some("bittorrent"));
+        assert_eq!(found(&utp(0x01, 0, &[]), &[]), Some("bittorrent"));
+        assert_eq!(
+            found(&utp(0x21, 2, &[0, 8, 1, 2, 3, 4, 5, 6, 7, 8]), &[]),
+            Some("bittorrent")
+        );
+        assert_eq!(found(&utp(0x21, 1, &[4, 0, 0, 2]), &[]), Some("bittorrent"));
+        assert_eq!(found(&utp(0x51, 0, &[]), &[]), None);
+        assert_eq!(found(&utp(0x42, 0, &[]), &[]), None);
+        assert_eq!(found(&utp(0x21, 1, &[5, 0]), &[]), None);
+        assert_eq!(found(&utp(0x21, 1, &[]), &[]), None);
+        assert_eq!(found(&utp(0x21, 1, &[4]), &[]), None);
+        assert_eq!(found(&utp(0x41, 0, &[])[..19], &[]), None);
+    }
+
+    #[test]
+    fn a_udp_tracker_connect_is_bittorrent() {
+        let mut c = vec![0, 0, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0];
+        c.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(found(&c, &[Sniffer::BitTorrent]), Some("bittorrent"));
+        assert_eq!(found(&c[..15], &[Sniffer::BitTorrent]), None);
+        c[11] = 1;
+        assert_eq!(found(&c, &[Sniffer::BitTorrent]), None);
+    }
+
+    #[test]
+    fn a_dht_query_or_reply_is_bittorrent() {
+        let id = [0xab; 20];
+        let q = [&b"d1:ad2:id20:"[..], &id, b"e1:q4:ping1:t2:aa1:y1:qe"].concat();
+        let r = [
+            &b"d1:rd2:id20:"[..],
+            &id,
+            b"5:nodesl2:xxee1:t2:aa1:v4:LT\x01\x001:y1:re",
+        ]
+        .concat();
+        let e = b"d1:eli201e23:A Generic Error Ocurrede1:t2:aa1:y1:ee";
+        for m in [&q[..], &r, e] {
+            assert_eq!(
+                found(m, &[Sniffer::BitTorrent]),
+                Some("bittorrent"),
+                "{m:?}"
+            );
+            assert_eq!(found(m, &[]), Some("bittorrent"), "{m:?}");
+        }
+        let no_y = [&b"d1:ad2:id20:"[..], &id, b"e1:q4:ping1:t2:aae"].concat();
+        let no_t = [&b"d1:ad2:id20:"[..], &id, b"e1:q4:ping1:y1:qe"].concat();
+        let bad_y = [&b"d1:ad2:id20:"[..], &id, b"e1:q4:ping1:t2:aa1:y1:xe"].concat();
+        let trailing = [&q[..], b"x"].concat();
+        let short_str = [&b"d1:ad2:id21:"[..], &id, b"e1:q4:ping1:t2:aa1:y1:qe"].concat();
+        let deep = [&b"d1:t1:a1:y1:q1:x"[..], &[b'l'; 40], &[b'e'; 40], b"e"].concat();
+        for m in [
+            &no_y[..],
+            &no_t,
+            &bad_y,
+            &trailing,
+            &q[..q.len() - 1],
+            &short_str,
+            &deep,
+            b"de",
+            b"d",
+        ] {
+            assert_eq!(found(m, &[Sniffer::BitTorrent]), None, "{m:?}");
+        }
+        assert_eq!(
+            found(b"d1:ti-3e1:y1:qe", &[Sniffer::BitTorrent]),
+            Some("bittorrent")
+        );
+        assert_eq!(found(b"d1:ti-e1:y1:qe", &[Sniffer::BitTorrent]), None);
+        assert_eq!(found(b"d1:ti3x1:y1:qe", &[Sniffer::BitTorrent]), None);
+        assert_eq!(
+            found(b"d1:t1:a1:y1:qe", &[Sniffer::Dns, Sniffer::Stun]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dtls_record_is_dtls() {
+        let mut r = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40];
+        assert_eq!(found(&r, &[]), Some("dtls"));
+        r[2] = 0xff;
+        assert_eq!(found(&r, &[]), Some("dtls"));
+        for (at, v) in [(0, 24), (1, 0xfd), (2, 0xfe)] {
+            let mut bad = r.clone();
+            bad[at] = v;
+            assert_eq!(found(&bad, &[]), None, "byte {at}");
+        }
+        assert_eq!(found(&r[..12], &[]), None);
+    }
+
+    #[test]
+    fn an_ntp_client_request_is_ntp() {
+        let mut p = vec![0u8; 48];
+        for first in [0x23, 0x1b, 0xe3] {
+            p[0] = first;
+            assert_eq!(found(&p, &[]), Some("ntp"), "{first:#x}");
+        }
+        for first in [0x24, 0x13, 0x2b] {
+            p[0] = first;
+            assert_eq!(found(&p, &[]), None, "{first:#x}");
+        }
+        p[0] = 0x23;
+        p[4..8].copy_from_slice(&0x0010_0000u32.to_be_bytes());
+        p[8..12].copy_from_slice(&0x0010_0000u32.to_be_bytes());
+        assert_eq!(found(&p, &[]), Some("ntp"));
+        p[7] = 1;
+        assert_eq!(found(&p, &[]), None);
+        p[7] = 0;
+        p[11] = 1;
+        assert_eq!(found(&p, &[]), None);
+        assert_eq!(found(&[0x23; 47], &[]), None);
+    }
+
+    #[test]
+    fn stream_only_sniffer_lists_have_nothing_for_packets() {
+        assert!(has_packet(&[]));
+        assert!(has_packet(&[Sniffer::Tls, Sniffer::BitTorrent]));
+        assert!(!has_packet(&[
+            Sniffer::Tls,
+            Sniffer::Http,
+            Sniffer::Ssh,
+            Sniffer::Rdp
+        ]));
+        assert_eq!(found(&dns_query([0x01, 0x00]), &[Sniffer::Stun]), None);
     }
 
     #[test]

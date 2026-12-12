@@ -47,6 +47,10 @@ pub(crate) fn stream(data: &[u8], list: &[Sniffer]) -> Peek {
         let r = match s {
             Sniffer::Tls => tls(data),
             Sniffer::Http => http(data),
+            Sniffer::Dns => stream_dns(data),
+            Sniffer::BitTorrent => bittorrent(data),
+            Sniffer::Ssh => ssh(data),
+            Sniffer::Rdp => rdp(data),
             _ => Peek::Miss,
         };
         match r {
@@ -172,6 +176,117 @@ fn http(data: &[u8]) -> Peek {
     Peek::Found("http", host)
 }
 
+fn prefix(data: &[u8], want: &[u8], name: &'static str) -> Peek {
+    let n = data.len().min(want.len());
+    if data[..n] != want[..n] {
+        Peek::Miss
+    } else if n < want.len() {
+        Peek::More
+    } else {
+        Peek::Found(name, None)
+    }
+}
+
+fn bittorrent(data: &[u8]) -> Peek {
+    prefix(data, b"\x13BitTorrent protocol", "bittorrent")
+}
+
+fn ssh(data: &[u8]) -> Peek {
+    prefix(data, b"SSH-2.0-", "ssh")
+}
+
+fn rdp(data: &[u8]) -> Peek {
+    const WANT: [Option<u8>; 14] = [
+        Some(3),
+        Some(0),
+        Some(0),
+        Some(19),
+        Some(14),
+        Some(0xe0),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(1),
+        None,
+        Some(8),
+    ];
+    for (i, w) in WANT.iter().enumerate() {
+        let Some(&b) = data.get(i) else {
+            return Peek::More;
+        };
+        if w.is_some_and(|w| w != b) {
+            return Peek::Miss;
+        }
+    }
+    Peek::Found("rdp", None)
+}
+
+fn stream_dns(data: &[u8]) -> Peek {
+    if data.len() < 2 {
+        return Peek::More;
+    }
+    let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    let body = &data[2..];
+    if len < 12 || !dns_header_ok(body) {
+        return Peek::Miss;
+    }
+    match body.get(..len) {
+        None => Peek::More,
+        Some(msg) if dns_query(msg) => Peek::Found("dns", None),
+        Some(_) => Peek::Miss,
+    }
+}
+
+fn dns_header_ok(h: &[u8]) -> bool {
+    let u16_at = |i: usize| h.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    h.get(2).is_none_or(|&b| b & 0xfe == 0)
+        && h.get(3).is_none_or(|&b| b & 0xcf == 0)
+        && u16_at(4).is_none_or(|n| n != 0)
+        && u16_at(6).is_none_or(|n| n == 0)
+        && u16_at(8).is_none_or(|n| n == 0)
+}
+
+fn dns_name(m: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let b = *m.get(pos)?;
+        match b & 0xc0 {
+            0 if b == 0 => return Some(pos + 1),
+            0 => pos += 1 + b as usize,
+            0xc0 => return m.get(pos + 1).map(|_| pos + 2),
+            _ => return None,
+        }
+    }
+}
+
+fn dns_query(m: &[u8]) -> bool {
+    if m.len() < 12 || !dns_header_ok(m) {
+        return false;
+    }
+    let count = |i: usize| u16::from_be_bytes([m[i], m[i + 1]]);
+    let mut pos = 12;
+    for _ in 0..count(4) {
+        let Some(p) = dns_name(m, pos) else {
+            return false;
+        };
+        pos = p + 4;
+        if pos > m.len() {
+            return false;
+        }
+    }
+    for _ in 0..count(10) {
+        let Some(p) = dns_name(m, pos).filter(|p| p + 10 <= m.len()) else {
+            return false;
+        };
+        pos = p + 10 + u16::from_be_bytes([m[p + 8], m[p + 9]]) as usize;
+        if pos > m.len() {
+            return false;
+        }
+    }
+    pos == m.len()
+}
+
 fn hostname(raw: &str) -> Option<String> {
     let t = raw.trim().trim_end_matches('.');
     if t.is_empty()
@@ -270,13 +385,134 @@ mod tests {
     #[test]
     fn binary_or_unlisted_protocols_are_missed_at_once() {
         assert_eq!(stream(b"\x00\x01\x02\x03", &[]), Peek::Miss);
-        assert_eq!(stream(b"SSH-2.0-OpenSSH_9.6\r\n", &[]), Peek::Miss);
         assert_eq!(stream(b"GET / FTP/1.0\r\n\r\n", &[]), Peek::Miss);
         let ch = client_hello(Some("example.com"));
         assert_eq!(stream(&ch, &[Sniffer::Http]), Peek::Miss);
         assert_eq!(
             stream(b"GET / HTTP/1.1\r\nHost: a.b\r\n\r\n", &[Sniffer::Tls]),
             Peek::Miss
+        );
+    }
+
+    fn dns_query(flags: [u8; 2]) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, flags[0], flags[1], 0, 1, 0, 0, 0, 0, 0, 1];
+        q.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+        q.extend_from_slice(&[0, 0, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+        q
+    }
+
+    fn framed(q: &[u8]) -> Vec<u8> {
+        [&(q.len() as u16).to_be_bytes()[..], q].concat()
+    }
+
+    #[test]
+    fn a_length_framed_dns_query_is_dns() {
+        let m = framed(&dns_query([0x01, 0x00]));
+        assert_eq!(stream(&m, &[]), Peek::Found("dns", None));
+        for cut in [1, 2, 7, m.len() - 1] {
+            assert_eq!(
+                stream(&m[..cut], &[Sniffer::Dns]),
+                Peek::More,
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_responses_short_frames_and_trailing_bytes_are_not_dns() {
+        let only = &[Sniffer::Dns];
+        assert_eq!(stream(&framed(&dns_query([0x81, 0x80])), only), Peek::Miss);
+        assert_eq!(
+            stream(&framed(&dns_query([0x81, 0x80]))[..6], only),
+            Peek::Miss
+        );
+        assert_eq!(
+            stream(&framed(&dns_query([0x01, 0x00])[..11]), only),
+            Peek::Miss
+        );
+        let mut extra = dns_query([0x01, 0x00]);
+        extra.push(0);
+        assert_eq!(stream(&framed(&extra), only), Peek::Miss);
+        for (at, v) in [(5, 0), (7, 1), (9, 1)] {
+            let mut bad = dns_query([0x01, 0x00]);
+            bad[at] = v;
+            assert_eq!(stream(&framed(&bad), only), Peek::Miss, "byte {at}");
+        }
+        for flags in [
+            [0x05, 0x00],
+            [0x09, 0x00],
+            [0x01, 0x80],
+            [0x01, 0x40],
+            [0x01, 0x03],
+        ] {
+            assert_eq!(
+                stream(&framed(&dns_query(flags)), only),
+                Peek::Miss,
+                "{flags:?}"
+            );
+        }
+        assert_eq!(
+            stream(&framed(&dns_query([0x01, 0x20])), only),
+            Peek::Found("dns", None)
+        );
+    }
+
+    #[test]
+    fn a_bittorrent_handshake_is_bittorrent() {
+        let hs = [&b"\x13BitTorrent protocol"[..], &[0u8; 8], &[0xaa; 40]].concat();
+        assert_eq!(stream(&hs, &[]), Peek::Found("bittorrent", None));
+        assert_eq!(stream(&hs[..20], &[]), Peek::Found("bittorrent", None));
+        assert_eq!(stream(&hs[..7], &[Sniffer::BitTorrent]), Peek::More);
+        assert_eq!(
+            stream(b"\x13BitTorrenT", &[Sniffer::BitTorrent]),
+            Peek::Miss
+        );
+        assert_eq!(
+            stream(b"\x12BitTorrent", &[Sniffer::BitTorrent]),
+            Peek::Miss
+        );
+    }
+
+    #[test]
+    fn an_ssh_2_banner_is_ssh() {
+        assert_eq!(
+            stream(b"SSH-2.0-OpenSSH_9.6\r\n", &[]),
+            Peek::Found("ssh", None)
+        );
+        assert_eq!(
+            stream(b"SSH-2.0-", &[Sniffer::Ssh]),
+            Peek::Found("ssh", None)
+        );
+        assert_eq!(stream(b"SSH-2.", &[Sniffer::Ssh]), Peek::More);
+        assert_eq!(stream(b"SSH-1.99-x\r\n", &[Sniffer::Ssh]), Peek::Miss);
+    }
+
+    #[test]
+    fn an_x224_request_with_rdp_negotiation_is_rdp() {
+        let req = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
+        assert_eq!(stream(&req, &[]), Peek::Found("rdp", None));
+        assert_eq!(
+            stream(&req[..14], &[Sniffer::Rdp]),
+            Peek::Found("rdp", None)
+        );
+        for cut in [1, 4, 6, 12, 13] {
+            assert_eq!(
+                stream(&req[..cut], &[Sniffer::Rdp]),
+                Peek::More,
+                "cut at {cut}"
+            );
+        }
+        for (at, v) in [(1, 1), (3, 20), (4, 15), (5, 0xd0), (11, 2), (13, 9)] {
+            let mut bad = req;
+            bad[at] = v;
+            assert_eq!(stream(&bad, &[Sniffer::Rdp]), Peek::Miss, "byte {at}");
+        }
+        let mut any_flags = req;
+        any_flags[12] = 0xff;
+        any_flags[6] = 0xff;
+        assert_eq!(
+            stream(&any_flags, &[Sniffer::Rdp]),
+            Peek::Found("rdp", None)
         );
     }
 

@@ -31,4 +31,5 @@ mod xhttp_req;
 pub use registry::{
     DelayHistoryEntry, OutboundRegistry, ProxyDelayResult, ProxySnapshot, build_endpoint_outbound,
     build_leaf_outbound, probe_builtin_targets, probe_outbound_delay, probe_outbound_delay_timed,
+    probe6_builtin_targets,
 };

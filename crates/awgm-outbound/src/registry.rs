@@ -592,13 +592,22 @@ pub async fn probe_outbound_delay_timed(
 }
 
 const PROBE_TARGETS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+const PROBE6_TARGETS: [&str; 2] = ["[2606:4700:4700::1111]", "[2001:4860:4860::8888]"];
 
 pub async fn probe_builtin_targets(ob: OutboundRef, timeout_ms: u64) -> Result<(u32, u32)> {
+    probe_targets(ob, timeout_ms, &PROBE_TARGETS).await
+}
+
+pub async fn probe6_builtin_targets(ob: OutboundRef, timeout_ms: u64) -> Result<(u32, u32)> {
+    probe_targets(ob, timeout_ms, &PROBE6_TARGETS).await
+}
+
+async fn probe_targets(ob: OutboundRef, timeout_ms: u64, targets: &[&str]) -> Result<(u32, u32)> {
     let until = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 60_000));
     let mut last = anyhow::anyhow!("no probe target");
-    for (i, host) in PROBE_TARGETS.iter().enumerate() {
+    for (i, host) in targets.iter().enumerate() {
         let left = until.saturating_duration_since(Instant::now());
-        let budget = left / (PROBE_TARGETS.len() - i) as u32;
+        let budget = left / (targets.len() - i) as u32;
         match probe_target_once(&ob, host, budget).await {
             Ok(t) => return Ok(t),
             Err((connected, e)) => {
@@ -813,6 +822,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let seen = seen.lock().unwrap().clone();
         (r, seen)
+    }
+
+    #[tokio::test]
+    async fn ipv6_probe_asks_the_v6_targets_with_bracketed_hosts_in_order() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ob: OutboundRef = Arc::new(ScriptedOutbound {
+            steps: std::sync::Mutex::new(vec![Step::Silent, Step::Answer(b"HTTP/1.1 200")].into()),
+            seen: Arc::clone(&seen),
+        });
+        let r = probe6_builtin_targets(ob, 2000).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(r.is_ok(), "{r:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "[2606:4700:4700::1111]:80");
+        assert_eq!(
+            seen[0].1,
+            b"GET / HTTP/1.1\r\nHost: [2606:4700:4700::1111]\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(seen[1].0, "[2001:4860:4860::8888]:80");
+        assert_eq!(
+            seen[1].1,
+            b"GET / HTTP/1.1\r\nHost: [2001:4860:4860::8888]\r\nConnection: close\r\n\r\n"
+        );
     }
 
     #[tokio::test]

@@ -63,6 +63,8 @@ const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const IFA_FLAGS: u16 = 8;
 const IFA_F_TENTATIVE: u32 = 0x40;
+const IFA_F_NODAD: u8 = 0x02;
+const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 
 const AF_INET_U8: u8 = 2;
 const AF_INET6_U8: u8 = 10;
@@ -264,6 +266,42 @@ pub fn install_each(
         );
     }
     installed
+}
+
+pub fn tun_addr6_of(v4: Ipv4Addr) -> Ipv6Addr {
+    let o = v4.octets();
+    Ipv6Addr::from([
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, o[0], o[1], o[2], o[3],
+    ])
+}
+
+pub fn encode_addr6(on: bool, seq: u32, pid: u32, ifindex: u32, addr: Ipv6Addr) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(NLMSG_HDRLEN + IFADDRMSG_LEN + 48);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    buf.extend_from_slice(&(if on { RTM_NEWADDR } else { RTM_DELADDR }).to_ne_bytes());
+    let flags = NLM_F_REQUEST | NLM_F_ACK | if on { NLM_F_CREATE | NLM_F_REPLACE } else { 0 };
+    buf.extend_from_slice(&flags.to_ne_bytes());
+    buf.extend_from_slice(&seq.to_ne_bytes());
+    buf.extend_from_slice(&pid.to_ne_bytes());
+    buf.extend_from_slice(&[
+        AF_INET6_U8,
+        128,
+        if on { IFA_F_NODAD } else { 0 },
+        RT_SCOPE_UNIVERSE,
+    ]);
+    buf.extend_from_slice(&ifindex.to_ne_bytes());
+    push_rtattr(&mut buf, IFA_LOCAL, &addr.octets());
+    push_rtattr(&mut buf, IFA_ADDRESS, &addr.octets());
+    if on {
+        push_rtattr(
+            &mut buf,
+            IFA_FLAGS,
+            &(u32::from(IFA_F_NODAD) | IFA_F_NOPREFIXROUTE).to_ne_bytes(),
+        );
+    }
+    let total_len = buf.len() as u32;
+    buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    buf
 }
 
 pub fn encode_host_via(
@@ -1006,6 +1044,31 @@ mod linux_impl {
         parse_route_reply(&rbuf[..n as usize])
     }
 
+    fn ipv6_enable(dev: &str) -> std::result::Result<(), i32> {
+        let path = format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6");
+        let errno = |e: std::io::Error| -e.raw_os_error().unwrap_or(libc::EIO);
+        let cur = std::fs::read(&path).map_err(errno)?;
+        if cur.first() != Some(&b'1') {
+            return Ok(());
+        }
+        std::fs::write(&path, b"0\n").map_err(errno)
+    }
+
+    pub fn addr6_set(dev: &str, addr: Ipv6Addr, on: bool) -> std::result::Result<(), i32> {
+        let ifindex = lookup_ifindex(dev).map_err(|_| -libc::ENODEV)?;
+        if on {
+            ipv6_enable(dev)?;
+        }
+        let (fd, pid) = open_rtnetlink_socket(0, false).map_err(|_| -libc::EIO)?;
+        let msg = encode_addr6(on, 1, pid, ifindex, addr);
+        match send_and_await_ack(&fd, &msg, 1) {
+            Ok(0) => Ok(()),
+            Ok(rc) if !on && (rc == -libc::ENOENT || rc == -libc::EADDRNOTAVAIL) => Ok(()),
+            Ok(rc) => Err(rc),
+            Err(_) => Err(-libc::EIO),
+        }
+    }
+
     #[derive(Default)]
     pub struct KeptRoutes {
         sock: Option<(OwnedFd, u32)>,
@@ -1295,7 +1358,9 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{KeptRoutes, NetlinkRouteGuard, route_get_v4, spawn_netlink_wan_monitor};
+pub use linux_impl::{
+    KeptRoutes, NetlinkRouteGuard, addr6_set, route_get_v4, spawn_netlink_wan_monitor,
+};
 
 #[cfg(not(target_os = "linux"))]
 mod non_linux_stub {
@@ -1323,6 +1388,10 @@ mod non_linux_stub {
         Err(-libc::ENOSYS)
     }
 
+    pub fn addr6_set(_dev: &str, _addr: Ipv6Addr, _on: bool) -> std::result::Result<(), i32> {
+        Err(-libc::ENOSYS)
+    }
+
     #[derive(Default)]
     pub struct KeptRoutes;
 
@@ -1334,7 +1403,9 @@ mod non_linux_stub {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use non_linux_stub::{KeptRoutes, NetlinkRouteGuard, route_get_v4, spawn_netlink_wan_monitor};
+pub use non_linux_stub::{
+    KeptRoutes, NetlinkRouteGuard, addr6_set, route_get_v4, spawn_netlink_wan_monitor,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1362,6 +1433,35 @@ mod tests {
         assert_eq!(tried, routes);
         assert_eq!(got, [routes[0].clone(), routes[2].clone()]);
         assert!(install_each("tun0", &[], true, |_| unreachable!()).is_empty());
+    }
+
+    #[test]
+    fn the_tun_ipv6_address_is_the_doc_prefix_with_the_v4_address() {
+        assert_eq!(
+            tun_addr6_of(Ipv4Addr::new(10, 7, 0, 2)),
+            "2001:db8::a07:2".parse::<Ipv6Addr>().unwrap()
+        );
+        let a = tun_addr6_of(Ipv4Addr::new(10, 7, 0, 2));
+        let on = encode_addr6(true, 3, 9, 5, a);
+        assert_eq!(&on[0..4], &ne32(72));
+        assert_eq!(&on[4..6], &20u16.to_ne_bytes());
+        assert_eq!(&on[6..8], &0x0505u16.to_ne_bytes());
+        assert_eq!(&on[16..20], &[10, 128, 2, 0]);
+        assert_eq!(&on[20..24], &ne32(5));
+        assert_eq!(&on[24..26], &20u16.to_ne_bytes());
+        assert_eq!(&on[26..28], &2u16.to_ne_bytes());
+        assert_eq!(&on[28..44], &a.octets());
+        assert_eq!(&on[44..46], &20u16.to_ne_bytes());
+        assert_eq!(&on[46..48], &1u16.to_ne_bytes());
+        assert_eq!(&on[48..64], &a.octets());
+        assert_eq!(&on[64..66], &8u16.to_ne_bytes());
+        assert_eq!(&on[66..68], &8u16.to_ne_bytes());
+        assert_eq!(&on[68..72], &ne32(0x202));
+        let off = encode_addr6(false, 4, 9, 5, a);
+        assert_eq!(&off[0..4], &ne32(64));
+        assert_eq!(&off[4..6], &21u16.to_ne_bytes());
+        assert_eq!(&off[6..8], &0x0005u16.to_ne_bytes());
+        assert_eq!(&off[16..20], &[10, 128, 0, 0]);
     }
 
     #[test]

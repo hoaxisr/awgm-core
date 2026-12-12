@@ -455,6 +455,33 @@ fn warn_dropped(dropped: &[Dropped]) {
 struct PoolState {
     candidates: Vec<PoolNode>,
     active: Vec<usize>,
+    v6: HashSet<NodeId>,
+    skip6: HashMap<NodeId, i32>,
+    inflight6: HashSet<NodeId>,
+}
+
+type NodeId = (String, String);
+
+const PROBE6_GAP: i32 = 10;
+const PROBE6_TIMEOUT_MS: u64 = 4000;
+
+fn node_id(n: &PoolNode) -> NodeId {
+    (n.key.clone(), n.server.clone())
+}
+
+impl PoolState {
+    fn sync_v6(&mut self) {
+        let active: HashSet<NodeId> = self
+            .active
+            .iter()
+            .filter_map(|&i| self.candidates.get(i))
+            .map(node_id)
+            .collect();
+        self.v6.retain(|id| active.contains(id));
+        for (i, n) in self.candidates.iter_mut().enumerate() {
+            n.v6 = self.active.contains(&i) && self.v6.contains(&node_id(n));
+        }
+    }
 }
 
 /// Dynamic failover/load-balanced outbound pool driven by `fircd` stdin `nodes` commands.
@@ -470,6 +497,9 @@ impl FircPoolOutbound {
             state: RwLock::new(PoolState {
                 candidates: Vec::new(),
                 active: Vec::new(),
+                v6: HashSet::new(),
+                skip6: HashMap::new(),
+                inflight6: HashSet::new(),
             }),
             spread,
             rr: AtomicUsize::new(0),
@@ -480,11 +510,67 @@ impl FircPoolOutbound {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         g.candidates = candidates;
         g.active = active;
+        g.sync_v6();
     }
 
     fn set_active(&self, active: Vec<usize>) {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         g.active = active;
+        g.sync_v6();
+    }
+
+    fn v6_due(&self) -> Vec<(NodeId, String, OutboundRef)> {
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut due = Vec::new();
+        for i in g.active.clone() {
+            let Some(n) = g.candidates.get(i) else {
+                continue;
+            };
+            let id = node_id(n);
+            let (name, ob) = (n.name.clone(), Arc::clone(&n.outbound));
+            if g.inflight6.contains(&id) {
+                continue;
+            }
+            let skip = g.skip6.get(&id).copied().unwrap_or(0);
+            if !g.v6.contains(&id) && skip > 0 {
+                g.skip6.insert(id, skip - 1);
+                continue;
+            }
+            g.inflight6.insert(id.clone());
+            due.push((id, name, ob));
+        }
+        due
+    }
+
+    fn set_v6(&self, id: &NodeId, ok: bool) -> Option<(bool, bool)> {
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        g.inflight6.remove(id);
+        let active = g
+            .active
+            .iter()
+            .filter_map(|&i| g.candidates.get(i))
+            .any(|n| &node_id(n) == id);
+        if !active {
+            return None;
+        }
+        let was = g.v6.contains(id);
+        if ok {
+            g.v6.insert(id.clone());
+        } else {
+            g.v6.remove(id);
+        }
+        g.skip6.insert(id.clone(), PROBE6_GAP - 1);
+        g.sync_v6();
+        Some((was, ok))
+    }
+
+    fn any_v6(&self) -> bool {
+        !self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .v6
+            .is_empty()
     }
 
     fn snapshot_candidates(&self) -> (Vec<PoolNode>, Vec<usize>) {
@@ -520,25 +606,33 @@ impl FircPoolOutbound {
         preserved.truncate(max_active);
         g.candidates = candidates;
         g.active = preserved;
+        g.sync_v6();
     }
 
     fn pick_node(&self, target: &TargetAddr, client_ip: Option<IpAddr>) -> Option<OutboundRef> {
         let g = self.state.read().unwrap_or_else(|e| e.into_inner());
-        if g.active.is_empty() {
+        let want6 = matches!(target, TargetAddr::Ip(sa) if sa.is_ipv6());
+        let active: Vec<usize> = g
+            .active
+            .iter()
+            .copied()
+            .filter(|&i| !want6 || g.candidates.get(i).is_some_and(|n| n.v6))
+            .collect();
+        if active.is_empty() {
             return None;
         }
-        let slot = if g.active.len() == 1 {
+        let slot = if active.len() == 1 {
             0
         } else {
             match self.spread {
-                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % g.active.len(),
+                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % active.len(),
                 SpreadMode::Site => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     match target {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
                         TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
                     }
-                    (h.finish() as usize) % g.active.len()
+                    (h.finish() as usize) % active.len()
                 }
                 SpreadMode::SiteClient => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -547,11 +641,11 @@ impl FircPoolOutbound {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
                         TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
                     }
-                    (h.finish() as usize) % g.active.len()
+                    (h.finish() as usize) % active.len()
                 }
             }
         };
-        let idx = g.active[slot];
+        let idx = active[slot];
         g.candidates.get(idx).map(|n| Arc::clone(&n.outbound))
     }
 }
@@ -1296,9 +1390,6 @@ fn build_nodes_from_lines(
                     format!("{host}:0")
                 }
             };
-            // `fircd` interprets `Active.v6` as IPv6-egress tunnel capability (`pool.c:313`),
-            // NOT the server's own IP literal family; keep `false` until TUN IPv6 forwarding
-            // and an IPv6 destination egress probe (`probe6`) exist.
             let is_v6 = false;
             let hosts = node_hosts(&item.outbound);
             match build_leaf_outbound(&item.outbound, dial_opts.clone()) {
@@ -2011,6 +2102,43 @@ fn keep_server_out(
     }
 }
 
+type V6Result = (NodeId, String, Option<String>);
+
+fn spawn_probe6(pool: &FircPoolOutbound, tx: &tokio::sync::mpsc::UnboundedSender<V6Result>) {
+    for (id, name, ob) in pool.v6_due() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let r = awgm_outbound::probe6_builtin_targets(ob, PROBE6_TIMEOUT_MS).await;
+            let _ = tx.send((id, name, r.err().map(|e| format!("{e:#}"))));
+        });
+    }
+}
+
+fn sync_addr6(pool: &FircPoolOutbound, dev: &str, v4: Option<Ipv4Addr>, on: &mut bool) {
+    let Some(v4) = v4 else {
+        return;
+    };
+    let want = pool.any_v6();
+    if want == *on {
+        return;
+    }
+    let a = crate::netlink::tun_addr6_of(v4);
+    match crate::netlink::addr6_set(dev, a, want) {
+        Ok(()) => {
+            *on = want;
+            log::info!(
+                "{dev}: IPv6 address {a}/128 {}",
+                if want { "added" } else { "removed" }
+            );
+        }
+        Err(rc) => log::warn!(
+            "{dev}: IPv6 address {a}/128 not {}: {}",
+            if want { "added" } else { "removed" },
+            std::io::Error::from_raw_os_error(-rc)
+        ),
+    }
+}
+
 struct ActiveProbe {
     is_select: bool,
     handle: JoinHandle<ProbeOutcome>,
@@ -2031,7 +2159,8 @@ fn apply_nodes(
     if cfg.no_probe || new_nodes.len() <= 1 {
         let new_active = select_unique_index_prefix(&new_nodes, cfg.active);
         pool.set_candidates_and_active(new_nodes.clone(), new_active.clone());
-        emit_active_event(emitter, &new_nodes, &new_active);
+        let (cands, _) = pool.snapshot_candidates();
+        emit_active_event(emitter, &cands, &new_active);
     } else {
         pool.replace_candidates_preserving_active(new_nodes.clone(), cfg.active);
         let max_act = cfg.active;
@@ -2467,6 +2596,10 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
 
     let mut running_inbounds: HashMap<u16, RunningInbound> = HashMap::new();
     let mut nodes_gen: u64 = 0;
+    let (v6_tx, mut v6_rx) = tokio::sync::mpsc::unbounded_channel::<V6Result>();
+    let tun_v4: Option<Ipv4Addr> = cfg.addr.split('/').next().and_then(|a| a.parse().ok());
+    let mut addr6_on = false;
+    spawn_probe6(&pool, &v6_tx);
     let (pin_tx, mut pin_rx) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Vec<PoolNode>, usize, bool)>();
     let mut last_tcp_tx: u64 = 0;
@@ -2539,6 +2672,25 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         }
                     }
                 }
+                sync_addr6(&pool, &actual_dev, tun_v4, &mut addr6_on);
+                spawn_probe6(&pool, &v6_tx);
+            }
+            Some((id, name, err)) = v6_rx.recv() => {
+                if let Some((was, now)) = pool.set_v6(&id, err.is_none()) {
+                    if now && !was {
+                        log::info!("node {name} carries IPv6");
+                    } else if !now && was {
+                        log::info!(
+                            "node {name} no longer carries IPv6: {}",
+                            err.as_deref().unwrap_or("")
+                        );
+                    }
+                    if now != was {
+                        let (cands, act) = pool.snapshot_candidates();
+                        emit_active_event(&emitter, &cands, &act);
+                    }
+                }
+                sync_addr6(&pool, &actual_dev, tun_v4, &mut addr6_on);
             }
             _ = stats_tick.tick() => {
                 if cfg.control {
@@ -2582,6 +2734,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                 }
             }
             _ = health_tick.tick() => {
+                spawn_probe6(&pool, &v6_tx);
                 let (cand_len, _) = pool.counts();
                 if cand_len > 0 && probe_task.is_none() {
                     let (cands, act) = pool.snapshot_candidates();
@@ -2600,6 +2753,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                     let now: Vec<PoolNode> = all.into_iter().filter(node_is_pinned).collect();
                     if now.len() > ready_n || !published {
                         apply_nodes(&pool, &emitter, &cfg, &mut probe_task, &mut probe_gen, now);
+                        sync_addr6(&pool, &actual_dev, tun_v4, &mut addr6_on);
+                        spawn_probe6(&pool, &v6_tx);
                     }
                 }
             }
@@ -2624,6 +2779,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         let ready_n = ready.len();
                         if published {
                             apply_nodes(&pool, &emitter, &cfg, &mut probe_task, &mut probe_gen, ready);
+                            sync_addr6(&pool, &actual_dev, tun_v4, &mut addr6_on);
+                            spawn_probe6(&pool, &v6_tx);
                         }
                         if !todo.is_empty() {
                             let tx = pin_tx.clone();
@@ -3318,6 +3475,55 @@ mod tests {
         assert!(covered(a, &r("10.93.0.3/32")));
         assert!(!covered(Ipv4Addr::new(10, 93, 0, 4), &r("10.93.0.3/32")));
         assert!(!covered(a, &r("::/0")));
+    }
+
+    #[test]
+    fn ipv6_flows_go_only_to_active_nodes_that_carry_ipv6() {
+        let ob: OutboundRef = Arc::new(BlockOutbound::new("b".to_string()));
+        let mk = |index: i32| PoolNode {
+            index,
+            key: format!("k{index}"),
+            name: format!("n{index}"),
+            kind: "Reject",
+            server: format!("192.0.2.{index}:443"),
+            hosts: Vec::new(),
+            outbound: Arc::clone(&ob),
+            v6: false,
+        };
+        let pool = FircPoolOutbound::new(SpreadMode::Connection);
+        pool.set_candidates_and_active(vec![mk(0), mk(1), mk(2)], vec![0, 1]);
+        let t6 = TargetAddr::from_host_port("[2001:db8::9]", 80);
+        let t4 = TargetAddr::from_host_port("192.0.2.9", 80);
+        assert!(pool.pick_node(&t6, None).is_none());
+        assert!(pool.pick_node(&t4, None).is_some());
+
+        let due: Vec<NodeId> = pool.v6_due().into_iter().map(|d| d.0).collect();
+        assert_eq!(due, [node_id(&mk(0)), node_id(&mk(1))]);
+        assert!(pool.v6_due().is_empty());
+        assert_eq!(pool.set_v6(&node_id(&mk(1)), true), Some((false, true)));
+        assert_eq!(pool.set_v6(&node_id(&mk(0)), false), Some((false, false)));
+        assert_eq!(pool.set_v6(&node_id(&mk(2)), true), None);
+        assert!(pool.any_v6());
+        let (c, _) = pool.snapshot_candidates();
+        assert_eq!(
+            c.iter().map(|n| n.v6).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        for _ in 0..20 {
+            assert!(pool.pick_node(&t6, None).is_some());
+        }
+
+        for _ in 0..(PROBE6_GAP - 1) {
+            let due: Vec<NodeId> = pool.v6_due().into_iter().map(|d| d.0).collect();
+            assert_eq!(due, [node_id(&mk(1))]);
+            pool.set_v6(&node_id(&mk(1)), true);
+        }
+        let due: Vec<NodeId> = pool.v6_due().into_iter().map(|d| d.0).collect();
+        assert_eq!(due, [node_id(&mk(0)), node_id(&mk(1))]);
+
+        pool.set_active(vec![0]);
+        assert!(!pool.any_v6());
+        assert!(pool.pick_node(&t6, None).is_none());
     }
 
     #[test]

@@ -43,6 +43,8 @@ use ack_frequency::AckFrequencyState;
 mod assembler;
 pub use assembler::Chunk;
 
+mod chrome;
+
 mod cid_state;
 use cid_state::CidState;
 
@@ -270,6 +272,7 @@ impl Connection {
         let side = connection_side.side();
         let initial_space = PacketSpace {
             crypto: Some(crypto.initial_keys(&init_cid, side)),
+            next_packet_number: u64::from(config.chrome_parrot && side.is_client()),
             ..PacketSpace::new(now)
         };
         let state = State::Handshake(state::Handshake {
@@ -582,7 +585,11 @@ impl Connection {
                 // We need to send 1 more datagram and extend the buffer for that.
 
                 // Is 1 more datagram allowed?
-                if num_datagrams >= max_datagrams {
+                if num_datagrams >= max_datagrams
+                    || (self.config.chrome_parrot
+                        && self.side.is_client()
+                        && builder_storage.as_ref().is_some_and(|b| !b.short_header))
+                {
                     // No more datagrams allowed
                     break;
                 }
@@ -785,7 +792,9 @@ impl Connection {
                 ack_eliciting,
                 self,
             )?);
-            coalesce = coalesce && !builder.short_header;
+            coalesce = coalesce
+                && !builder.short_header
+                && !(self.config.chrome_parrot && self.side.is_client());
 
             // https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
             pad_datagram |=
@@ -2505,7 +2514,7 @@ impl Connection {
                 self.rem_handshake_cid = rem_cid;
 
                 let space = &mut self.spaces[SpaceId::Initial];
-                if let Some(info) = space.take(0) {
+                if let Some(info) = space.take(u64::from(self.config.chrome_parrot)) {
                     self.on_packet_acked(now, info);
                 };
 
@@ -3260,8 +3269,36 @@ impl Connection {
             }
         }
 
+        let parrot = self.config.chrome_parrot && self.side.is_client();
+        let mut crypto_done = parrot && space_id == SpaceId::Handshake && sent.largest_acked.is_some();
+        let split = match space.pending.crypto.front() {
+            Some(front) if parrot && space_id == SpaceId::Initial && front.offset == 0 => {
+                chrome::crypto_split(front.data.len(), max_size - buf.len(), &mut self.rng)
+            }
+            _ => None,
+        };
+        if let Some((first, last)) = split {
+            let mut frame = space.pending.crypto.pop_front().unwrap();
+            let tail = frame::Crypto {
+                offset: (frame.data.len() - last) as u64,
+                data: frame.data.split_off(frame.data.len() - last),
+            };
+            let head = frame::Crypto {
+                offset: 0,
+                data: frame.data.split_to(first),
+            };
+            frame.offset = first as u64;
+            space.pending.crypto.push_front(frame);
+            for cf in [head, tail] {
+                cf.encode(buf);
+                self.stats.frame_tx.crypto += 1;
+                sent.retransmits.get_or_create().crypto.push_back(cf);
+            }
+            crypto_done = true;
+        }
+
         // CRYPTO
-        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
+        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt && !crypto_done {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
                 None => break,

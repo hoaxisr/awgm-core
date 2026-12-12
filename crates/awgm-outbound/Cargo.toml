@@ -52,3 +52,5 @@ awgm-desync = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 awgm-desync.workspace = true
+quinn-proto = { workspace = true, features = ["rustls-ring"] }
+rustls = { workspace = true, features = ["ring"] }

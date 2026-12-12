@@ -172,6 +172,8 @@ impl Hy2Quic {
         }
         if self.parrot {
             t.max_concurrent_uni_streams(103u32.into());
+            t.min_mtu(1250);
+            t.chrome_parrot(true);
         }
         if let Some(mtu) = self.initial_mtu {
             t.initial_mtu(mtu);
@@ -1437,7 +1439,14 @@ mod tests {
         );
     }
 
-    async fn first_initial(extra: serde_json::Value) -> (usize, usize, Vec<u8>) {
+    struct Flight {
+        dcid: usize,
+        scid: usize,
+        hello: Vec<u8>,
+        packets: Vec<(usize, awgm_desync::parser::QuicInitialDecrypted)>,
+    }
+
+    async fn first_initial(extra: serde_json::Value) -> Flight {
         let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "127.0.0.1",
             "server_port": server.local_addr().unwrap().port(), "password": "x",
@@ -1458,21 +1467,49 @@ mod tests {
         });
         let mut buf = vec![0u8; 2048];
         let mut reasm = awgm_desync::parser::QuicCryptoReassembler::new();
-        let mut cids = None;
+        let mut packets = Vec::new();
         loop {
             let (n, _) = tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
             let d = awgm_desync::parser::decrypt_quic_initial(&buf[..n]).unwrap();
-            cids.get_or_insert((d.header.dcid.len(), d.header.scid.len()));
-            if reasm.add_decrypted_initial(&d).unwrap() {
+            let done = reasm.add_decrypted_initial(&d).unwrap();
+            packets.push((n, d));
+            if done {
                 break;
             }
         }
         dial.abort();
-        let (dcid, scid) = cids.unwrap();
-        (dcid, scid, reasm.handshake_bytes().unwrap().to_vec())
+        Flight {
+            dcid: packets[0].1.header.dcid.len(),
+            scid: packets[0].1.header.scid.len(),
+            hello: reasm.handshake_bytes().unwrap().to_vec(),
+            packets,
+        }
+    }
+
+    fn covered(d: &awgm_desync::parser::QuicInitialDecrypted) -> Vec<(usize, usize)> {
+        let mut r: Vec<(usize, usize)> = d
+            .crypto_frames
+            .iter()
+            .map(|c| (c.offset, c.offset + c.data.len()))
+            .collect();
+        r.sort();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in r {
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    fn in_order(d: &awgm_desync::parser::QuicInitialDecrypted) -> bool {
+        d.crypto_frames
+            .windows(2)
+            .all(|w| w[0].offset < w[1].offset)
     }
 
     fn hello_exts(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
@@ -1508,10 +1545,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_flight_parrots_chrome_by_default() {
-        let (dcid, scid, hello) = first_initial(serde_json::json!({})).await;
-        assert_eq!(dcid, 8);
-        assert_eq!(scid, 0);
-        let exts = hello_exts(&hello);
+        let f = first_initial(serde_json::json!({})).await;
+        assert_eq!(f.dcid, 8);
+        assert_eq!(f.scid, 0);
+        let exts = hello_exts(&f.hello);
         assert!(exts.iter().any(|(k, _)| *k == 0xca34));
         let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
         let get = |id: u64| tp.iter().find(|(k, _)| *k == id).map(|(_, v)| v.clone());
@@ -1524,11 +1561,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_parrot_lays_out_initials_like_chrome() {
+        let f = first_initial(serde_json::json!({})).await;
+        let total = f.hello.len();
+        assert_eq!(f.packets.len(), 2);
+        assert!(f.packets.iter().all(|(n, _)| *n == 1250));
+        let pns: Vec<u64> = f.packets.iter().map(|(_, d)| d.packet_number).collect();
+        assert_eq!(pns, [1, 2]);
+        let first = covered(&f.packets[0].1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].0, 0);
+        assert!((55..87).contains(&first[0].1));
+        assert_eq!(first[1].1, total);
+        assert_eq!(covered(&f.packets[1].1), [(first[0].1, first[1].0)]);
+        for (_, d) in &f.packets {
+            assert!(d.crypto_frames.len() >= 3);
+            assert!(d.other_frames.iter().filter(|b| **b == 0x01).count() >= 2);
+            assert!(d.other_frames.iter().all(|b| *b == 0x01));
+        }
+        assert!(f.packets.iter().any(|(_, d)| !in_order(d)));
+    }
+
+    fn packets(d: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < d.len() {
+            if d[i] & 0x80 == 0 {
+                out.push((4, &d[i..]));
+                break;
+            }
+            let start = i;
+            let t = (d[i] >> 4) & 3;
+            i += 5;
+            i += 1 + d[i] as usize;
+            i += 1 + d[i] as usize;
+            if t == 0 {
+                let (tl, n) = awgm_desync::parser::read_varint(d, i).unwrap();
+                i += n + tl as usize;
+            }
+            let (ln, n) = awgm_desync::parser::read_varint(d, i).unwrap();
+            i += n + ln as usize;
+            out.push((t, &d[start..i]));
+        }
+        out
+    }
+
+    fn packet_kinds(d: &[u8]) -> Vec<u8> {
+        packets(d).into_iter().map(|(t, _)| t).collect()
+    }
+
+    async fn handshake_flight(extra: serde_json::Value, split: bool) -> Vec<(usize, Vec<u8>)> {
+        use p256::pkcs8::EncodePrivateKey;
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let cert = awgm_crypto::tls::generate_self_signed_p256_cert(&key).unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(awgm_crypto::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into()),
+                )
+                .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qcfg = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let server = quinn::Endpoint::new(
+            new_pure_endpoint_config().unwrap(),
+            Some(quinn::ServerConfig::with_crypto(Arc::new(qcfg))),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        up.connect(server.local_addr().unwrap()).await.unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (r, l) = (relay.clone(), log.clone());
+        let pump = tokio::spawn(async move {
+            let (mut a, mut b) = (vec![0u8; 2048], vec![0u8; 2048]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = r.recv_from(&mut a) => {
+                        client = Some(from);
+                        l.lock().unwrap().push((n, packet_kinds(&a[..n])));
+                        let _ = up.send(&a[..n]).await;
+                    }
+                    Ok(n) = up.recv(&mut b) => {
+                        if let Some(c) = client {
+                            let ps = packets(&b[..n]);
+                            if split && ps.len() > 1 && ps[0].0 == 0 {
+                                let at = ps.iter().take_while(|(t, _)| *t == 0).map(|(_, p)| p.len()).sum();
+                                let _ = r.send_to(&b[..at], c).await;
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let _ = r.send_to(&b[at..n], c).await;
+                            } else {
+                                let _ = r.send_to(&b[..n], c).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "127.0.0.1",
+            "server_port": relay.local_addr().unwrap().port(), "password": "x",
+            "tls": {"enabled": true, "server_name": "hy2.example.com", "insecure": true}});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        let ob = Hysteria2Outbound::from_config(
+            &serde_json::from_value(v).unwrap(),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let dial = tokio::spawn(async move {
+            let _ = ob
+                .dial_tcp(&TargetAddr::Domain("example.com".into(), 80))
+                .await;
+        });
+        let incoming = tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), incoming)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        dial.abort();
+        pump.abort();
+        let all = log.lock().unwrap().clone();
+        all.into_iter()
+            .take_while(|(_, k)| !k.contains(&4))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_parrot_handshake_sends_one_packet_per_datagram_and_its_ack_apart() {
+        let flight = handshake_flight(serde_json::json!({}), false).await;
+        assert!(flight.iter().all(|(_, k)| k.len() == 1));
+        assert!(
+            flight
+                .iter()
+                .filter(|(_, k)| k[0] == 0)
+                .all(|(n, _)| *n == 1250)
+        );
+        let hs: Vec<usize> = flight
+            .iter()
+            .filter(|(_, k)| k[0] == 2)
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(hs.len(), 2);
+        assert!(hs[0] < hs[1]);
+    }
+
+    #[tokio::test]
+    async fn the_parrot_handshake_survives_a_server_that_sends_initial_and_handshake_apart() {
+        let flight = handshake_flight(serde_json::json!({}), true).await;
+        assert!(flight.iter().all(|(_, k)| k.len() == 1));
+        assert!(
+            flight
+                .iter()
+                .filter(|(_, k)| k[0] == 0)
+                .all(|(n, _)| *n == 1250)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_parrot_the_client_coalesces_its_handshake() {
+        let flight =
+            handshake_flight(serde_json::json!({"disable_chrome_parrot": true}), false).await;
+        assert!(flight.iter().any(|(_, k)| k.len() > 1));
+    }
+
+    #[tokio::test]
     async fn disable_chrome_parrot_keeps_the_plain_quic_flight() {
-        let (_, scid, hello) =
-            first_initial(serde_json::json!({"disable_chrome_parrot": true})).await;
-        assert!(scid > 0);
-        let exts = hello_exts(&hello);
+        let f = first_initial(serde_json::json!({"disable_chrome_parrot": true})).await;
+        assert!(f.scid > 0);
+        assert_eq!(f.packets[0].1.packet_number, 0);
+        assert!(f.packets.iter().all(|(_, d)| d.crypto_frames.len() == 1));
+        assert_eq!(covered(&f.packets[0].1)[0].0, 0);
+        let exts = hello_exts(&f.hello);
         assert!(!exts.iter().any(|(k, _)| *k == 0xca34));
         let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
         assert!(!tp.iter().any(|(k, _)| *k == 0x3128));

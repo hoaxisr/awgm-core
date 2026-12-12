@@ -727,6 +727,12 @@ impl Iter {
     }
 }
 
+impl Iter {
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl Iterator for Iter {
     type Item = Result<Frame, InvalidFrame>;
     fn next(&mut self) -> Option<Self::Item> {

@@ -258,7 +258,22 @@ impl PacketBuilder {
         buffer: &mut Vec<u8>,
     ) -> (usize, bool) {
         let pad = buffer.len() < self.min_size;
-        if pad {
+        let payload_start = self.partial_encode.start + self.partial_encode.header_len;
+        if pad
+            && self.space == SpaceId::Initial
+            && conn.config.chrome_parrot
+            && conn.side.is_client()
+        {
+            if let Some(payload) = super::chrome::chaos(
+                &buffer[payload_start..],
+                self.min_size - payload_start,
+                &mut conn.rng,
+            ) {
+                buffer.truncate(payload_start);
+                buffer.extend_from_slice(&payload);
+            }
+        }
+        if buffer.len() < self.min_size {
             trace!("PADDING * {}", self.min_size - buffer.len());
             buffer.resize(self.min_size, 0);
         }

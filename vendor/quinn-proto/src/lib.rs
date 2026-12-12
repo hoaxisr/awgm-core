@@ -18,6 +18,7 @@
 #![warn(unreachable_pub)]
 #![allow(clippy::cognitive_complexity)]
 #![allow(clippy::too_many_arguments)]
+#![allow(warnings)]
 #![warn(clippy::use_self)]
 
 use std::{

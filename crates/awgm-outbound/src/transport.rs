@@ -542,6 +542,7 @@ pub fn build_utls_client_config_from_tls(
             ech_config_list,
             pq_enabled: true,
             record_fragment: tls.fragment || tls.record_fragment,
+            quic_parrot: false,
         },
         ech_query_domain,
     ))

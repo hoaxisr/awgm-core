@@ -1527,6 +1527,7 @@ mod tests {
             ech_config_list: None,
             pq_enabled: true,
             record_fragment: false,
+            quic_parrot: false,
         }));
 
         let tp = TransportParameters::read(Side::Client, &mut io::Cursor::new(&[][..])).unwrap();

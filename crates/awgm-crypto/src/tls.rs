@@ -1205,6 +1205,7 @@ pub async fn probe_tls_with_options(
             ech_config_list,
             pq_enabled: true,
             record_fragment: false,
+            quic_parrot: false,
         };
         let t1 = Instant::now();
         let tls_stream = match tokio::time::timeout(

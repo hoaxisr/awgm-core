@@ -58,6 +58,28 @@ pub const EXT_PSK_MODES: u16 = 0x002d;
 pub const EXT_KEY_SHARE: u16 = 0x0033;
 pub const EXT_QUIC_TRANSPORT_PARAMS: u16 = 0x0039;
 pub const EXT_ALPS_NEW: u16 = 0x44cd;
+const EXT_TRUST_ANCHORS: u16 = 0xca34;
+
+fn chrome_trust_anchors() -> Vec<u8> {
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    for last in [0x01, 0x06, 0x0d, 0x0e, 0x0f, 0x12, 0x13, 0x14] {
+        ids.push(vec![0x82, 0xdf, 0x13, 0x02, last]);
+    }
+    for last in [0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x12, 0x13] {
+        ids.push(vec![0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, last]);
+    }
+    for last in [
+        0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f,
+    ] {
+        ids.push(vec![0xd6, 0x79, 0x09, last]);
+    }
+    ids.sort();
+    let list: Vec<u8> = ids
+        .iter()
+        .flat_map(|id| std::iter::once(id.len() as u8).chain(id.iter().copied()))
+        .collect();
+    [&(list.len() as u16).to_be_bytes()[..], &list].concat()
+}
 pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 
 const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
@@ -230,6 +252,7 @@ pub struct UtlsClientConfig {
     pub pq_enabled: bool,
     /// Fragment the initial TLS ClientHello record into small records (TCP only).
     pub record_fragment: bool,
+    pub quic_parrot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -982,7 +1005,7 @@ impl UtlsTls13Engine {
             entries.extend_from_slice(&share);
             self.sent_key_share_groups.push(group);
         } else {
-            if self.effective_fp.uses_grease() {
+            if self.grease_on() {
                 // RFC 8446 §4.2.8 + RFC 8701 §3.1: the GREASE key_share group MUST match
                 // the GREASE group advertised in `supported_groups` (OpenSSL strictly enforces this).
                 entries.extend_from_slice(&self.grease[1].to_be_bytes());
@@ -1024,12 +1047,17 @@ impl UtlsTls13Engine {
         hrr_group: Option<u16>,
         hrr_cookie: Option<&[u8]>,
     ) -> Result<()> {
-        let uses_grease = self.effective_fp.uses_grease();
-        let outer_suites = browser_cipher_suites(
-            self.effective_fp,
-            uses_grease.then_some(self.grease[0]),
-            self.is_quic,
-        );
+        let uses_grease = self.grease_on();
+        let parrot = self.parrot();
+        let outer_suites = if parrot {
+            vec![0x1301, 0x1302, 0x1303]
+        } else {
+            browser_cipher_suites(
+                self.effective_fp,
+                uses_grease.then_some(self.grease[0]),
+                self.is_quic,
+            )
+        };
         let inner_suites =
             inner_tls13_suites_for(self.effective_fp, crate::tls::prefer_chacha20_cipher());
 
@@ -1104,14 +1132,17 @@ impl UtlsTls13Engine {
         }
 
         // status_request (0x0005) & signed_certificate_timestamp (0x0012)
-        core_exts.push((EXT_STATUS_REQUEST, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
-        core_exts.push((EXT_SCT, Vec::new()));
+        if !parrot {
+            core_exts.push((EXT_STATUS_REQUEST, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
+            core_exts.push((EXT_SCT, Vec::new()));
+        }
 
         // signature_algorithms (0x000d)
-        core_exts.push((
-            EXT_SIGNATURE_ALGORITHMS,
-            encode_u16_list(browser_signature_algorithms(self.effective_fp)),
-        ));
+        let mut sigs = browser_signature_algorithms(self.effective_fp).to_vec();
+        if parrot {
+            sigs.push(0x0201);
+        }
+        core_exts.push((EXT_SIGNATURE_ALGORITHMS, encode_u16_list(&sigs)));
 
         // psk_key_exchange_modes (0x002d)
         core_exts.push((EXT_PSK_MODES, vec![0x01, 0x01]));
@@ -1149,6 +1180,11 @@ impl UtlsTls13Engine {
             // ALPS payload: u16 list len + u8 "h2" len + b"h2"
             core_exts.push((EXT_ALPS_NEW, vec![0x00, 0x03, 0x02, b'h', b'2']));
             self.alps_offered = true;
+        }
+
+        if parrot && let Some(alpn_body) = encode_alpn_body(&self.cfg.alpn) {
+            core_exts.push((EXT_ALPS_NEW, alpn_body));
+            core_exts.push((EXT_TRUST_ANCHORS, chrome_trust_anchors()));
         }
 
         // key_share (0x0033)
@@ -1393,6 +1429,14 @@ impl UtlsTls13Engine {
         }
 
         Ok(())
+    }
+
+    fn parrot(&self) -> bool {
+        self.is_quic && self.cfg.quic_parrot
+    }
+
+    fn grease_on(&self) -> bool {
+        self.effective_fp.uses_grease() && !self.parrot()
     }
 
     pub fn take_handshake_out(&mut self) -> Vec<u8> {
@@ -3209,6 +3253,92 @@ mod tests {
         out
     }
 
+    fn parrot_hello() -> Vec<u8> {
+        let cfg = UtlsClientConfig {
+            fingerprint: UtlsFingerprint::Chrome,
+            server_name: "hy2.example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h3".to_string()],
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: true,
+            record_fragment: false,
+            quic_parrot: true,
+        };
+        UtlsTls13Engine::new(cfg, true, Some(b"TP".to_vec()))
+            .unwrap()
+            .take_handshake_out()
+    }
+
+    fn u16_list(b: &[u8]) -> Vec<u16> {
+        b.chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn the_quic_parrot_hello_is_chrome_quic_and_not_the_tcp_hello() {
+        let ch = parrot_hello();
+        let sid = ch[4 + 2 + 32] as usize;
+        let at = 4 + 2 + 32 + 1 + sid;
+        let n = u16::from_be_bytes([ch[at], ch[at + 1]]) as usize;
+        assert_eq!(u16_list(&ch[at + 2..at + 2 + n]), [0x1301, 0x1302, 0x1303]);
+        let exts = extract_ch_extensions(&ch);
+        let mut kinds: Vec<u16> = exts.iter().map(|(t, _)| *t).collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            [
+                0x0000, 0x000a, 0x000d, 0x0010, 0x001b, 0x002b, 0x002d, 0x0033, 0x0039, 0x44cd,
+                0xca34, 0xfe0d
+            ]
+        );
+        let get = |t: u16| exts.iter().find(|(k, _)| *k == t).unwrap().1.clone();
+        assert_eq!(
+            u16_list(&get(0x000a)[2..]),
+            [0x11ec, 0x001d, 0x0017, 0x0018]
+        );
+        assert_eq!(
+            u16_list(&get(0x000d)[2..]),
+            [
+                0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201
+            ]
+        );
+        assert_eq!(get(0x002b), [0x02, 0x03, 0x04]);
+        assert_eq!(get(0x002d), [0x01, 0x01]);
+        assert_eq!(get(0x001b), [0x02, 0x00, 0x02]);
+        assert_eq!(get(0x0010), [0x00, 0x03, 0x02, b'h', b'3']);
+        assert_eq!(get(0x44cd), [0x00, 0x03, 0x02, b'h', b'3']);
+        assert_eq!(get(0x0039), b"TP");
+        let anchors = "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d679090804d679090a04d679090b04d679090c04d679090d04d679090f";
+        let hex: String = get(0xca34).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, anchors);
+        let ks = get(0x0033);
+        let mut p = 2;
+        let mut shares = Vec::new();
+        while p + 4 <= ks.len() {
+            let g = u16::from_be_bytes([ks[p], ks[p + 1]]);
+            let l = u16::from_be_bytes([ks[p + 2], ks[p + 3]]) as usize;
+            shares.push((g, l));
+            p += 4 + l;
+        }
+        assert_eq!(shares, [(0x11ec, 1216), (0x001d, 32)]);
+        assert!([186, 218, 250, 282].contains(&(get(0xfe0d).len())));
+    }
+
+    #[test]
+    fn the_quic_parrot_shuffles_its_extensions() {
+        let order = || -> Vec<u16> {
+            extract_ch_extensions(&parrot_hello())
+                .iter()
+                .map(|(t, _)| *t)
+                .collect()
+        };
+        let first = order();
+        assert!((0..10).any(|_| order() != first));
+    }
+
     #[test]
     fn chrome_firefox_safari_client_hello_includes_grease_pq_compress_and_ech() {
         let verifier = build_server_cert_verifier(true, &[], None).unwrap();
@@ -3229,6 +3359,7 @@ mod tests {
                 ech_config_list: None,
                 pq_enabled: true,
                 record_fragment: false,
+                quic_parrot: false,
             };
             let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
             let ch = eng.take_handshake_out();
@@ -3341,6 +3472,7 @@ mod tests {
             ech_config_list: Some(ech_list),
             pq_enabled: true,
             record_fragment: false,
+            quic_parrot: false,
         };
         let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
         let ch_hs = eng.take_handshake_out();
@@ -3445,6 +3577,7 @@ mod tests {
             ech_config_list: None,
             pq_enabled: true,
             record_fragment: false,
+            quic_parrot: false,
         };
         let mut cli = connect_utls_tls13(client_io, utls_cfg).await.unwrap();
         cli.write_all(b"ping-tls13").await.unwrap();
@@ -3511,6 +3644,7 @@ mod tests {
             ech_config_list: None,
             pq_enabled: true,
             record_fragment: true,
+            quic_parrot: false,
         };
         let mut cli = connect_utls(client_io, utls_cfg).await.unwrap();
         assert_eq!(cli.info().alpn.as_deref(), Some(&b"h2"[..]));

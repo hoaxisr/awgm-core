@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use awgm_desync::parser::{QuicCryptoReassembler, decrypt_quic_initial};
+use awgm_desync::parser::{QuicCryptoReassembler, decrypt_quic_initial, read_varint};
 use awgm_router::Sniffer;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(300);
@@ -76,9 +76,14 @@ pub(crate) fn has_packet(list: &[Sniffer]) -> bool {
     list.is_empty() || list.iter().any(|s| PACKET_DEFAULT.contains(s))
 }
 
+#[cfg(test)]
 pub(crate) fn packet(pkts: &[&[u8]], list: &[Sniffer]) -> Peek {
+    packet_sniff(pkts, list).0
+}
+
+pub(crate) fn packet_sniff(pkts: &[&[u8]], list: &[Sniffer]) -> (Peek, Option<String>) {
     let Some(&data) = pkts.first() else {
-        return Peek::More;
+        return (Peek::More, None);
     };
     let list = if list.is_empty() {
         PACKET_DEFAULT
@@ -89,11 +94,11 @@ pub(crate) fn packet(pkts: &[&[u8]], list: &[Sniffer]) -> Peek {
     for s in list {
         let hit = match s {
             Sniffer::Quic => match quic(pkts) {
-                Peek::More => {
+                (Peek::More, _) => {
                     more = true;
                     None
                 }
-                Peek::Miss => None,
+                (Peek::Miss, _) => None,
                 found => return found,
             },
             Sniffer::Dns => dns_query(data).then_some("dns"),
@@ -106,34 +111,155 @@ pub(crate) fn packet(pkts: &[&[u8]], list: &[Sniffer]) -> Peek {
             _ => None,
         };
         if let Some(p) = hit {
-            return Peek::Found(p, None);
+            return (Peek::Found(p, None), None);
         }
     }
-    if more { Peek::More } else { Peek::Miss }
+    (if more { Peek::More } else { Peek::Miss }, None)
 }
 
-fn quic(pkts: &[&[u8]]) -> Peek {
+fn quic(pkts: &[&[u8]]) -> (Peek, Option<String>) {
     let mut reasm = None;
     for (i, p) in pkts.iter().enumerate() {
         let added = decrypt_quic_initial(p).and_then(|d| {
-            reasm
-                .get_or_insert_with(QuicCryptoReassembler::new)
-                .add_decrypted_initial(&d)
+            let r = reasm.get_or_insert_with(QuicCryptoReassembler::new);
+            r.add_decrypted_initial(&d).map(|done| (done, d))
         });
         match added {
-            Ok(true) => {
-                let hello = reasm
-                    .as_ref()
-                    .map(QuicCryptoReassembler::parse_client_hello);
-                let sni = hello.and_then(Result::ok).and_then(|h| h.sni);
-                return Peek::Found("quic", sni.and_then(|s| hostname(&s.host)));
+            Ok((true, d)) => {
+                let Some(r) = reasm.as_ref() else {
+                    break;
+                };
+                let sni = r.parse_client_hello().ok().and_then(|h| h.sni);
+                let client = r
+                    .handshake_bytes()
+                    .and_then(Hello::parse)
+                    .map(|h| quic_client(&frame_types(&d.plaintext), &h).to_string());
+                return (
+                    Peek::Found("quic", sni.and_then(|s| hostname(&s.host))),
+                    client,
+                );
             }
-            Ok(false) => {}
-            Err(_) if i == 0 => return Peek::Miss,
-            Err(_) => return Peek::Found("quic", None),
+            Ok((false, _)) => {}
+            Err(_) if i == 0 => return (Peek::Miss, None),
+            Err(_) => return (Peek::Found("quic", None), None),
         }
     }
-    Peek::More
+    (Peek::More, None)
+}
+
+fn frame_types(plain: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    let skip = |p: &mut usize, n: u64| -> Option<u64> {
+        let mut last = 0;
+        for _ in 0..n {
+            let (v, len) = read_varint(plain, *p)?;
+            *p += len;
+            last = v;
+        }
+        Some(last)
+    };
+    while let Some(&t) = plain.get(p) {
+        out.push(t);
+        p += 1;
+        let ok = match t {
+            0 | 1 => Some(()),
+            2 | 3 => (|| {
+                skip(&mut p, 2)?;
+                let ranges = skip(&mut p, 1)?;
+                skip(&mut p, 1)?;
+                for _ in 0..ranges {
+                    skip(&mut p, 2)?;
+                }
+                if t == 3 {
+                    skip(&mut p, 3)?;
+                }
+                Some(())
+            })(),
+            6 => skip(&mut p, 2).map(|len| p += len as usize),
+            0x1c => skip(&mut p, 3).map(|len| p += len as usize),
+            _ => None,
+        };
+        if ok.is_none() {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Hello {
+    ciphers: Vec<u16>,
+    exts: Vec<u16>,
+    curves: Vec<u16>,
+    versions: Vec<u16>,
+    sigs: Vec<u16>,
+}
+
+impl Hello {
+    fn parse(hs: &[u8]) -> Option<Self> {
+        let at =
+            |i: usize| -> Option<u16> { Some(u16::from_be_bytes([*hs.get(i)?, *hs.get(i + 1)?])) };
+        let list = |b: &[u8]| -> Vec<u16> {
+            b.chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let mut h = Hello::default();
+        let mut p = 4 + 2 + 32;
+        p += 1 + *hs.get(p)? as usize;
+        let cs = at(p)? as usize;
+        h.ciphers = list(hs.get(p + 2..p + 2 + cs)?);
+        p += 2 + cs;
+        p += 1 + *hs.get(p)? as usize;
+        let end = (p + 2 + at(p)? as usize).min(hs.len());
+        p += 2;
+        while p + 4 <= end {
+            let (kind, len) = (at(p)?, at(p + 2)? as usize);
+            let body = hs.get(p + 4..p + 4 + len)?;
+            h.exts.push(kind);
+            match kind {
+                0x0a => h.curves = list(body.get(2..)?),
+                0x0d => h.sigs = list(body.get(2..)?),
+                0x2b => h.versions = list(body.get(1..)?),
+                _ => {}
+            }
+            p += 4 + len;
+        }
+        Some(h)
+    }
+}
+
+fn quic_client(frames: &[u8], h: &Hello) -> &'static str {
+    let grease = |v: &u16| v & 0x0f0f == 0x0a0a;
+    let only_padding = |f: &[u8]| f.iter().all(|&t| t == 0);
+    let count = |t: u8| frames.iter().filter(|&&f| f == t).count();
+    if frames.len() == 1 {
+        return "firefox";
+    }
+    if frames.first() == Some(&6) && only_padding(&frames[1..]) {
+        if h.versions.len() == 2
+            && h.versions.first().is_some_and(grease)
+            && h.curves.len() == 5
+            && h.curves.first().is_some_and(grease)
+        {
+            return "safari";
+        }
+        if h.ciphers == [0x1302] && h.curves == [0x001d] && h.sigs == [0x0403] {
+            return "safari";
+        }
+    }
+    if frames.last() == Some(&6) && only_padding(&frames[..frames.len() - 1]) {
+        return "quic-go";
+    }
+    if count(6) > 1 || count(1) > 0 {
+        return if h.curves.contains(&0x11ec) || h.exts.contains(&0xff01) {
+            "quic-go"
+        } else {
+            "chromium"
+        };
+    }
+    "unknown"
 }
 
 fn stun(d: &[u8]) -> bool {
@@ -710,6 +836,135 @@ pub(crate) mod tests {
 
     pub(crate) fn quic_hello(sni: &str) -> Vec<u8> {
         client_hello(Some(sni))[5..].to_vec()
+    }
+
+    fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+        [
+            &kind.to_be_bytes()[..],
+            &(data.len() as u16).to_be_bytes(),
+            data,
+        ]
+        .concat()
+    }
+
+    fn u16s(list: &[u16]) -> Vec<u8> {
+        list.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    fn list16(kind: u16, list: &[u16]) -> Vec<u8> {
+        let body = u16s(list);
+        ext(
+            kind,
+            &[&(body.len() as u16).to_be_bytes()[..], &body].concat(),
+        )
+    }
+
+    fn hello(ciphers: &[u16], exts: &[Vec<u8>]) -> Vec<u8> {
+        let exts = exts.concat();
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[7u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
+        body.extend_from_slice(&u16s(ciphers));
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut hs = vec![0x01, 0, 0, 0];
+        hs[1..4].copy_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    fn versions(list: &[u16]) -> Vec<u8> {
+        let body = u16s(list);
+        ext(0x2b, &[&[body.len() as u8][..], &body].concat())
+    }
+
+    fn client_of(frames: &[u8], pad_to: usize) -> Option<String> {
+        let dcid = [9u8; 8];
+        let p = awgm_desync::parser::seal_quic_initial(
+            QuicVersion::V1,
+            &dcid,
+            &[],
+            &[],
+            0,
+            frames,
+            pad_to,
+        )
+        .unwrap();
+        packet_sniff(&[&p], &[]).1
+    }
+
+    #[test]
+    fn the_initial_frame_layout_and_hello_name_the_quic_client() {
+        let plain = hello(&[0x1301], &[list16(0x0a, &[0x1d, 0x17])]);
+        let c = |frames: &[u8], pad| client_of(frames, pad).unwrap();
+        assert_eq!(c(&crypto(0, &plain), 0), "firefox");
+        assert_eq!(
+            c(&[&[0u8; 30][..], &crypto(0, &plain)].concat(), 0),
+            "quic-go"
+        );
+        let (a, b) = plain.split_at(30);
+        let two = [crypto(0, a), crypto(30, b)].concat();
+        assert_eq!(c(&two, 1200), "chromium");
+        assert_eq!(
+            c(&[&crypto(0, &plain)[..], &[1]].concat(), 1200),
+            "chromium"
+        );
+        assert_eq!(c(&crypto(0, &plain), 1200), "unknown");
+        let kyber = hello(&[0x1301], &[list16(0x0a, &[0x11ec, 0x1d])]);
+        let (a, b) = kyber.split_at(30);
+        assert_eq!(c(&[crypto(0, a), crypto(30, b)].concat(), 1200), "quic-go");
+        let renego = hello(&[0x1301], &[ext(0xff01, &[0])]);
+        assert_eq!(
+            c(&[&crypto(0, &renego)[..], &[1]].concat(), 1200),
+            "quic-go"
+        );
+    }
+
+    #[test]
+    fn safari_is_told_by_grease_versions_and_curves_or_its_single_suite() {
+        let c = |plain: &[u8]| client_of(&crypto(0, plain), 1200).unwrap();
+        let grease = hello(
+            &[0x1301],
+            &[
+                versions(&[0x3a3a, 0x0304]),
+                list16(0x0a, &[0x8a8a, 0x1d, 0x17, 0x18, 0x19]),
+            ],
+        );
+        assert_eq!(c(&grease), "safari");
+        let four = hello(
+            &[0x1301],
+            &[
+                versions(&[0x3a3a, 0x0304]),
+                list16(0x0a, &[0x8a8a, 0x1d, 0x17, 0x18]),
+            ],
+        );
+        assert_eq!(c(&four), "unknown");
+        let no_grease = hello(
+            &[0x1301],
+            &[
+                versions(&[0x0304, 0x0303]),
+                list16(0x0a, &[0x8a8a, 0x1d, 0x17, 0x18, 0x19]),
+            ],
+        );
+        assert_eq!(c(&no_grease), "unknown");
+        let single = hello(&[0x1302], &[list16(0x0a, &[0x1d]), list16(0x0d, &[0x0403])]);
+        assert_eq!(c(&single), "safari");
+        let other_sig = hello(&[0x1302], &[list16(0x0a, &[0x1d]), list16(0x0d, &[0x0804])]);
+        assert_eq!(c(&other_sig), "unknown");
+        let ab = crypto(0, &single);
+        assert_eq!(
+            client_of(&[&[0u8; 3][..], &ab].concat(), 1200).unwrap(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn only_quic_names_a_packet_client() {
+        assert_eq!(packet_sniff(&[&dns_query([0x01, 0x00])], &[]).1, None);
+        let p = initial(QuicVersion::V1, 0, &crypto(0, &quic_hello("a.example.com")));
+        assert_eq!(packet_sniff(&[&p], &[]).1.as_deref(), Some("unknown"));
     }
 
     #[test]

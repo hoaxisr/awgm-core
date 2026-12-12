@@ -155,8 +155,10 @@ pub(crate) fn route_udp(
                 if sniff::skip(target.port()) || !sniff::has_packet(&req.sniffers) {
                     continue;
                 }
-                match sniff::packet(pkts, &req.sniffers) {
+                let (peek, client) = sniff::packet_sniff(pkts, &req.sniffers);
+                match peek {
                     Peek::Found(protocol, domain) => {
+                        ctx.client = client;
                         ctx.protocol = Some(protocol.to_string());
                         ctx.sniffed_domain = domain;
                     }
@@ -753,6 +755,40 @@ mod tests {
             dns: None,
             stats: StatsRegistry::new(),
         })
+    }
+
+    #[test]
+    fn a_quic_client_rule_sees_the_sniffed_client() {
+        let rt = sniff_rt(r#"[{"action":"sniff"},{"client":"firefox","action":"reject"}]"#);
+        let hello = crate::sniff::tests::quic_hello("a.example.com");
+        let seal = |frames: &[u8], pad| {
+            awgm_desync::parser::seal_quic_initial(
+                awgm_desync::parser::QuicVersion::V1,
+                &[9; 8],
+                &[],
+                &[],
+                0,
+                frames,
+                pad,
+            )
+            .unwrap()
+        };
+        let route = |p: &[u8]| {
+            route_udp(
+                &rt.router,
+                "in",
+                "10.0.0.2".parse().unwrap(),
+                &TargetAddr::Ip("192.0.2.9:443".parse().unwrap()),
+                &[p],
+                false,
+            )
+            .unwrap()
+            .action
+        };
+        let firefox = seal(&crate::sniff::tests::crypto(0, &hello), 0);
+        let padded = seal(&crate::sniff::tests::crypto(0, &hello), 1200);
+        assert_eq!(route(&firefox), awgm_router::RouteAction::Reject);
+        assert_eq!(route(&padded), awgm_router::RouteAction::Route);
     }
 
     #[test]

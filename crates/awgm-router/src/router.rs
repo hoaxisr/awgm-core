@@ -742,8 +742,10 @@ impl Router {
         }
 
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
-        for r in &route_cfg.rules {
-            if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)? {
+        for (i, r) in route_cfg.rules.iter().enumerate() {
+            if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)
+                .with_context(|| format!("parse rule[{i}]"))?
+            {
                 rules.push(compiled);
             }
         }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -449,6 +449,20 @@ pub struct InboundConfig {
     #[serde(default)]
     pub inet6_address: StringOrVec,
     #[serde(default)]
+    pub inet4_route_address: StringOrVec,
+    #[serde(default)]
+    pub inet6_route_address: StringOrVec,
+    #[serde(default)]
+    pub inet4_route_exclude_address: StringOrVec,
+    #[serde(default)]
+    pub inet6_route_exclude_address: StringOrVec,
+    #[serde(default)]
+    pub gso: bool,
+    #[serde(default)]
+    pub sniff_timeout: Option<String>,
+    #[serde(default)]
+    pub udp_disable_domain_unmapping: bool,
+    #[serde(default)]
     pub mtu: Option<u32>,
     #[serde(default)]
     pub auto_route: bool,
@@ -460,6 +474,53 @@ pub struct InboundConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub external_configuration: bool,
+}
+
+impl InboundConfig {
+    fn refuse_legacy(&self) -> Result<()> {
+        let timeout = match self.sniff_timeout.as_deref() {
+            Some(t) => !crate::duration::parse_go_duration_strict(t, "sniff_timeout")?.is_zero(),
+            None => false,
+        };
+        let strategy = self
+            .domain_strategy
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && d != "as_is");
+        if self.sniff
+            || self.sniff_override_destination
+            || timeout
+            || strategy
+            || self.udp_disable_domain_unmapping
+        {
+            bail!(
+                "legacy inbound fields are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-legacy-inbound-fields-to-rule-actions"
+            );
+        }
+        if self.inbound_type != "tun" {
+            return Ok(());
+        }
+        if [
+            &self.inet4_address,
+            &self.inet6_address,
+            &self.inet4_route_address,
+            &self.inet6_route_address,
+            &self.inet4_route_exclude_address,
+            &self.inet6_route_exclude_address,
+        ]
+        .iter()
+        .any(|v| !v.0.is_empty())
+        {
+            bail!(
+                "legacy tun address fields are deprecated in sing-box 1.10.0 and removed in sing-box 1.12.0"
+            );
+        }
+        if self.gso {
+            bail!(
+                "GSO option in tun is deprecated in sing-box 1.11.0 and removed in sing-box 1.12.0"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2737,7 +2798,9 @@ impl Config {
         }
 
         let mut inbound_tags = HashSet::new();
-        for ib in &self.inbounds {
+        for (i, ib) in self.inbounds.iter().enumerate() {
+            ib.refuse_legacy()
+                .with_context(|| format!("inbounds[{i}]"))?;
             if !ib.tag.is_empty() && !inbound_tags.insert(ib.tag.as_str()) {
                 bail!("duplicate inbound tag '{}'", ib.tag);
             }
@@ -3173,5 +3236,70 @@ mod tests {
             "endpoints": [{"type": "masque", "tag": "m-h3", "server": "162.159.198.1", "transport": "h3", "detour": "direct"}]
         }"#;
         assert!(Config::from_json_str(bad_masque_detour).is_err());
+    }
+
+    fn with_inbound(ib: &str) -> Result<Config> {
+        Config::from_json_str(&format!(
+            r#"{{"inbounds":[{ib}],"outbounds":[{{"type":"direct","tag":"d"}}]}}"#
+        ))
+    }
+
+    #[test]
+    fn legacy_inbound_fields_are_refused_like_sing_box_1_13() {
+        for ib in [
+            r#"{"type":"mixed","tag":"m","listen_port":1080,"sniff":true}"#,
+            r#"{"type":"tproxy","tag":"t","listen_port":1080,"sniff_override_destination":true}"#,
+            r#"{"type":"redirect","tag":"r","listen_port":1080,"sniff_timeout":"300ms"}"#,
+            r#"{"type":"socks","tag":"s","listen_port":1080,"domain_strategy":"prefer_ipv4"}"#,
+            r#"{"type":"http","tag":"h","listen_port":1080,"udp_disable_domain_unmapping":true}"#,
+            r#"{"type":"tun","tag":"t","address":["172.19.0.1/30"],"sniff":true}"#,
+        ] {
+            let err = format!("{:#}", with_inbound(ib).unwrap_err());
+            assert!(
+                err.contains("legacy inbound fields are deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-legacy-inbound-fields-to-rule-actions"),
+                "{ib}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_valued_legacy_inbound_fields_are_accepted() {
+        for ib in [
+            r#"{"type":"mixed","tag":"m","listen_port":1080,"sniff":false,"sniff_override_destination":false}"#,
+            r#"{"type":"redirect","tag":"r","listen_port":1080,"sniff_timeout":"0s","domain_strategy":"as_is"}"#,
+            r#"{"type":"tun","tag":"t","address":["172.19.0.1/30"],"inet4_address":[],"gso":false}"#,
+        ] {
+            with_inbound(ib).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_tun_address_fields_and_gso_are_refused() {
+        for field in [
+            "inet4_address",
+            "inet6_address",
+            "inet4_route_address",
+            "inet6_route_address",
+            "inet4_route_exclude_address",
+            "inet6_route_exclude_address",
+        ] {
+            let ib = format!(r#"{{"type":"tun","tag":"t","{field}":["10.0.0.1/30"]}}"#);
+            let err = format!("{:#}", with_inbound(&ib).unwrap_err());
+            assert!(
+                err.contains("legacy tun address fields are deprecated in sing-box 1.10.0 and removed in sing-box 1.12.0"),
+                "{field}: {err}"
+            );
+        }
+        let err = format!(
+            "{:#}",
+            with_inbound(r#"{"type":"tun","tag":"t","address":["172.19.0.1/30"],"gso":true}"#)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "GSO option in tun is deprecated in sing-box 1.11.0 and removed in sing-box 1.12.0"
+            ),
+            "{err}"
+        );
     }
 }

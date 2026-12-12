@@ -54,11 +54,7 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_TUN_INTERFACE_NAME.to_string());
     let mtu = cfg.mtu.unwrap_or(1400).clamp(576, 9000) as usize;
-    let mut addrs = cfg.address.0.clone();
-    if addrs.is_empty() {
-        addrs.extend(cfg.inet4_address.0.clone());
-        addrs.extend(cfg.inet6_address.0.clone());
-    }
+    let addrs = cfg.address.0.clone();
     run_tun_loop(
         cfg.tag.clone(),
         iface_name,

@@ -85,7 +85,16 @@ build_aarch64() {
 build_mipsel() {
     local cc="${MIPSEL_CC:-$HOME/toolchains/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-gcc}"
     echo "==> Building mipsel-unknown-linux-musl (profile=${PROFILE}, release, soft-float) using ${cc}..."
+    local shim_dir="${CARGO_TARGET_DIR}/mipsel-unwind-shim"
+    mkdir -p "${shim_dir}"
+    rm -f "${shim_dir}/libunwind.a"
+    local libgcc_eh
+    libgcc_eh="$("${cc}" -print-file-name=libgcc_eh.a)"
+    if [ -f "${libgcc_eh}" ]; then
+        ln -sf "${libgcc_eh}" "${shim_dir}/libunwind.a"
+    fi
     CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="${cc}" \
+    CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static,+soft-float -C link-self-contained=no -L native=${shim_dir}" \
     cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" \
         -Z build-std=std,panic_abort \
         --release --target mipsel-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"

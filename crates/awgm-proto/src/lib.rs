@@ -1,6 +1,7 @@
 pub mod addr;
 pub mod bytes;
 pub mod config;
+pub mod duration;
 pub mod finalmask;
 pub mod link;
 pub mod stats;

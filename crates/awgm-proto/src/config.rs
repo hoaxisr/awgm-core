@@ -200,7 +200,7 @@ impl<'de> Deserialize<'de> for ReservedField {
     }
 }
 
-/// Top-level `sing-box`-compatible configuration plus optional `endpoints` and `tun_mux` sections.
+/// Top-level `sing-box`-compatible configuration plus optional `endpoints`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -217,8 +217,6 @@ pub struct Config {
     pub route: Option<RouteConfig>,
     #[serde(default)]
     pub experimental: Option<ExperimentalConfig>,
-    #[serde(default)]
-    pub tun_mux: Option<TunMuxConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1435,34 +1433,6 @@ pub struct ClashApiConfig {
     pub secret: Option<String>,
     #[serde(default)]
     pub default_mode: Option<String>,
-}
-
-/// Multi-TUN runtime configuration for Mode 2 (`awgm-core tun-mux`), replacing multiple
-/// per-channel `tunvless` daemons with one shared Rust process compatible with `fircd`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TunMuxConfig {
-    #[serde(default)]
-    pub firc_events: bool,
-    #[serde(default)]
-    pub channels: Vec<TunChannelConfig>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TunChannelConfig {
-    pub name: String,
-    pub interface_name: String,
-    #[serde(default)]
-    pub address: StringOrVec,
-    #[serde(default = "default_tun_mtu")]
-    pub mtu: u32,
-    #[serde(default)]
-    pub outbound: String,
-    #[serde(default)]
-    pub routing_mark: Option<u32>,
-}
-
-fn default_tun_mtu() -> u32 {
-    1400
 }
 
 /// Helper: validates a 32-byte WireGuard / AmneziaWG key (base64 or 64-char hex).
@@ -2795,21 +2765,6 @@ impl Config {
                     && !outbound_tags.contains(ob.as_str())
                 {
                     bail!("route rule references unknown outbound '{}'", ob);
-                }
-            }
-        }
-
-        if let Some(mux) = &self.tun_mux {
-            for ch in &mux.channels {
-                if ch.name.is_empty() || ch.interface_name.is_empty() {
-                    bail!("tun_mux channel requires non-empty name and interface_name");
-                }
-                if !ch.outbound.is_empty() && !outbound_tags.contains(ch.outbound.as_str()) {
-                    bail!(
-                        "tun_mux channel '{}' references unknown outbound '{}'",
-                        ch.name,
-                        ch.outbound
-                    );
                 }
             }
         }

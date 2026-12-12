@@ -11,4 +11,4 @@ mod tunloop;
 
 pub use manager::start_inbounds;
 pub use relay::InboundRuntime;
-pub use tun::{DEFAULT_TUN_INTERFACE_NAME, run_tun_channel_with_ready, run_tun_mux};
+pub use tun::DEFAULT_TUN_INTERFACE_NAME;

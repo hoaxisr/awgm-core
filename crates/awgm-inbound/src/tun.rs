@@ -2,16 +2,14 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use portable_atomic::AtomicU64;
 #[cfg(any(target_os = "linux", test))]
 use tokio::sync::mpsc;
 
-use awgm_proto::config::{InboundConfig, TunChannelConfig, TunMuxConfig};
-use awgm_proto::{FircEvent, L3Channel, Network, OutboundRef, TargetAddr};
+use awgm_proto::config::InboundConfig;
+use awgm_proto::{L3Channel, Network, OutboundRef, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
@@ -69,76 +67,10 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         cfg.external_configuration,
         cfg.sniff,
         cfg.sniff_override_destination,
-        None,
         rt,
-        None,
         None,
     )
     .await
-}
-
-pub type FircEventSink = Arc<dyn Fn(&FircEvent) + Send + Sync>;
-
-/// Launches Mode 2 (`awgm-core tun-mux`): multiple TUN channels inside one shared Rust process
-/// with optional `fircd`-compatible JSON-line event reporting.
-pub async fn run_tun_mux(
-    mux: TunMuxConfig,
-    rt: Arc<InboundRuntime>,
-    emit_firc: Option<FircEventSink>,
-) -> Result<Vec<tokio::task::JoinHandle<()>>> {
-    let mut handles = Vec::with_capacity(mux.channels.len());
-    for ch in mux.channels {
-        let rt_c = Arc::clone(&rt);
-        let emit_c = emit_firc.clone();
-        let h = tokio::spawn(async move {
-            if let Err(e) = run_tun_channel(ch.clone(), rt_c, emit_c).await {
-                log::error!(
-                    "tun-mux channel '{}' ({}) failed: {e:#}",
-                    ch.name,
-                    ch.interface_name
-                );
-            }
-        });
-        handles.push(h);
-    }
-    Ok(handles)
-}
-
-/// Runs a single TUN channel and notifies `ready_tx` once the kernel TUN device has been
-/// opened (and `FircEvent::Ready` emitted) or if opening failed.
-pub async fn run_tun_channel_with_ready(
-    ch: TunChannelConfig,
-    rt: Arc<InboundRuntime>,
-    emit_firc: Option<FircEventSink>,
-    ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
-) -> Result<()> {
-    let forced_outbound = if ch.outbound.is_empty() {
-        None
-    } else {
-        Some(ch.outbound.clone())
-    };
-    run_tun_loop(
-        ch.name,
-        ch.interface_name,
-        ch.address.0,
-        ch.mtu.clamp(576, 9000) as usize,
-        false,
-        true,
-        false,
-        forced_outbound,
-        rt,
-        emit_firc,
-        ready_tx,
-    )
-    .await
-}
-
-async fn run_tun_channel(
-    ch: TunChannelConfig,
-    rt: Arc<InboundRuntime>,
-    emit_firc: Option<FircEventSink>,
-) -> Result<()> {
-    run_tun_channel_with_ready(ch, rt, emit_firc, None).await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -151,9 +83,7 @@ async fn run_tun_loop(
     _external_configuration: bool,
     _sniff: bool,
     _sniff_override: bool,
-    _forced_outbound: Option<String>,
     _rt: Arc<InboundRuntime>,
-    _emit_firc: Option<FircEventSink>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
     let err = anyhow::anyhow!("TUN inbound '{tag}' ({iface_name}) is only supported on Linux");
@@ -173,9 +103,7 @@ async fn run_tun_loop(
     external_configuration: bool,
     sniff: bool,
     sniff_override: bool,
-    forced_outbound: Option<String>,
     rt: Arc<InboundRuntime>,
-    emit_firc: Option<FircEventSink>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
     use std::os::unix::io::{FromRawFd, OwnedFd};
@@ -209,12 +137,6 @@ async fn run_tun_loop(
         mtu
     );
 
-    if let Some(emit) = &emit_firc {
-        emit(&FircEvent::Ready {
-            dev: actual_name.clone(),
-            tcp_port: 0,
-        });
-    }
     if let Some(tx) = ready_tx {
         let _ = tx.send(Ok(actual_name.clone()));
     }
@@ -226,10 +148,8 @@ async fn run_tun_loop(
             tag,
             sniff,
             sniff_override,
-            forced: forced_outbound,
         },
         rt,
-        emit_firc,
     )
     .await
 }
@@ -240,13 +160,11 @@ pub(crate) async fn serve(
     mtu: usize,
     opts: crate::tunloop::Opts,
     rt: Arc<InboundRuntime>,
-    emit_firc: Option<FircEventSink>,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tag = opts.tag.clone();
     let sniff = opts.sniff;
     let sniff_override = opts.sniff_override;
-    let forced_outbound = opts.forced.clone();
     let fd = async_fd.as_raw_fd();
     let mut engine = Engine::new(fd, mtu, opts, Arc::clone(&rt));
     let engine_ready = engine.ready();
@@ -254,28 +172,16 @@ pub(crate) async fn serve(
     let mut udp_flows: HashMap<FlowKey, UdpFlowEntry> = HashMap::new();
     let mut l3_mgr = L3BypassManager::new();
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
-    let tx_bytes = Arc::new(AtomicU64::new(0));
-    let rx_bytes = Arc::new(AtomicU64::new(0));
     let mut pkt_buf = vec![0u8; mtu + 128];
     let mut housekeeping = tokio::time::interval(Duration::from_secs(2));
 
     loop {
         engine.flush();
-        l3_mgr.drain_ready(fd, &tx_bytes);
-        l3_mgr.drain_inbound(fd, &rx_bytes, 128);
+        l3_mgr.drain_ready(fd);
+        l3_mgr.drain_inbound(fd, 128);
 
         tokio::select! {
             _ = housekeeping.tick() => {
-                if let Some(emit) = &emit_firc {
-                    let tx_delta = tx_bytes.swap(0, Ordering::Relaxed).min(u32::MAX as u64) as u32;
-                    let rx_delta = rx_bytes.swap(0, Ordering::Relaxed).min(u32::MAX as u64) as u32;
-                    if rx_delta > 0 || tx_delta > 0 {
-                        emit(&FircEvent::Bytes {
-                            rx: rx_delta,
-                            tx: tx_delta,
-                        });
-                    }
-                }
                 udp_flows.retain(|_, v| {
                     !v.tx.is_closed() && v.last_active.elapsed() < Duration::from_secs(60)
                 });
@@ -284,19 +190,17 @@ pub(crate) async fn serve(
             _ = engine_ready.notify.notified() => engine.woken(),
             _ = engine_tick.tick(), if engine.busy() => engine.tick(),
             Some((leaf_tag, open_res)) = l3_mgr.ready_rx.recv() => {
-                l3_mgr.handle_open_result(leaf_tag, open_res, fd, &tx_bytes);
-                l3_mgr.drain_ready(fd, &tx_bytes);
+                l3_mgr.handle_open_result(leaf_tag, open_res, fd);
+                l3_mgr.drain_ready(fd);
             }
             Some((leaf_tag, pkt)) = l3_mgr.in_rx.recv() => {
-                l3_mgr.handle_inbound_packet(&leaf_tag, pkt, fd, &rx_bytes);
-                l3_mgr.drain_inbound(fd, &rx_bytes, 127);
+                l3_mgr.handle_inbound_packet(&leaf_tag, pkt, fd);
+                l3_mgr.drain_inbound(fd, 127);
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
-                rx_bytes.fetch_add(udp_reply.len() as u64, Ordering::Relaxed);
                 let _ = write_fd_nonblock(fd, &udp_reply);
                 for _ in 0..63 {
                     let Ok(more) = udp_rx_pkt.try_recv() else { break; };
-                    rx_bytes.fetch_add(more.len() as u64, Ordering::Relaxed);
                     let _ = write_fd_nonblock(fd, &more);
                 }
             }
@@ -313,12 +217,10 @@ pub(crate) async fn serve(
                         &tag,
                         sniff,
                         sniff_override,
-                        forced_outbound.as_deref(),
                         &rt,
                         &mut udp_flows,
                         &mut l3_mgr,
                         &udp_tx_pkt,
-                        &tx_bytes,
                         &mut engine,
                     );
                 })?;
@@ -447,7 +349,6 @@ impl L3BypassManager {
         mut pkt: Vec<u8>,
         now: Instant,
         tun_fd: libc::c_int,
-        tx_bytes: &Arc<AtomicU64>,
     ) {
         if let Some(att) = self.attached.get_mut(leaf_tag) {
             if att.tx.is_closed() {
@@ -461,7 +362,7 @@ impl L3BypassManager {
                 return;
             } else {
                 att.last_active = now;
-                forward_l3_outbound(att, &mut pkt, now, tun_fd, tx_bytes);
+                forward_l3_outbound(att, &mut pkt, now, tun_fd);
                 return;
             }
         }
@@ -486,9 +387,9 @@ impl L3BypassManager {
         queue.push_back(pkt);
     }
 
-    fn drain_ready(&mut self, tun_fd: libc::c_int, tx_bytes: &Arc<AtomicU64>) {
+    fn drain_ready(&mut self, tun_fd: libc::c_int) {
         while let Ok((leaf_tag, res)) = self.ready_rx.try_recv() {
-            self.handle_open_result(leaf_tag, res, tun_fd, tx_bytes);
+            self.handle_open_result(leaf_tag, res, tun_fd);
         }
     }
 
@@ -497,7 +398,6 @@ impl L3BypassManager {
         leaf_tag: Arc<str>,
         res: Result<L3Channel>,
         tun_fd: libc::c_int,
-        tx_bytes: &Arc<AtomicU64>,
     ) {
         let staged = self.pending.remove(leaf_tag.as_ref()).unwrap_or_default();
         let now = Instant::now();
@@ -563,7 +463,7 @@ impl L3BypassManager {
                             continue;
                         }
                     }
-                    forward_l3_outbound(&mut att, &mut pkt, now, tun_fd, tx_bytes);
+                    forward_l3_outbound(&mut att, &mut pkt, now, tun_fd);
                 }
                 self.attached.insert(leaf_tag, att);
             }
@@ -579,22 +479,16 @@ impl L3BypassManager {
         }
     }
 
-    fn drain_inbound(&mut self, tun_fd: libc::c_int, rx_bytes: &Arc<AtomicU64>, limit: usize) {
+    fn drain_inbound(&mut self, tun_fd: libc::c_int, limit: usize) {
         for _ in 0..limit {
             let Ok((leaf_tag, pkt)) = self.in_rx.try_recv() else {
                 break;
             };
-            self.handle_inbound_packet(&leaf_tag, pkt, tun_fd, rx_bytes);
+            self.handle_inbound_packet(&leaf_tag, pkt, tun_fd);
         }
     }
 
-    fn handle_inbound_packet(
-        &mut self,
-        leaf_tag: &str,
-        mut pkt: Vec<u8>,
-        tun_fd: libc::c_int,
-        rx_bytes: &Arc<AtomicU64>,
-    ) {
+    fn handle_inbound_packet(&mut self, leaf_tag: &str, mut pkt: Vec<u8>, tun_fd: libc::c_int) {
         let now = Instant::now();
         let translated = {
             let Some(att) = self.attached.get_mut(leaf_tag) else {
@@ -609,7 +503,6 @@ impl L3BypassManager {
         };
         if translated {
             self.sync_inbound_pin(leaf_tag, &pkt, now);
-            rx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
             let _ = write_fd_nonblock(tun_fd, &pkt);
         }
     }
@@ -746,14 +639,10 @@ fn forward_l3_outbound(
     pkt: &mut Vec<u8>,
     now: Instant,
     tun_fd: libc::c_int,
-    tx_bytes: &Arc<AtomicU64>,
 ) {
     match att.nat.translate_outbound(pkt, now) {
         OutboundNatAction::Forward => {
-            let len = pkt.len() as u64;
-            if att.tx.try_send(std::mem::take(pkt)).is_ok() {
-                tx_bytes.fetch_add(len, Ordering::Relaxed);
-            }
+            let _ = att.tx.try_send(std::mem::take(pkt));
         }
         OutboundNatAction::SendIcmpBack(icmp) => {
             let _ = write_fd_nonblock(tun_fd, &icmp);
@@ -867,7 +756,6 @@ fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
 fn select_l3_bypass_leaf(
     rt: &InboundRuntime,
     tag: &str,
-    forced_outbound: Option<&str>,
     sniff: bool,
     sniff_override: bool,
     network: Network,
@@ -878,26 +766,21 @@ fn select_l3_bypass_leaf(
     if rt.router.fakeip().is_some_and(|p| p.contains(dst.ip())) {
         return None;
     }
-    let ob_tag = if let Some(f) = forced_outbound {
-        f.to_string()
-    } else {
-        let dec = rt.router.route(&MatchContext {
-            inbound: tag.to_string(),
-            network,
-            source_ip: Some(src_ip),
-            target: TargetAddr::Ip(dst),
-            protocol: None,
-            sniffed_domain: None,
-        });
-        if dec.action != RouteAction::Route {
-            return None;
-        }
-        if network == Network::Tcp && sniff && (sniff_override || dec.needs_sniff) {
-            return None;
-        }
-        dec.outbound
-    };
-    let leaf = resolve_active_leaf_outbound(&rt.outbounds, &ob_tag)?;
+    let dec = rt.router.route(&MatchContext {
+        inbound: tag.to_string(),
+        network,
+        source_ip: Some(src_ip),
+        target: TargetAddr::Ip(dst),
+        protocol: None,
+        sniffed_domain: None,
+    });
+    if dec.action != RouteAction::Route {
+        return None;
+    }
+    if network == Network::Tcp && sniff && (sniff_override || dec.needs_sniff) {
+        return None;
+    }
+    let leaf = resolve_active_leaf_outbound(&rt.outbounds, &dec.outbound)?;
     leaf.supports_l3().then_some(leaf)
 }
 
@@ -910,12 +793,10 @@ fn handle_incoming_ip_packet(
     tag: &str,
     sniff: bool,
     sniff_override: bool,
-    forced_outbound: Option<&str>,
     rt: &Arc<InboundRuntime>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>,
     l3_mgr: &mut L3BypassManager,
     udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
-    tx_bytes: &Arc<AtomicU64>,
     engine: &mut Engine,
 ) {
     let Some(parsed) = parse_ip_packet(pkt) else {
@@ -968,14 +849,7 @@ fn handle_incoming_ip_packet(
                             pinned.closing = true;
                         }
                     }
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
+                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
                 } else {
                     l3_mgr.pinned_flows.remove(&(6, key));
@@ -988,7 +862,6 @@ fn handle_incoming_ip_packet(
                 if let Some(leaf_ob) = select_l3_bypass_leaf(
                     rt,
                     tag,
-                    forced_outbound,
                     sniff,
                     sniff_override,
                     Network::Tcp,
@@ -1015,14 +888,7 @@ fn handle_incoming_ip_packet(
                                 closing: false,
                             },
                         );
-                        l3_mgr.send_outbound(
-                            &leaf_tag,
-                            leaf_ob,
-                            ip_pkt.to_vec(),
-                            now,
-                            tun_fd,
-                            tx_bytes,
-                        );
+                        l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                         return;
                     }
                 }
@@ -1059,14 +925,7 @@ fn handle_incoming_ip_packet(
                     if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(17, key)) {
                         pinned.last_active = now;
                     }
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
+                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
                 }
                 l3_mgr.pinned_flows.remove(&(17, key));
@@ -1077,7 +936,6 @@ fn handle_incoming_ip_packet(
             let payload = &ip_pkt[l4 + 8..l4 + udp_len];
             if let Some(entry) = udp_flows.get_mut(&key) {
                 if !entry.tx.is_closed() {
-                    tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
                     entry.last_active = now;
                     let _ = entry.tx.try_send(payload.to_vec());
                     return;
@@ -1086,16 +944,9 @@ fn handle_incoming_ip_packet(
             }
 
             // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
-            if let Some(leaf_ob) = select_l3_bypass_leaf(
-                rt,
-                tag,
-                forced_outbound,
-                sniff,
-                false,
-                Network::Udp,
-                src_ip,
-                key.dst,
-            ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+            if let Some(leaf_ob) =
+                select_l3_bypass_leaf(rt, tag, sniff, false, Network::Udp, src_ip, key.dst)
+                && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
             {
                 if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
                     l3_mgr.prune_expired_if_due(now);
@@ -1111,20 +962,12 @@ fn handle_incoming_ip_packet(
                             closing: false,
                         },
                     );
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
+                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
                 }
             }
 
             // 4. L4 UDP relay (HijackDns, FakeIP, VLESS/Trojan/Hy2/TUIC/SS/Direct)
-            tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
             if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
                 udp_flows.retain(|_, v| {
                     !v.tx.is_closed() && v.last_active.elapsed() < Duration::from_secs(30)
@@ -1146,21 +989,12 @@ fn handle_incoming_ip_packet(
 
             let rt_c = Arc::clone(rt);
             let tag_s = tag.to_string();
-            let forced = forced_outbound.map(|s| s.to_string());
             let reply_tx = udp_tx_pkt.clone();
             let ip_hdr_overhead = if parsed.is_v6 { 48 } else { 28 };
             let max_udp_payload = mtu.min(65_535).saturating_sub(ip_hdr_overhead);
             tokio::spawn(async move {
                 let target = TargetAddr::Ip(key.dst);
-                let (ob_tag, dial_target) = if let Some(f) = forced {
-                    let dt = rt_c
-                        .router
-                        .fakeip()
-                        .and_then(|p| p.lookup_domain(key.dst.ip()))
-                        .map(|d| TargetAddr::Domain(d, dst_port))
-                        .unwrap_or(target);
-                    (f, dt)
-                } else {
+                let (ob_tag, dial_target) = {
                     let dec = rt_c.router.route(&MatchContext {
                         inbound: tag_s,
                         network: Network::Udp,
@@ -1199,9 +1033,7 @@ fn handle_incoming_ip_packet(
                 let Some(ob) = rt_c.outbounds.get(&ob_tag) else {
                     return;
                 };
-                let Ok(pkt_stream) =
-                    awgm_proto::scope_client_ip(key.src.ip(), ob.dial_udp(&dial_target)).await
-                else {
+                let Ok(pkt_stream) = ob.dial_udp(&dial_target).await else {
                     return;
                 };
                 let pkt_arc = Arc::new(pkt_stream);
@@ -1260,7 +1092,6 @@ fn handle_incoming_ip_packet(
             if let Some(leaf_ob) = select_l3_bypass_leaf(
                 rt,
                 tag,
-                forced_outbound,
                 false,
                 false,
                 Network::Udp,
@@ -1269,14 +1100,13 @@ fn handle_incoming_ip_packet(
             ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), false, now)
             {
                 let leaf_tag = leaf_ob.tag().to_string();
-                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
+                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
             }
         }
         58 if parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 128 => {
             if let Some(leaf_ob) = select_l3_bypass_leaf(
                 rt,
                 tag,
-                forced_outbound,
                 false,
                 false,
                 Network::Udp,
@@ -1285,7 +1115,7 @@ fn handle_incoming_ip_packet(
             ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), true, now)
             {
                 let leaf_tag = leaf_ob.tag().to_string();
-                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
+                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
             }
         }
         _ => {}
@@ -1739,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn l3_bypass_selection_respects_fakeip_sniff_rules_and_forced_outbound() {
+    fn l3_bypass_selection_respects_fakeip_and_sniff_rules() {
         let priv_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
         // RFC 7748 Curve25519 basepoint u=9
         let peer_pub = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -1793,7 +1623,6 @@ mod tests {
         let leaf = select_l3_bypass_leaf(
             &rt,
             "tun-in",
-            None,
             true,
             false,
             Network::Tcp,
@@ -1809,7 +1638,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                None,
                 true,
                 true,
                 Network::Tcp,
@@ -1825,7 +1653,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                None,
                 true,
                 false,
                 Network::Tcp,
@@ -1835,28 +1662,12 @@ mod tests {
             .is_none()
         );
 
-        // 3. Same IP with sniff=false OR forced_outbound="sel" -> L3 bypass allowed!
+        // 3. Same IP with sniff=false -> L3 bypass allowed!
         assert_eq!(
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                None,
                 false,
-                true,
-                Network::Tcp,
-                IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
-                "8.8.8.8:443".parse().unwrap(),
-            )
-            .unwrap()
-            .tag(),
-            "wg0"
-        );
-        assert_eq!(
-            select_l3_bypass_leaf(
-                &rt,
-                "tun-in",
-                Some("sel"),
-                true,
                 true,
                 Network::Tcp,
                 IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5)),
@@ -1872,7 +1683,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                Some("sel"),
                 false,
                 false,
                 Network::Tcp,
@@ -1888,7 +1698,6 @@ mod tests {
             select_l3_bypass_leaf(
                 &rt,
                 "tun-in",
-                Some("sel"),
                 false,
                 false,
                 Network::Tcp,
@@ -2022,7 +1831,6 @@ mod tests {
             nat_port_min: 40_000,
             nat_port_max: 45_999,
         };
-        let tx_bytes = Arc::new(AtomicU64::new(0));
         mgr.handle_open_result(
             Arc::from("wg0"),
             Ok(L3Channel {
@@ -2031,7 +1839,6 @@ mod tests {
                 rx: rx_in,
             }),
             -1,
-            &tx_bytes,
         );
         assert!(
             rx_out.try_recv().is_err(),
@@ -2080,7 +1887,6 @@ mod tests {
                 rx: rx_in2,
             }),
             -1,
-            &tx_bytes,
         );
         assert!(!mgr.attached.contains_key("wg2"));
         assert!(mgr.failed_until.contains_key("wg2"));

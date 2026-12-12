@@ -83,24 +83,7 @@ pub(crate) fn plan_tcp(
     pre_buf: &[u8],
     sniff: bool,
     sniff_override: bool,
-    forced: Option<&str>,
 ) -> Result<TcpPlan> {
-    if let Some(outbound_tag) = forced {
-        let dial_target = target
-            .ip()
-            .and_then(|ip| rt.router.fakeip().and_then(|p| p.lookup_domain(ip)))
-            .map(|d| TargetAddr::Domain(d, target.port()))
-            .unwrap_or_else(|| target.clone());
-        return Ok(TcpPlan::Dial(TcpDial {
-            ob: outbound(rt, outbound_tag)?,
-            target,
-            dial_target,
-            outbound_tag: outbound_tag.to_string(),
-            rule_name: "tun-mux".to_string(),
-            rule_payload: outbound_tag.to_string(),
-        }));
-    }
-
     let mut sniffed_proto: Option<String> = None;
     let mut sniffed_domain: Option<String> = None;
     if sniff && !pre_buf.is_empty() {
@@ -248,7 +231,6 @@ where
         &pre_buf,
         sniff,
         sniff_override,
-        None,
     )? {
         TcpPlan::Reject => Ok(()),
         TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns).await,
@@ -267,45 +249,6 @@ where
     }
 }
 
-/// Dials a forced outbound directly (used by `tun-mux`), resolving FakeIP domains and
-/// sharing `relay_tcp`'s 50ms early-data header flush + `StatsRegistry` tracking.
-pub async fn relay_tcp_forced<S>(
-    rt: Arc<InboundRuntime>,
-    inbound_tag: &str,
-    peer_addr: SocketAddr,
-    client: S,
-    target: TargetAddr,
-    outbound_tag: &str,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    match plan_tcp(
-        &rt,
-        inbound_tag,
-        peer_addr,
-        target,
-        &[],
-        false,
-        false,
-        Some(outbound_tag),
-    )? {
-        TcpPlan::Dial(dial) => {
-            relay_tcp_inner(
-                rt,
-                inbound_tag,
-                "tun-mux",
-                peer_addr,
-                client,
-                dial,
-                Vec::new(),
-            )
-            .await
-        }
-        TcpPlan::Reject | TcpPlan::Dns(_) => Ok(()),
-    }
-}
-
 async fn relay_tcp_inner<S>(
     rt: Arc<InboundRuntime>,
     inbound_tag: &str,
@@ -318,8 +261,7 @@ async fn relay_tcp_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut upstream: ProxyStream =
-        awgm_proto::scope_client_ip(peer_addr.ip(), dial.ob.dial_tcp(&dial.dial_target)).await?;
+    let mut upstream: ProxyStream = dial.ob.dial_tcp(&dial.dial_target).await?;
     let (conn, _guard) = track(&rt, inbound_tag, inbound_type, peer_addr, &dial);
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),

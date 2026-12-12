@@ -54,7 +54,7 @@ impl VirtualIpConfig {
     }
 }
 
-/// Shared L3 bypass hub allowing up to `L3_NAT_SLOTS` concurrent `tun` / `tun-mux` inbounds
+/// Shared L3 bypass hub allowing up to `L3_NAT_SLOTS` concurrent `tun` inbounds
 /// to forward raw IPv4/IPv6 packets straight through a WireGuard / AWG / MASQUE tunnel
 /// without double TCP termination, while coexisting cleanly with `VirtualIpStack`
 /// (which exclusively uses ports `10_000..=39_999`).

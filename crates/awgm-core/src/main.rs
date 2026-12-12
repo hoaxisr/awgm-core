@@ -1,6 +1,5 @@
 #[cfg(feature = "desync")]
 mod desync_cmd;
-mod firc_worker;
 mod netlink;
 #[cfg(feature = "scout")]
 mod scout_cmd;
@@ -16,12 +15,10 @@ use anyhow::{Context, Result, bail};
 use log::{Level, LevelFilter, Metadata, Record};
 use serde_json::{Map, Value};
 
-use awgm_api::{ClashApiServer, ClashApiState, FircEmitter};
-use awgm_inbound::{DEFAULT_TUN_INTERFACE_NAME, InboundRuntime, run_tun_mux, start_inbounds};
+use awgm_api::{ClashApiServer, ClashApiState};
+use awgm_inbound::{DEFAULT_TUN_INTERFACE_NAME, InboundRuntime, start_inbounds};
 use awgm_outbound::OutboundRegistry;
-use awgm_proto::{
-    Config, DomainResolver, FircEvent, LogBroadcaster, OutboundLookup, StatsRegistry,
-};
+use awgm_proto::{Config, DomainResolver, LogBroadcaster, OutboundLookup, StatsRegistry};
 use awgm_router::{DnsServer, FakeIpPool, Router};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,10 +65,6 @@ impl log::Log for SimpleLogger {
     fn flush(&self) {}
 }
 
-fn firc_log_level(trace: bool) -> &'static str {
-    if trace { "debug" } else { "warn" }
-}
-
 fn init_logger(level_str: &str, disabled: bool) {
     let filter = if disabled {
         LevelFilter::Off
@@ -99,8 +92,6 @@ fn print_usage() {
          \tawgm-core generate <uuid | reality-keypair | wg-keypair | rand [hex|base64] [bytes]>\n\
          \tawgm-core probe-tls <host[:port]> [--sni <hostname>]\n\
          \tawgm-core rule-set <match|decompile|compile> [options]\n\
-         \tawgm-core tun-mux (-c <config.json> | -C <config.d>)...\n\
-         \tawgm-core firc-worker --control [tunvless options]  (or invoke via 'tunvless' symlink)\n\
          \tawgm-core servers [check] -c <servers.json>\n\
          \tawgm-core scout [--version|--selftest] < config.json  (or invoke via 'awgm-warpscout' symlink)\n\
          \tawgm-core desync <profiles|check|probe> [options]\n"
@@ -200,38 +191,6 @@ fn merge_nested_object(base: &mut Map<String, Value>, overlay: Map<String, Value
     }
 }
 
-fn merge_section_with_arrays(
-    base: &mut Map<String, Value>,
-    overlay: Map<String, Value>,
-    array_keys: &[&str],
-) {
-    for (k, v) in overlay {
-        match v {
-            Value::Null => {}
-            Value::Array(items) if array_keys.contains(&k.as_str()) => {
-                let cleaned: Vec<Value> = items.into_iter().map(strip_null_object_fields).collect();
-                match base.get_mut(&k) {
-                    Some(Value::Array(existing)) => existing.extend(cleaned),
-                    _ => {
-                        base.insert(k, Value::Array(cleaned));
-                    }
-                }
-            }
-            Value::Object(obj) => match base.get_mut(&k) {
-                Some(Value::Object(existing)) => merge_nested_object(existing, obj),
-                _ => {
-                    let mut clean = Map::new();
-                    merge_nested_object(&mut clean, obj);
-                    base.insert(k, Value::Object(clean));
-                }
-            },
-            other => {
-                base.insert(k, strip_null_object_fields(other));
-            }
-        }
-    }
-}
-
 fn merge_nested_object_first_wins(base: &mut Map<String, Value>, overlay: Map<String, Value>) {
     for (k, v) in overlay {
         match v {
@@ -291,7 +250,7 @@ fn merge_section_with_arrays_first_wins(
 
 /// Merges sing-box `config.d` fragments in lexicographical order:
 /// ignores JSON `null` placeholders, concatenates `inbounds`, `outbounds`, `endpoints`,
-/// `dns.servers`, `dns.rules`, `route.rules`, `route.rule_set`, and `tun_mux.channels`,
+/// `dns.servers`, `dns.rules`, `route.rules`, and `route.rule_set`,
 /// resolves scalar/object sub-keys under `dns` and `route` FIRST-FILE-WINS (matching sing-box
 /// and `awg-manager` `99-defaults.json`), and uses last-wins for `log`, `experimental`, and
 /// other top-level keys.
@@ -325,16 +284,6 @@ fn merge_config_object(base: &mut Map<String, Value>, overlay: Map<String, Value
                 _ => {
                     let mut clean = Map::new();
                     merge_section_with_arrays_first_wins(&mut clean, obj, &["rules", "rule_set"]);
-                    base.insert(k, Value::Object(clean));
-                }
-            },
-            ("tun_mux", Value::Object(obj)) => match base.get_mut("tun_mux") {
-                Some(Value::Object(existing)) => {
-                    merge_section_with_arrays(existing, obj, &["channels"]);
-                }
-                _ => {
-                    let mut clean = Map::new();
-                    merge_section_with_arrays(&mut clean, obj, &["channels"]);
                     base.insert(k, Value::Object(clean));
                 }
             },
@@ -429,7 +378,7 @@ fn fatal_line(e: &anyhow::Error) -> String {
 fn is_sing_box_subcommand(args: &[String]) -> bool {
     matches!(
         args.first().map(String::as_str),
-        Some("run" | "check" | "tun-mux" | "rule-set")
+        Some("run" | "check" | "rule-set")
     )
 }
 
@@ -522,8 +471,6 @@ fn cmd_version(args: &[String]) {
             "clash-api",
             "clash-ws",
             "srs",
-            "firc-events",
-            "firc-control",
         ];
         if cfg!(feature = "servers") {
             features.push("native-servers");
@@ -566,7 +513,7 @@ fn cmd_version(args: &[String]) {
             "arch": arch,
             "os": os,
             "crypto": crypto,
-            "inbounds": ["socks", "http", "mixed", "tproxy", "redirect", "tun", "tun-mux"],
+            "inbounds": ["socks", "http", "mixed", "tproxy", "redirect", "tun"],
             "outbounds": outbounds,
             "endpoints": ["wireguard", "awg", "masque"],
             "servers": servers,
@@ -1016,7 +963,7 @@ async fn start_instance(cfg: Config) -> Result<()> {
     }
 
     // Collect our own TUN interface names so the rtnetlink WAN monitor never self-triggers on them.
-    let mut ignored_ifnames: Vec<String> = cfg
+    let ignored_ifnames: Vec<String> = cfg
         .inbounds
         .iter()
         .filter(|ib| ib.inbound_type == "tun")
@@ -1029,14 +976,6 @@ async fn start_instance(cfg: Config) -> Result<()> {
                 .to_string()
         })
         .collect();
-    if let Some(mux_cfg) = &cfg.tun_mux {
-        for ch in &mux_cfg.channels {
-            let dev = ch.interface_name.trim();
-            if !dev.is_empty() && !ignored_ifnames.iter().any(|x| x == dev) {
-                ignored_ifnames.push(dev.to_string());
-            }
-        }
-    }
 
     // Start all inbounds
     let rt = Arc::new(InboundRuntime {
@@ -1045,17 +984,7 @@ async fn start_instance(cfg: Config) -> Result<()> {
         stats,
         dns: dns.clone(),
     });
-    let mut inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt))?;
-
-    // Start Mode 2 multi-TUN channels (`tun_mux`) if configured
-    if let Some(mux_cfg) = cfg.tun_mux.clone() {
-        let emitter = Arc::new(FircEmitter::new(mux_cfg.firc_events));
-        let emit_cb: Arc<dyn Fn(&FircEvent) + Send + Sync> = Arc::new(move |ev: &FircEvent| {
-            emitter.emit(ev);
-        });
-        let mux_handles = run_tun_mux(mux_cfg, Arc::clone(&rt), Some(emit_cb)).await?;
-        inbound_handles.extend(mux_handles);
-    }
+    let inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt))?;
 
     // Spawn zero-idle-CPU rtnetlink WAN monitor AFTER inbounds/TUNs are initialized.
     let ob_wan = Arc::clone(&outbounds);
@@ -1181,22 +1110,6 @@ fn run_with_reload(args: &[String]) -> Result<()> {
     })
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 fn is_direct_warpscout_invocation(argv0: &str) -> bool {
     std::path::Path::new(argv0)
         .file_name()
@@ -1233,17 +1146,6 @@ fn awgm_box_version_text(name_only: bool) -> String {
     )
 }
 
-fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
-    let invoked_as_tunvless = std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("tunvless"));
-    invoked_as_tunvless
-        || args
-            .first()
-            .is_some_and(|a| a == "--control" || a == "--probe")
-}
-
 fn main() {
     let args = strip_global_flags(std::env::args().skip(1).collect());
     if let Err(e) = real_main(&args) {
@@ -1272,8 +1174,6 @@ fn real_main(args: &[String]) -> Result<()> {
         bail!("scout is disabled in this 'lite' build of awgm-core");
     }
 
-    // Handle `desync <profiles|check|probe>` BEFORE `is_direct_firc_worker_invocation` so both
-    // `awgm-core desync ...` and `tunvless desync ...` (symlink / FIRC_TUNVLESS_BIN) work identically.
     if args.first().is_some_and(|a| a == "desync") {
         #[cfg(feature = "desync")]
         {
@@ -1289,36 +1189,12 @@ fn real_main(args: &[String]) -> Result<()> {
         }
     }
 
-    // Drop-in `tunvless` symlink / `FIRC_TUNVLESS_BIN` mode: enter `firc-worker` when
-    // argv[0] basename contains `tunvless`, or when fircd passes `--control` / `--probe`
-    // directly as the first argument (without intercepting `awgm-core firc-worker --control`).
-    if is_direct_firc_worker_invocation(&argv0, &args) {
-        init_logger(
-            firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
-            false,
-        );
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(firc_worker::run_firc_worker(&args, VERSION));
-    }
-
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         print_usage();
         return Ok(());
     }
 
     match args[0].as_str() {
-        "firc-worker" => {
-            init_logger(
-                firc_log_level(std::env::var_os("STEER_TUN_TRACE").is_some()),
-                false,
-            );
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(firc_worker::run_firc_worker(&args[1..], VERSION))
-        }
         "version" | "-v" | "--version" if is_awgm_box_invocation(&argv0) => {
             let name_only = args[1..].iter().any(|a| a == "-n" || a == "--name");
             print!("{}", awgm_box_version_text(name_only));
@@ -1341,7 +1217,7 @@ fn real_main(args: &[String]) -> Result<()> {
                 .build()?;
             rt.block_on(cmd_probe_tls(&args[1..]))
         }
-        "run" | "tun-mux" => run_with_reload(&args[1..]),
+        "run" => run_with_reload(&args[1..]),
         #[cfg(feature = "servers")]
         "servers" => servers_cmd::cmd_servers_sync(&args[1..], VERSION),
         #[cfg(not(feature = "servers"))]
@@ -1366,12 +1242,6 @@ fn real_main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn firc_worker_logs_debug_only_under_steer_tun_trace() {
-        assert_eq!(firc_log_level(true), "debug");
-        assert_eq!(firc_log_level(false), "warn");
-    }
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -1685,31 +1555,6 @@ mod tests {
             Some("real")
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn direct_firc_worker_dispatch_handles_control_probe_and_subcommand() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(is_direct_firc_worker_invocation(
-            "/opt/sbin/tunvless",
-            &s(&["--control", "-d", "tunvless0"])
-        ));
-        assert!(is_direct_firc_worker_invocation(
-            "/opt/bin/awgm-core",
-            &s(&["--control", "-d", "tunvless0"])
-        ));
-        assert!(is_direct_firc_worker_invocation(
-            "/opt/bin/awgm-core",
-            &s(&["--probe", "-t", "5", "-"])
-        ));
-        assert!(!is_direct_firc_worker_invocation(
-            "/opt/bin/awgm-core",
-            &s(&["firc-worker", "--control", "-d", "tunvless0"])
-        ));
-        assert!(!is_direct_firc_worker_invocation(
-            "/opt/bin/awgm-core",
-            &s(&["run", "-C", "/opt/etc/awg-manager/singbox/config.d"])
-        ));
     }
 
     #[test]

@@ -62,7 +62,6 @@ pub(crate) struct Opts {
     pub tag: String,
     pub sniff: bool,
     pub sniff_override: bool,
-    pub forced: Option<String>,
 }
 
 enum Conn {
@@ -686,16 +685,7 @@ fn on_segment(f: &mut Flow, s: &Seg<'_>) {
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts) -> Option<Conn> {
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
-    let plan = plan_tcp(
-        rt,
-        &o.tag,
-        peer,
-        target,
-        &f.up,
-        o.sniff,
-        o.sniff_override,
-        o.forced.as_deref(),
-    );
+    let plan = plan_tcp(rt, &o.tag, peer, target, &f.up, o.sniff, o.sniff_override);
     match plan {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
@@ -712,10 +702,9 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts) -> Option<Conn> {
             })))
         }
         Ok(TcpPlan::Dial(d)) => {
-            let kind = if o.forced.is_some() { "tun-mux" } else { "tun" };
-            f.stat = Some(track(rt, &o.tag, kind, peer, &d));
+            f.stat = Some(track(rt, &o.tag, "tun", peer, &d));
             Some(Conn::Dialing(Box::pin(async move {
-                awgm_proto::scope_client_ip(peer.ip(), d.ob.dial_tcp(&d.dial_target)).await
+                d.ob.dial_tcp(&d.dial_target).await
             })))
         }
     }
@@ -1088,9 +1077,8 @@ mod tests {
             tag: "tun-in".into(),
             sniff,
             sniff_override: false,
-            forced: None,
         };
-        tokio::spawn(crate::tun::serve(ours, 1500, opts, rt, None));
+        tokio::spawn(crate::tun::serve(ours, 1500, opts, rt));
         Peer {
             // SAFETY: fds[1] is a fresh socketpair end owned only by this AsyncFd.
             fd: unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[1])) }.unwrap(),

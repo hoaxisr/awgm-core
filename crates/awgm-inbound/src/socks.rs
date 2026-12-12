@@ -310,7 +310,7 @@ async fn handle_socks5_udp_associate(
                         evicted.recv_task.abort();
                     }
                     let Ok(pkt_stream) =
-                        awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)).await
+                        ob.dial_udp(&dial_target).await
                     else {
                         continue;
                     };

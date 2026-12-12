@@ -224,7 +224,11 @@ async fn handle_socks5_udp_associate(
                 };
                 let payload = &buf[3 + consumed..n];
 
-                let decision = route_udp(&rt.router, &cfg.tag, peer.ip(), &target, payload);
+                let Ok(decision) =
+                    route_udp(&rt.router, &cfg.tag, peer.ip(), &target, &[payload], false)
+                else {
+                    continue;
+                };
                 if decision.action == RouteAction::Reject {
                     continue;
                 }

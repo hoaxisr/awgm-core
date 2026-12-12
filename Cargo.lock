@@ -240,6 +240,7 @@ name = "awgm-inbound"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "awgm-desync",
  "awgm-outbound",
  "awgm-proto",
  "awgm-router",

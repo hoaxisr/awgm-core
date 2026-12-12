@@ -1545,6 +1545,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_quic_hello_over_two_datagrams_routes_by_its_server_name() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+            "route":{"rules":[{"action":"sniff"},
+                {"protocol":"quic","domain":["split.example.com"],"outbound":"direct"}],
+                "final":"block"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let peer = spawn(rt, addr);
+        let hs = crate::sniff::tests::quic_hello("split.example.com");
+        let (a, b) = hs.split_at(40);
+        let p1 = crate::sniff::tests::initial(
+            awgm_desync::parser::QuicVersion::V1,
+            0,
+            &crate::sniff::tests::crypto(0, a),
+        );
+        let p2 = crate::sniff::tests::initial(
+            awgm_desync::parser::QuicVersion::V1,
+            1,
+            &crate::sniff::tests::crypto(40, b),
+        );
+        let client = peer.key.0;
+        for d in [&p1, &p2] {
+            let pkt = crate::tun::build_ip_udp_packet(
+                client.ip(),
+                client.port(),
+                addr.ip(),
+                addr.port(),
+                d,
+            )
+            .unwrap();
+            let framed = [&[0u8; VNET_LEN][..], &pkt].concat();
+            let w =
+                unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+            assert_eq!(w as usize, framed.len());
+        }
+        let got = within(async {
+            let mut b = vec![0u8; 2000];
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let n = echo.recv(&mut b).await.unwrap();
+                got.push(b[..n].to_vec());
+            }
+            got
+        })
+        .await;
+        assert_eq!(got, vec![p1, p2]);
+    }
+
+    #[tokio::test]
     async fn a_udp_datagram_is_relayed_and_answered_through_the_same_tun() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = echo.local_addr().unwrap();

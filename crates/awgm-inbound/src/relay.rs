@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 use std::any::Any;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(target_os = "linux")]
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
@@ -81,13 +83,60 @@ pub(crate) enum Planned {
     Wait(Duration),
 }
 
+pub(crate) struct UdpInbox {
+    held: VecDeque<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+
+impl UdpInbox {
+    pub(crate) fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            held: VecDeque::new(),
+            rx,
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
+        match self.held.pop_front() {
+            Some(p) => Some(p),
+            None => self.rx.recv().await,
+        }
+    }
+
+    pub(crate) async fn route(
+        &mut self,
+        router: &Router,
+        inbound_tag: &str,
+        source: IpAddr,
+        target: &TargetAddr,
+    ) -> RouteDecision {
+        if self.held.is_empty()
+            && let Some(p) = self.rx.recv().await
+        {
+            self.held.push_back(p);
+        }
+        let mut may_wait = true;
+        loop {
+            let pkts: Vec<&[u8]> = self.held.iter().map(Vec::as_slice).collect();
+            match route_udp(router, inbound_tag, source, target, &pkts, may_wait) {
+                Ok(d) => return d,
+                Err(limit) => match tokio::time::timeout(limit, self.rx.recv()).await {
+                    Ok(Some(p)) => self.held.push_back(p),
+                    _ => may_wait = false,
+                },
+            }
+        }
+    }
+}
+
 pub(crate) fn route_udp(
     router: &Router,
     inbound_tag: &str,
     source: IpAddr,
     target: &TargetAddr,
-    packet: &[u8],
-) -> RouteDecision {
+    pkts: &[&[u8]],
+    may_wait: bool,
+) -> Result<RouteDecision, Duration> {
     let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
         network: Network::Udp,
@@ -99,15 +148,20 @@ pub(crate) fn route_udp(
     let mut start = 0;
     loop {
         match router.route_from(&ctx, start) {
-            RouteStep::Done(d) => return d,
+            RouteStep::Done(d) => return Ok(d),
             RouteStep::Sniff(req) => {
                 start = req.resume;
                 if sniff::skip(target.port()) || !sniff::has_packet(&req.sniffers) {
                     continue;
                 }
-                if let Peek::Found(protocol, domain) = sniff::packet(packet, &req.sniffers) {
-                    ctx.protocol = Some(protocol.to_string());
-                    ctx.sniffed_domain = domain;
+                match sniff::packet(pkts, &req.sniffers) {
+                    Peek::Found(protocol, domain) => {
+                        ctx.protocol = Some(protocol.to_string());
+                        ctx.sniffed_domain = domain;
+                    }
+                    Peek::More if may_wait => return Err(req.timeout.unwrap_or(sniff::TIMEOUT)),
+                    Peek::More => ctx.protocol = Some("quic".to_string()),
+                    Peek::Miss => {}
                 }
             }
         }

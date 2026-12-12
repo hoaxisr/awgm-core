@@ -983,9 +983,8 @@ fn handle_incoming_ip_packet(
                 }
             }
 
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-            let first = payload.to_vec();
-            let _ = tx.try_send(first.clone());
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+            let _ = tx.try_send(payload.to_vec());
             udp_flows.insert(
                 key,
                 UdpFlowEntry {
@@ -1001,10 +1000,12 @@ fn handle_incoming_ip_packet(
             let max_udp_payload = mtu.min(65_535).saturating_sub(ip_hdr_overhead);
             tokio::spawn(async move {
                 let target = TargetAddr::Ip(key.dst);
+                let mut rx = crate::relay::UdpInbox::new(rx);
                 let (ob_tag, dial_target) = {
-                    let dec = (!to_dns).then(|| {
-                        crate::relay::route_udp(&rt_c.router, &tag_s, key.src.ip(), &target, &first)
-                    });
+                    let dec = match to_dns {
+                        true => None,
+                        false => Some(rx.route(&rt_c.router, &tag_s, key.src.ip(), &target).await),
+                    };
                     if dec
                         .as_ref()
                         .is_some_and(|d| d.action == RouteAction::Reject)

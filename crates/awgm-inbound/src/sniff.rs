@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use awgm_desync::parser::{QuicCryptoReassembler, decrypt_quic_initial};
 use awgm_router::Sniffer;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(300);
@@ -75,14 +76,26 @@ pub(crate) fn has_packet(list: &[Sniffer]) -> bool {
     list.is_empty() || list.iter().any(|s| PACKET_DEFAULT.contains(s))
 }
 
-pub(crate) fn packet(data: &[u8], list: &[Sniffer]) -> Peek {
+pub(crate) fn packet(pkts: &[&[u8]], list: &[Sniffer]) -> Peek {
+    let Some(&data) = pkts.first() else {
+        return Peek::More;
+    };
     let list = if list.is_empty() {
         PACKET_DEFAULT
     } else {
         list
     };
+    let mut more = false;
     for s in list {
         let hit = match s {
+            Sniffer::Quic => match quic(pkts) {
+                Peek::More => {
+                    more = true;
+                    None
+                }
+                Peek::Miss => None,
+                found => return found,
+            },
             Sniffer::Dns => dns_query(data).then_some("dns"),
             Sniffer::Stun => stun(data).then_some("stun"),
             Sniffer::BitTorrent => {
@@ -96,7 +109,31 @@ pub(crate) fn packet(data: &[u8], list: &[Sniffer]) -> Peek {
             return Peek::Found(p, None);
         }
     }
-    Peek::Miss
+    if more { Peek::More } else { Peek::Miss }
+}
+
+fn quic(pkts: &[&[u8]]) -> Peek {
+    let mut reasm = None;
+    for (i, p) in pkts.iter().enumerate() {
+        let added = decrypt_quic_initial(p).and_then(|d| {
+            reasm
+                .get_or_insert_with(QuicCryptoReassembler::new)
+                .add_decrypted_initial(&d)
+        });
+        match added {
+            Ok(true) => {
+                let hello = reasm
+                    .as_ref()
+                    .map(QuicCryptoReassembler::parse_client_hello);
+                let sni = hello.and_then(Result::ok).and_then(|h| h.sni);
+                return Peek::Found("quic", sni.and_then(|s| hostname(&s.host)));
+            }
+            Ok(false) => {}
+            Err(_) if i == 0 => return Peek::Miss,
+            Err(_) => return Peek::Found("quic", None),
+        }
+    }
+    Peek::More
 }
 
 fn stun(d: &[u8]) -> bool {
@@ -455,8 +492,9 @@ pub(crate) fn client_hello(sni: Option<&str>) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use awgm_desync::parser::QuicVersion;
 
     #[test]
     fn a_client_hello_gives_tls_and_its_server_name() {
@@ -643,10 +681,61 @@ mod tests {
     }
 
     fn found(d: &[u8], list: &[Sniffer]) -> Option<&'static str> {
-        match packet(d, list) {
+        match packet(&[d], list) {
             Peek::Found(p, _) => Some(p),
             _ => None,
         }
+    }
+
+    pub(crate) fn initial(version: QuicVersion, pn: u64, frames: &[u8]) -> Vec<u8> {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        awgm_desync::parser::seal_quic_initial(version, &dcid, &[1, 2], &[], pn, frames, 1200)
+            .unwrap()
+    }
+
+    pub(crate) fn crypto(offset: u8, data: &[u8]) -> Vec<u8> {
+        let len = data.len() as u16 | 0x4000;
+        [&[0x06, 0x40, offset][..], &len.to_be_bytes(), data].concat()
+    }
+
+    pub(crate) fn quic_hello(sni: &str) -> Vec<u8> {
+        client_hello(Some(sni))[5..].to_vec()
+    }
+
+    #[test]
+    fn a_quic_initial_gives_quic_and_its_server_name() {
+        for v in [QuicVersion::V1, QuicVersion::V2, QuicVersion::Draft29] {
+            let p = initial(v, 0, &crypto(0, &quic_hello("Video.Example.com")));
+            assert_eq!(
+                packet(&[&p], &[]),
+                Peek::Found("quic", Some("video.example.com".into())),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_hello_split_over_two_initials_needs_both() {
+        let hs = quic_hello("split.example.com");
+        let (a, b) = hs.split_at(40);
+        let p1 = initial(QuicVersion::V1, 0, &crypto(0, a));
+        let p2 = initial(QuicVersion::V1, 1, &crypto(40, b));
+        assert_eq!(packet(&[&p1], &[]), Peek::More);
+        assert_eq!(packet(&[&p2], &[Sniffer::Quic]), Peek::More);
+        let both = Peek::Found("quic", Some("split.example.com".into()));
+        assert_eq!(packet(&[&p1, &p2], &[]), both);
+        assert_eq!(packet(&[&p2, &p1], &[Sniffer::Quic]), both);
+        assert_eq!(packet(&[&p1, b"junk"], &[]), Peek::Found("quic", None));
+        assert_eq!(packet(&[&p1], &[Sniffer::Dns, Sniffer::Stun]), Peek::Miss);
+    }
+
+    #[test]
+    fn a_damaged_initial_is_not_quic() {
+        let mut p = initial(QuicVersion::V1, 0, &crypto(0, &quic_hello("a.example.com")));
+        let last = p.len() - 1;
+        p[last] ^= 1;
+        assert_eq!(packet(&[&p], &[Sniffer::Quic]), Peek::Miss);
+        assert_eq!(packet(&[&[0xc0; 1200][..]], &[Sniffer::Quic]), Peek::Miss);
     }
 
     #[test]

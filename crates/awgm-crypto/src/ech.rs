@@ -533,7 +533,7 @@ pub fn encode_ech_outer_extension(
 /// Builds a browser-authentic GREASE ECH (`0xfe0d`) extension payload (RFC 9849 §6.2)
 /// matching Chrome 131+ / Firefox wire shape when real ECH is not configured.
 pub fn build_grease_ech_extension() -> Result<Vec<u8>> {
-    const PAYLOAD_LENS: [usize; 3] = [144, 176, 208];
+    const PAYLOAD_LENS: [usize; 4] = [128, 160, 192, 224];
     let mut rnd = [0u8; 2];
     random_bytes(&mut rnd)?;
     let config_id = rnd[0];
@@ -678,6 +678,19 @@ pub fn verify_hrr_ech_confirmation(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grease_ech_payloads_take_the_boringssl_sizes() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..400 {
+            let e = build_grease_ech_extension().unwrap();
+            seen.insert(e.len() - 42);
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            vec![144, 176, 208, 240]
+        );
+    }
+
     use super::*;
 
     /// Exact official RFC 9180 Appendix A.1.1 test vector:

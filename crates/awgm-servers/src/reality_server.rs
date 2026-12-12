@@ -2435,13 +2435,35 @@ impl RealityVlessServer {
             }
         }
 
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let mut up_tx = Some(up_tx);
+        let writer_stop = stop.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(chunk) = up_rx.recv().await {
+                if !matches!(
+                    cancel_or_timeout(RELAY_WRITE_TIMEOUT, &writer_stop, async {
+                        up_wr.write_all(&chunk).await?;
+                        up_wr.flush().await
+                    })
+                    .await,
+                    Some(Ok(()))
+                ) {
+                    return;
+                }
+            }
+            let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &writer_stop, up_wr.shutdown()).await;
+        });
+        let mut pending: Option<Vec<u8>> = None;
         let idle = IdleTracker::new();
         idle.touch();
         let mut up_buf = vec![0u8; 16_384];
         let mut c2u_eof = false;
         let mut u2c_eof = false;
 
-        while !(c2u_eof && u2c_eof) {
+        while !(c2u_eof && u2c_eof && pending.is_none()) {
+            if c2u_eof && pending.is_none() {
+                up_tx = None;
+            }
             if stop.is_cancelled() {
                 break;
             }
@@ -2459,26 +2481,25 @@ impl RealityVlessServer {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(wait_dur) => break,
-                c_res = tls.read_event(), if !c2u_eof => match c_res {
+                permit = async { up_tx.as_ref()?.reserve().await.ok() }, if pending.is_some() => match permit {
+                    Some(permit) => {
+                        if let Some(chunk) = pending.take() {
+                            permit.send(chunk);
+                        }
+                    }
+                    None => break,
+                },
+                c_res = tls.read_event(), if !c2u_eof && pending.is_none() => match c_res {
                     Ok(TlsReadEvent::Eof) => {
                         c2u_eof = true;
                         idle.touch();
                         if let Some(ref mut v) = vision {
                             let mut rem_pre = Vec::new();
                             if v.flush_eof_pre(&mut rem_pre) && !rem_pre.is_empty() {
-                                let _ = cancel_or_timeout(
-                                    RELAY_WRITE_TIMEOUT,
-                                    &stop,
-                                    async {
-                                        up_wr.write_all(&rem_pre).await?;
-                                        up_wr.flush().await
-                                    },
-                                )
-                                .await;
                                 lease.record_activity(rem_pre.len() as u64, 0);
+                                pending = Some(rem_pre);
                             }
                         }
-                        let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, up_wr.shutdown()).await;
                     }
                     Ok(TlsReadEvent::KeyUpdateRequested) => {
                         idle.touch();
@@ -2501,17 +2522,8 @@ impl RealityVlessServer {
                             chunk
                         };
                         if !plain.is_empty() {
-                            if !matches!(
-                                cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
-                                    up_wr.write_all(&plain).await?;
-                                    up_wr.flush().await
-                                })
-                                .await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
                             lease.record_activity(plain.len() as u64, 0);
+                            pending = Some(plain);
                         }
                     }
                     Err(_) => break,
@@ -2571,7 +2583,9 @@ impl RealityVlessServer {
                 }
             }
         }
+        drop(up_tx);
         if !u2c_eof {
+            writer.abort();
             tls.send_close_notify(&stop).await;
         }
         Ok(())
@@ -4691,45 +4705,61 @@ mod tests {
         }
         assert_eq!(got, b"ab".repeat(40));
 
-        // 2 MiB full-duplex TCP echo exceeding OS socket buffers (verifies fair select! with no deadlock).
         {
-            const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+            const TOTAL: usize = 8 * 1024 * 1024;
+            let talker_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let talker_port = talker_lis.local_addr().unwrap().port();
+            let talker = tokio::spawn(async move {
+                let (mut s, _) = talker_lis.accept().await.unwrap();
+                let block = vec![0x6bu8; 64 * 1024];
+                for _ in 0..TOTAL / block.len() {
+                    s.write_all(&block).await.unwrap();
+                }
+                let mut got = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
+                while got < TOTAL {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    got += n;
+                }
+            });
             let tcp2 = TcpStream::connect(srv_addr).await.unwrap();
             let tls2 = awgm_crypto::reality::Tls13Stream::connect_reality(tcp2, &cli_cfg)
                 .await
                 .unwrap();
             let (mut r, mut w) = tokio::io::split(tls2);
-            let hdr_req = build_vless_tcp_req(client_uuid, echo_port, &[]);
-            w.write_all(&hdr_req).await.unwrap();
-            w.flush().await.unwrap();
-
+            w.write_all(&build_vless_tcp_req(client_uuid, talker_port, &[]))
+                .await
+                .unwrap();
             let writer = tokio::spawn(async move {
-                let block = vec![0x6bu8; 16 * 1024];
-                let mut sent = 0usize;
-                while sent < TOTAL_BYTES {
+                let block = vec![0x5au8; 16 * 1024];
+                for _ in 0..TOTAL / block.len() {
                     w.write_all(&block).await.unwrap();
-                    sent += block.len();
                 }
                 w.flush().await.unwrap();
+                w
             });
             let mut resp_hdr = [0u8; 2];
-            timeout(Duration::from_secs(5), r.read_exact(&mut resp_hdr))
-                .await
-                .unwrap()
-                .unwrap();
+            r.read_exact(&mut resp_hdr).await.unwrap();
             assert_eq!(resp_hdr, [0x00, 0x00]);
             let mut recvd = 0usize;
             let mut buf = vec![0u8; 16 * 1024];
-            while recvd < TOTAL_BYTES {
+            while recvd < TOTAL {
                 let n = timeout(Duration::from_secs(5), r.read(&mut buf))
                     .await
                     .unwrap()
                     .unwrap();
                 assert!(n > 0);
-                assert!(buf[..n].iter().all(|&b| b == 0x6b));
                 recvd += n;
             }
-            writer.await.unwrap();
+            let _w = timeout(Duration::from_secs(10), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(10), talker)
+                .await
+                .unwrap()
+                .unwrap();
         }
 
         shutdown.cancel();

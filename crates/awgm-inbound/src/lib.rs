@@ -1,3 +1,4 @@
+mod frag;
 pub mod http_proxy;
 pub mod l3_nat;
 pub mod manager;

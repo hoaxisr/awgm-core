@@ -196,6 +196,7 @@ pub(crate) async fn serve(
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
     let mut pkt_buf = vec![0u8; mtu + 128];
     let mut housekeeping = tokio::time::interval(Duration::from_secs(2));
+    let mut defrag = crate::frag::Defrag::default();
 
     loop {
         engine.flush();
@@ -220,15 +221,31 @@ pub(crate) async fn serve(
                 l3_mgr.drain_inbound(fd, 127);
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
-                let _ = write_fd_nonblock(fd, &udp_reply);
+                for f in crate::frag::split(udp_reply, mtu) {
+                    let _ = write_fd_nonblock(fd, &f);
+                }
                 for _ in 0..63 {
                     let Ok(more) = udp_rx_pkt.try_recv() else { break; };
-                    let _ = write_fd_nonblock(fd, &more);
+                    for f in crate::frag::split(more, mtu) {
+                        let _ = write_fd_nonblock(fd, &f);
+                    }
                 }
             }
             readable = async_fd.readable() => {
                 let mut guard = readable?;
                 drain_fd(fd, &mut pkt_buf, |pkt| {
+                    let joined;
+                    let pkt = if crate::frag::is_v4_fragment(pkt) {
+                        match defrag.push(pkt, Instant::now()) {
+                            Some(whole) => {
+                                joined = whole;
+                                &joined[..]
+                            }
+                            None => return,
+                        }
+                    } else {
+                        pkt
+                    };
                     if engine.existing(pkt) {
                         return;
                     }
@@ -1011,7 +1028,11 @@ fn handle_incoming_ip_packet(
             let tag_s = tag.to_string();
             let reply_tx = udp_tx_pkt.clone();
             let ip_hdr_overhead = if parsed.is_v6 { 48 } else { 28 };
-            let max_udp_payload = mtu.min(65_535).saturating_sub(ip_hdr_overhead);
+            let max_udp_payload = if parsed.is_v6 {
+                mtu.min(65_535).saturating_sub(ip_hdr_overhead)
+            } else {
+                65_507
+            };
             let inbound_idle = udp_opts.udp_timeout;
             tokio::spawn(async move {
                 let target = TargetAddr::Ip(key.dst);
@@ -1162,6 +1183,11 @@ pub(crate) fn build_ip_udp_packet(
     }
 }
 
+fn next_ip_id() -> u16 {
+    static ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn build_ipv4_udp_packet(
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -1178,6 +1204,7 @@ fn build_ipv4_udp_packet(
     let mut pkt = vec![0u8; total_len];
     pkt[0] = 0x45;
     pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&next_ip_id().to_be_bytes());
     pkt[8] = 64;
     pkt[9] = 17;
     pkt[12..16].copy_from_slice(&src_ip.octets());
@@ -1248,7 +1275,7 @@ fn fold_checksum_sum(mut sum: u32) -> u16 {
     !(sum as u16)
 }
 
-fn internet_checksum(data: &[u8]) -> u16 {
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
     fold_checksum_sum(checksum_part(data))
 }
 

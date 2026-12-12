@@ -1651,6 +1651,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fragmented_udp_datagram_reaches_the_upstream_whole() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let peer = spawn_opts(udp_rt("[]"), addr, udp_opts(300_000, 1024));
+        let data: Vec<u8> = (0..3000).map(|i| (i * 7) as u8).collect();
+        let pkt = crate::tun::build_ip_udp_packet(
+            peer.key.0.ip(),
+            peer.key.0.port(),
+            addr.ip(),
+            addr.port(),
+            &data,
+        )
+        .unwrap();
+        let body = &pkt[20..];
+        for from in [1480, 0, 2960] {
+            let to = (from + 1480).min(body.len());
+            let mut f = [&pkt[..20], &body[from..to]].concat();
+            let n = f.len() as u16;
+            f[2..4].copy_from_slice(&n.to_be_bytes());
+            let mf = if to < body.len() { 0x2000u16 } else { 0 };
+            f[6..8].copy_from_slice(&(mf | (from / 8) as u16).to_be_bytes());
+            let framed = [&[0u8; VNET_LEN][..], &f].concat();
+            let w =
+                unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+            assert_eq!(w as usize, framed.len());
+        }
+        let mut b = vec![0u8; 4096];
+        let (n, from) = within(echo.recv_from(&mut b)).await.unwrap();
+        assert_eq!(&b[..n], &data[..]);
+        echo.send_to(&data, from).await.unwrap();
+        let mut d = crate::frag::Defrag::default();
+        let joined = within(async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n <= 0 {
+                    g.clear_ready();
+                    continue;
+                }
+                let f = &b[VNET_LEN..n as usize];
+                assert!(f.len() <= 1500);
+                if let Some(w) = d.push(f, Instant::now()) {
+                    return w;
+                }
+            }
+        })
+        .await;
+        assert_eq!(&joined[28..], &data[..]);
+        assert_eq!(&joined[12..16], &[127, 0, 0, 1]);
+    }
+
+    #[tokio::test]
     async fn a_udp_flow_idle_past_the_route_options_timeout_is_dialed_again() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = echo.local_addr().unwrap();

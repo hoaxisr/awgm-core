@@ -68,6 +68,9 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 #[cfg(target_os = "linux")]
 const IFF_NO_PI: libc::c_short = 0x1000;
+#[cfg(target_os = "linux")]
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+const VNET_HDR_LEN: usize = 10;
 
 /// Default interface name for `sing-box` `"type": "tun"` inbounds when `interface_name` is omitted.
 pub const DEFAULT_TUN_INTERFACE_NAME: &str = "awgm0";
@@ -2141,10 +2144,7 @@ fn open_linux_tun(
     for (i, &b) in name.as_bytes().iter().take(libc::IFNAMSIZ - 1).enumerate() {
         req.ifr_name[i] = b as libc::c_char;
     }
-    req.ifr_flags = IFF_TUN | IFF_NO_PI;
-    if std::env::var_os("AWGM_TUNLOOP").is_some() {
-        req.ifr_flags |= 0x4000;
-    }
+    req.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_VNET_HDR;
 
     let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req) };
     if rc < 0 {
@@ -2281,8 +2281,20 @@ fn drain_fd(fd: libc::c_int, buf: &mut [u8], mut each: impl FnMut(&[u8])) -> io:
 }
 
 fn read_fd_nonblock(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
+    let mut hdr = [0u8; VNET_HDR_LEN];
+    let iov = [
+        libc::iovec {
+            iov_base: hdr.as_mut_ptr().cast(),
+            iov_len: VNET_HDR_LEN,
+        },
+        libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        },
+    ];
     loop {
-        let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        // SAFETY: both iovecs point at live, writable buffers of the stated lengths.
+        let rc = unsafe { libc::readv(fd, iov.as_ptr(), 2) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -2290,14 +2302,26 @@ fn read_fd_nonblock(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
             }
             return Err(err);
         }
-        return Ok(rc as usize);
+        return Ok((rc as usize).saturating_sub(VNET_HDR_LEN));
     }
 }
 
 #[cfg(target_os = "linux")]
 fn write_fd_nonblock(fd: libc::c_int, buf: &[u8]) -> io::Result<usize> {
+    let hdr = [0u8; VNET_HDR_LEN];
+    let iov = [
+        libc::iovec {
+            iov_base: hdr.as_ptr() as *mut libc::c_void,
+            iov_len: VNET_HDR_LEN,
+        },
+        libc::iovec {
+            iov_base: buf.as_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        },
+    ];
     loop {
-        let rc = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        // SAFETY: both iovecs point at live buffers of the stated lengths; writev only reads them.
+        let rc = unsafe { libc::writev(fd, iov.as_ptr(), 2) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -2305,7 +2329,7 @@ fn write_fd_nonblock(fd: libc::c_int, buf: &[u8]) -> io::Result<usize> {
             }
             return Err(err);
         }
-        return Ok(rc as usize);
+        return Ok((rc as usize).saturating_sub(VNET_HDR_LEN));
     }
 }
 
@@ -2368,6 +2392,38 @@ fn reap_dead_tcp_flows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tun_io_carries_an_empty_virtio_header() {
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let pkt: Vec<u8> = (0..40u8).collect();
+        assert_eq!(write_fd_nonblock(fds[0], &pkt).unwrap(), pkt.len());
+        let mut raw = [0u8; 100];
+        let n = unsafe { libc::read(fds[1], raw.as_mut_ptr().cast(), raw.len()) };
+        assert_eq!(&raw[..n as usize], &[&[0u8; 10][..], &pkt].concat()[..]);
+
+        let framed = [&[1u8, 1, 0, 0, 0, 0, 0, 0, 0, 0][..], &pkt[..30]].concat();
+        let w = unsafe { libc::write(fds[1], framed.as_ptr().cast(), framed.len()) };
+        assert_eq!(w as usize, framed.len());
+        let mut got = [0u8; 100];
+        let n = read_fd_nonblock(fds[0], &mut got).unwrap();
+        assert_eq!(&got[..n], &pkt[..30]);
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 
     #[test]
     fn the_tun_is_read_until_it_would_block() {

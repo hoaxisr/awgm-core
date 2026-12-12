@@ -84,16 +84,12 @@ impl DefaultRuleSet {
             .any(|&(lo, hi)| port >= lo && port <= hi)
     }
 
-    pub fn has_domain_rules(&self) -> bool {
+    fn has_domain_rules(&self) -> bool {
         !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
             || !self.domain_subdomains.is_empty()
             || !self.domain_keywords.is_empty()
             || !self.domain_regexes.is_empty()
-    }
-
-    pub fn has_inverted_domain_rules(&self) -> bool {
-        self.invert && self.has_domain_rules()
     }
 
     pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
@@ -137,23 +133,6 @@ pub enum RuleSetRule {
 }
 
 impl RuleSetRule {
-    pub fn has_domain_rules(&self) -> bool {
-        match self {
-            RuleSetRule::Default(d) => d.has_domain_rules(),
-            RuleSetRule::Logical { rules, .. } => rules.iter().any(RuleSetRule::has_domain_rules),
-        }
-    }
-
-    pub fn has_inverted_domain_rules(&self) -> bool {
-        match self {
-            RuleSetRule::Default(d) => d.has_inverted_domain_rules(),
-            RuleSetRule::Logical { rules, invert, .. } => {
-                (*invert && self.has_domain_rules())
-                    || rules.iter().any(RuleSetRule::has_inverted_domain_rules)
-            }
-        }
-    }
-
     pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
         match self {
             RuleSetRule::Default(d) => d.matches(domain, ip, port),
@@ -397,16 +376,6 @@ impl SourceRuleEntry {
 }
 
 impl RuleSetData {
-    pub fn has_domain_rules(&self) -> bool {
-        self.rules.iter().any(RuleSetRule::has_domain_rules)
-    }
-
-    pub fn has_inverted_domain_rules(&self) -> bool {
-        self.rules
-            .iter()
-            .any(RuleSetRule::has_inverted_domain_rules)
-    }
-
     pub fn from_config(cfg: &RuleSetConfig) -> Result<Self> {
         let mut data = Self::default();
         match cfg.source_type.as_str() {

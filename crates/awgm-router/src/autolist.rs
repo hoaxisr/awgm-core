@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
@@ -9,8 +9,6 @@ use anyhow::{Result, bail};
 use ipnet::IpNet;
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
-
-use awgm_proto::Network;
 
 use crate::ruleset::{normalize_host, normalize_suffix, parse_ip_or_cidr};
 
@@ -285,18 +283,6 @@ pub struct AutolistMatch {
     pub outbound: String,
     pub reason: DpiFailureKind,
     pub source: EntrySource,
-}
-
-/// Combined route-check outcome for `Router::route` in a single lock acquisition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutolistRouteCheck {
-    Matched {
-        hit: AutolistMatch,
-        needs_sniff: bool,
-    },
-    NotMatched {
-        needs_sniff: bool,
-    },
 }
 
 /// Public view of an active domain entry (for API & JSON persistence).
@@ -751,10 +737,6 @@ impl Clock {
 struct AutolistInner {
     cfg: SanitizedConfig,
     active_domains: LruCache<String, ActiveEntry>,
-    /// Keys in `active_domains` carrying a non-default per-entry outbound override
-    /// (`entry.outbound.is_some()`), enabling O(1) / O(K) `needs_sniff` checks without walking
-    /// default-outbound LRU entries when `current_outbound == target_outbound`.
-    custom_domain_keys: HashSet<String>,
     active_ips: LruCache<IpAddr, ActiveEntry>,
     suspects: LruCache<TargetKey, SuspectState>,
     cooldowns: LruCache<TargetKey, CooldownEntry>,
@@ -780,7 +762,6 @@ impl AutolistInner {
         Self {
             cfg,
             active_domains: LruCache::new(dom_cap),
-            custom_domain_keys: HashSet::new(),
             active_ips: LruCache::new(ip_cap),
             suspects: LruCache::new(sus_cap),
             cooldowns: LruCache::new(cd_cap),
@@ -808,16 +789,11 @@ impl AutolistInner {
     }
 
     fn pop_active_domain(&mut self, key: &str) -> Option<ActiveEntry> {
-        let entry = self.active_domains.pop(key)?;
-        if entry.outbound.is_some() {
-            self.custom_domain_keys.remove(key);
-        }
-        Some(entry)
+        self.active_domains.pop(key)
     }
 
     fn clear_active_domains(&mut self) {
         self.active_domains.clear();
-        self.custom_domain_keys.clear();
     }
 
     fn purge_expired_domains(&mut self, now_mono_ms: u64) {
@@ -888,17 +864,10 @@ impl AutolistInner {
         {
             self.purge_expired_domains(now_mono_ms);
         }
-        let added_custom = entry.outbound.is_some();
-        if let Some((old_key, old_entry)) = self.active_domains.push(domain.clone(), entry) {
-            if old_entry.outbound.is_some() {
-                self.custom_domain_keys.remove(&old_key);
-            }
-            if old_key != domain {
-                self.total_evictions = self.total_evictions.saturating_add(1);
-            }
-        }
-        if added_custom {
-            self.custom_domain_keys.insert(domain);
+        if let Some((old_key, _)) = self.active_domains.push(domain.clone(), entry)
+            && old_key != domain
+        {
+            self.total_evictions = self.total_evictions.saturating_add(1);
         }
     }
 
@@ -1087,67 +1056,32 @@ impl AutolistEngine {
 
     /// Hot-path check invoked by `Router::route` in a single lock acquisition (or completely
     /// lock-free when disabled or empty).
-    pub fn check_route(
-        &self,
-        domain: Option<&str>,
-        ip: Option<IpAddr>,
-        network: Network,
-    ) -> AutolistRouteCheck {
-        self.check_route_inner(domain, ip, network, true, true, None)
+    pub fn check_route(&self, domain: Option<&str>, ip: Option<IpAddr>) -> Option<AutolistMatch> {
+        self.check_route_inner(domain, ip, true)
     }
 
-    /// Hot-path route check that also considers `fallback_outbound` (the static/final outbound
-    /// selected by `Router`) so TCP L3-bypass is preserved when no active domain could change the
-    /// outbound after sniffing.
-    pub fn check_route_with_fallback(
-        &self,
-        domain: Option<&str>,
-        ip: Option<IpAddr>,
-        network: Network,
-        fallback_outbound: Option<&str>,
-    ) -> AutolistRouteCheck {
-        self.check_route_inner(domain, ip, network, true, true, fallback_outbound)
-    }
-
-    /// Non-mutating route probe (for speculative L3-bypass checks) that computes the exact match
-    /// and `needs_sniff` verdict without incrementing `entry.hits` or `total_route_hits`.
-    pub fn peek_route(
-        &self,
-        domain: Option<&str>,
-        ip: Option<IpAddr>,
-        network: Network,
-        fallback_outbound: Option<&str>,
-    ) -> AutolistRouteCheck {
-        self.check_route_inner(domain, ip, network, false, true, fallback_outbound)
+    /// Non-mutating route probe that does not increment `entry.hits` or `total_route_hits`.
+    pub fn peek_route(&self, domain: Option<&str>, ip: Option<IpAddr>) -> Option<AutolistMatch> {
+        self.check_route_inner(domain, ip, false)
     }
 
     fn check_route_inner(
         &self,
         domain: Option<&str>,
         ip: Option<IpAddr>,
-        network: Network,
         record_hit: bool,
-        compute_needs_sniff: bool,
-        fallback_outbound: Option<&str>,
-    ) -> AutolistRouteCheck {
+    ) -> Option<AutolistMatch> {
         if !self.is_enabled() {
-            return AutolistRouteCheck::NotMatched { needs_sniff: false };
+            return None;
         }
         let packed = self.active_counts.load(Ordering::Acquire);
         let dom_n = packed >> 16;
         let ip_n = packed & 0xFFFF;
-        if dom_n == 0 && ip_n == 0 {
-            return AutolistRouteCheck::NotMatched { needs_sniff: false };
-        }
         let non_empty_domain = domain.filter(|d| !d.trim().trim_end_matches('.').is_empty());
-        if ip.is_none() && dom_n == 0 {
-            return AutolistRouteCheck::NotMatched { needs_sniff: false };
-        }
-        if non_empty_domain.is_none()
-            && ip_n == 0
-            && (!compute_needs_sniff || network != Network::Tcp)
-        {
-            return AutolistRouteCheck::NotMatched { needs_sniff: false };
+        let try_domain = non_empty_domain.is_some() && dom_n != 0;
+        let try_ip = ip.is_some() && ip_n != 0;
+        if !try_domain && !try_ip {
+            return None;
         }
 
         let (now_mono_ms, _) = self.clock.now();
@@ -1164,14 +1098,12 @@ impl AutolistEngine {
                     self.lookup_active_domain_locked(g, &norm, now_mono_ms, record_hit)
             {
                 self.sync_counts(g);
-                return AutolistRouteCheck::Matched {
-                    hit,
-                    needs_sniff: false,
-                };
+                return Some(hit);
             }
         }
 
         // 2. Check IP (unwrapped IPv4-mapped IPv6).
+        let mut hit = None;
         if let Some(raw_ip) = ip
             && !g.active_ips.is_empty()
         {
@@ -1184,118 +1116,31 @@ impl AutolistEngine {
                 g.active_ips.pop(&norm_ip);
                 g.total_expirations = g.total_expirations.saturating_add(1);
             } else {
-                let matched_meta = if record_hit {
-                    if let Some(entry) = g.active_ips.get_mut(&norm_ip) {
+                let meta = if record_hit {
+                    g.active_ips.get_mut(&norm_ip).map(|entry| {
                         entry.hits = entry.hits.saturating_add(1);
-                        let outbound = g.cfg.effective_outbound(&entry.outbound).to_string();
-                        let reason = entry.reason;
-                        let source = entry.source;
-                        g.total_route_hits = g.total_route_hits.saturating_add(1);
-                        Some((outbound, reason, source))
-                    } else {
-                        None
-                    }
-                } else {
-                    g.active_ips.peek(&norm_ip).map(|entry| {
-                        (
-                            g.cfg.effective_outbound(&entry.outbound).to_string(),
-                            entry.reason,
-                            entry.source,
-                        )
+                        (entry.outbound.clone(), entry.reason, entry.source)
                     })
+                } else {
+                    g.active_ips
+                        .peek(&norm_ip)
+                        .map(|entry| (entry.outbound.clone(), entry.reason, entry.source))
                 };
-                if let Some((outbound, reason, source)) = matched_meta {
-                    let needs_sniff = if compute_needs_sniff
-                        && non_empty_domain.is_none()
-                        && network == Network::Tcp
-                        && !g.active_domains.is_empty()
-                    {
-                        Self::domains_could_flip_outbound_locked(g, now_mono_ms, Some(&outbound))
-                    } else {
-                        false
-                    };
-                    self.sync_counts(g);
-                    return AutolistRouteCheck::Matched {
-                        hit: AutolistMatch {
-                            matched_key: norm_ip.to_string(),
-                            outbound,
-                            reason,
-                            source,
-                        },
-                        needs_sniff,
-                    };
-                }
-            }
-        }
-
-        // 3. Determine whether sniffing an unsniffed TCP flow could match an active domain
-        //    and change the selected outbound.
-        let needs_sniff = if compute_needs_sniff
-            && non_empty_domain.is_none()
-            && network == Network::Tcp
-            && !g.active_domains.is_empty()
-        {
-            Self::domains_could_flip_outbound_locked(g, now_mono_ms, fallback_outbound)
-        } else {
-            false
-        };
-        self.sync_counts(g);
-        AutolistRouteCheck::NotMatched { needs_sniff }
-    }
-
-    /// Returns `true` if `active_domains` contains at least one non-expired entry whose effective
-    /// outbound differs from `current_outbound` (or any live entry when `current_outbound` is `None`).
-    ///
-    /// Runs in O(1) when `current_outbound == Some(target_outbound)` and `custom_domain_keys` is
-    /// empty, or O(K) over only `custom_domain_keys` (avoiding walking default-outbound LRU entries).
-    /// When scanning `active_domains`, purges expired entries once if any expired MRU prefix is skipped.
-    fn domains_could_flip_outbound_locked(
-        g: &mut AutolistInner,
-        now_mono_ms: u64,
-        current_outbound: Option<&str>,
-    ) -> bool {
-        if let Some(cur) = current_outbound
-            && cur == g.cfg.target_outbound
-        {
-            if g.custom_domain_keys.is_empty() {
-                return false;
-            }
-            let mut expired_keys = Vec::new();
-            let mut could_flip = false;
-            for k in &g.custom_domain_keys {
-                if let Some(e) = g.active_domains.peek(k) {
-                    if e.is_expired(now_mono_ms) {
-                        expired_keys.push(k.clone());
-                    } else {
-                        // Every key in `custom_domain_keys` has `effective_outbound != target_outbound == cur`.
-                        could_flip = true;
-                        break;
+                if let Some((outbound, reason, source)) = meta {
+                    if record_hit {
+                        g.total_route_hits = g.total_route_hits.saturating_add(1);
                     }
+                    hit = Some(AutolistMatch {
+                        matched_key: norm_ip.to_string(),
+                        outbound: g.cfg.effective_outbound(&outbound).to_string(),
+                        reason,
+                        source,
+                    });
                 }
             }
-            for k in expired_keys {
-                if g.pop_active_domain(&k).is_some() {
-                    g.total_expirations = g.total_expirations.saturating_add(1);
-                }
-            }
-            return could_flip;
         }
-        let mut saw_expired = false;
-        let mut could_flip = false;
-        for (_, entry) in g.active_domains.iter() {
-            if entry.is_expired(now_mono_ms) {
-                saw_expired = true;
-            } else if current_outbound
-                .is_none_or(|cur| g.cfg.effective_outbound(&entry.outbound) != cur)
-            {
-                could_flip = true;
-                break;
-            }
-        }
-        if saw_expired {
-            g.purge_expired_domains(now_mono_ms);
-        }
-        could_flip
+        self.sync_counts(g);
+        hit
     }
 
     fn lookup_active_domain_locked(
@@ -1370,19 +1215,13 @@ impl AutolistEngine {
     /// Returns `true` if `domain` (or a matching parent suffix when `match_subdomains` is enabled)
     /// is currently active in the autolist, without incrementing route hit counters.
     pub fn contains_domain(&self, domain: &str) -> bool {
-        matches!(
-            self.check_route_inner(Some(domain), None, Network::Tcp, false, false, None),
-            AutolistRouteCheck::Matched { .. }
-        )
+        self.check_route_inner(Some(domain), None, false).is_some()
     }
 
     /// Returns `true` if `ip` is currently active in the autolist, without incrementing route hit
     /// counters.
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
-        matches!(
-            self.check_route_inner(None, Some(ip), Network::Tcp, false, false, None),
-            AutolistRouteCheck::Matched { .. }
-        )
+        self.check_route_inner(None, Some(ip), false).is_some()
     }
 
     /// Records a classified DPI failure for a domain and/or destination IP.
@@ -2706,10 +2545,7 @@ mod tests {
         eng.add_domain("a.example.com", Some(30), None).unwrap();
         eng.add_domain("b.example.com", Some(60), None).unwrap();
         // Touch a.example.com via real route check so b.example.com becomes LRU
-        assert!(matches!(
-            eng.check_route(Some("a.example.com"), None, Network::Tcp),
-            AutolistRouteCheck::Matched { .. }
-        ));
+        assert!(eng.check_route(Some("a.example.com"), None).is_some());
         // Adding c.example.com evicts b.example.com (LRU)
         eng.add_domain("c.example.com", Some(60), None).unwrap();
 
@@ -2800,7 +2636,7 @@ mod tests {
                     for _ in 0..3 {
                         e.record_failure(Some(&dom), None, DpiFailureKind::TcpRstAfterClientHello);
                     }
-                    let _ = e.check_route(Some(&dom), None, Network::Tcp);
+                    let _ = e.check_route(Some(&dom), None);
                 }
             }));
         }
@@ -3005,7 +2841,6 @@ mod tests {
             }
         );
 
-        // 6. IP match with distinct per-entry domain outbound override forces needs_sniff = true
         let multi_eng = AutolistEngine::with_manual_clock(test_cfg(), 1_000, 1_750_000_000);
         multi_eng
             .add_ip("93.184.216.34".parse().unwrap(), None, Some("vpn-a"))
@@ -3013,115 +2848,12 @@ mod tests {
         multi_eng
             .add_domain("override.example.com", None, Some("vpn-b"))
             .unwrap();
-        match multi_eng.check_route(None, Some("93.184.216.34".parse().unwrap()), Network::Tcp) {
-            AutolistRouteCheck::Matched { hit, needs_sniff } => {
-                assert_eq!(hit.outbound, "vpn-a");
-                assert!(
-                    needs_sniff,
-                    "distinct domain outbound override must require TCP sniffing on IP match"
-                );
-            }
-            other => panic!("expected Matched, got {other:?}"),
-        }
-        // When all domain entries expire, unsniffed TCP drops needs_sniff back to false
-        let ttl_eng = AutolistEngine::with_manual_clock(test_cfg(), 1_000, 1_750_000_000);
-        ttl_eng
-            .add_domain("short.example.com", Some(5), None)
-            .unwrap();
         assert_eq!(
-            ttl_eng.check_route(None, Some("1.1.1.1".parse().unwrap()), Network::Tcp),
-            AutolistRouteCheck::NotMatched { needs_sniff: true }
+            multi_eng
+                .check_route(None, Some("93.184.216.34".parse().unwrap()))
+                .map(|h| h.outbound),
+            Some("vpn-a".to_string())
         );
-        ttl_eng.clock.advance_ms(6_000);
-        assert_eq!(
-            ttl_eng.check_route(None, Some("1.1.1.1".parse().unwrap()), Network::Tcp),
-            AutolistRouteCheck::NotMatched { needs_sniff: false }
-        );
-
-        // 7. Expired MRU prefix ahead of a permanent domain is purged on the first unsniffed TCP
-        //    check_route so subsequent SYNs hit the live MRU head in O(1).
-        let prefix_eng = AutolistEngine::with_manual_clock(test_cfg(), 1_000, 1_750_000_000);
-        prefix_eng
-            .add_domain("perm-tail.example.com", Some(0), None)
-            .unwrap();
-        prefix_eng
-            .add_domain("exp-head1.example.com", Some(5), Some("vpn-alt"))
-            .unwrap();
-        prefix_eng
-            .add_domain("exp-head2.example.com", Some(5), Some("vpn-alt"))
-            .unwrap();
-        prefix_eng.clock.advance_ms(6_000);
-        assert_eq!(
-            prefix_eng.check_route(None, Some("1.1.1.1".parse().unwrap()), Network::Tcp),
-            AutolistRouteCheck::NotMatched { needs_sniff: true }
-        );
-        {
-            let g = prefix_eng.inner.lock().unwrap();
-            assert_eq!(
-                g.active_domains.len(),
-                1,
-                "expired MRU prefix must be purged on first unsniffed TCP check"
-            );
-            assert_eq!(
-                g.custom_domain_keys.len(),
-                0,
-                "custom_domain_keys must remove expired override entries when purged"
-            );
-        }
-
-        // 8. custom_domain_keys stays accurate across add/overwrite/evict/remove/expire/clear
-        //    and empty/dot-only domain strings still behave like None for needs_sniff.
-        let mut custom_cfg = test_cfg();
-        custom_cfg.max_active_domains = 2;
-        let custom_eng = AutolistEngine::with_manual_clock(custom_cfg, 1_000, 1_750_000_000);
-        // Adding explicit default target_outbound stores None (not tracked in custom_domain_keys)
-        custom_eng
-            .add_domain("def.example.com", None, Some("awg-vpn"))
-            .unwrap();
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 0);
-        // Empty/dot-only domain still computes needs_sniff=true when fallback differs
-        assert_eq!(
-            custom_eng.peek_route(
-                Some("..."),
-                Some("1.1.1.1".parse().unwrap()),
-                Network::Tcp,
-                Some("direct"),
-            ),
-            AutolistRouteCheck::NotMatched { needs_sniff: true }
-        );
-        // Overwriting with custom outbound inserts into custom_domain_keys
-        custom_eng
-            .add_domain("def.example.com", Some(10), Some("vpn-b"))
-            .unwrap();
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 1);
-        // Second custom outbound -> 2
-        custom_eng
-            .add_domain("two.example.com", None, Some("vpn-c"))
-            .unwrap();
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 2);
-        // Evicting LRU (`def.example.com`, custom) by adding default entry -> 1
-        custom_eng
-            .add_domain("three.example.com", None, None)
-            .unwrap();
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 1);
-        // Removing remaining custom entry -> 0
-        assert!(custom_eng.remove_domain("two.example.com").unwrap());
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 0);
-        // Expired custom key is purged lazily via the O(K) custom_domain_keys fast path
-        custom_eng
-            .add_domain("short-custom.example.com", Some(5), Some("vpn-z"))
-            .unwrap();
-        custom_eng.clock.advance_ms(6_000);
-        assert_eq!(
-            custom_eng.peek_route(
-                None,
-                Some("1.1.1.1".parse().unwrap()),
-                Network::Tcp,
-                Some("awg-vpn"),
-            ),
-            AutolistRouteCheck::NotMatched { needs_sniff: false }
-        );
-        assert_eq!(custom_eng.inner.lock().unwrap().custom_domain_keys.len(), 0);
 
         // 9. Strict try_new rejects min_event_interval_ms > window_secs and out-of-range fields;
         //    non-strict clamps and never coalesces against an expired window sample.
@@ -3200,8 +2932,8 @@ mod tests {
             sub_eng.contains_domain("keep.example.org"),
             "subdomain failures must not evict unrelated domains from LRU"
         );
-        match sub_eng.peek_route(Some("rr0.parent.example.com"), None, Network::Tcp, None) {
-            AutolistRouteCheck::Matched { hit, .. } => {
+        match sub_eng.peek_route(Some("rr0.parent.example.com"), None) {
+            Some(hit) => {
                 assert_eq!(hit.matched_key, "parent.example.com");
                 assert_eq!(hit.outbound, "wg-eu");
             }

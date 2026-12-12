@@ -11,7 +11,7 @@ use serde::Serialize;
 use awgm_proto::config::{Config, RouteConfig, RouteRuleConfig};
 use awgm_proto::{Network, TargetAddr};
 
-use crate::autolist::{AutolistEngine, AutolistRouteCheck, unwrap_v4_mapped};
+use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
     RuleSetData, matches_suffix_set, normalize_host, normalize_suffix, parse_ip_or_cidr,
@@ -44,9 +44,6 @@ pub struct RouteDecision {
     pub rule_payload: String,
     /// Resolved domain if destination IP was a FakeIP.
     pub resolved_domain: Option<String>,
-    /// True if evaluating sniffed domain/protocol could change the matched rule.
-    /// Used by `tun` L3-bypass to ensure domain/protocol rules are never bypassed when `sniff` is enabled.
-    pub needs_sniff: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,157 +177,7 @@ fn is_private_ip(addr: IpAddr) -> bool {
     }
 }
 
-impl SimplePredicate {
-    fn depends_on_sniff(&self, rule_sets: &HashMap<String, RuleSetData>) -> bool {
-        if !self.protocols.is_empty()
-            || !self.domains.is_empty()
-            || !self.domain_suffixes.is_empty()
-            || !self.domain_keywords.is_empty()
-            || !self.domain_regexes.is_empty()
-        {
-            return true;
-        }
-        self.rule_sets.iter().any(|tag| {
-            rule_sets
-                .get(tag)
-                .is_some_and(RuleSetData::has_domain_rules)
-        })
-    }
-
-    fn matches_non_sniff(
-        &self,
-        ctx: &MatchContext,
-        route_ip: Option<IpAddr>,
-        socket_ip: Option<IpAddr>,
-    ) -> bool {
-        if !self.inbounds.is_empty() && !self.inbounds.contains(&ctx.inbound) {
-            return false;
-        }
-        if !self.networks.is_empty() && !self.networks.contains(ctx.network.as_str()) {
-            return false;
-        }
-        if !self.ip_cidrs.is_empty() {
-            let ip_ok =
-                route_ip.is_some_and(|addr| self.ip_cidrs.iter().any(|n| n.contains(&addr)));
-            if !ip_ok {
-                return false;
-            }
-        }
-        if self.ip_is_private && !route_ip.is_some_and(is_private_ip) {
-            return false;
-        }
-        if let Some(ver) = self.ip_version {
-            let ver_ok = matches!(
-                (ver, socket_ip),
-                (4, Some(IpAddr::V4(_))) | (6, Some(IpAddr::V6(_)))
-            );
-            if !ver_ok {
-                return false;
-            }
-        }
-        if !self.source_ip_cidrs.is_empty() {
-            let src_ok = ctx
-                .source_ip
-                .map(unwrap_v4_mapped)
-                .is_some_and(|addr| self.source_ip_cidrs.iter().any(|n| n.contains(&addr)));
-            if !src_ok {
-                return false;
-            }
-        }
-        if !self.ports.is_empty() || !self.port_ranges.is_empty() {
-            let port = ctx.target.port();
-            let p_ok = self.ports.contains(&port)
-                || self
-                    .port_ranges
-                    .iter()
-                    .any(|&(lo, hi)| port >= lo && port <= hi);
-            if !p_ok {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 impl CompiledRule {
-    fn depends_on_sniff(&self, rule_sets: &HashMap<String, RuleSetData>) -> bool {
-        match &self.predicate {
-            RulePredicate::Simple(sp) => sp.depends_on_sniff(rule_sets),
-            RulePredicate::Logical { rules, .. } => {
-                rules.iter().any(|r| r.depends_on_sniff(rule_sets))
-            }
-        }
-    }
-
-    /// True if this rule (or any nested logical sub-rule / referenced `rule_set`) inverts a
-    /// sniff-dependent predicate, so matching with `domain = None` could turn false once sniffed.
-    fn has_inverted_sniff_predicate(&self, rule_sets: &HashMap<String, RuleSetData>) -> bool {
-        if self.invert && self.depends_on_sniff(rule_sets) {
-            return true;
-        }
-        match &self.predicate {
-            RulePredicate::Simple(sp) => sp.rule_sets.iter().any(|tag| {
-                rule_sets
-                    .get(tag)
-                    .is_some_and(RuleSetData::has_inverted_domain_rules)
-            }),
-            RulePredicate::Logical { rules, .. } => rules
-                .iter()
-                .any(|r| r.has_inverted_sniff_predicate(rule_sets)),
-        }
-    }
-
-    /// True if sniffing TLS SNI / HTTP Host on `ctx` could plausibly change whether this rule matches.
-    fn could_match_after_sniff(
-        &self,
-        ctx: &MatchContext,
-        domain: Option<&str>,
-        route_ip: Option<IpAddr>,
-        socket_ip: Option<IpAddr>,
-        rule_sets: &HashMap<String, RuleSetData>,
-    ) -> bool {
-        match &self.predicate {
-            RulePredicate::Simple(p) => {
-                if !p.depends_on_sniff(rule_sets) {
-                    return false;
-                }
-                // TCP sniffer only identifies `"tls"` and `"http"` (never `"dns"` or `"quic"`).
-                if ctx.network == Network::Tcp
-                    && !p.protocols.is_empty()
-                    && !p.protocols.contains("tls")
-                    && !p.protocols.contains("http")
-                {
-                    return false;
-                }
-                p.matches_non_sniff(ctx, route_ip, socket_ip)
-            }
-            RulePredicate::Logical { mode, rules } => match mode {
-                LogicalMode::And => {
-                    let mut any_sniff = false;
-                    for sr in rules {
-                        if sr.could_match_after_sniff(ctx, domain, route_ip, socket_ip, rule_sets) {
-                            any_sniff = true;
-                        } else if !sr.matches(ctx, domain, route_ip, socket_ip, rule_sets) {
-                            return false;
-                        }
-                    }
-                    any_sniff
-                }
-                LogicalMode::Or => {
-                    let mut any_sniff = false;
-                    for sr in rules {
-                        if sr.could_match_after_sniff(ctx, domain, route_ip, socket_ip, rule_sets) {
-                            any_sniff = true;
-                        } else if sr.matches(ctx, domain, route_ip, socket_ip, rule_sets) {
-                            return false;
-                        }
-                    }
-                    any_sniff
-                }
-            },
-        }
-    }
-
     fn compile(r: &RouteRuleConfig, default_outbound: &str, depth: usize) -> Result<Option<Self>> {
         if depth > MAX_LOGICAL_RULE_DEPTH {
             bail!("logical route rule exceeded maximum nesting depth ({MAX_LOGICAL_RULE_DEPTH})");
@@ -804,33 +651,21 @@ impl Router {
     }
 
     pub fn route(&self, ctx: &MatchContext) -> RouteDecision {
-        self.route_inner(ctx, true)
+        self.route_inner(ctx)
     }
 
     pub fn route_from(&self, ctx: &MatchContext, start: usize) -> RouteStep {
-        self.evaluate(ctx, start, true, true)
+        self.evaluate(ctx, start, true)
     }
 
-    /// Evaluates routing rules identically to [`Router::route`] without mutating Autolist hit
-    /// counters or LRU recency (intended for speculative L3-bypass probes).
-    pub fn route_peek(&self, ctx: &MatchContext) -> RouteDecision {
-        self.route_inner(ctx, false)
-    }
-
-    fn route_inner(&self, ctx: &MatchContext, record_hit: bool) -> RouteDecision {
-        match self.evaluate(ctx, 0, record_hit, false) {
+    fn route_inner(&self, ctx: &MatchContext) -> RouteDecision {
+        match self.evaluate(ctx, 0, false) {
             RouteStep::Done(d) => d,
             RouteStep::Sniff(_) => unreachable!(),
         }
     }
 
-    fn evaluate(
-        &self,
-        ctx: &MatchContext,
-        start: usize,
-        record_hit: bool,
-        stop_at_sniff: bool,
-    ) -> RouteStep {
+    fn evaluate(&self, ctx: &MatchContext, start: usize, stop_at_sniff: bool) -> RouteStep {
         let socket_ip = ctx.target.ip().map(unwrap_v4_mapped);
         let mut resolved_domain: Option<String> = None;
         let domain_owned: Option<String> = match &ctx.target {
@@ -858,7 +693,6 @@ impl Router {
         };
         let route_ip = if is_fakeip { None } else { socket_ip };
 
-        let mut skipped_sniff_rule = false;
         let mut static_decision: Option<RouteDecision> = None;
         for (index, rule) in self.rules.iter().enumerate().skip(start) {
             if let Some((sniffers, timeout)) = &rule.sniff {
@@ -880,13 +714,6 @@ impl Router {
                 }
                 continue;
             }
-            let could_flip = rule.could_match_after_sniff(
-                ctx,
-                domain_owned.as_deref(),
-                route_ip,
-                socket_ip,
-                &self.rule_sets,
-            );
             if rule.matches(
                 ctx,
                 domain_owned.as_deref(),
@@ -894,8 +721,6 @@ impl Router {
                 socket_ip,
                 &self.rule_sets,
             ) {
-                let needs_sniff = skipped_sniff_rule
-                    || (could_flip && rule.has_inverted_sniff_predicate(&self.rule_sets));
                 if matches!(rule.action, RouteAction::HijackDns | RouteAction::Reject)
                     || self.block_outbounds.contains(&rule.outbound)
                 {
@@ -905,7 +730,6 @@ impl Router {
                         rule_name: rule.summary_type.clone(),
                         rule_payload: rule.summary_payload.clone(),
                         resolved_domain,
-                        needs_sniff,
                     });
                 }
                 static_decision = Some(RouteDecision {
@@ -914,77 +738,35 @@ impl Router {
                     rule_name: rule.summary_type.clone(),
                     rule_payload: rule.summary_payload.clone(),
                     resolved_domain: resolved_domain.clone(),
-                    needs_sniff,
                 });
                 break;
-            }
-            if could_flip {
-                skipped_sniff_rule = true;
             }
         }
 
         // Dynamic runtime Autolist check (takes effect immediately without restarting the process).
-        let fallback_outbound = static_decision
-            .as_ref()
-            .map(|d| d.outbound.as_str())
-            .unwrap_or(&self.final_outbound);
-        let autolist = self.autolist();
-        let autolist_check = if record_hit {
-            autolist.check_route_with_fallback(
-                domain_owned.as_deref(),
-                route_ip,
-                ctx.network,
-                Some(fallback_outbound),
-            )
-        } else {
-            autolist.peek_route(
-                domain_owned.as_deref(),
-                route_ip,
-                ctx.network,
-                Some(fallback_outbound),
-            )
-        };
-
-        RouteStep::Done(match autolist_check {
-            AutolistRouteCheck::Matched {
-                hit,
-                needs_sniff: autolist_needs_sniff,
-            } => {
-                let outbound = if hit.outbound.is_empty() {
+        let hit = self
+            .autolist()
+            .check_route(domain_owned.as_deref(), route_ip);
+        RouteStep::Done(match (hit, static_decision) {
+            (Some(hit), _) => RouteDecision {
+                outbound: if hit.outbound.is_empty() {
                     self.final_outbound.clone()
                 } else {
                     hit.outbound
-                };
-                let needs_sniff = autolist_needs_sniff
-                    || static_decision
-                        .as_ref()
-                        .map(|d| d.needs_sniff)
-                        .unwrap_or(skipped_sniff_rule);
-                RouteDecision {
-                    outbound,
-                    action: RouteAction::Route,
-                    rule_name: "Autolist".to_string(),
-                    rule_payload: hit.matched_key,
-                    resolved_domain,
-                    needs_sniff,
-                }
-            }
-            AutolistRouteCheck::NotMatched {
-                needs_sniff: autolist_needs_sniff,
-            } => {
-                if let Some(mut dec) = static_decision {
-                    dec.needs_sniff |= autolist_needs_sniff;
-                    return RouteStep::Done(dec);
-                }
-                RouteDecision {
-                    outbound: self.final_outbound.clone(),
-                    action: RouteAction::Route,
-                    rule_name: "Match".to_string(),
-                    rule_payload: String::new(),
-                    resolved_domain,
-                    needs_sniff: skipped_sniff_rule || autolist_needs_sniff,
-                }
-            }
+                },
+                action: RouteAction::Route,
+                rule_name: "Autolist".to_string(),
+                rule_payload: hit.matched_key,
+                resolved_domain,
+            },
+            (None, Some(dec)) => dec,
+            (None, None) => RouteDecision {
+                outbound: self.final_outbound.clone(),
+                action: RouteAction::Route,
+                rule_name: "Match".to_string(),
+                rule_payload: String::new(),
+                resolved_domain,
+            },
         })
     }
 
@@ -1254,82 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn needs_sniff_ignores_non_tcp_protocol_rules_and_catches_inverted_subrules_and_rulesets() {
-        // 1. Typical sing-box config: hijack-dns + UDP QUIC reject at top must NOT disable TCP L3 bypass
-        let cfg1 = Config::from_json_str(
-            r#"{
-                "outbounds": [{"type": "direct", "tag": "direct"}],
-                "route": {
-                    "rules": [
-                        {"protocol": ["dns"], "action": "hijack-dns"},
-                        {"network": ["udp"], "protocol": ["quic"], "action": "reject"},
-                        {"inbound": ["socks-in"], "domain_suffix": ["example.com"], "outbound": "direct"}
-                    ],
-                    "final": "direct"
-                }
-            }"#,
-        )
-        .unwrap();
-        let r1 = Router::from_config(&cfg1, None).unwrap();
-        let d1 = r1.route(&MatchContext {
-            inbound: "tun-in".to_string(),
-            network: Network::Tcp,
-            source_ip: None,
-            target: TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
-            protocol: None,
-            sniffed_domain: None,
-        });
-        assert!(
-            !d1.needs_sniff,
-            "TCP flow should not require sniffing when earlier rules are dns/udp-quic/other-inbound"
-        );
-
-        // 2. Logical AND with inverted domain_suffix sub-rule MUST set needs_sniff=true on port 443,
-        //    but NOT on port 80 where port=[443] already fails!
-        let cfg2 = Config::from_json_str(
-            r#"{
-                "outbounds": [{"type": "direct", "tag": "direct"}],
-                "route": {
-                    "rules": [{
-                        "type": "logical",
-                        "mode": "and",
-                        "rules": [
-                            {"port": [443]},
-                            {"domain_suffix": ["google.com"], "invert": true}
-                        ],
-                        "outbound": "direct"
-                    }],
-                    "final": "direct"
-                }
-            }"#,
-        )
-        .unwrap();
-        let r2 = Router::from_config(&cfg2, None).unwrap();
-        let d_443 = r2.route(&MatchContext {
-            inbound: "tun-in".to_string(),
-            network: Network::Tcp,
-            source_ip: None,
-            target: TargetAddr::Ip("142.250.74.46:443".parse().unwrap()),
-            protocol: None,
-            sniffed_domain: None,
-        });
-        assert!(
-            d_443.needs_sniff,
-            "matched logical rule with inverted domain sub-rule must require sniffing"
-        );
-        let d_80 = r2.route(&MatchContext {
-            inbound: "tun-in".to_string(),
-            network: Network::Tcp,
-            source_ip: None,
-            target: TargetAddr::Ip("142.250.74.46:80".parse().unwrap()),
-            protocol: None,
-            sniffed_domain: None,
-        });
-        assert!(
-            !d_80.needs_sniff,
-            "port 80 cannot satisfy port=[443] so logical rule cannot flip after sniffing"
-        );
-
+    fn an_inverted_inline_rule_set_matches_until_a_domain_is_known() {
         // 3. Non-inverted rule referencing inline rule_set with inverted domain rule MUST match
         //    on unsniffed IP traffic AND set needs_sniff=true, then flip to final when domain matches .ru
         let cfg3 = Config::from_json_str(
@@ -1361,10 +1068,6 @@ mod tests {
         });
         assert_eq!(d3.outbound, "proxy");
         assert_eq!(d3.rule_name, "RuleSet");
-        assert!(
-            d3.needs_sniff,
-            "matched rule referencing inverted domain rule_set must require sniffing"
-        );
         let d3_ru = r3.route(&MatchContext {
             inbound: "tun-in".to_string(),
             network: Network::Tcp,
@@ -1380,8 +1083,8 @@ mod tests {
     }
 
     #[test]
-    fn autolist_runtime_routing_respects_hijack_reject_fakeip_and_needs_sniff() {
-        use crate::autolist::{AutolistConfig, DpiFailureKind};
+    fn autolist_runtime_routing_respects_hijack_reject_and_fakeip() {
+        use crate::autolist::DpiFailureKind;
 
         let raw = r#"{
             "outbounds": [
@@ -1508,38 +1211,6 @@ mod tests {
         assert_eq!(ru_dec.outbound, "vpn-main");
         assert_eq!(ru_dec.rule_name, "Autolist");
 
-        // `attach_autolist` swaps engine live on Arc<Router>, and `needs_sniff` toggles cleanly
-        let minimal_cfg = Config::from_json_str(
-            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"direct","tag":"custom-vpn"}],"route":{"final":"direct"}}"#,
-        )
-        .unwrap();
-        let r_min = Arc::new(Router::from_config(&minimal_cfg, None).unwrap());
-        let ip_ctx = MatchContext {
-            inbound: "tun-in".to_string(),
-            network: Network::Tcp,
-            source_ip: None,
-            target: TargetAddr::Ip("93.184.216.34:443".parse().unwrap()),
-            protocol: None,
-            sniffed_domain: None,
-        };
-        assert!(!r_min.route(&ip_ctx).needs_sniff);
-
-        let custom = Arc::new(AutolistEngine::new(AutolistConfig {
-            target_outbound: "custom-vpn".to_string(),
-            ..AutolistConfig::default()
-        }));
-        custom.add_domain("snifftest.org", None, None).unwrap();
-        r_min.attach_autolist(Arc::clone(&custom));
-        assert!(
-            r_min.route(&ip_ctx).needs_sniff,
-            "active domain in autolist must enable TCP sniffing for L3 bypass"
-        );
-        custom.clear();
-        assert!(
-            !r_min.route(&ip_ctx).needs_sniff,
-            "clearing autolist must restore zero-overhead L3 bypass"
-        );
-
         // Legacy `"type": "dns"` outbound (DirectOutbound) must NOT be chosen over real proxy/endpoint
         let dns_cfg = Config::from_json_str(
             r#"{
@@ -1557,53 +1228,6 @@ mod tests {
         .unwrap();
         let r_dns = Router::from_config(&dns_cfg, None).unwrap();
         assert_eq!(r_dns.autolist().target_outbound(), "warp-h3");
-
-        // All-VPN config (`final: "vpn-main"` == `autolist.target_outbound`):
-        // default-outbound domains must NOT disable TCP L3-bypass (`needs_sniff == false`),
-        // while a domain with a distinct custom outbound DOES enable sniffing (`needs_sniff == true`).
-        let all_vpn_cfg = Config::from_json_str(
-            r#"{
-                "outbounds": [
-                    {"type": "direct", "tag": "direct"},
-                    {"type": "selector", "tag": "vpn-main", "outbounds": ["direct"]},
-                    {"type": "selector", "tag": "vpn-alt", "outbounds": ["direct"]}
-                ],
-                "route": {"final": "vpn-main"}
-            }"#,
-        )
-        .unwrap();
-        let r_vpn = Router::from_config(&all_vpn_cfg, None).unwrap();
-        r_vpn
-            .autolist()
-            .add_domain("same-outbound.example.com", None, None)
-            .unwrap();
-        let peek_same = r_vpn.route_peek(&ip_ctx);
-        assert_eq!(peek_same.outbound, "vpn-main");
-        assert!(
-            !peek_same.needs_sniff,
-            "default-outbound autolist domain must not disable L3-bypass when final is already vpn-main"
-        );
-        r_vpn
-            .autolist()
-            .add_domain("alt-outbound.example.com", None, Some("vpn-alt"))
-            .unwrap();
-        assert!(
-            r_vpn.route_peek(&ip_ctx).needs_sniff,
-            "distinct per-domain outbound override must require TCP sniffing"
-        );
-        // `route_peek` must not increment Autolist hit counters even on direct domain matches
-        let dom_ctx = MatchContext {
-            inbound: "tun-in".to_string(),
-            network: Network::Tcp,
-            source_ip: None,
-            target: TargetAddr::Domain("alt-outbound.example.com".to_string(), 443),
-            protocol: None,
-            sniffed_domain: None,
-        };
-        let peek_dom = r_vpn.route_peek(&dom_ctx);
-        assert_eq!(peek_dom.outbound, "vpn-alt");
-        assert_eq!(peek_dom.rule_name, "Autolist");
-        assert_eq!(r_vpn.autolist().snapshot().stats.total_route_hits, 0);
     }
 
     fn sniff_router(rules: &str) -> Result<Router> {

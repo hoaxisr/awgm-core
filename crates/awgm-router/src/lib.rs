@@ -6,10 +6,10 @@ pub mod ruleset;
 
 pub use autolist::{
     AUTOLIST_SNAPSHOT_VERSION, AutolistClearResult, AutolistConfig, AutolistEngine,
-    AutolistEntryView, AutolistImportReport, AutolistIpEntryView, AutolistMatch,
-    AutolistRouteCheck, AutolistSnapshot, AutolistStats, AutolistStatus, AutolistSuspectView,
-    DpiFailureKind, EntrySource, FailureCounters, FailureOutcome, MAX_AUTOLIST_TTL_SECS,
-    SuccessOutcome, is_bogon_ip, normalize_and_validate_domain,
+    AutolistEntryView, AutolistImportReport, AutolistIpEntryView, AutolistMatch, AutolistSnapshot,
+    AutolistStats, AutolistStatus, AutolistSuspectView, DpiFailureKind, EntrySource,
+    FailureCounters, FailureOutcome, MAX_AUTOLIST_TTL_SECS, SuccessOutcome, is_bogon_ip,
+    normalize_and_validate_domain,
 };
 pub use dns::DnsServer;
 pub use fakeip::FakeIpPool;

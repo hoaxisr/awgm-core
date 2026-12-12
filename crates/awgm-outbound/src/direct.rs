@@ -295,6 +295,69 @@ pub async fn resolve_target(target: &TargetAddr, timeout: Duration) -> Result<Ve
 /// falling back to a pure-Rust UDP `/etc/resolv.conf` A-first query (bypassing musl `getaddrinfo`
 /// `EAI_AGAIN` failures when `AAAA` times out under `options timeout:1 attempts:1`) and finally
 /// `tokio::net::lookup_host` (for `/etc/hosts`, Windows, and custom NSS).
+const PIN_MAX: usize = 1024;
+const PIN_HOST_MAX: usize = 127;
+
+static PINS: RwLock<Vec<(String, Vec<IpAddr>)>> = RwLock::new(Vec::new());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Addrs(usize),
+    NoDns,
+    Full,
+}
+
+pub fn pinned_addrs(host: &str) -> Vec<IpAddr> {
+    PINS.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(h, _)| h == host)
+        .map(|(_, a)| a.clone())
+        .unwrap_or_default()
+}
+
+fn pin_insert(host: &str, addrs: Vec<IpAddr>) -> Pin {
+    let mut pins = PINS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, a)) = pins.iter().find(|(h, _)| h == host) {
+        return Pin::Addrs(a.len());
+    }
+    if pins.len() >= PIN_MAX {
+        return Pin::Full;
+    }
+    if addrs.is_empty() || host.len() > PIN_HOST_MAX {
+        return Pin::NoDns;
+    }
+    let n = addrs.len();
+    pins.push((host.to_string(), addrs));
+    Pin::Addrs(n)
+}
+
+pub async fn pin_host(host: &str, opts: &DialOptions) -> Pin {
+    let known = pinned_addrs(host);
+    if !known.is_empty() {
+        return Pin::Addrs(known.len());
+    }
+    if PINS.read().unwrap_or_else(|e| e.into_inner()).len() >= PIN_MAX {
+        return Pin::Full;
+    }
+    if host.len() > PIN_HOST_MAX {
+        return Pin::NoDns;
+    }
+    let target = TargetAddr::Domain(host.to_string(), 0);
+    match resolve_target_with_opts(&target, opts).await {
+        Ok(addrs) => {
+            let mut ips: Vec<IpAddr> = Vec::new();
+            for a in addrs {
+                if !ips.contains(&a.ip()) {
+                    ips.push(a.ip());
+                }
+            }
+            pin_insert(host, ips)
+        }
+        Err(_) => Pin::NoDns,
+    }
+}
+
 pub async fn resolve_target_with_opts(
     target: &TargetAddr,
     opts: &DialOptions,
@@ -312,6 +375,13 @@ pub async fn resolve_target_with_opts(
             }
             if let Ok(ip) = clean.parse::<IpAddr>() {
                 return Ok(vec![SocketAddr::new(ip, *port)]);
+            }
+            let pins = pinned_addrs(host);
+            if !pins.is_empty() {
+                return Ok(pins
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, *port))
+                    .collect());
             }
             let strat = opts
                 .domain_strategy
@@ -1088,6 +1158,28 @@ impl PacketStream for DirectPacketStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pinned_name_resolves_to_its_pinned_addresses_without_dns() {
+        let o = DialOptions::default();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(pin_insert("pinned-a.invalid", vec![ip]), Pin::Addrs(1));
+        assert_eq!(pin_host("pinned-a.invalid", &o).await, Pin::Addrs(1));
+        assert_eq!(
+            resolve_target_with_opts(&TargetAddr::Domain("pinned-a.invalid".into(), 443), &o)
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(ip, 443)]
+        );
+        assert_eq!(pin_host("198.51.100.9", &o).await, Pin::Addrs(1));
+        assert_eq!(
+            pinned_addrs("198.51.100.9"),
+            vec!["198.51.100.9".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(pin_host("not-pinned.invalid", &o).await, Pin::NoDns);
+        assert!(pinned_addrs("not-pinned.invalid").is_empty());
+        assert_eq!(pin_host(&"a".repeat(128), &o).await, Pin::NoDns);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

@@ -108,6 +108,9 @@ mod tests {
             let e = parse_go_duration_strict(bad, "t").unwrap_err().to_string();
             assert!(e.contains("missing unit"), "{bad}: {e}");
         }
-        assert_eq!(parse_go_duration_strict("5s", "t").unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            parse_go_duration_strict("5s", "t").unwrap(),
+            Duration::from_secs(5)
+        );
     }
 }

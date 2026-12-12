@@ -34,9 +34,13 @@ const MAX_L3_PINNED_FLOWS: usize = 4096;
 const MAX_L3_STAGED_PACKETS: usize = 32;
 const MAX_RX_POOL: usize = 128;
 #[cfg(any(target_os = "linux", test))]
-const MAX_SMOLTCP_EGRESS_ROUNDS: usize = 64;
+const MAX_SMOLTCP_EGRESS_ROUNDS: usize = 16;
 #[cfg(target_os = "linux")]
 const MAX_TUN_TX_BACKLOG: usize = 256;
+#[cfg(target_os = "linux")]
+const TUN_TXQLEN: libc::c_int = 4096;
+#[cfg(target_os = "linux")]
+const SIOCSIFTXQLEN: libc::c_ulong = 0x8943;
 #[cfg(target_pointer_width = "64")]
 const TUN_CHAN_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -501,39 +505,30 @@ async fn run_tun_loop(
             }
             readable = async_fd.readable() => {
                 let mut guard = readable?;
-                for _ in 0..128 {
-                    match read_fd_nonblock(async_fd.as_raw_fd(), &mut pkt_buf) {
-                        Ok(n) if n >= 20 => {
-                            let pkt = &pkt_buf[..n];
-                            handle_incoming_ip_packet(
-                                pkt,
-                                async_fd.as_raw_fd(),
-                                mtu,
-                                &tag,
-                                sniff,
-                                sniff_override,
-                                forced_outbound.as_deref(),
-                                &rt,
-                                start_instant,
-                                &mut iface,
-                                &mut device,
-                                &mut sockets,
-                                &mut tcp_flows,
-                                &mut udp_flows,
-                                &mut l3_mgr,
-                                &wake_notify,
-                                &udp_tx_pkt,
-                                &tx_bytes,
-                            );
-                        }
-                        Ok(_) => break,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            guard.clear_ready();
-                            break;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+                let fd = async_fd.as_raw_fd();
+                drain_fd(fd, &mut pkt_buf, |pkt| {
+                    handle_incoming_ip_packet(
+                        pkt,
+                        fd,
+                        mtu,
+                        &tag,
+                        sniff,
+                        sniff_override,
+                        forced_outbound.as_deref(),
+                        &rt,
+                        start_instant,
+                        &mut iface,
+                        &mut device,
+                        &mut sockets,
+                        &mut tcp_flows,
+                        &mut udp_flows,
+                        &mut l3_mgr,
+                        &wake_notify,
+                        &udp_tx_pkt,
+                        &tx_bytes,
+                    );
+                })?;
+                guard.clear_ready();
             }
         }
     }
@@ -2181,6 +2176,13 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
 
     ifr.ifr_ifru.ifru_mtu = mtu as libc::c_int;
     unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) };
+    ifr.ifr_ifru.ifru_metric = TUN_TXQLEN;
+    if unsafe { libc::ioctl(ctl, SIOCSIFTXQLEN as _, &ifr) } != 0 {
+        log::info!(
+            "{name}: queue length left at the kernel default (asked {TUN_TXQLEN}: {})",
+            io::Error::last_os_error()
+        );
+    }
 
     for addr_str in addrs {
         if let Ok(net) = addr_str.parse::<ipnet::Ipv4Net>() {
@@ -2255,6 +2257,17 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
 }
 
 #[cfg(target_os = "linux")]
+fn drain_fd(fd: libc::c_int, buf: &mut [u8], mut each: impl FnMut(&[u8])) -> io::Result<()> {
+    loop {
+        match read_fd_nonblock(fd, buf) {
+            Ok(n) if n >= 20 => each(&buf[..n]),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_fd_nonblock(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -2343,6 +2356,44 @@ fn reap_dead_tcp_flows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tun_is_read_until_it_would_block() {
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let mut sent = 0;
+        for i in 0..300u32 {
+            let len = if i % 50 == 7 {
+                4
+            } else {
+                20 + (i as usize % 9)
+            };
+            let pkt = vec![i as u8; len];
+            if write_fd_nonblock(fds[1], &pkt).is_ok() && len >= 20 {
+                sent += 1;
+            }
+        }
+        let mut buf = vec![0u8; 1500];
+        let mut got = Vec::new();
+        drain_fd(fds[0], &mut buf, |p| got.push(p.len())).unwrap();
+        assert!(sent > 128, "{sent}");
+        assert_eq!(got.len(), sent);
+        assert!(got.iter().all(|&n| n >= 20));
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 
     #[test]
     fn ipv4_udp_packet_builder_valid_checksum_and_bounds() {

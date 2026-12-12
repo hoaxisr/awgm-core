@@ -358,6 +358,16 @@ fn ssh(data: &[u8]) -> Peek {
     prefix(data, b"SSH-2.0-", "ssh")
 }
 
+pub(crate) fn stream_client(protocol: &str, data: &[u8]) -> Option<String> {
+    if protocol != "ssh" {
+        return None;
+    }
+    let rest = &data[8..];
+    let line = rest.split(|&b| b == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    Some(String::from_utf8_lossy(line).into_owned()).filter(|c| !c.is_empty())
+}
+
 fn rdp(data: &[u8]) -> Peek {
     const WANT: [Option<u8>; 14] = [
         Some(3),

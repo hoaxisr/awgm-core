@@ -102,6 +102,7 @@ pub async fn handle_socks5_stream(
                 target: target.clone(),
                 protocol: None,
                 sniffed_domain: None,
+                client: None,
             });
             if decision.action == RouteAction::Reject {
                 let _ = stream

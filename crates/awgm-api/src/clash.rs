@@ -2456,6 +2456,7 @@ mod tests {
             target: TargetAddr::Domain("cdn.video.example.com".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(dec.outbound, "vpn-main");
         assert_eq!(dec.rule_name, "Autolist");
@@ -2523,6 +2524,7 @@ mod tests {
             target: TargetAddr::Domain("cdn.video.example.com".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(dec_after_del.outbound, "direct");
 

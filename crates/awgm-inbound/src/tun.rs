@@ -792,6 +792,7 @@ fn select_l3_bypass_leaf(
             target: TargetAddr::Ip(dst),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         },
         awgm_router::Resume::default(),
     ) else {

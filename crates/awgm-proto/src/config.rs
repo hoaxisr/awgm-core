@@ -1444,6 +1444,8 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub protocol: StringOrVec,
     #[serde(default)]
+    pub client: StringOrVec,
+    #[serde(default)]
     pub domain: StringOrVec,
     #[serde(default)]
     pub domain_suffix: StringOrVec,

@@ -27,6 +27,7 @@ pub struct MatchContext {
     pub protocol: Option<String>,
     /// Domain sniffed from TLS SNI / HTTP Host even when `sniff_override_destination` is false.
     pub sniffed_domain: Option<String>,
+    pub client: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,7 @@ struct SimplePredicate {
     inbounds: HashSet<String>,
     networks: HashSet<String>,
     protocols: HashSet<String>,
+    clients: HashSet<String>,
     domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
@@ -261,6 +263,7 @@ impl CompiledRule {
             if !r.inbound.0.is_empty()
                 || !r.network.0.is_empty()
                 || !r.protocol.0.is_empty()
+                || !r.client.0.is_empty()
                 || !r.domain.0.is_empty()
                 || !r.domain_suffix.0.is_empty()
                 || !r.domain_keyword.0.is_empty()
@@ -364,6 +367,7 @@ impl CompiledRule {
                 inbounds,
                 networks,
                 protocols,
+                clients: r.client.0.iter().cloned().collect(),
                 domains,
                 domain_suffixes,
                 domain_keywords,
@@ -439,6 +443,12 @@ impl CompiledRule {
                         Some(pr) if p.protocols.contains(pr) => {}
                         _ => ok = false,
                     }
+                }
+                if ok
+                    && !p.clients.is_empty()
+                    && !ctx.client.as_deref().is_some_and(|c| p.clients.contains(c))
+                {
+                    ok = false;
                 }
 
                 // Domain criteria (OR across domain, domain_suffix, domain_keyword, domain_regex)
@@ -890,6 +900,7 @@ mod tests {
             target: TargetAddr::from_host_port(&fake_ip.to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(decision.outbound, "block");
         assert_eq!(decision.resolved_domain.as_deref(), Some("sub.blocked.org"));
@@ -902,6 +913,7 @@ mod tests {
             target: TargetAddr::from_host_port("93.184.216.34", 443),
             protocol: Some("tls".to_string()),
             sniffed_domain: Some("www.blocked.org".to_string()),
+            client: None,
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
@@ -946,6 +958,7 @@ mod tests {
             target: TargetAddr::from_host_port("8.8.8.8", 53),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(dns_port.action, RouteAction::HijackDns);
 
@@ -957,6 +970,7 @@ mod tests {
             target: TargetAddr::from_host_port("2606:4700::1111", 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(v6_dec.action, RouteAction::Reject);
 
@@ -968,6 +982,7 @@ mod tests {
             target: TargetAddr::from_host_port("keenetic", 80),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(single_label.outbound, "lan");
 
@@ -979,6 +994,7 @@ mod tests {
             target: TargetAddr::from_host_port("192.168.90.1", 80),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(priv_dec.outbound, "lan");
 
@@ -990,6 +1006,7 @@ mod tests {
             target: TargetAddr::from_host_port("1.1.1.1", 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(pub_dec.outbound, "direct");
 
@@ -1001,6 +1018,7 @@ mod tests {
             target: TargetAddr::from_host_port("::ffff:1.1.1.1", 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(mapped_dec.action, RouteAction::Route);
         assert_eq!(mapped_dec.outbound, "direct");
@@ -1041,6 +1059,7 @@ mod tests {
             target: TargetAddr::Ip(std::net::SocketAddr::new(IpAddr::V6(fake_v6), 443)),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(fip_v6_dec.outbound, "proxy");
         assert_eq!(
@@ -1057,6 +1076,7 @@ mod tests {
             target: TargetAddr::Ip(std::net::SocketAddr::new(IpAddr::V6(mapped_fake_v4), 443)),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(fip_v4_mapped_dec.outbound, "proxy");
         assert_eq!(
@@ -1074,6 +1094,7 @@ mod tests {
             target: TargetAddr::Ip(std::net::SocketAddr::new(IpAddr::V6(stale_fake_v6), 443)),
             protocol: Some("tls".to_string()),
             sniffed_domain: Some("evicted.public.test".to_string()),
+            client: None,
         });
         assert_eq!(stale_dec.outbound, "proxy");
 
@@ -1127,6 +1148,7 @@ mod tests {
             target: TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(d3.outbound, "proxy");
         assert_eq!(d3.rule_name, "RuleSet");
@@ -1137,6 +1159,7 @@ mod tests {
             target: TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
             protocol: None,
             sniffed_domain: Some("ya.ru".to_string()),
+            client: None,
         });
         assert_eq!(
             d3_ru.outbound, "direct",
@@ -1185,6 +1208,7 @@ mod tests {
             target: TargetAddr::Domain("blocked.example.com".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(before.outbound, "direct");
         assert_eq!(before.rule_name, "Match");
@@ -1205,6 +1229,7 @@ mod tests {
             target: TargetAddr::Domain("sub.blocked.example.com".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(after.outbound, "vpn-main");
         assert_eq!(after.rule_name, "Autolist");
@@ -1219,6 +1244,7 @@ mod tests {
             target: TargetAddr::Ip(std::net::SocketAddr::new(IpAddr::V4(fip), 443)),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(fip_dec.outbound, "vpn-main");
         assert_eq!(fip_dec.rule_name, "Autolist");
@@ -1235,6 +1261,7 @@ mod tests {
             target: TargetAddr::Domain("blocked.example.com".to_string(), 443),
             protocol: Some("quic".to_string()),
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(quic_dec.action, RouteAction::Reject);
 
@@ -1245,6 +1272,7 @@ mod tests {
             target: TargetAddr::Domain("blocked.example.com".to_string(), 53),
             protocol: Some("dns".to_string()),
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(dns_dec.action, RouteAction::HijackDns);
 
@@ -1256,6 +1284,7 @@ mod tests {
             target: TargetAddr::Domain("tracker.ads.blocked.example.com".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(block_sub.outbound, "block");
         assert_eq!(block_sub.rule_name, "DomainSuffix");
@@ -1269,6 +1298,7 @@ mod tests {
             target: TargetAddr::Domain("special.ru".to_string(), 443),
             protocol: None,
             sniffed_domain: None,
+            client: None,
         });
         assert_eq!(ru_dec.outbound, "vpn-main");
         assert_eq!(ru_dec.rule_name, "Autolist");
@@ -1308,6 +1338,7 @@ mod tests {
             target: TargetAddr::from_host_port("93.184.216.34", 443),
             protocol: protocol.map(str::to_string),
             sniffed_domain: domain.map(str::to_string),
+            client: None,
         }
     }
 
@@ -1319,11 +1350,35 @@ mod tests {
             target: TargetAddr::from_host_port("93.184.216.34", port),
             protocol: protocol.map(str::to_string),
             sniffed_domain: None,
+            client: None,
         }
     }
 
     fn secs(n: u64) -> Option<Duration> {
         Some(Duration::from_secs(n))
+    }
+
+    #[test]
+    fn a_client_rule_matches_only_the_named_clients() {
+        let r = sniff_router(
+            r#"[{"client":["chromium","OpenSSH_9.6"],"outbound":"a"},
+                {"client":"firefox","network":"tcp","outbound":"b"}]"#,
+        )
+        .unwrap();
+        let with = |client: Option<&str>, network| {
+            let ctx = MatchContext {
+                network,
+                client: client.map(str::to_string),
+                ..udp_ctx(443, Some("quic"))
+            };
+            r.route(&ctx).outbound
+        };
+        assert_eq!(with(None, Network::Udp), "direct");
+        assert_eq!(with(Some("chromium"), Network::Udp), "a");
+        assert_eq!(with(Some("OpenSSH_9.6"), Network::Tcp), "a");
+        assert_eq!(with(Some("Chromium"), Network::Udp), "direct");
+        assert_eq!(with(Some("firefox"), Network::Udp), "direct");
+        assert_eq!(with(Some("firefox"), Network::Tcp), "b");
     }
 
     #[test]

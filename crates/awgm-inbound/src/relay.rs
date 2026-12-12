@@ -144,6 +144,7 @@ pub(crate) fn route_udp(
         target: target.clone(),
         protocol: None,
         sniffed_domain: None,
+        client: None,
     };
     let mut start = awgm_router::Resume::default();
     loop {
@@ -184,6 +185,7 @@ pub(crate) fn plan_tcp(
         target: target.clone(),
         protocol: protocol.map(str::to_string),
         sniffed_domain: None,
+        client: None,
     };
     let mut start = awgm_router::Resume::default();
     let decision = loop {
@@ -196,6 +198,7 @@ pub(crate) fn plan_tcp(
                 }
                 match sniff::stream(data, &req.sniffers) {
                     Peek::Found(protocol, domain) => {
+                        ctx.client = sniff::stream_client(protocol, data);
                         ctx.protocol = Some(protocol.to_string());
                         ctx.sniffed_domain = domain;
                     }
@@ -750,6 +753,30 @@ mod tests {
             dns: None,
             stats: StatsRegistry::new(),
         })
+    }
+
+    #[test]
+    fn the_ssh_banner_names_the_client_for_client_rules() {
+        let rt =
+            sniff_rt(r#"[{"action":"sniff"},{"client":["OpenSSH_9.6 Ubuntu"],"action":"reject"}]"#);
+        let plan = |data: &[u8]| {
+            plan_tcp(
+                &rt,
+                "in",
+                "10.0.0.2:5000".parse().unwrap(),
+                TargetAddr::Ip("192.0.2.9:22".parse().unwrap()),
+                data,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let rejected = |p: Planned| matches!(p, Planned::Ready(TcpPlan::Reject));
+        assert!(rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu\r\n")));
+        assert!(rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu\n\x00\x00")));
+        assert!(rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu")));
+        assert!(!rejected(plan(b"SSH-2.0-dropbear\r\n")));
+        assert!(!rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu-x\r\n")));
     }
 
     async fn send_split_hello(sni: &str) -> Option<Vec<u8>> {

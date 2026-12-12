@@ -44,6 +44,7 @@ pub struct RouteDecision {
     pub rule_payload: String,
     /// Resolved domain if destination IP was a FakeIP.
     pub resolved_domain: Option<String>,
+    pub udp_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +79,15 @@ impl Sniffer {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resume {
+    pub index: usize,
+    pub udp_timeout: Option<Duration>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffRequest {
-    pub resume: usize,
+    pub resume: Resume,
     pub sniffers: Vec<Sniffer>,
     pub timeout: Option<Duration>,
 }
@@ -136,6 +143,8 @@ struct CompiledRule {
     predicate: RulePredicate,
     invert: bool,
     sniff: Option<(Vec<Sniffer>, Option<Duration>)>,
+    options: bool,
+    udp_timeout: Option<Duration>,
     action: RouteAction,
     outbound: String,
     summary_type: String,
@@ -147,6 +156,21 @@ fn is_non_terminating_action(action: Option<&str>) -> bool {
         action.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("sniff" | "route-options" | "resolve")
     )
+}
+
+fn protocol_udp_timeout(ctx: &MatchContext) -> Option<Duration> {
+    let protocol = ctx.protocol.as_deref().or(match ctx.target.port() {
+        53 => Some("dns"),
+        123 => Some("ntp"),
+        3478 => Some("stun"),
+        443 => Some("quic"),
+        _ => None,
+    })?;
+    match protocol {
+        "dns" | "ntp" | "stun" => Some(Duration::from_secs(10)),
+        "quic" | "dtls" => Some(Duration::from_secs(30)),
+        _ => None,
+    }
 }
 
 fn is_private_ip(addr: IpAddr) -> bool {
@@ -184,11 +208,15 @@ impl CompiledRule {
         }
         // Top-level sing-box 1.11+ modifier actions (`sniff`, `route-options`, `resolve`) do not
         // select an outbound; skipping them prevents short-circuiting subsequent route rules.
-        let is_sniff = depth == 0
-            && r.action
-                .as_deref()
-                .is_some_and(|a| a.trim().eq_ignore_ascii_case("sniff"));
-        if depth == 0 && !is_sniff && is_non_terminating_action(r.action.as_deref()) {
+        let is_action = |name: &str| {
+            depth == 0
+                && r.action
+                    .as_deref()
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case(name))
+        };
+        let is_sniff = is_action("sniff");
+        let options = is_action("route-options");
+        if depth == 0 && !is_sniff && !options && is_non_terminating_action(r.action.as_deref()) {
             return Ok(None);
         }
         let sniff = if is_sniff {
@@ -209,6 +237,12 @@ impl CompiledRule {
         } else {
             None
         };
+        let udp_timeout = r
+            .udp_timeout
+            .as_deref()
+            .map(|t| awgm_proto::duration::parse_go_duration_strict(t, "udp_timeout"))
+            .transpose()?
+            .filter(|d| !d.is_zero());
 
         let rule_type_norm = r
             .rule_type
@@ -365,6 +399,8 @@ impl CompiledRule {
             predicate,
             invert: r.invert,
             sniff,
+            options,
+            udp_timeout,
             action,
             outbound,
             summary_type,
@@ -654,18 +690,29 @@ impl Router {
         self.route_inner(ctx)
     }
 
-    pub fn route_from(&self, ctx: &MatchContext, start: usize) -> RouteStep {
+    pub fn route_from(&self, ctx: &MatchContext, start: Resume) -> RouteStep {
         self.evaluate(ctx, start, true)
     }
 
     fn route_inner(&self, ctx: &MatchContext) -> RouteDecision {
-        match self.evaluate(ctx, 0, false) {
+        match self.evaluate(ctx, Resume::default(), false) {
             RouteStep::Done(d) => d,
             RouteStep::Sniff(_) => unreachable!(),
         }
     }
 
-    fn evaluate(&self, ctx: &MatchContext, start: usize, stop_at_sniff: bool) -> RouteStep {
+    fn evaluate(&self, ctx: &MatchContext, start: Resume, stop_at_sniff: bool) -> RouteStep {
+        let mut step = self.decide(ctx, start, stop_at_sniff);
+        if let RouteStep::Done(d) = &mut step {
+            d.udp_timeout = match ctx.network {
+                Network::Udp => d.udp_timeout.or_else(|| protocol_udp_timeout(ctx)),
+                _ => None,
+            };
+        }
+        step
+    }
+
+    fn decide(&self, ctx: &MatchContext, start: Resume, stop_at_sniff: bool) -> RouteStep {
         let socket_ip = ctx.target.ip().map(unwrap_v4_mapped);
         let mut resolved_domain: Option<String> = None;
         let domain_owned: Option<String> = match &ctx.target {
@@ -693,8 +740,9 @@ impl Router {
         };
         let route_ip = if is_fakeip { None } else { socket_ip };
 
+        let mut udp_timeout = start.udp_timeout;
         let mut static_decision: Option<RouteDecision> = None;
-        for (index, rule) in self.rules.iter().enumerate().skip(start) {
+        for (index, rule) in self.rules.iter().enumerate().skip(start.index) {
             if let Some((sniffers, timeout)) = &rule.sniff {
                 if stop_at_sniff
                     && ctx.protocol.is_none()
@@ -707,20 +755,30 @@ impl Router {
                     )
                 {
                     return RouteStep::Sniff(SniffRequest {
-                        resume: index + 1,
+                        resume: Resume {
+                            index: index + 1,
+                            udp_timeout,
+                        },
                         sniffers: sniffers.clone(),
                         timeout: *timeout,
                     });
                 }
                 continue;
             }
-            if rule.matches(
+            let matched = rule.matches(
                 ctx,
                 domain_owned.as_deref(),
                 route_ip,
                 socket_ip,
                 &self.rule_sets,
-            ) {
+            );
+            if rule.options {
+                if matched && rule.udp_timeout.is_some() {
+                    udp_timeout = rule.udp_timeout;
+                }
+                continue;
+            }
+            if matched {
                 if matches!(rule.action, RouteAction::HijackDns | RouteAction::Reject)
                     || self.block_outbounds.contains(&rule.outbound)
                 {
@@ -730,6 +788,7 @@ impl Router {
                         rule_name: rule.summary_type.clone(),
                         rule_payload: rule.summary_payload.clone(),
                         resolved_domain,
+                        udp_timeout: rule.udp_timeout.or(udp_timeout),
                     });
                 }
                 static_decision = Some(RouteDecision {
@@ -738,6 +797,7 @@ impl Router {
                     rule_name: rule.summary_type.clone(),
                     rule_payload: rule.summary_payload.clone(),
                     resolved_domain: resolved_domain.clone(),
+                    udp_timeout: rule.udp_timeout.or(udp_timeout),
                 });
                 break;
             }
@@ -758,6 +818,7 @@ impl Router {
                 rule_name: "Autolist".to_string(),
                 rule_payload: hit.matched_key,
                 resolved_domain,
+                udp_timeout,
             },
             (None, Some(dec)) => dec,
             (None, None) => RouteDecision {
@@ -766,6 +827,7 @@ impl Router {
                 rule_name: "Match".to_string(),
                 rule_payload: String::new(),
                 resolved_domain,
+                udp_timeout,
             },
         })
     }
@@ -1249,6 +1311,94 @@ mod tests {
         }
     }
 
+    fn udp_ctx(port: u16, protocol: Option<&str>) -> MatchContext {
+        MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Udp,
+            source_ip: None,
+            target: TargetAddr::from_host_port("93.184.216.34", port),
+            protocol: protocol.map(str::to_string),
+            sniffed_domain: None,
+        }
+    }
+
+    fn secs(n: u64) -> Option<Duration> {
+        Some(Duration::from_secs(n))
+    }
+
+    #[test]
+    fn udp_flows_get_the_reference_protocol_timeouts() {
+        let r = sniff_router("[]").unwrap();
+        for (port, proto, want) in [
+            (5000, Some("dns"), secs(10)),
+            (5000, Some("ntp"), secs(10)),
+            (5000, Some("stun"), secs(10)),
+            (5000, Some("quic"), secs(30)),
+            (5000, Some("dtls"), secs(30)),
+            (5000, Some("bittorrent"), None),
+            (53, None, secs(10)),
+            (123, None, secs(10)),
+            (3478, None, secs(10)),
+            (443, None, secs(30)),
+            (443, Some("dns"), secs(10)),
+            (8080, None, None),
+        ] {
+            assert_eq!(
+                r.route(&udp_ctx(port, proto)).udp_timeout,
+                want,
+                "{port} {proto:?}"
+            );
+        }
+        let tcp = MatchContext {
+            network: Network::Tcp,
+            ..udp_ctx(53, None)
+        };
+        assert_eq!(r.route(&tcp).udp_timeout, None);
+    }
+
+    #[test]
+    fn route_options_udp_timeout_overrides_and_the_last_match_wins() {
+        let r = sniff_router(
+            r#"[{"action":"route-options","network":"udp","udp_timeout":"10m"},
+                {"action":"route-options","port":[9999],"udp_timeout":"1m"},
+                {"action":"route-options","network":"tcp","udp_timeout":"7s"}]"#,
+        )
+        .unwrap();
+        assert_eq!(r.route(&udp_ctx(53, Some("dns"))).udp_timeout, secs(600));
+        assert_eq!(r.route(&udp_ctx(9999, None)).udp_timeout, secs(60));
+    }
+
+    #[test]
+    fn a_route_rule_may_carry_its_own_udp_timeout() {
+        let r = sniff_router(
+            r#"[{"action":"route-options","udp_timeout":"10m"},
+                {"port":[5000],"outbound":"a","udp_timeout":"2m"},
+                {"port":[5001],"outbound":"a"}]"#,
+        )
+        .unwrap();
+        assert_eq!(r.route(&udp_ctx(5000, None)).udp_timeout, secs(120));
+        assert_eq!(r.route(&udp_ctx(5001, None)).udp_timeout, secs(600));
+    }
+
+    #[test]
+    fn route_options_before_a_sniff_pause_survive_the_resume() {
+        let r = sniff_router(
+            r#"[{"action":"route-options","network":"udp","udp_timeout":"10m"},
+                {"action":"sniff"},{"protocol":"dns","outbound":"a"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Sniff(req) = r.route_from(&udp_ctx(5000, None), Resume::default()) else {
+            panic!("expected sniff");
+        };
+        let d = done(r.route_from(&udp_ctx(5000, Some("dns")), req.resume));
+        assert_eq!((d.outbound.as_str(), d.udp_timeout), ("a", secs(600)));
+    }
+
+    #[test]
+    fn a_bad_udp_timeout_is_refused() {
+        assert!(sniff_router(r#"[{"action":"route-options","udp_timeout":"soon"}]"#).is_err());
+    }
+
     fn done(step: RouteStep) -> RouteDecision {
         match step {
             RouteStep::Done(d) => d,
@@ -1265,13 +1415,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            done(router.route_from(&tcp_ctx("x", None, None), 0)).outbound,
+            done(router.route_from(&tcp_ctx("x", None, None), Resume::default())).outbound,
             "a"
         );
-        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), Resume::default())
+        else {
             panic!("expected sniff");
         };
-        assert_eq!(req.resume, 2);
+        assert_eq!(req.resume.index, 2);
         assert!(req.sniffers.is_empty());
         assert_eq!(req.timeout, None);
         let sniffed = tcp_ctx("y", Some("tls"), Some("www.example.com"));
@@ -1289,7 +1440,8 @@ mod tests {
             r#"[{"protocol":"tls","outbound":"a"},{"action":"sniff"},{"protocol":"tls","outbound":"b"}]"#,
         )
         .unwrap();
-        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), Resume::default())
+        else {
             panic!("expected sniff");
         };
         let sniffed = tcp_ctx("y", Some("tls"), Some("www.example.com"));
@@ -1302,10 +1454,11 @@ mod tests {
             r#"[{"action":"sniff"},{"action":"sniff"},{"protocol":"http","outbound":"a"}]"#,
         )
         .unwrap();
-        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), Resume::default())
+        else {
             panic!("expected sniff");
         };
-        assert_eq!(req.resume, 1);
+        assert_eq!(req.resume.index, 1);
         let sniffed = tcp_ctx("y", Some("http"), Some("example.com"));
         assert_eq!(done(router.route_from(&sniffed, req.resume)).outbound, "a");
     }
@@ -1316,14 +1469,18 @@ mod tests {
             r#"[{"action":"sniff","network":"tcp","sniffer":["tls","bittorrent"],"timeout":"1s"}]"#,
         )
         .unwrap();
-        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), 0) else {
+        let RouteStep::Sniff(req) = router.route_from(&tcp_ctx("y", None, None), Resume::default())
+        else {
             panic!("expected sniff");
         };
         assert_eq!(req.sniffers, vec![Sniffer::Tls, Sniffer::BitTorrent]);
         assert_eq!(req.timeout, Some(Duration::from_secs(1)));
         let mut udp = tcp_ctx("y", None, None);
         udp.network = Network::Udp;
-        assert_eq!(done(router.route_from(&udp, 0)).outbound, "direct");
+        assert_eq!(
+            done(router.route_from(&udp, Resume::default())).outbound,
+            "direct"
+        );
     }
 
     #[test]

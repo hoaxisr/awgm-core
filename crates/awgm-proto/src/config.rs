@@ -462,6 +462,10 @@ pub struct InboundConfig {
     pub dns_mode: Option<String>,
     #[serde(default)]
     pub dns_address: StringOrVec,
+    #[serde(default, deserialize_with = "udp_timeout_compat")]
+    pub udp_timeout: Option<std::time::Duration>,
+    #[serde(default)]
+    pub udp_nat_max: u32,
     #[serde(default)]
     pub sniff_timeout: Option<String>,
     #[serde(default)]
@@ -478,6 +482,24 @@ pub struct InboundConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub external_configuration: bool,
+}
+
+fn udp_timeout_compat<'de, D>(de: D) -> std::result::Result<Option<std::time::Duration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Secs(u64),
+        Text(String),
+    }
+    let d = match Raw::deserialize(de)? {
+        Raw::Secs(n) => std::time::Duration::from_secs(n),
+        Raw::Text(t) => crate::duration::parse_go_duration_strict(&t, "udp_timeout")
+            .map_err(serde::de::Error::custom)?,
+    };
+    Ok(Some(d).filter(|d| !d.is_zero()))
 }
 
 impl InboundConfig {
@@ -1453,6 +1475,8 @@ pub struct RouteRuleConfig {
     pub sniffer: StringOrVec,
     #[serde(default)]
     pub timeout: Option<String>,
+    #[serde(default)]
+    pub udp_timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3275,6 +3299,29 @@ mod tests {
         ] {
             with_inbound(ib).unwrap();
         }
+    }
+
+    #[test]
+    fn inbound_udp_timeout_takes_seconds_or_a_duration() {
+        let t = |v: &str| {
+            with_inbound(&format!(
+                r#"{{"type":"tun","tag":"t","address":["172.19.0.1/30"],"udp_timeout":{v},"udp_nat_max":64}}"#
+            ))
+            .map(|c| (c.inbounds[0].udp_timeout, c.inbounds[0].udp_nat_max))
+        };
+        let d = std::time::Duration::from_secs;
+        assert_eq!(t("300").unwrap(), (Some(d(300)), 64));
+        assert_eq!(t(r#""10m""#).unwrap(), (Some(d(600)), 64));
+        assert_eq!(t(r#""1m30s""#).unwrap(), (Some(d(90)), 64));
+        assert_eq!(t("0").unwrap(), (None, 64));
+        assert!(t(r#""soon""#).is_err());
+        assert!(t("-5").is_err());
+        let plain =
+            with_inbound(r#"{"type":"tun","tag":"t","address":["172.19.0.1/30"]}"#).unwrap();
+        assert_eq!(
+            (plain.inbounds[0].udp_timeout, plain.inbounds[0].udp_nat_max),
+            (None, 0)
+        );
     }
 
     #[test]

@@ -17,7 +17,6 @@ use awgm_router::RouteAction;
 use crate::relay::{InboundRuntime, UdpInbox, normalize_sockaddr, parse_listen_addr, relay_tcp};
 
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
-const TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
@@ -162,7 +161,7 @@ async fn run_tproxy_udp(
     let start_instant = Instant::now();
     let mut last_sweep = Instant::now();
     let mut buf = vec![0u8; 65_535];
-    let idle_secs = TPROXY_UDP_IDLE_TIMEOUT.as_secs();
+    let inbound_idle = cfg.udp_timeout.unwrap_or(Duration::from_secs(300));
 
     loop {
         let (n, peer, orig_dst) = loop {
@@ -189,11 +188,7 @@ async fn run_tproxy_udp(
         let now_secs = start_instant.elapsed().as_secs();
 
         if last_sweep.elapsed() >= Duration::from_secs(10) {
-            sessions.retain(|_, s| {
-                !s.tx.is_closed()
-                    && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                        < idle_secs
-            });
+            sessions.retain(|_, s| !s.tx.is_closed());
             last_sweep = Instant::now();
         }
 
@@ -207,11 +202,7 @@ async fn run_tproxy_udp(
         }
 
         if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
-            sessions.retain(|_, s| {
-                !s.tx.is_closed()
-                    && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                        < idle_secs
-            });
+            sessions.retain(|_, s| !s.tx.is_closed());
             if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
                 && let Some(oldest_key) = sessions
                     .iter()
@@ -324,7 +315,8 @@ async fn run_tproxy_udp(
             // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
             // are forwarded seamlessly without blackholing or stealing other clients' flows.
             let mut direct_buf = vec![0u8; 65_535];
-            let deadline = tokio::time::sleep(TPROXY_UDP_IDLE_TIMEOUT);
+            let idle = dec.udp_timeout.unwrap_or(inbound_idle);
+            let deadline = tokio::time::sleep(idle);
             tokio::pin!(deadline);
 
             loop {
@@ -336,14 +328,14 @@ async fn run_tproxy_udp(
                             break;
                         }
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                     }
                     res = rx.recv() => {
                         let Some(data) = res else {
                             break;
                         };
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                         if pkt_arc.send_to(&data, &dial_target).await.is_err() {
                             break;
                         }
@@ -356,7 +348,7 @@ async fn run_tproxy_udp(
                             continue;
                         }
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + TPROXY_UDP_IDLE_TIMEOUT);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                         if pkt_arc.send_to(&direct_buf[..rn], &dial_target).await.is_err() {
                             break;
                         }

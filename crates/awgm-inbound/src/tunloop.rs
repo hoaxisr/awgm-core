@@ -59,9 +59,12 @@ impl Wake for FlowWaker {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Opts {
     pub tag: String,
     pub dns_hijack: Vec<IpAddr>,
+    pub udp_timeout: Duration,
+    pub udp_nat_max: usize,
 }
 
 enum Conn {
@@ -1082,6 +1085,19 @@ mod tests {
     }
 
     fn spawn_with(rt: Arc<InboundRuntime>, listen: SocketAddr, dns_hijack: Vec<IpAddr>) -> Peer {
+        spawn_opts(
+            rt,
+            listen,
+            Opts {
+                tag: "tun-in".into(),
+                dns_hijack,
+                udp_timeout: Duration::from_secs(300),
+                udp_nat_max: 1024,
+            },
+        )
+    }
+
+    fn spawn_opts(rt: Arc<InboundRuntime>, listen: SocketAddr, opts: Opts) -> Peer {
         let mut fds = [0; 2];
         assert_eq!(
             unsafe {
@@ -1096,10 +1112,6 @@ mod tests {
         );
         // SAFETY: fds[0] is a fresh socketpair end owned only by this AsyncFd.
         let ours = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[0])) }.unwrap();
-        let opts = Opts {
-            tag: "tun-in".into(),
-            dns_hijack,
-        };
         tokio::spawn(crate::tun::serve(ours, 1500, opts, rt));
         Peer {
             // SAFETY: fds[1] is a fresh socketpair end owned only by this AsyncFd.
@@ -1600,6 +1612,103 @@ mod tests {
         })
         .await;
         assert_eq!(got, vec![p1, p2]);
+    }
+
+    fn udp_rt(rules: &str) -> Arc<InboundRuntime> {
+        let cfg = awgm_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+            "route":{{"rules":{rules},"final":"direct"}}}}"#
+        ))
+        .unwrap();
+        Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        })
+    }
+
+    fn udp_opts(timeout_ms: u64, nat_max: usize) -> Opts {
+        Opts {
+            tag: "tun-in".into(),
+            dns_hijack: Vec::new(),
+            udp_timeout: Duration::from_millis(timeout_ms),
+            udp_nat_max: nat_max,
+        }
+    }
+
+    fn send_udp(peer: &Peer, from: SocketAddr, to: SocketAddr, data: &[u8]) {
+        let pkt = crate::tun::build_ip_udp_packet(from.ip(), from.port(), to.ip(), to.port(), data)
+            .unwrap();
+        let framed = [&[0u8; VNET_LEN][..], &pkt].concat();
+        let w = unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+        assert_eq!(w as usize, framed.len());
+    }
+
+    async fn sender(echo: &tokio::net::UdpSocket) -> SocketAddr {
+        let mut b = [0u8; 64];
+        within(echo.recv_from(&mut b)).await.unwrap().1
+    }
+
+    #[tokio::test]
+    async fn a_udp_flow_idle_past_the_route_options_timeout_is_dialed_again() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let rt = udp_rt(r#"[{"action":"route-options","network":"udp","udp_timeout":"1s"}]"#);
+        let peer = spawn_opts(rt, addr, udp_opts(300_000, 1024));
+        let client = peer.key.0;
+        send_udp(&peer, client, addr, b"one");
+        let first = sender(&echo).await;
+        send_udp(&peer, client, addr, b"two");
+        assert_eq!(sender(&echo).await, first);
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        send_udp(&peer, client, addr, b"three");
+        assert_ne!(sender(&echo).await, first);
+    }
+
+    #[tokio::test]
+    async fn the_inbound_udp_timeout_applies_without_a_route_option() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let peer = spawn_opts(udp_rt("[]"), addr, udp_opts(800, 1024));
+        let client = peer.key.0;
+        send_udp(&peer, client, addr, b"one");
+        let first = sender(&echo).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        send_udp(&peer, client, addr, b"two");
+        assert_ne!(sender(&echo).await, first);
+    }
+
+    #[tokio::test]
+    async fn replies_alone_keep_a_udp_flow_alive() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let peer = spawn_opts(udp_rt("[]"), addr, udp_opts(800, 1024));
+        let client = peer.key.0;
+        send_udp(&peer, client, addr, b"one");
+        let first = sender(&echo).await;
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            echo.send_to(b"tick", first).await.unwrap();
+        }
+        send_udp(&peer, client, addr, b"two");
+        assert_eq!(sender(&echo).await, first);
+    }
+
+    #[tokio::test]
+    async fn a_full_udp_table_evicts_the_oldest_flow() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let peer = spawn_opts(udp_rt("[]"), addr, udp_opts(300_000, 1));
+        let a = peer.key.0;
+        let b = SocketAddr::new(a.ip(), a.port() + 1);
+        send_udp(&peer, a, addr, b"a1");
+        let first = sender(&echo).await;
+        send_udp(&peer, b, addr, b"b1");
+        sender(&echo).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send_udp(&peer, a, addr, b"a2");
+        assert_ne!(sender(&echo).await, first);
     }
 
     #[tokio::test]

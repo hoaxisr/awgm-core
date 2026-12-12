@@ -145,7 +145,7 @@ pub(crate) fn route_udp(
         protocol: None,
         sniffed_domain: None,
     };
-    let mut start = 0;
+    let mut start = awgm_router::Resume::default();
     loop {
         match router.route_from(&ctx, start) {
             RouteStep::Done(d) => return Ok(d),
@@ -185,7 +185,7 @@ pub(crate) fn plan_tcp(
         protocol: protocol.map(str::to_string),
         sniffed_domain: None,
     };
-    let mut start = 0;
+    let mut start = awgm_router::Resume::default();
     let decision = loop {
         match rt.router.route_from(&ctx, start) {
             RouteStep::Done(d) => break d,

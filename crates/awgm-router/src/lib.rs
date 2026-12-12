@@ -14,6 +14,7 @@ pub use autolist::{
 pub use dns::DnsServer;
 pub use fakeip::FakeIpPool;
 pub use router::{
-    MatchContext, RouteAction, RouteDecision, RouteStep, Router, RuleInfo, SniffRequest, Sniffer,
+    MatchContext, Resume, RouteAction, RouteDecision, RouteStep, Router, RuleInfo, SniffRequest,
+    Sniffer,
 };
 pub use ruleset::RuleSetData;

@@ -23,6 +23,9 @@ const RTO_MIN: Duration = Duration::from_millis(200);
 const RTO_MAX: Duration = Duration::from_millis(1000);
 const VNET_LEN: usize = 10;
 const GSO_MAX: usize = 16384;
+const IDLE: Duration = Duration::from_secs(120);
+const PROBE_EVERY: Duration = Duration::from_secs(30);
+const SHRINK_AFTER: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(50);
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -72,7 +75,10 @@ struct Flow {
     synack_acked: bool,
     client_win: u32,
     wscale: u8,
-    ring: Box<[u8]>,
+    ring: Vec<u8>,
+    mss: usize,
+    live: Liveness,
+    probe_win: bool,
     start: usize,
     end: usize,
     up: Vec<u8>,
@@ -223,7 +229,51 @@ struct Seg<'a> {
     flags: u8,
     win: u16,
     wscale: Option<u8>,
+    mss: Option<u16>,
     data: &'a [u8],
+}
+
+#[derive(Debug, PartialEq)]
+enum Live {
+    Ok,
+    Probe,
+    Dead,
+}
+
+struct Liveness {
+    heard: Instant,
+    probed: Option<Instant>,
+    probes: u8,
+}
+
+impl Liveness {
+    fn new(now: Instant) -> Self {
+        Self {
+            heard: now,
+            probed: None,
+            probes: 0,
+        }
+    }
+    fn heard(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
+    fn check(&mut self, now: Instant) -> Live {
+        if now.duration_since(self.heard) < IDLE {
+            return Live::Ok;
+        }
+        if self
+            .probed
+            .is_some_and(|p| now.duration_since(p) < PROBE_EVERY)
+        {
+            return Live::Ok;
+        }
+        if self.probes >= 3 {
+            return Live::Dead;
+        }
+        self.probes += 1;
+        self.probed = Some(now);
+        Live::Probe
+    }
 }
 
 fn parse(p: &[u8]) -> Option<Seg<'_>> {
@@ -243,6 +293,7 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
         return None;
     }
     let mut wscale = None;
+    let mut mss = None;
     let mut o = 20;
     while o < doff {
         match t[o] {
@@ -255,6 +306,9 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
                 let l = usize::from(t[o + 1]).max(2);
                 if k == 3 && l == 3 && o + 2 < doff {
                     wscale = Some(t[o + 2].min(14));
+                }
+                if k == 2 && l == 4 && o + 3 < doff {
+                    mss = Some(u16::from_be_bytes([t[o + 2], t[o + 3]]));
                 }
                 o += l;
             }
@@ -270,6 +324,7 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
         flags: t[13],
         win: u16::from_be_bytes([t[14], t[15]]),
         wscale,
+        mss,
         data: &t[doff..],
     })
 }
@@ -355,7 +410,10 @@ pub(crate) async fn run(
                             synack_acked: false,
                             client_win: u32::from(s.win),
                             wscale: s.wscale.unwrap_or(0),
-                            ring: vec![0u8; RING_CAP].into_boxed_slice(),
+                            ring: Vec::new(),
+                            mss: s.mss.map_or(536, usize::from).clamp(64, mss),
+                            live: Liveness::new(Instant::now()),
+                            probe_win: false,
                             start: 0,
                             end: 0,
                             up: Vec::new(),
@@ -388,6 +446,7 @@ pub(crate) async fn run(
                         flows.remove(&id);
                         continue;
                     }
+                    f.live.heard(Instant::now());
                     on_segment(f, &s);
                     touched.push(id);
                 }
@@ -397,6 +456,7 @@ pub(crate) async fn run(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                let mut gone = Vec::new();
                 for (id, f) in flows.iter_mut() {
                     if f.rto_at.is_some_and(|t| t <= now) {
                         f.snd_nxt = f.snd_una;
@@ -405,7 +465,28 @@ pub(crate) async fn run(
                         }
                         f.rto = (f.rto * 2).min(RTO_MAX);
                         f.rto_at = None;
+                        f.probe_win = true;
                         touched.push(*id);
+                    }
+                    let mut tx = Tx { fd: raw };
+                    match f.live.check(now) {
+                        Live::Ok => {}
+                        Live::Probe => tx.send(&f.key, f.snd_una.wrapping_sub(1), f.rcv_nxt, ACK, f.our_win(), &[], &[], mss),
+                        Live::Dead => {
+                            tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
+                            gone.push(*id);
+                        }
+                    }
+                    if f.start == f.end && f.up.is_empty() && !f.ring.is_empty() && now.duration_since(f.live.heard) > SHRINK_AFTER {
+                        f.ring = Vec::new();
+                        f.start = 0;
+                        f.end = 0;
+                        f.up = Vec::new();
+                    }
+                }
+                for id in gone {
+                    if let Some(f) = flows.remove(&id) {
+                        by_key.remove(&f.key);
                     }
                 }
             }
@@ -546,6 +627,9 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
         }
     }
     let _ = Pin::new(&mut *st).poll_flush(&mut cx);
+    if !f.out_eof && f.ring.is_empty() {
+        f.ring = vec![0u8; RING_CAP];
+    }
     while !f.out_eof {
         if f.end == RING_CAP && f.start > 0 {
             f.ring.copy_within(f.start..f.end, 0);
@@ -577,7 +661,12 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
     loop {
         let inflight = f.snd_nxt.wrapping_sub(f.snd_una) as usize;
         let unsent = (f.end - f.start).saturating_sub(inflight);
-        let room = (f.client_win as usize).saturating_sub(inflight);
+        let room = if f.client_win == 0 && f.probe_win {
+            1
+        } else {
+            (f.client_win as usize).saturating_sub(inflight)
+        };
+        f.probe_win = false;
         let n = unsent.min(room).min(GSO_MAX);
         if n == 0 {
             break;
@@ -592,7 +681,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
             win,
             &[],
             &f.ring[off..off + n],
-            mss,
+            f.mss,
         );
         f.snd_nxt = f.snd_nxt.wrapping_add(n as u32);
         f.ack_due = false;
@@ -601,7 +690,11 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
             f.rto_at = Some(Instant::now() + f.rto);
         }
     }
-    let all_sent = f.snd_nxt.wrapping_sub(f.snd_una) as usize == f.end - f.start;
+    let inflight = f.snd_nxt.wrapping_sub(f.snd_una) as usize;
+    if f.client_win == 0 && inflight == 0 && f.end > f.start && f.rto_at.is_none() {
+        f.rto_at = Some(Instant::now() + f.rto);
+    }
+    let all_sent = inflight == f.end - f.start;
     if f.out_eof && all_sent && !f.fin_sent {
         tx.send(&f.key, f.snd_nxt, f.rcv_nxt, FIN | ACK, win, &[], &[], mss);
         f.snd_nxt = f.snd_nxt.wrapping_add(1);
@@ -692,5 +785,216 @@ mod tests {
                 ((key.1, key.0), 0xfedc_ba98, 0x0123_4567, 4321, &data[..])
             );
         }
+    }
+
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct Peer {
+        fd: AsyncFd<OwnedFd>,
+        key: Key,
+    }
+
+    struct Got {
+        vnet: [u8; VNET_LEN],
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        mss: Option<u16>,
+        data: Vec<u8>,
+    }
+
+    impl Peer {
+        async fn send(&self, seq: u32, ack: u32, flags: u8, win: u16, opts: &[u8], data: &[u8]) {
+            let mut h = [0u8; 60];
+            let n = header(
+                &mut h,
+                &(self.key.1, self.key.0),
+                seq,
+                ack,
+                flags,
+                win,
+                opts,
+                data,
+                false,
+            );
+            let pkt = [&[0u8; VNET_LEN][..], &h[..n], data].concat();
+            let w = unsafe { libc::write(self.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+            assert_eq!(w as usize, pkt.len());
+        }
+
+        async fn recv(&self, wait: Duration) -> Option<Got> {
+            let mut b = vec![0u8; 70000];
+            let n = tokio::time::timeout(wait, async {
+                loop {
+                    let mut g = self.fd.readable().await.unwrap();
+                    let n =
+                        unsafe { libc::read(self.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                    if n > 0 {
+                        return n as usize;
+                    }
+                    g.clear_ready();
+                }
+            })
+            .await
+            .ok()?;
+            let s = parse(&b[VNET_LEN..n]).unwrap();
+            assert_eq!(s.key, (self.key.1, self.key.0));
+            Some(Got {
+                vnet: b[..VNET_LEN].try_into().unwrap(),
+                seq: s.seq,
+                ack: s.ack,
+                flags: s.flags,
+                mss: s.mss,
+                data: s.data.to_vec(),
+            })
+        }
+
+        async fn until(&self, what: impl Fn(&Got) -> bool) -> Got {
+            loop {
+                let g = self
+                    .recv(Duration::from_secs(5))
+                    .await
+                    .expect("no segment from the loop");
+                if what(&g) {
+                    return g;
+                }
+            }
+        }
+    }
+
+    async fn start(listen: SocketAddr) -> Peer {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        // SAFETY: fds[0] is a fresh socketpair end owned only by this AsyncFd.
+        let ours = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[0])) }.unwrap();
+        tokio::spawn(run(ours, 1500, "tun-in".into(), rt));
+        let SocketAddr::V4(dst) = listen else {
+            unreachable!()
+        };
+        Peer {
+            // SAFETY: fds[1] is a fresh socketpair end owned only by this AsyncFd.
+            fd: unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[1])) }.unwrap(),
+            key: ("192.0.2.1:40000".parse().unwrap(), dst),
+        }
+    }
+
+    async fn open(peer: &Peer, opts: &[u8], win: u16) -> (u32, u32) {
+        peer.send(1000, 0, SYN, 65535, opts, &[]).await;
+        let sa = peer.until(|g| g.flags & SYN != 0).await;
+        assert_eq!((sa.ack, sa.mss), (1001, Some(1460)));
+        peer.send(1001, sa.seq.wrapping_add(1), ACK, win, &[], &[])
+            .await;
+        (1001, sa.seq.wrapping_add(1))
+    }
+
+    #[tokio::test]
+    async fn segments_are_cut_to_the_mss_the_client_announced() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = start(l.local_addr().unwrap()).await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            c.write_all(&[7u8; 8000]).await.unwrap();
+            c
+        });
+        open(&peer, &[2, 4, 0x02, 0x18], 65535).await;
+        let _c = srv.await.unwrap();
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert!(d.data.len() > 536);
+        assert_eq!(d.vnet[1], 1);
+        assert_eq!(u16::from_ne_bytes([d.vnet[4], d.vnet[5]]), 536);
+    }
+
+    #[tokio::test]
+    async fn without_an_mss_option_the_rfc_default_is_used() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = start(l.local_addr().unwrap()).await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            c.write_all(&[7u8; 8000]).await.unwrap();
+            c
+        });
+        open(&peer, &[], 65535).await;
+        let _c = srv.await.unwrap();
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!(u16::from_ne_bytes([d.vnet[4], d.vnet[5]]), 536);
+    }
+
+    #[tokio::test]
+    async fn a_closed_window_is_probed_until_it_opens() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = start(l.local_addr().unwrap()).await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            c.write_all(b"hello").await.unwrap();
+            c
+        });
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 0).await;
+        let _c = srv.await.unwrap();
+        let p = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!((p.seq, p.data.as_slice()), (sseq, &b"h"[..]));
+        peer.send(cseq, sseq, ACK, 65535, &[], &[]).await;
+        let mut got = Vec::new();
+        while got.len() < 5 {
+            let d = peer.until(|g| !g.data.is_empty()).await;
+            if d.seq == sseq.wrapping_add(got.len() as u32) {
+                got.extend_from_slice(&d.data);
+            }
+        }
+        assert_eq!(got, b"hello");
+    }
+
+    #[tokio::test]
+    async fn upload_reaches_the_server_in_order() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = start(l.local_addr().unwrap()).await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = vec![0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            b
+        });
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        let a = peer.until(|g| g.ack == cseq.wrapping_add(3)).await;
+        assert_eq!(a.flags & ACK, ACK);
+        assert_eq!(srv.await.unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_silent_flow_is_probed_then_dropped_and_an_answer_keeps_it() {
+        let t0 = Instant::now();
+        let mut l = Liveness::new(t0);
+        assert_eq!(l.check(t0 + IDLE - Duration::from_secs(1)), Live::Ok);
+        assert_eq!(l.check(t0 + IDLE), Live::Probe);
+        assert_eq!(l.check(t0 + IDLE + Duration::from_secs(1)), Live::Ok);
+        assert_eq!(l.check(t0 + IDLE + PROBE_EVERY), Live::Probe);
+        l.heard(t0 + IDLE + PROBE_EVERY + Duration::from_secs(1));
+        assert_eq!(l.check(t0 + IDLE + PROBE_EVERY * 2), Live::Ok);
+        let t1 = t0 + IDLE + PROBE_EVERY + Duration::from_secs(1);
+        assert_eq!(l.check(t1 + IDLE), Live::Probe);
+        assert_eq!(l.check(t1 + IDLE + PROBE_EVERY), Live::Probe);
+        assert_eq!(l.check(t1 + IDLE + PROBE_EVERY * 2), Live::Probe);
+        assert_eq!(l.check(t1 + IDLE + PROBE_EVERY * 3), Live::Dead);
     }
 }

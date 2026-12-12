@@ -373,8 +373,83 @@ struct PoolNode {
     name: String,
     kind: &'static str,
     server: String,
+    hosts: Vec<String>,
     outbound: OutboundRef,
     v6: bool,
+}
+
+fn node_hosts(ob: &awgm_proto::config::OutboundConfig) -> Vec<String> {
+    if ob.outbound_type == "desync" {
+        return Vec::new();
+    }
+    let mut hosts: Vec<String> = ob
+        .server
+        .iter()
+        .filter(|h| !h.is_empty())
+        .cloned()
+        .collect();
+    if let Some(dl) = ob
+        .transport
+        .as_ref()
+        .and_then(|t| t.as_config())
+        .and_then(|t| t.rest.get("download"))
+        .and_then(|d| d.get("server"))
+        .and_then(|v| v.as_str())
+        .filter(|h| !h.is_empty())
+    {
+        hosts.push(dl.to_string());
+    }
+    hosts
+}
+
+fn node_is_pinned(n: &PoolNode) -> bool {
+    n.hosts
+        .iter()
+        .all(|h| !awgm_outbound::direct::pinned_addrs(h).is_empty())
+}
+
+struct Dropped {
+    name: String,
+    host: String,
+    full: bool,
+}
+
+async fn pin_nodes(nodes: &[PoolNode], opts: &DialOptions) -> Vec<Dropped> {
+    use awgm_outbound::direct::{Pin, pin_host};
+    let mut dropped = Vec::new();
+    for n in nodes {
+        for h in &n.hosts {
+            match pin_host(h, opts).await {
+                Pin::Addrs(_) => continue,
+                r => {
+                    dropped.push(Dropped {
+                        name: n.name.clone(),
+                        host: h.clone(),
+                        full: r == Pin::Full,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    dropped
+}
+
+fn warn_dropped(dropped: &[Dropped]) {
+    for d in dropped {
+        if d.full {
+            log::warn!(
+                "node {}: the pin table is full — left out of the candidates",
+                d.name
+            );
+        } else {
+            log::warn!(
+                "node {}: {} does not resolve — left out of the candidates",
+                d.name,
+                d.host
+            );
+        }
+    }
 }
 
 struct PoolState {
@@ -1225,6 +1300,7 @@ fn build_nodes_from_lines(
             // NOT the server's own IP literal family; keep `false` until TUN IPv6 forwarding
             // and an IPv6 destination egress probe (`probe6`) exist.
             let is_v6 = false;
+            let hosts = node_hosts(&item.outbound);
             match build_leaf_outbound(&item.outbound, dial_opts.clone()) {
                 Ok(Some(ob)) => {
                     let kind = ob.kind();
@@ -1232,6 +1308,7 @@ fn build_nodes_from_lines(
                         truncate_utf8_bytes(&item.name, 96),
                         kind,
                         server_str,
+                        hosts,
                         ob,
                         is_v6,
                     ));
@@ -1251,13 +1328,14 @@ fn build_nodes_from_lines(
                 i
             };
             accepted_links += 1;
-            for (name, kind, server, outbound, v6) in built_for_link {
+            for (name, kind, server, hosts, outbound, v6) in built_for_link {
                 nodes.push(PoolNode {
                     index: idx,
                     key: trimmed.to_string(),
                     name,
                     kind,
                     server,
+                    hosts,
                     outbound,
                     v6,
                 });
@@ -1354,6 +1432,7 @@ fn build_probe_entries(lines: &[String], args: &FircArgs) -> Vec<ProbeEntry> {
                         name: truncate_utf8_bytes(&item.name, 96),
                         kind,
                         server: server_str,
+                        hosts: node_hosts(&item.outbound),
                         outbound: ob,
                         v6: false,
                     });
@@ -1870,6 +1949,107 @@ fn close_matching_flows(stats: &StatsRegistry, nets: &[Ipv4Net]) -> usize {
     })
 }
 
+fn server_addrs(nodes: &[PoolNode]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for n in nodes {
+        for h in &n.hosts {
+            for ip in awgm_outbound::direct::pinned_addrs(h) {
+                if let IpAddr::V4(a) = ip
+                    && !out.contains(&a)
+                {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn covered(a: Ipv4Addr, r: &crate::netlink::RouteSpec) -> bool {
+    match r.dst {
+        IpAddr::V4(net) => {
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(r.prefix_len))
+                .unwrap_or(0);
+            u32::from(a) & mask == u32::from(net) & mask
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn keep_server_out(
+    kept: &mut crate::netlink::KeptRoutes,
+    nodes: &[PoolNode],
+    routes: &[crate::netlink::RouteSpec],
+    table: u32,
+) {
+    use crate::netlink::{HostVia, RouteLookup, route_get_v4};
+    for a in server_addrs(nodes) {
+        if !routes.iter().any(|r| covered(a, r)) {
+            continue;
+        }
+        let rc = match route_get_v4(a) {
+            Ok(RouteLookup::Local) => continue,
+            Ok(RouteLookup::Via { gw, oif }) => kept.add(HostVia {
+                dst: a,
+                gw,
+                oif,
+                table,
+            }),
+            Err(e) => e,
+        };
+        if rc == -libc::EEXIST {
+            log::info!("server {a} already has a host route — left as it is");
+        } else if rc != 0 {
+            log::warn!(
+                "server {a} is covered by --route, and its own route was not kept ({}) — use --bind-dev or --mark",
+                std::io::Error::from_raw_os_error(-rc)
+            );
+        } else {
+            log::info!("server {a} keeps its route outside the tunnel");
+        }
+    }
+}
+
+struct ActiveProbe {
+    is_select: bool,
+    handle: JoinHandle<ProbeOutcome>,
+}
+
+fn apply_nodes(
+    pool: &Arc<FircPoolOutbound>,
+    emitter: &FircEmitter,
+    cfg: &FircArgs,
+    probe_task: &mut Option<ActiveProbe>,
+    probe_gen: &mut u64,
+    new_nodes: Vec<PoolNode>,
+) {
+    if let Some(old) = probe_task.take() {
+        old.handle.abort();
+    }
+    *probe_gen = probe_gen.wrapping_add(1).max(1);
+    if cfg.no_probe || new_nodes.len() <= 1 {
+        let new_active = select_unique_index_prefix(&new_nodes, cfg.active);
+        pool.set_candidates_and_active(new_nodes.clone(), new_active.clone());
+        emit_active_event(emitter, &new_nodes, &new_active);
+    } else {
+        pool.replace_candidates_preserving_active(new_nodes.clone(), cfg.active);
+        let max_act = cfg.active;
+        let timeout_s = cfg.timeout_s;
+        let generation = *probe_gen;
+        *probe_task = Some(ActiveProbe {
+            is_select: true,
+            handle: tokio::spawn(async move {
+                let active =
+                    select_active_nodes(&new_nodes, max_act, timeout_s, new_nodes.len() == 1).await;
+                ProbeOutcome::Select { generation, active }
+            }),
+        });
+    }
+}
+
+const CTL_RESOLVE: Duration = Duration::from_secs(5);
+
 enum ProbeOutcome {
     Select {
         generation: u64,
@@ -1997,15 +2177,37 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     }
 
     let emitter = Arc::new(FircEmitter::new(cfg.control));
+    if !all_nodes.is_empty() {
+        let opts = make_dial_opts(&cfg);
+        let mut step: u64 = 5;
+        loop {
+            let dropped = pin_nodes(&all_nodes, &opts).await;
+            if all_nodes.iter().any(node_is_pinned) {
+                warn_dropped(&dropped);
+                all_nodes.retain(node_is_pinned);
+                break;
+            }
+            let failed = dropped.first().map_or("", |d| d.host.as_str());
+            let what = if all_nodes.len() == 1 {
+                format!("{failed} does not resolve")
+            } else {
+                format!("no candidate's name resolves ({failed}, ...)")
+            };
+            if cfg.no_retry {
+                emitter.emit(&FircEvent::NoNode { retry: 0 });
+                bail!("{what}");
+            }
+            log::info!("{what} — next attempt in {step} s");
+            emitter.emit(&FircEvent::NoNode { retry: step as u32 });
+            tokio::time::sleep(Duration::from_secs(step)).await;
+            step = (step * 2).min(60);
+        }
+    }
     let pool = FircPoolOutbound::new(cfg.by);
     let ctl_map = CtlMap::new(cfg.tcp_pool);
     let tcp_flows = TcpFlowRegistry::new();
 
     // In standalone `--no-retry` mode, probe synchronously before opening TUN so we exit cleanly if none answer.
-    struct ActiveProbe {
-        is_select: bool,
-        handle: JoinHandle<ProbeOutcome>,
-    }
     let mut probe_gen: u64 = 1;
     let mut probe_task: Option<ActiveProbe> = None;
     let mut initial_emitted_sync = false;
@@ -2185,6 +2387,11 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     for raw in &cfg.routes {
         route_specs.push(crate::netlink::parse_route_spec(raw, route_table)?);
     }
+    let mut kept_routes = crate::netlink::KeptRoutes::default();
+    if !route_specs.is_empty() && cfg.mark.is_none() && cfg.bind_dev.is_none() {
+        let (cands, _) = pool.snapshot_candidates();
+        keep_server_out(&mut kept_routes, &cands, &route_specs, route_table);
+    }
     let route_guard = match crate::netlink::NetlinkRouteGuard::install(&actual_dev, &route_specs) {
         Ok(g) => g,
         Err(e) => {
@@ -2255,6 +2462,9 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     };
 
     let mut running_inbounds: HashMap<u16, RunningInbound> = HashMap::new();
+    let mut nodes_gen: u64 = 0;
+    let (pin_tx, mut pin_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u64, Vec<PoolNode>, usize, bool)>();
     let mut last_tcp_tx: u64 = 0;
     let mut last_tcp_rx: u64 = 0;
 
@@ -2381,6 +2591,14 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                     });
                 }
             }
+            Some((generation, all, ready_n, published)) = pin_rx.recv() => {
+                if generation == nodes_gen {
+                    let now: Vec<PoolNode> = all.into_iter().filter(node_is_pinned).collect();
+                    if now.len() > ready_n || !published {
+                        apply_nodes(&pool, &emitter, &cfg, &mut probe_task, &mut probe_gen, now);
+                    }
+                }
+            }
             cmd = async {
                 match ctl_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -2393,30 +2611,37 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         let (new_nodes, accepted_links) =
                             build_nodes_from_lines(&lines, &cfg, &mut index_table, true);
                         emitter.emit(&FircEvent::Nodes { count: accepted_links });
-                        if let Some(old) = probe_task.take() {
-                            old.handle.abort();
+                        nodes_gen = nodes_gen.wrapping_add(1);
+                        let ready: Vec<PoolNode> =
+                            new_nodes.iter().filter(|n| node_is_pinned(n)).cloned().collect();
+                        let todo: Vec<PoolNode> =
+                            new_nodes.iter().filter(|n| !node_is_pinned(n)).cloned().collect();
+                        let published = !ready.is_empty() || todo.is_empty();
+                        let ready_n = ready.len();
+                        if published {
+                            apply_nodes(&pool, &emitter, &cfg, &mut probe_task, &mut probe_gen, ready);
                         }
-                        probe_gen = probe_gen.wrapping_add(1).max(1);
-                        if cfg.no_probe || new_nodes.len() <= 1 {
-                            let new_active = select_unique_index_prefix(&new_nodes, cfg.active);
-                            pool.set_candidates_and_active(new_nodes.clone(), new_active.clone());
-                            emit_active_event(&emitter, &new_nodes, &new_active);
-                        } else {
-                            pool.replace_candidates_preserving_active(
-                                new_nodes.clone(),
-                                cfg.active,
-                            );
-                            let max_act = cfg.active;
-                            let timeout_s = cfg.timeout_s;
-                            let generation = probe_gen;
-                            probe_task = Some(ActiveProbe {
-                                is_select: true,
-                                handle: tokio::spawn(async move {
-                                    let active =
-                                        select_active_nodes(&new_nodes, max_act, timeout_s, new_nodes.len() == 1)
-                                            .await;
-                                    ProbeOutcome::Select { generation, active }
-                                }),
+                        if !todo.is_empty() {
+                            let tx = pin_tx.clone();
+                            let generation = nodes_gen;
+                            let mut opts = make_dial_opts(&cfg);
+                            opts.connect_timeout = CTL_RESOLVE;
+                            tokio::spawn(async move {
+                                let mut set = JoinSet::new();
+                                for n in &todo {
+                                    let one = std::slice::from_ref(n).to_vec();
+                                    let opts = opts.clone();
+                                    set.spawn(async move { pin_nodes(&one, &opts).await });
+                                }
+                                let mut dropped = Vec::new();
+                                let _ = tokio::time::timeout(CTL_RESOLVE, async {
+                                    while let Some(Ok(d)) = set.join_next().await {
+                                        dropped.extend(d);
+                                    }
+                                })
+                                .await;
+                                warn_dropped(&dropped);
+                                let _ = tx.send((generation, new_nodes, ready_n, published));
                             });
                         }
                     }
@@ -2888,6 +3113,7 @@ mod tests {
                 name: emoji_name.clone(),
                 kind: "Reject",
                 server: "1.1.1.1:443".to_string(),
+                hosts: Vec::new(),
                 outbound: Arc::clone(&dummy_ob),
                 v6: false,
             })
@@ -3036,6 +3262,61 @@ mod tests {
     }
 
     #[test]
+    fn node_hosts_are_the_server_then_the_download_server() {
+        let extra = r#"%7B%22downloadSettings%22%3A%7B%22address%22%3A%22dl.test%22%2C%22port%22%3A443%2C%22network%22%3A%22xhttp%22%7D%7D"#;
+        let link = format!(
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@up.test:443?type=xhttp&security=tls&mode=packet-up&extra={extra}#V"
+        );
+        let (nodes, _) = build_nodes_from_lines(
+            &[
+                link,
+                "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@9.9.9.9:8388#S".to_string(),
+            ],
+            &FircArgs::default(),
+            &mut NodeIndexTable::default(),
+            true,
+        );
+        assert_eq!(nodes[0].hosts, ["up.test", "dl.test"]);
+        assert_eq!(nodes[1].hosts, ["9.9.9.9"]);
+    }
+
+    #[tokio::test]
+    async fn nodes_whose_names_do_not_resolve_are_dropped_and_named() {
+        let (mut nodes, _) = build_nodes_from_lines(
+            &[
+                "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@192.0.2.44:8388#A".to_string(),
+                "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@nowhere.invalid:8388#B".to_string(),
+            ],
+            &FircArgs::default(),
+            &mut NodeIndexTable::default(),
+            true,
+        );
+        let dropped = pin_nodes(&nodes, &make_dial_opts(&FircArgs::default())).await;
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(
+            (dropped[0].name.as_str(), dropped[0].host.as_str()),
+            ("B", "nowhere.invalid")
+        );
+        assert!(!dropped[0].full);
+        nodes.retain(node_is_pinned);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "A");
+        assert_eq!(server_addrs(&nodes), [Ipv4Addr::new(192, 0, 2, 44)]);
+    }
+
+    #[test]
+    fn a_server_is_covered_by_the_routes_that_contain_it() {
+        let r = |s: &str| crate::netlink::parse_route_spec(s, 254).unwrap();
+        let a = Ipv4Addr::new(10, 93, 0, 3);
+        assert!(covered(a, &r("10.93.0.2/31")));
+        assert!(!covered(Ipv4Addr::new(10, 93, 0, 1), &r("10.93.0.2/31")));
+        assert!(covered(a, &r("0.0.0.0/0")));
+        assert!(covered(a, &r("10.93.0.3/32")));
+        assert!(!covered(Ipv4Addr::new(10, 93, 0, 4), &r("10.93.0.3/32")));
+        assert!(!covered(a, &r("::/0")));
+    }
+
+    #[test]
     fn download_tls_gets_the_same_ca_and_insecure_policy_as_the_node() {
         let ob = |ds: serde_json::Value| {
             let extra = serde_json::json!({"downloadSettings": ds}).to_string();
@@ -3124,6 +3405,7 @@ mod tests {
                 name: format!("n{i}"),
                 kind: "Reject",
                 server: format!("1.1.1.{i}:443"),
+                hosts: Vec::new(),
                 outbound: Arc::new(BlockOutbound::new(format!("b{i}"))) as OutboundRef,
                 v6: false,
             })
@@ -3214,6 +3496,7 @@ mod tests {
             name: "X".to_string(),
             kind: "Mock",
             server: "s".to_string(),
+            hosts: Vec::new(),
             outbound: Arc::new(Dead),
             v6: false,
         };
@@ -3262,6 +3545,7 @@ mod tests {
             name: name.to_string(),
             kind: "Mock",
             server: srv.to_string(),
+            hosts: Vec::new(),
             outbound: Arc::clone(&ok_ob),
             v6: false,
         };

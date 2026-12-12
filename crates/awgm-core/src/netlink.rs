@@ -31,6 +31,10 @@ const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
+const RTM_GETROUTE: u16 = 26;
+const RTA_GATEWAY: u16 = 5;
+const RTN_LOCAL: u8 = 2;
+const RTPROT_BOOT: u8 = 3;
 
 const NLM_F_REQUEST: u16 = 0x0001;
 const NLM_F_ACK: u16 = 0x0004;
@@ -227,6 +231,124 @@ pub fn encode_rtm_route_msg(
     let total_len = buf.len() as u32;
     buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
     buf
+}
+
+pub fn encode_host_via(
+    nlmsg_type: u16,
+    nlmsg_flags: u16,
+    seq: u32,
+    pid: u32,
+    via: &HostVia,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(NLMSG_HDRLEN + RTMSG_LEN + 40);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    buf.extend_from_slice(&nlmsg_type.to_ne_bytes());
+    buf.extend_from_slice(&nlmsg_flags.to_ne_bytes());
+    buf.extend_from_slice(&seq.to_ne_bytes());
+    buf.extend_from_slice(&pid.to_ne_bytes());
+    let table = if via.table == 0 {
+        RT_TABLE_MAIN
+    } else {
+        via.table
+    };
+    buf.extend_from_slice(&[
+        AF_INET_U8,
+        32,
+        0,
+        0,
+        if table < 256 {
+            table as u8
+        } else {
+            RT_TABLE_UNSPEC
+        },
+        RTPROT_BOOT,
+        if via.gw.is_some() {
+            RT_SCOPE_UNIVERSE
+        } else {
+            RT_SCOPE_LINK
+        },
+        RTN_UNICAST,
+    ]);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    if table >= 256 {
+        push_rtattr(&mut buf, RTA_TABLE, &table.to_ne_bytes());
+    }
+    push_rtattr(&mut buf, RTA_DST, &via.dst.octets());
+    if let Some(gw) = via.gw {
+        push_rtattr(&mut buf, RTA_GATEWAY, &gw.octets());
+    }
+    push_rtattr(&mut buf, RTA_OIF, &via.oif.to_ne_bytes());
+    let total_len = buf.len() as u32;
+    buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    buf
+}
+
+pub fn encode_route_get(seq: u32, pid: u32, dst: Ipv4Addr) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(NLMSG_HDRLEN + RTMSG_LEN + 8);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    buf.extend_from_slice(&RTM_GETROUTE.to_ne_bytes());
+    buf.extend_from_slice(&NLM_F_REQUEST.to_ne_bytes());
+    buf.extend_from_slice(&seq.to_ne_bytes());
+    buf.extend_from_slice(&pid.to_ne_bytes());
+    buf.extend_from_slice(&[AF_INET_U8, 32, 0, 0, 0, 0, 0, 0]);
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    push_rtattr(&mut buf, RTA_DST, &dst.octets());
+    let total_len = buf.len() as u32;
+    buf[0..4].copy_from_slice(&total_len.to_ne_bytes());
+    buf
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostVia {
+    pub dst: Ipv4Addr,
+    pub gw: Option<Ipv4Addr>,
+    pub oif: u32,
+    pub table: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteLookup {
+    Local,
+    Via { gw: Option<Ipv4Addr>, oif: u32 },
+}
+
+pub fn parse_route_reply(buf: &[u8]) -> std::result::Result<RouteLookup, i32> {
+    if buf.len() < NLMSG_HDRLEN {
+        return Err(-libc::EIO);
+    }
+    let len = (u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize).min(buf.len());
+    let ty = u16::from_ne_bytes([buf[4], buf[5]]);
+    if ty == NLMSG_ERROR && len >= NLMSG_HDRLEN + 4 {
+        let e = i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        return Err(if e == 0 { -libc::ENOENT } else { e });
+    }
+    if ty != RTM_NEWROUTE || len < NLMSG_HDRLEN + RTMSG_LEN {
+        return Err(-libc::ENOENT);
+    }
+    if buf[NLMSG_HDRLEN + 7] == RTN_LOCAL {
+        return Ok(RouteLookup::Local);
+    }
+    let mut gw = None;
+    let mut oif = 0u32;
+    let mut off = NLMSG_HDRLEN + RTMSG_LEN;
+    while off + 4 <= len {
+        let alen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+        let aty = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]);
+        if alen < 4 || off + alen > len {
+            break;
+        }
+        let data = &buf[off + 4..off + alen];
+        match (aty, data.len()) {
+            (RTA_GATEWAY, 4) => gw = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
+            (RTA_OIF, 4) => oif = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]),
+            _ => {}
+        }
+        off += nlmsg_align(alen);
+    }
+    if oif == 0 {
+        return Err(-libc::ENETUNREACH);
+    }
+    Ok(RouteLookup::Via { gw, oif })
 }
 
 /// Scans a netlink datagram for an `NLMSG_ERROR` ACK matching `expected_seq`.
@@ -856,6 +978,67 @@ mod linux_impl {
         }
     }
 
+    pub fn route_get_v4(dst: Ipv4Addr) -> std::result::Result<RouteLookup, i32> {
+        let (fd, pid) = open_rtnetlink_socket(0, false).map_err(|_| -libc::EIO)?;
+        let msg = encode_route_get(1, pid, dst);
+        // SAFETY: msg is a valid buffer of msg.len() bytes and fd is an open netlink socket.
+        let sent = unsafe { libc::send(fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        if sent < 0 {
+            return Err(-std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        let mut rbuf = [0u8; 1024];
+        // SAFETY: rbuf is valid for writes of rbuf.len() bytes.
+        let n = unsafe { libc::recv(fd.as_raw_fd(), rbuf.as_mut_ptr().cast(), rbuf.len(), 0) };
+        if n < 0 {
+            return Err(-std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        parse_route_reply(&rbuf[..n as usize])
+    }
+
+    #[derive(Default)]
+    pub struct KeptRoutes {
+        sock: Option<(OwnedFd, u32)>,
+        seq: u32,
+        kept: Vec<HostVia>,
+    }
+
+    impl KeptRoutes {
+        fn talk(&mut self, ty: u16, flags: u16, via: &HostVia) -> i32 {
+            if self.sock.is_none() {
+                match open_rtnetlink_socket(0, false) {
+                    Ok(s) => self.sock = Some(s),
+                    Err(_) => return -libc::EIO,
+                }
+            }
+            let Some((fd, pid)) = self.sock.as_ref() else {
+                return -libc::EIO;
+            };
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let msg = encode_host_via(ty, NLM_F_REQUEST | NLM_F_ACK | flags, self.seq, *pid, via);
+            send_and_await_ack(fd, &msg, self.seq).unwrap_or(-libc::EIO)
+        }
+
+        pub fn add(&mut self, via: HostVia) -> i32 {
+            let rc = self.talk(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &via);
+            if rc == 0 {
+                self.kept.push(via);
+            }
+            rc
+        }
+    }
+
+    impl Drop for KeptRoutes {
+        fn drop(&mut self) {
+            for via in std::mem::take(&mut self.kept) {
+                let _ = self.talk(RTM_DELROUTE, 0, &via);
+            }
+        }
+    }
+
     impl Drop for NetlinkRouteGuard {
         fn drop(&mut self) {
             if let Some(fd) = self.fd.as_ref()
@@ -1105,7 +1288,7 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{NetlinkRouteGuard, spawn_netlink_wan_monitor};
+pub use linux_impl::{KeptRoutes, NetlinkRouteGuard, route_get_v4, spawn_netlink_wan_monitor};
 
 #[cfg(not(target_os = "linux"))]
 mod non_linux_stub {
@@ -1128,14 +1311,134 @@ mod non_linux_stub {
     ) -> Option<JoinHandle<()>> {
         None
     }
+
+    pub fn route_get_v4(_dst: Ipv4Addr) -> std::result::Result<RouteLookup, i32> {
+        Err(-libc::ENOSYS)
+    }
+
+    #[derive(Default)]
+    pub struct KeptRoutes;
+
+    impl KeptRoutes {
+        pub fn add(&mut self, _via: HostVia) -> i32 {
+            -libc::ENOSYS
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use non_linux_stub::{NetlinkRouteGuard, spawn_netlink_wan_monitor};
+pub use non_linux_stub::{KeptRoutes, NetlinkRouteGuard, route_get_v4, spawn_netlink_wan_monitor};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ne32(v: u32) -> [u8; 4] {
+        v.to_ne_bytes()
+    }
+
+    #[test]
+    fn host_via_messages_match_the_reference_route_request() {
+        let mut want = Vec::new();
+        want.extend_from_slice(&ne32(52));
+        want.extend_from_slice(&24u16.to_ne_bytes());
+        want.extend_from_slice(&0x0605u16.to_ne_bytes());
+        want.extend_from_slice(&ne32(7));
+        want.extend_from_slice(&ne32(9));
+        want.extend_from_slice(&[2, 32, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&1u16.to_ne_bytes());
+        want.extend_from_slice(&[10, 93, 0, 3]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&5u16.to_ne_bytes());
+        want.extend_from_slice(&[10, 0, 0, 1]);
+        want.extend_from_slice(&8u16.to_ne_bytes());
+        want.extend_from_slice(&4u16.to_ne_bytes());
+        want.extend_from_slice(&ne32(3));
+        let via = HostVia {
+            dst: Ipv4Addr::new(10, 93, 0, 3),
+            gw: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            oif: 3,
+            table: 0,
+        };
+        assert_eq!(encode_host_via(24, 0x0605, 7, 9, &via), want);
+
+        let via = HostVia {
+            gw: None,
+            table: 1000,
+            ..via
+        };
+        let got = encode_host_via(25, 0x0005, 8, 9, &via);
+        assert_eq!(&got[16..28], &[2, 32, 0, 0, 0, 3, 253, 1, 0, 0, 0, 0]);
+        let mut attrs = Vec::new();
+        attrs.extend_from_slice(&8u16.to_ne_bytes());
+        attrs.extend_from_slice(&15u16.to_ne_bytes());
+        attrs.extend_from_slice(&ne32(1000));
+        attrs.extend_from_slice(&8u16.to_ne_bytes());
+        attrs.extend_from_slice(&1u16.to_ne_bytes());
+        attrs.extend_from_slice(&[10, 93, 0, 3]);
+        attrs.extend_from_slice(&8u16.to_ne_bytes());
+        attrs.extend_from_slice(&4u16.to_ne_bytes());
+        attrs.extend_from_slice(&ne32(3));
+        assert_eq!(&got[28..], &attrs[..]);
+        assert_eq!(&got[0..4], &ne32(52));
+
+        let q = encode_route_get(1, 9, Ipv4Addr::new(10, 93, 0, 3));
+        assert_eq!(
+            &q[4..8],
+            &[26u16.to_ne_bytes(), 1u16.to_ne_bytes()].concat()[..]
+        );
+        assert_eq!(&q[16..28], &[2, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&q[32..36], &[10, 93, 0, 3]);
+    }
+
+    #[test]
+    fn route_replies_give_gateway_and_device_or_local_or_errors() {
+        let reply = |rtype: u8, attrs: &[(u16, &[u8])]| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&ne32(0));
+            b.extend_from_slice(&24u16.to_ne_bytes());
+            b.extend_from_slice(&[0; 10]);
+            b.extend_from_slice(&[2, 32, 0, 0, 254, 0, 0, rtype, 0, 0, 0, 0]);
+            for (t, d) in attrs {
+                b.extend_from_slice(&((4 + d.len()) as u16).to_ne_bytes());
+                b.extend_from_slice(&t.to_ne_bytes());
+                b.extend_from_slice(d);
+            }
+            let n = b.len() as u32;
+            b[0..4].copy_from_slice(&n.to_ne_bytes());
+            b
+        };
+        assert_eq!(
+            parse_route_reply(&reply(
+                1,
+                &[(1, &[10, 93, 0, 3]), (5, &[10, 0, 0, 1]), (4, &ne32(3))]
+            )),
+            Ok(RouteLookup::Via {
+                gw: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                oif: 3
+            })
+        );
+        assert_eq!(
+            parse_route_reply(&reply(1, &[(4, &ne32(5))])),
+            Ok(RouteLookup::Via { gw: None, oif: 5 })
+        );
+        assert_eq!(
+            parse_route_reply(&reply(2, &[(4, &ne32(1))])),
+            Ok(RouteLookup::Local)
+        );
+        assert_eq!(
+            parse_route_reply(&reply(1, &[(5, &[10, 0, 0, 1])])),
+            Err(-libc::ENETUNREACH)
+        );
+        let mut err = Vec::new();
+        err.extend_from_slice(&ne32(36));
+        err.extend_from_slice(&2u16.to_ne_bytes());
+        err.extend_from_slice(&[0; 10]);
+        err.extend_from_slice(&(-101i32).to_ne_bytes());
+        err.extend_from_slice(&[0; 16]);
+        assert_eq!(parse_route_reply(&err), Err(-101));
+    }
 
     fn build_ifinfo_msg(
         nlmsg_type: u16,

@@ -86,10 +86,6 @@ pub struct DialOptions {
     pub routing_mark: Option<u32>,
     pub bind_interface: Option<String>,
     pub connect_timeout: Duration,
-    /// Optional Linux TCP ACK/keepalive watchdog (`firc-worker --silence`), applied via
-    /// `TCP_USER_TIMEOUT` + `SO_KEEPALIVE` (`stack.c:585-613`) so healthy uploads/long-polls
-    /// are never killed while half-open/blackholed upstream links fail fast.
-    pub tcp_user_timeout: Option<Duration>,
     pub tcp_fast_open: bool,
     pub detour: Option<DetourTarget>,
     pub domain_resolver: Option<DomainResolverSlot>,
@@ -104,7 +100,6 @@ impl fmt::Debug for DialOptions {
             .field("routing_mark", &self.routing_mark)
             .field("bind_interface", &self.bind_interface)
             .field("connect_timeout", &self.connect_timeout)
-            .field("tcp_user_timeout", &self.tcp_user_timeout)
             .field("tcp_fast_open", &self.tcp_fast_open)
             .field("detour", &self.detour)
             .field("domain_resolver_tag", &self.domain_resolver_tag)
@@ -120,7 +115,6 @@ impl Default for DialOptions {
             routing_mark: None,
             bind_interface: None,
             connect_timeout: Duration::from_secs(10),
-            tcp_user_timeout: None,
             tcp_fast_open: false,
             detour: None,
             domain_resolver: None,
@@ -772,9 +766,8 @@ async fn resolve_via_resolv_conf_udp(
 pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Result<TcpStream> {
     let addrs = resolve_target_with_opts(target, opts).await?;
     // Linux `TCP_FASTOPEN_CONNECT` makes `connect()` return 0 immediately before transmitting SYN,
-    // which would bypass multi-IP fallback and `TCP_USER_TIMEOUT` post-ESTABLISHED invariants.
-    // Only apply TFO on single-endpoint client-speaks-first dials without `tcp_user_timeout`.
-    let allow_tfo = opts.tcp_fast_open && addrs.len() == 1 && opts.tcp_user_timeout.is_none();
+    // which would bypass multi-IP fallback; only apply TFO on single-endpoint dials.
+    let allow_tfo = opts.tcp_fast_open && addrs.len() == 1;
     let mut last_err = None;
     for sa in addrs {
         match connect_one_tcp(sa, opts, allow_tfo).await {
@@ -843,57 +836,6 @@ pub async fn dial_udp_via_detour(
 }
 
 #[cfg(target_os = "linux")]
-fn apply_tcp_silence_options(stream: &TcpStream, opts: &DialOptions) {
-    let Some(silence) = opts.tcp_user_timeout else {
-        return;
-    };
-    let secs = silence.as_secs();
-    if secs == 0 {
-        return;
-    }
-    use std::os::fd::AsRawFd;
-    const LINUX_TCP_USER_TIMEOUT: libc::c_int = 18;
-    let fd = stream.as_raw_fd();
-    let ms = secs.saturating_mul(1000).min(i32::MAX as u64) as libc::c_uint;
-    let idle = secs.min(i32::MAX as u64) as libc::c_int;
-    let intvl = (secs / 4).max(1).min(i32::MAX as u64) as libc::c_int;
-    let one: libc::c_int = 1;
-    unsafe {
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            LINUX_TCP_USER_TIMEOUT,
-            (&ms as *const libc::c_uint).cast(),
-            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_KEEPALIVE,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPIDLE,
-            (&idle as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        let _ = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_KEEPINTVL,
-            (&intvl as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn apply_tcp_silence_options(_stream: &TcpStream, _opts: &DialOptions) {}
-
-#[cfg(target_os = "linux")]
 fn apply_tcp_fast_open(sock: &Socket, allow_tfo: bool) {
     if !allow_tfo {
         return;
@@ -936,9 +878,6 @@ async fn connect_one_tcp(sa: SocketAddr, opts: &DialOptions, allow_tfo: bool) ->
         .with_context(|| format!("TCP connect timeout to {sa}"))?
         .with_context(|| format!("TCP connect failed to {sa}"))?;
     let _ = stream.set_nodelay(true);
-    // Apply TCP_USER_TIMEOUT + SO_KEEPALIVE only after ESTABLISHED (`stack.c:585-613`) so
-    // `--silence < --timeout` cannot cut short the TCP SYN connect handshake.
-    apply_tcp_silence_options(&stream, opts);
     Ok(stream)
 }
 
@@ -1181,43 +1120,6 @@ mod tests {
         assert_eq!(pin_host(&"a".repeat(128), &o).await, Pin::NoDns);
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn silence_sets_the_reference_keepalive_on_the_node_socket() {
-        use std::os::fd::AsRawFd;
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        let get = |fd: i32, level: i32, name: i32| {
-            let mut v: libc::c_int = -1;
-            let mut n = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: v and n are valid for writes of the sizes given.
-            unsafe {
-                libc::getsockopt(fd, level, name, (&mut v as *mut libc::c_int).cast(), &mut n)
-            };
-            v
-        };
-        for (silence, intvl) in [(20u64, 5), (3, 1)] {
-            let s = TcpStream::connect(addr).await.unwrap();
-            let opts = DialOptions {
-                tcp_user_timeout: Some(Duration::from_secs(silence)),
-                ..DialOptions::default()
-            };
-            apply_tcp_silence_options(&s, &opts);
-            let fd = s.as_raw_fd();
-            assert_eq!(get(fd, libc::IPPROTO_TCP, 18), silence as i32 * 1000);
-            assert_eq!(get(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
-            assert_eq!(
-                get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE),
-                silence as i32
-            );
-            assert_eq!(get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), intvl);
-            let plain = TcpStream::connect(addr).await.unwrap();
-            assert_eq!(
-                get(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
-                get(plain.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_KEEPCNT)
-            );
-        }
-    }
     use std::sync::RwLock;
 
     struct FailingResolver;

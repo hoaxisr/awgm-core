@@ -244,7 +244,13 @@ async fn run_tun_loop(
     }
 
     if std::env::var_os("AWGM_TUNLOOP").is_some() {
-        return crate::tunloop::run(async_fd, mtu, tag, rt).await;
+        let opts = crate::tunloop::Opts {
+            tag,
+            sniff,
+            sniff_override,
+            forced: forced_outbound,
+        };
+        return crate::tunloop::run(async_fd, mtu, opts, rt).await;
     }
     let mut device = VirtualTunDevice::new_direct(mtu, async_fd.as_raw_fd());
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);

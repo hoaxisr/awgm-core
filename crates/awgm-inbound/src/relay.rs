@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
-use awgm_proto::{Network, ProxyStream, TargetAddr};
+use awgm_proto::{Network, OutboundRef, ProxyStream, TargetAddr};
 use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
@@ -48,7 +48,7 @@ pub fn normalize_sockaddr(sa: SocketAddr) -> SocketAddr {
     }
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     stats: Arc<StatsRegistry>,
     id: u64,
 }
@@ -59,50 +59,62 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Routes, dials, tracks, and relays a TCP connection with 64 KiB buffers.
+pub(crate) enum TcpPlan {
+    Reject,
+    Dns(Arc<DnsServer>),
+    Dial(TcpDial),
+}
+
+pub(crate) struct TcpDial {
+    pub ob: OutboundRef,
+    pub target: TargetAddr,
+    pub dial_target: TargetAddr,
+    pub outbound_tag: String,
+    pub rule_name: String,
+    pub rule_payload: String,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn relay_tcp<S>(
-    rt: Arc<InboundRuntime>,
+pub(crate) fn plan_tcp(
+    rt: &InboundRuntime,
     inbound_tag: &str,
-    inbound_type: &str,
     peer_addr: SocketAddr,
-    mut client: S,
     mut target: TargetAddr,
-    initial_data: Option<Vec<u8>>,
+    pre_buf: &[u8],
     sniff: bool,
     sniff_override: bool,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let mut pre_buf = initial_data.unwrap_or_default();
+    forced: Option<&str>,
+) -> Result<TcpPlan> {
+    if let Some(outbound_tag) = forced {
+        let dial_target = target
+            .ip()
+            .and_then(|ip| rt.router.fakeip().and_then(|p| p.lookup_domain(ip)))
+            .map(|d| TargetAddr::Domain(d, target.port()))
+            .unwrap_or_else(|| target.clone());
+        return Ok(TcpPlan::Dial(TcpDial {
+            ob: outbound(rt, outbound_tag)?,
+            target,
+            dial_target,
+            outbound_tag: outbound_tag.to_string(),
+            rule_name: "tun-mux".to_string(),
+            rule_payload: outbound_tag.to_string(),
+        }));
+    }
+
     let mut sniffed_proto: Option<String> = None;
     let mut sniffed_domain: Option<String> = None;
-
-    if sniff && target.domain().is_none() {
-        if pre_buf.is_empty() {
-            let mut peek = vec![0u8; 2048];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(120), client.read(&mut peek)).await
-                && n > 0
-            {
-                peek.truncate(n);
-                pre_buf = peek;
+    if sniff && !pre_buf.is_empty() {
+        if let Some(sni) = sniff_tls_sni(pre_buf) {
+            sniffed_proto = Some("tls".to_string());
+            sniffed_domain = Some(sni.clone());
+            if sniff_override {
+                target = TargetAddr::Domain(sni, target.port());
             }
-        }
-        if !pre_buf.is_empty() {
-            if let Some(sni) = sniff_tls_sni(&pre_buf) {
-                sniffed_proto = Some("tls".to_string());
-                sniffed_domain = Some(sni.clone());
-                if sniff_override {
-                    target = TargetAddr::Domain(sni, target.port());
-                }
-            } else if let Some(host) = sniff_http_host(&pre_buf) {
-                sniffed_proto = Some("http".to_string());
-                sniffed_domain = Some(host.clone());
-                if sniff_override {
-                    target = TargetAddr::Domain(host, target.port());
-                }
+        } else if let Some(host) = sniff_http_host(pre_buf) {
+            sniffed_proto = Some("http".to_string());
+            sniffed_domain = Some(host.clone());
+            if sniff_override {
+                target = TargetAddr::Domain(host, target.port());
             }
         }
     }
@@ -124,42 +136,135 @@ where
                 target,
                 decision.rule_name
             );
-            return Ok(());
+            Ok(TcpPlan::Reject)
         }
-        RouteAction::HijackDns => {
-            if let Some(dns) = &rt.dns {
-                return handle_hijacked_tcp_dns(client, pre_buf, dns).await;
+        RouteAction::HijackDns => match &rt.dns {
+            Some(dns) => Ok(TcpPlan::Dns(Arc::clone(dns))),
+            None => {
+                log::debug!(
+                    "hijack-dns matched tcp {} -> {} but no DnsServer configured; dropping",
+                    peer_addr,
+                    target
+                );
+                Ok(TcpPlan::Reject)
             }
-            log::debug!(
-                "hijack-dns matched tcp {} -> {} but no DnsServer configured; dropping",
-                peer_addr,
-                target
-            );
-            return Ok(());
+        },
+        RouteAction::Route => {
+            let dial_target = match decision.resolved_domain {
+                Some(real_domain) => TargetAddr::Domain(real_domain, target.port()),
+                None => target.clone(),
+            };
+            Ok(TcpPlan::Dial(TcpDial {
+                ob: outbound(rt, &decision.outbound)?,
+                target,
+                dial_target,
+                outbound_tag: decision.outbound,
+                rule_name: decision.rule_name,
+                rule_payload: decision.rule_payload,
+            }))
         }
-        RouteAction::Route => {}
     }
+}
 
-    let dial_target = if let Some(real_domain) = decision.resolved_domain.as_ref() {
-        TargetAddr::Domain(real_domain.clone(), target.port())
-    } else {
-        target.clone()
+fn outbound(rt: &InboundRuntime, tag: &str) -> Result<OutboundRef> {
+    rt.outbounds
+        .get(tag)
+        .ok_or_else(|| anyhow::anyhow!("outbound '{tag}' not found"))
+}
+
+pub(crate) fn track(
+    rt: &InboundRuntime,
+    inbound_tag: &str,
+    inbound_type: &str,
+    peer_addr: SocketAddr,
+    dial: &TcpDial,
+) -> (Arc<ActiveConnection>, ConnGuard) {
+    let chains = rt.outbounds.resolve_chain(&dial.outbound_tag);
+    let (dst_ip, host) = match &dial.dial_target {
+        TargetAddr::Ip(sa) => (sa.ip().to_string(), String::new()),
+        TargetAddr::Domain(d, _) => (
+            dial.target
+                .ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            d.clone(),
+        ),
     };
+    let meta = ConnectionMeta {
+        network: "tcp".to_string(),
+        conn_type: format!("{inbound_type}/{inbound_tag}"),
+        source_ip: peer_addr.ip().to_string(),
+        source_port: peer_addr.port().to_string(),
+        destination_ip: dst_ip,
+        destination_port: dial.dial_target.port().to_string(),
+        host,
+    };
+    let conn = rt.stats.register(
+        meta,
+        chains,
+        dial.rule_name.clone(),
+        dial.rule_payload.clone(),
+    );
+    let guard = ConnGuard {
+        stats: Arc::clone(&rt.stats),
+        id: conn.id,
+    };
+    (conn, guard)
+}
 
-    relay_tcp_inner(
-        rt,
+/// Routes, dials, tracks, and relays a TCP connection with 64 KiB buffers.
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_tcp<S>(
+    rt: Arc<InboundRuntime>,
+    inbound_tag: &str,
+    inbound_type: &str,
+    peer_addr: SocketAddr,
+    mut client: S,
+    target: TargetAddr,
+    initial_data: Option<Vec<u8>>,
+    sniff: bool,
+    sniff_override: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut pre_buf = initial_data.unwrap_or_default();
+    if sniff && target.domain().is_none() && pre_buf.is_empty() {
+        let mut peek = vec![0u8; 2048];
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(120), client.read(&mut peek)).await
+            && n > 0
+        {
+            peek.truncate(n);
+            pre_buf = peek;
+        }
+    }
+    let sniff = sniff && target.domain().is_none();
+    match plan_tcp(
+        &rt,
         inbound_tag,
-        inbound_type,
         peer_addr,
-        client,
         target,
-        dial_target,
-        pre_buf,
-        &decision.outbound,
-        decision.rule_name,
-        decision.rule_payload,
-    )
-    .await
+        &pre_buf,
+        sniff,
+        sniff_override,
+        None,
+    )? {
+        TcpPlan::Reject => Ok(()),
+        TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns).await,
+        TcpPlan::Dial(dial) => {
+            relay_tcp_inner(
+                rt,
+                inbound_tag,
+                inbound_type,
+                peer_addr,
+                client,
+                dial,
+                pre_buf,
+            )
+            .await
+        }
+    }
 }
 
 /// Dials a forced outbound directly (used by `tun-mux`), resolving FakeIP domains and
@@ -175,80 +280,47 @@ pub async fn relay_tcp_forced<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let dial_target = if let Some(ip) = target.ip() {
-        rt.router
-            .fakeip()
-            .and_then(|p| p.lookup_domain(ip))
-            .map(|d| TargetAddr::Domain(d, target.port()))
-            .unwrap_or_else(|| target.clone())
-    } else {
-        target.clone()
-    };
-
-    relay_tcp_inner(
-        rt,
+    match plan_tcp(
+        &rt,
         inbound_tag,
-        "tun-mux",
         peer_addr,
-        client,
         target,
-        dial_target,
-        Vec::new(),
-        outbound_tag,
-        "tun-mux".to_string(),
-        outbound_tag.to_string(),
-    )
-    .await
+        &[],
+        false,
+        false,
+        Some(outbound_tag),
+    )? {
+        TcpPlan::Dial(dial) => {
+            relay_tcp_inner(
+                rt,
+                inbound_tag,
+                "tun-mux",
+                peer_addr,
+                client,
+                dial,
+                Vec::new(),
+            )
+            .await
+        }
+        TcpPlan::Reject | TcpPlan::Dns(_) => Ok(()),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn relay_tcp_inner<S>(
     rt: Arc<InboundRuntime>,
     inbound_tag: &str,
     inbound_type: &str,
     peer_addr: SocketAddr,
     mut client: S,
-    target: TargetAddr,
-    dial_target: TargetAddr,
+    dial: TcpDial,
     mut pre_buf: Vec<u8>,
-    outbound_tag: &str,
-    rule_name: String,
-    rule_payload: String,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ob = rt
-        .outbounds
-        .get(outbound_tag)
-        .ok_or_else(|| anyhow::anyhow!("outbound '{outbound_tag}' not found"))?;
-
     let mut upstream: ProxyStream =
-        awgm_proto::scope_client_ip(peer_addr.ip(), ob.dial_tcp(&dial_target)).await?;
-
-    let chains = rt.outbounds.resolve_chain(outbound_tag);
-    let (dst_ip, host) = match &dial_target {
-        TargetAddr::Ip(sa) => (sa.ip().to_string(), String::new()),
-        TargetAddr::Domain(d, _) => (
-            target.ip().map(|ip| ip.to_string()).unwrap_or_default(),
-            d.clone(),
-        ),
-    };
-    let meta = ConnectionMeta {
-        network: "tcp".to_string(),
-        conn_type: format!("{inbound_type}/{inbound_tag}"),
-        source_ip: peer_addr.ip().to_string(),
-        source_port: peer_addr.port().to_string(),
-        destination_ip: dst_ip,
-        destination_port: dial_target.port().to_string(),
-        host,
-    };
-
-    let conn = rt.stats.register(meta, chains, rule_name, rule_payload);
-    let _guard = ConnGuard {
-        stats: Arc::clone(&rt.stats),
-        id: conn.id,
-    };
+        awgm_proto::scope_client_ip(peer_addr.ip(), dial.ob.dial_tcp(&dial.dial_target)).await?;
+    let (conn, _guard) = track(&rt, inbound_tag, inbound_type, peer_addr, &dial);
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
     // skip the 50ms proxy-header bundling wait when `pre_buf` is empty and use in-kernel
@@ -630,7 +702,11 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
 }
 
 /// Answers RFC 1035 TCP DNS (2-byte BE length-prefixed messages) via `DnsServer`.
-async fn handle_hijacked_tcp_dns<S>(mut client: S, mut buf: Vec<u8>, dns: &DnsServer) -> Result<()>
+pub(crate) async fn handle_hijacked_tcp_dns<S>(
+    mut client: S,
+    mut buf: Vec<u8>,
+    dns: &DnsServer,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

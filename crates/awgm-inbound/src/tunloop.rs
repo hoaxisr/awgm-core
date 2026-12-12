@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -12,10 +12,10 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
-use awgm_proto::{BoxFuture, Network, ProxyStream, TargetAddr};
-use awgm_router::{MatchContext, RouteAction};
+use awgm_proto::stats::ActiveConnection;
+use awgm_proto::{BoxFuture, ProxyStream, TargetAddr};
 
-use crate::relay::InboundRuntime;
+use crate::relay::{ConnGuard, InboundRuntime, TcpPlan, handle_hijacked_tcp_dns, plan_tcp, track};
 
 const RING_CAP: usize = 64 * 1024;
 const UP_CAP: usize = 65535;
@@ -26,6 +26,8 @@ const GSO_MAX: usize = 16384;
 const IDLE: Duration = Duration::from_secs(120);
 const PROBE_EVERY: Duration = Duration::from_secs(30);
 const SHRINK_AFTER: Duration = Duration::from_secs(5);
+const SNIFF_WAIT: Duration = Duration::from_millis(120);
+const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_millis(50);
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -59,7 +61,15 @@ impl Wake for FlowWaker {
     }
 }
 
+pub(crate) struct Opts {
+    pub tag: String,
+    pub sniff: bool,
+    pub sniff_override: bool,
+    pub forced: Option<String>,
+}
+
 enum Conn {
+    Waiting(Pin<Box<tokio::time::Sleep>>),
     Dialing(BoxFuture<'static, Result<ProxyStream>>),
     Open(ProxyStream),
 }
@@ -93,6 +103,7 @@ struct Flow {
     ack_due: bool,
     last_win: u16,
     dead: bool,
+    stat: Option<(Arc<ActiveConnection>, ConnGuard)>,
 }
 
 impl Flow {
@@ -332,9 +343,14 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
 pub(crate) async fn run(
     fd: AsyncFd<std::os::fd::OwnedFd>,
     mtu: usize,
-    tag: String,
+    opts: Opts,
     rt: Arc<InboundRuntime>,
 ) -> Result<()> {
+    let wait = if opts.sniff {
+        SNIFF_WAIT
+    } else {
+        EARLY_DATA_WAIT
+    };
     let raw = fd.as_raw_fd();
     let mss = mtu.saturating_sub(40).max(536);
     let ready = Arc::new(Ready {
@@ -374,39 +390,18 @@ pub(crate) async fn run(
                         if by_key.contains_key(&s.key) {
                             continue;
                         }
-                        let target = TargetAddr::Ip(SocketAddr::V4(s.key.1));
-                        let decision = rt.router.route(&MatchContext {
-                            inbound: tag.clone(),
-                            network: Network::Tcp,
-                            source_ip: Some(IpAddr::V4(*s.key.0.ip())),
-                            target: target.clone(),
-                            protocol: None,
-                            sniffed_domain: None,
-                        });
-                        let ob = match (decision.action, rt.outbounds.get(&decision.outbound)) {
-                            (RouteAction::Route, Some(ob)) => ob,
-                            _ => {
-                                tx.send(&s.key, 0, s.seq.wrapping_add(1), RST | ACK, 0, &[], &[], mss);
-                                continue;
-                            }
-                        };
-                        let dial = match decision.resolved_domain {
-                            Some(d) => TargetAddr::Domain(d, s.key.1.port()),
-                            None => target,
-                        };
                         let id = next_id;
                         next_id = next_id.wrapping_add(1).max(1);
                         iss_seed = iss_seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
                         let waker = Waker::from(Arc::new(FlowWaker { id, ready: Arc::clone(&ready) }));
-                        let fut: BoxFuture<'static, Result<ProxyStream>> = Box::pin(async move { ob.dial_tcp(&dial).await });
                         flows.insert(id, Flow {
                             key: s.key,
-                            conn: Conn::Dialing(fut),
+                            conn: Conn::Waiting(Box::pin(tokio::time::sleep(wait))),
                             waker,
                             rcv_nxt: s.seq.wrapping_add(1),
                             iss: iss_seed,
                             snd_una: iss_seed,
-                            snd_nxt: iss_seed,
+                            snd_nxt: iss_seed.wrapping_add(1),
                             synack_acked: false,
                             client_win: u32::from(s.win),
                             wscale: s.wscale.unwrap_or(0),
@@ -428,6 +423,7 @@ pub(crate) async fn run(
                             ack_due: false,
                             last_win: 0,
                             dead: false,
+                            stat: None,
                         });
                         by_key.insert(s.key, id);
                         touched.push(id);
@@ -458,6 +454,10 @@ pub(crate) async fn run(
                 let now = Instant::now();
                 let mut gone = Vec::new();
                 for (id, f) in flows.iter_mut() {
+                    if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed()) {
+                        f.dead = true;
+                        touched.push(*id);
+                    }
                     if f.rto_at.is_some_and(|t| t <= now) {
                         f.snd_nxt = f.snd_una;
                         if f.fin_sent && !f.fin_acked {
@@ -498,7 +498,7 @@ pub(crate) async fn run(
                 continue;
             };
             let mut tx = Tx { fd: raw };
-            drive(f, &mut tx, mss);
+            drive(f, &mut tx, mss, &rt, &opts);
             if f.dead || (f.fin_acked && f.client_fin && f.shut) {
                 by_key.remove(&f.key);
                 flows.remove(&id);
@@ -508,9 +508,6 @@ pub(crate) async fn run(
 }
 
 fn on_segment(f: &mut Flow, s: &Seg<'_>) {
-    if matches!(f.conn, Conn::Dialing(_)) {
-        return;
-    }
     if s.flags & ACK != 0 {
         if !f.synack_acked {
             if s.ack == f.iss.wrapping_add(1) {
@@ -568,28 +565,58 @@ fn on_segment(f: &mut Flow, s: &Seg<'_>) {
     }
 }
 
-fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
+fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts) -> Option<Conn> {
+    let peer = SocketAddr::V4(f.key.0);
+    let target = TargetAddr::Ip(SocketAddr::V4(f.key.1));
+    let plan = plan_tcp(
+        rt,
+        &o.tag,
+        peer,
+        target,
+        &f.up,
+        o.sniff,
+        o.sniff_override,
+        o.forced.as_deref(),
+    );
+    match plan {
+        Err(e) => {
+            log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
+            None
+        }
+        Ok(TcpPlan::Reject) => None,
+        Ok(TcpPlan::Dns(dns)) => {
+            let (ours, theirs) = tokio::io::duplex(UP_CAP);
+            tokio::spawn(async move {
+                let _ = handle_hijacked_tcp_dns(theirs, Vec::new(), &dns).await;
+            });
+            Some(Conn::Dialing(Box::pin(async move {
+                Ok(Box::new(ours) as ProxyStream)
+            })))
+        }
+        Ok(TcpPlan::Dial(d)) => {
+            let kind = if o.forced.is_some() { "tun-mux" } else { "tun" };
+            f.stat = Some(track(rt, &o.tag, kind, peer, &d));
+            Some(Conn::Dialing(Box::pin(async move {
+                awgm_proto::scope_client_ip(peer.ip(), d.ob.dial_tcp(&d.dial_target)).await
+            })))
+        }
+    }
+}
+
+fn send_ack(f: &mut Flow, tx: &mut Tx, mss: usize) {
+    let win = f.our_win();
+    if f.ack_due || (win > f.last_win && win - f.last_win >= 4096) {
+        tx.send(&f.key, f.snd_nxt, f.rcv_nxt, ACK, win, &[], &[], mss);
+        f.ack_due = false;
+        f.last_win = win;
+    }
+}
+
+fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Opts) {
     if f.dead {
         tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
         return;
     }
-    let mut cx = Context::from_waker(&f.waker);
-    if let Conn::Dialing(fut) = &mut f.conn {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Pending => return,
-            Poll::Ready(Err(e)) => {
-                log::debug!("tun loop dial {} failed: {e:#}", f.key.1);
-                tx.send(&f.key, 0, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
-                f.dead = true;
-                return;
-            }
-            Poll::Ready(Ok(st)) => {
-                f.conn = Conn::Open(st);
-                f.snd_nxt = f.iss.wrapping_add(1);
-            }
-        }
-    }
-    let Conn::Open(st) = &mut f.conn else { return };
     if !f.synack_acked {
         if f.rto_at.is_none() {
             let mss_opt = (mss as u16).to_be_bytes();
@@ -599,7 +626,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
                 f.iss,
                 f.rcv_nxt,
                 SYN | ACK,
-                (UP_CAP) as u16,
+                UP_CAP as u16,
                 &opts,
                 &[],
                 mss,
@@ -608,6 +635,37 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
         }
         return;
     }
+    let waker = f.waker.clone();
+    let mut cx = Context::from_waker(&waker);
+    if let Conn::Waiting(sleep) = &mut f.conn {
+        if f.up.is_empty() && !f.client_fin && sleep.as_mut().poll(&mut cx).is_pending() {
+            return;
+        }
+        match dial(f, rt, o) {
+            Some(c) => f.conn = c,
+            None => {
+                f.dead = true;
+                tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
+                return;
+            }
+        }
+    }
+    if let Conn::Dialing(fut) = &mut f.conn {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Pending => {
+                send_ack(f, tx, mss);
+                return;
+            }
+            Poll::Ready(Err(e)) => {
+                log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
+                tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
+                f.dead = true;
+                return;
+            }
+            Poll::Ready(Ok(st)) => f.conn = Conn::Open(st),
+        }
+    }
+    let Conn::Open(st) = &mut f.conn else { return };
     while !f.up.is_empty() {
         match Pin::new(&mut *st).poll_write(&mut cx, &f.up) {
             Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
@@ -616,6 +674,9 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
             }
             Poll::Ready(Ok(n)) => {
                 f.up.drain(..n);
+                if let Some((c, _)) = &f.stat {
+                    rt.stats.add_upload(c, n as u64);
+                }
             }
             Poll::Pending => break,
         }
@@ -647,6 +708,9 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
                     f.out_eof = true;
                 } else {
                     f.end += n;
+                    if let Some((c, _)) = &f.stat {
+                        rt.stats.add_download(c, n as u64);
+                    }
                 }
             }
             Poll::Ready(Err(_)) => {
@@ -705,11 +769,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize) {
             f.rto_at = Some(Instant::now() + f.rto);
         }
     }
-    if f.ack_due || (win > f.last_win && win - f.last_win >= 4096) {
-        tx.send(&f.key, f.snd_nxt, f.rcv_nxt, ACK, win, &[], &[], mss);
-        f.ack_due = false;
-        f.last_win = win;
-    }
+    send_ack(f, tx, mss);
 }
 
 #[cfg(test)]
@@ -851,11 +911,13 @@ mod tests {
         }
 
         async fn until(&self, what: impl Fn(&Got) -> bool) -> Got {
+            let end = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
                 let g = self
-                    .recv(Duration::from_secs(5))
+                    .recv(left)
                     .await
-                    .expect("no segment from the loop");
+                    .expect("no matching segment from the loop");
                 if what(&g) {
                     return g;
                 }
@@ -864,14 +926,24 @@ mod tests {
     }
 
     async fn start(listen: SocketAddr) -> Peer {
-        let cfg = awgm_proto::Config::from_json_str(
+        start_with(
             r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+            listen,
+            false,
         )
-        .unwrap();
+        .await
+        .0
+    }
+
+    async fn start_with(cfg: &str, listen: SocketAddr, sniff: bool) -> (Peer, Arc<InboundRuntime>) {
+        let cfg = awgm_proto::Config::from_json_str(cfg).unwrap();
         let rt = Arc::new(InboundRuntime {
             router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
             outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
-            dns: None,
+            dns: cfg
+                .dns
+                .as_ref()
+                .map(|d| Arc::new(awgm_router::DnsServer::from_config(d, None, None).unwrap())),
             stats: awgm_proto::StatsRegistry::new(),
         });
         let mut fds = [0; 2];
@@ -888,15 +960,28 @@ mod tests {
         );
         // SAFETY: fds[0] is a fresh socketpair end owned only by this AsyncFd.
         let ours = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[0])) }.unwrap();
-        tokio::spawn(run(ours, 1500, "tun-in".into(), rt));
+        let opts = Opts {
+            tag: "tun-in".into(),
+            sniff,
+            sniff_override: false,
+            forced: None,
+        };
+        tokio::spawn(run(ours, 1500, opts, Arc::clone(&rt)));
         let SocketAddr::V4(dst) = listen else {
             unreachable!()
         };
-        Peer {
+        let peer = Peer {
             // SAFETY: fds[1] is a fresh socketpair end owned only by this AsyncFd.
             fd: unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[1])) }.unwrap(),
             key: ("192.0.2.1:40000".parse().unwrap(), dst),
-        }
+        };
+        (peer, rt)
+    }
+
+    async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .expect("timed out")
     }
 
     async fn open(peer: &Peer, opts: &[u8], win: u16) -> (u32, u32) {
@@ -918,7 +1003,7 @@ mod tests {
             c
         });
         open(&peer, &[2, 4, 0x02, 0x18], 65535).await;
-        let _c = srv.await.unwrap();
+        let _c = within(srv).await.unwrap();
         let d = peer.until(|g| !g.data.is_empty()).await;
         assert!(d.data.len() > 536);
         assert_eq!(d.vnet[1], 1);
@@ -935,7 +1020,7 @@ mod tests {
             c
         });
         open(&peer, &[], 65535).await;
-        let _c = srv.await.unwrap();
+        let _c = within(srv).await.unwrap();
         let d = peer.until(|g| !g.data.is_empty()).await;
         assert_eq!(u16::from_ne_bytes([d.vnet[4], d.vnet[5]]), 536);
     }
@@ -950,7 +1035,7 @@ mod tests {
             c
         });
         let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 0).await;
-        let _c = srv.await.unwrap();
+        let _c = within(srv).await.unwrap();
         let p = peer.until(|g| !g.data.is_empty()).await;
         assert_eq!((p.seq, p.data.as_slice()), (sseq, &b"h"[..]));
         peer.send(cseq, sseq, ACK, 65535, &[], &[]).await;
@@ -978,7 +1063,7 @@ mod tests {
         peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
         let a = peer.until(|g| g.ack == cseq.wrapping_add(3)).await;
         assert_eq!(a.flags & ACK, ACK);
-        assert_eq!(srv.await.unwrap(), b"abc");
+        assert_eq!(within(srv).await.unwrap(), b"abc");
     }
 
     #[test]
@@ -996,5 +1081,126 @@ mod tests {
         assert_eq!(l.check(t1 + IDLE + PROBE_EVERY), Live::Probe);
         assert_eq!(l.check(t1 + IDLE + PROBE_EVERY * 2), Live::Probe);
         assert_eq!(l.check(t1 + IDLE + PROBE_EVERY * 3), Live::Dead);
+    }
+
+    #[tokio::test]
+    async fn the_sniffed_http_host_decides_the_route() {
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"domain":["blocked.test"],"action":"reject"}],"final":"direct"}}"#;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap(), true).await;
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(
+            cseq,
+            sseq,
+            ACK | PSH,
+            65535,
+            &[],
+            b"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
+        )
+        .await;
+        peer.until(|g| g.flags & RST != 0).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), l.accept())
+                .await
+                .is_err()
+        );
+
+        let peer = Peer {
+            fd: peer.fd,
+            key: ("192.0.2.1:40001".parse().unwrap(), peer.key.1),
+        };
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let req = b"GET / HTTP/1.1\r\nHost: fine.test\r\n\r\n";
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], req).await;
+        let (mut c, _) = within(l.accept()).await.unwrap();
+        let mut b = vec![0u8; req.len()];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, req);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_speaks_first_is_reached_without_client_data() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = start(l.local_addr().unwrap()).await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            c.write_all(b"220 hi").await.unwrap();
+            c
+        });
+        let (_, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!((d.seq, d.data.as_slice()), (sseq, &b"220 hi"[..]));
+        drop(srv);
+    }
+
+    #[tokio::test]
+    async fn a_flow_is_listed_with_its_bytes_and_the_api_can_close_it() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, rt) = start_with(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+            l.local_addr().unwrap(),
+            false,
+        )
+        .await;
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(b"hello").await.unwrap();
+            c
+        });
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!(d.data, b"hello");
+        peer.send(
+            cseq.wrapping_add(3),
+            sseq.wrapping_add(5),
+            ACK,
+            65535,
+            &[],
+            &[],
+        )
+        .await;
+        let _c = within(srv).await.unwrap();
+        let snap = rt.stats.snapshot();
+        assert_eq!(snap.connections.len(), 1);
+        let c = &snap.connections[0];
+        assert_eq!(
+            (
+                c.metadata.conn_type.as_str(),
+                c.metadata.source_port.as_str(),
+                c.upload,
+                c.download
+            ),
+            ("tun/tun-in", "40000", 3, 5)
+        );
+        assert_eq!(c.chains, vec!["direct".to_string()]);
+        rt.stats.close_all();
+        peer.until(|g| g.flags & RST != 0).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rt.stats.snapshot().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hijacked_dns_over_tcp_is_answered_by_the_dns_server() {
+        let cfg = r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
+                "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"port":53,"action":"hijack-dns"}],"final":"direct"}}"#;
+        let (peer, _rt) = start_with(cfg, "127.0.0.1:53".parse().unwrap(), false).await;
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x03ads\x07blocked\x00\x00\x01\x00\x01");
+        let mut msg = (q.len() as u16).to_be_bytes().to_vec();
+        msg.extend_from_slice(&q);
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], &msg).await;
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!(
+            usize::from(u16::from_be_bytes([d.data[0], d.data[1]])),
+            d.data.len() - 2
+        );
+        assert_eq!((&d.data[2..4], d.data[5] & 0x0f), (&[0x12, 0x34][..], 5));
     }
 }

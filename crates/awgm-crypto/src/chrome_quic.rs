@@ -43,7 +43,13 @@ pub fn chrome_transport_params(quinn_tp: &[u8], version: u32) -> Vec<u8> {
         if at > quinn_tp.len() {
             break;
         }
-        if KEPT.contains(&id) {
+        if id == 0x20 {
+            let mut p = Vec::new();
+            put_varint(&mut p, 0x20);
+            put_varint(&mut p, 4);
+            put_varint(&mut p, 65536);
+            params.push(p);
+        } else if KEPT.contains(&id) {
             params.push(quinn_tp[start..at].to_vec());
         }
     }
@@ -138,7 +144,7 @@ mod tests {
             vparam(0x8, 100),
             vparam(0x6, 6291456),
             vparam(0x3, 1472),
-            vparam(0x20, 65536),
+            vparam(0x20, 65535),
             param(0x390c44500af50168, &[0xac, 0xaf]),
             param(0xf, &[]),
             vparam(0x7, 6291456),

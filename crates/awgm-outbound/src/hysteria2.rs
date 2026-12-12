@@ -111,6 +111,7 @@ struct Hy2Quic {
     max_streams: Option<u32>,
     initial_mtu: Option<u16>,
     mtu_discovery: bool,
+    parrot: bool,
 }
 
 impl Hy2Quic {
@@ -140,7 +141,24 @@ impl Hy2Quic {
             max_streams: cfg.max_concurrent_streams.filter(|&n| n > 0),
             initial_mtu: cfg.initial_packet_size.filter(|&n| n > 0),
             mtu_discovery: !cfg.disable_path_mtu_discovery,
-        })
+            parrot: false,
+        }
+        .pinned(!cfg.disable_chrome_parrot))
+    }
+
+    fn pinned(self, parrot: bool) -> Self {
+        if !parrot {
+            return self;
+        }
+        Self {
+            idle: Duration::from_secs(30),
+            stream_window: 6_291_456,
+            conn_window: 15_728_640,
+            max_streams: Some(100),
+            initial_mtu: Some(1250),
+            parrot: true,
+            ..self
+        }
     }
 
     fn transport(&self) -> Result<TransportConfig> {
@@ -151,6 +169,9 @@ impl Hy2Quic {
         t.receive_window(quinn::VarInt::from_u64(self.conn_window)?);
         if let Some(n) = self.max_streams {
             t.max_concurrent_bidi_streams(n.into());
+        }
+        if self.parrot {
+            t.max_concurrent_uni_streams(103u32.into());
         }
         if let Some(mtu) = self.initial_mtu {
             t.initial_mtu(mtu);
@@ -199,8 +220,23 @@ impl Hysteria2Outbound {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let (quic_crypto, dynamic_ech) =
-            build_outbound_quic_crypto(cfg.tls.as_ref(), &sni, &["h3".to_string()], None, None)?;
+        let alpn = vec!["h3".to_string()];
+        let (quic_crypto, dynamic_ech) = match cfg.tls.as_ref() {
+            Some(t) if !cfg.disable_chrome_parrot => {
+                let (mut ucfg, ech_query) =
+                    crate::transport::build_utls_client_config_from_tls(t, &sni, alpn, None, None)?;
+                ucfg.fingerprint = awgm_crypto::utls::UtlsFingerprint::Chrome;
+                ucfg.pq_enabled = true;
+                ucfg.quic_parrot = true;
+                let dynamic_ech = ech_query.map(|dom| (ucfg.clone(), dom));
+                (
+                    awgm_crypto::tls::build_utls_quic_client_config(ucfg)
+                        as Arc<dyn quinn::crypto::ClientConfig>,
+                    dynamic_ech,
+                )
+            }
+            tls => build_outbound_quic_crypto(tls, &sni, &alpn, None, None)?,
+        };
         let salamander_psk = cfg.obfs.as_ref().and_then(|o| {
             if o.obfs_type.eq_ignore_ascii_case("salamander") && !o.password.is_empty() {
                 Some(o.password.as_bytes().to_vec())
@@ -285,6 +321,13 @@ impl Hysteria2Outbound {
         epoch: u32,
     ) -> Result<Hy2Session> {
         let mut client_cfg = ClientConfig::new(quic_crypto);
+        if self.quic.parrot {
+            client_cfg.initial_dst_cid_provider(Arc::new(|| {
+                let mut id = [0u8; 8];
+                let _ = awgm_crypto::random_bytes(&mut id);
+                quinn::ConnectionId::new(&id)
+            }));
+        }
         let rate: crate::hy2_cc::BrutalRate = Arc::new(AtomicU64::new(0));
         let mut transport = self.quic.transport()?;
         transport.congestion_controller_factory(Arc::new(crate::hy2_cc::Hy2CcFactory {
@@ -306,7 +349,12 @@ impl Hysteria2Outbound {
                     None => server_sa,
                 };
                 let std_udp = open_quic_socket(server_sa, &self.dial_opts)?;
-                let ep_cfg = new_pure_endpoint_config()?;
+                let mut ep_cfg = new_pure_endpoint_config()?;
+                if self.quic.parrot {
+                    ep_cfg.cid_generator(|| {
+                        Box::new(quinn_proto::RandomConnectionIdGenerator::new(0))
+                    });
+                }
                 let endpoint = if hop.is_some() || self.salamander_psk.is_some() {
                     let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
                         std_udp,
@@ -1322,7 +1370,7 @@ mod tests {
     #[test]
     fn quic_defaults_follow_sing_quic_except_a_2mib_stream_window() {
         assert_eq!(
-            quic_of(serde_json::json!({})).unwrap(),
+            quic_of(serde_json::json!({"disable_chrome_parrot": true})).unwrap(),
             Hy2Quic {
                 idle: Duration::from_secs(30),
                 keep_alive: Duration::from_secs(10),
@@ -1331,6 +1379,7 @@ mod tests {
                 max_streams: None,
                 initial_mtu: None,
                 mtu_discovery: true,
+                parrot: false,
             }
         );
     }
@@ -1345,7 +1394,8 @@ mod tests {
                 "connection_receive_window": 3145728,
                 "max_concurrent_streams": 7,
                 "initial_packet_size": 1350,
-                "disable_path_mtu_discovery": true
+                "disable_path_mtu_discovery": true,
+                "disable_chrome_parrot": true
             }))
             .unwrap(),
             Hy2Quic {
@@ -1356,8 +1406,132 @@ mod tests {
                 max_streams: Some(7),
                 initial_mtu: Some(1350),
                 mtu_discovery: false,
+                parrot: false,
             }
         );
+    }
+
+    #[test]
+    fn the_chrome_parrot_pins_chrome_quic_values_over_the_options() {
+        assert_eq!(
+            quic_of(serde_json::json!({
+                "idle_timeout": "1m30s",
+                "keep_alive_period": "250ms",
+                "stream_receive_window": "1MB",
+                "connection_receive_window": 3145728,
+                "max_concurrent_streams": 7,
+                "initial_packet_size": 1350,
+                "disable_path_mtu_discovery": true
+            }))
+            .unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(30),
+                keep_alive: Duration::from_millis(250),
+                stream_window: 6_291_456,
+                conn_window: 15_728_640,
+                max_streams: Some(100),
+                initial_mtu: Some(1250),
+                mtu_discovery: false,
+                parrot: true,
+            }
+        );
+    }
+
+    async fn first_initial(extra: serde_json::Value) -> (usize, usize, Vec<u8>) {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "127.0.0.1",
+            "server_port": server.local_addr().unwrap().port(), "password": "x",
+            "idle_timeout": "1m",
+            "tls": {"enabled": true, "server_name": "hy2.example.com", "insecure": true}});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        let ob = Hysteria2Outbound::from_config(
+            &serde_json::from_value(v).unwrap(),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let dial = tokio::spawn(async move {
+            let _ = ob
+                .dial_tcp(&TargetAddr::Domain("example.com".into(), 80))
+                .await;
+        });
+        let mut buf = vec![0u8; 2048];
+        let mut reasm = awgm_desync::parser::QuicCryptoReassembler::new();
+        let mut cids = None;
+        loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let d = awgm_desync::parser::decrypt_quic_initial(&buf[..n]).unwrap();
+            cids.get_or_insert((d.header.dcid.len(), d.header.scid.len()));
+            if reasm.add_decrypted_initial(&d).unwrap() {
+                break;
+            }
+        }
+        dial.abort();
+        let (dcid, scid) = cids.unwrap();
+        (dcid, scid, reasm.handshake_bytes().unwrap().to_vec())
+    }
+
+    fn hello_exts(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut p = 4 + 2 + 32;
+        p += 1 + hello[p] as usize;
+        p += 2 + u16::from_be_bytes([hello[p], hello[p + 1]]) as usize;
+        p += 1 + hello[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hello[p], hello[p + 1]]) as usize;
+        p += 2;
+        let mut out = Vec::new();
+        while p + 4 <= end {
+            let k = u16::from_be_bytes([hello[p], hello[p + 1]]);
+            let l = u16::from_be_bytes([hello[p + 2], hello[p + 3]]) as usize;
+            out.push((k, hello[p + 4..p + 4 + l].to_vec()));
+            p += 4 + l;
+        }
+        out
+    }
+
+    fn tp_ids(tp: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        while p < tp.len() {
+            let (id, a) = awgm_desync::parser::read_varint(tp, p).unwrap();
+            p += a;
+            let (n, b) = awgm_desync::parser::read_varint(tp, p).unwrap();
+            p += b;
+            out.push((id, tp[p..p + n as usize].to_vec()));
+            p += n as usize;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn the_first_flight_parrots_chrome_by_default() {
+        let (dcid, scid, hello) = first_initial(serde_json::json!({})).await;
+        assert_eq!(dcid, 8);
+        assert_eq!(scid, 0);
+        let exts = hello_exts(&hello);
+        assert!(exts.iter().any(|(k, _)| *k == 0xca34));
+        let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
+        let get = |id: u64| tp.iter().find(|(k, _)| *k == id).map(|(_, v)| v.clone());
+        assert_eq!(get(0x3128).as_deref(), Some(&b"ORIG"[..]));
+        assert_eq!(get(0xf).as_deref(), Some(&[][..]));
+        assert_eq!(get(0x1).as_deref(), Some(&[0x80, 0x00, 0x75, 0x30][..]));
+        assert_eq!(get(0x9).as_deref(), Some(&[0x40, 0x67][..]));
+        assert_eq!(get(0x20).as_deref(), Some(&[0x80, 0x01, 0x00, 0x00][..]));
+        assert_eq!(get(0xe), None);
+    }
+
+    #[tokio::test]
+    async fn disable_chrome_parrot_keeps_the_plain_quic_flight() {
+        let (_, scid, hello) =
+            first_initial(serde_json::json!({"disable_chrome_parrot": true})).await;
+        assert!(scid > 0);
+        let exts = hello_exts(&hello);
+        assert!(!exts.iter().any(|(k, _)| *k == 0xca34));
+        let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
+        assert!(!tp.iter().any(|(k, _)| *k == 0x3128));
     }
 
     #[test]

@@ -818,6 +818,8 @@ pub struct OutboundConfig {
     pub hop_interval_max: Option<String>,
     #[serde(default)]
     pub brutal_debug: bool,
+    #[serde(default)]
+    pub disable_chrome_parrot: bool,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]

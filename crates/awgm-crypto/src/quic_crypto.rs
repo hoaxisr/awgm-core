@@ -1082,6 +1082,9 @@ impl crypto::ClientConfig for UtlsQuicClientConfig {
         };
         let mut tp_bytes = Vec::new();
         params.write(&mut tp_bytes);
+        if self.cfg.quic_parrot {
+            tp_bytes = crate::chrome_quic::chrome_transport_params(&tp_bytes, version);
+        }
         let mut cfg = self.cfg.clone();
         if cfg.server_name.is_empty() {
             cfg.server_name = server_name.to_string();

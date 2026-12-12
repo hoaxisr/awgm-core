@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use portable_atomic::AtomicU64;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -185,7 +187,11 @@ async fn handle_socks5_udp_associate(
         stream: Arc<Box<dyn PacketStream>>,
         recv_task: tokio::task::JoinHandle<()>,
         last_used: Instant,
+        last_ms: Arc<AtomicU64>,
+        idle: Duration,
     }
+    let born = Instant::now();
+    let inbound_idle = cfg.udp_timeout.unwrap_or(Duration::from_secs(300));
 
     // M6: Couple upstream streams with their receiver tasks so errors and LRU eviction abort
     // tasks immediately without leaking memory or locking out new VLESS UDP destinations.
@@ -199,8 +205,8 @@ async fn handle_socks5_udp_associate(
                     Ok(_) => {}
                 }
             }
-            udp_res = tokio::time::timeout(Duration::from_secs(60), udp_sock.recv_from(&mut buf)) => {
-                let Ok(Ok((n, src))) = udp_res else {
+            udp_res = udp_sock.recv_from(&mut buf) => {
+                let Ok((n, src)) = udp_res else {
                     break;
                 };
                 let src = normalize_sockaddr(src);
@@ -259,8 +265,16 @@ async fn handle_socks5_udp_associate(
                     continue;
                 };
 
-                // Prune finished receiver tasks so dead upstreams are redialed cleanly.
-                upstreams.retain(|_, v| !v.recv_task.is_finished());
+                let now_ms = born.elapsed().as_millis() as u64;
+                let idle = decision.udp_timeout.unwrap_or(inbound_idle);
+                upstreams.retain(|_, v| {
+                    let quiet = now_ms.saturating_sub(v.last_ms.load(Ordering::Relaxed));
+                    let alive = !v.recv_task.is_finished() && u128::from(quiet) < v.idle.as_millis();
+                    if !alive {
+                        v.recv_task.abort();
+                    }
+                    alive
+                });
 
                 // Resolve leaf outbound (through Selector/URLTest) to check whether UDP
                 // multiplexes targets (false for VLESS; DirectPacketStream is dual-stack).
@@ -284,6 +298,8 @@ async fn handle_socks5_udp_associate(
 
                 let stream_arc = if let Some(existing) = upstreams.get_mut(&cache_key) {
                     existing.last_used = Instant::now();
+                    existing.last_ms.store(now_ms, Ordering::Relaxed);
+                    existing.idle = idle;
                     Arc::clone(&existing.stream)
                 } else {
                     if upstreams.len() >= MAX_UDP_ASSOC_UPSTREAMS
@@ -314,6 +330,8 @@ async fn handle_socks5_udp_associate(
                     let pkt_rx = Arc::clone(&pkt_arc);
                     let sock_tx = Arc::clone(&udp_sock);
                     let c_addr = src;
+                    let last_ms = Arc::new(AtomicU64::new(now_ms));
+                    let down_ms = Arc::clone(&last_ms);
                     let recv_task = tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65_535];
                         let mut frame = Vec::with_capacity(65_535);
@@ -321,6 +339,7 @@ async fn handle_socks5_udp_associate(
                             frame.clear();
                             frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                             if from_addr.encode_socks5(&mut frame).is_ok() {
+                                down_ms.store(born.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 frame.extend_from_slice(&rbuf[..rn]);
                                 let _ = sock_tx.send_to(&frame, c_addr).await;
                             }
@@ -332,6 +351,8 @@ async fn handle_socks5_udp_associate(
                             stream: Arc::clone(&pkt_arc),
                             recv_task,
                             last_used: Instant::now(),
+                            last_ms,
+                            idle,
                         },
                     );
                     pkt_arc
@@ -350,4 +371,89 @@ async fn handle_socks5_udp_associate(
         entry.recv_task.abort();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn associate(udp_timeout: &str) -> (TcpStream, UdpSocket, SocketAddr) {
+        let cfg: InboundConfig = serde_json::from_str(&format!(
+            r#"{{"type":"socks","tag":"s","listen_port":1,"udp_timeout":{udp_timeout}}}"#
+        ))
+        .unwrap();
+        let ac = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_socks5_stream(s, peer, &cfg, rt, false).await;
+        });
+        let mut ctrl = TcpStream::connect(addr).await.unwrap();
+        ctrl.write_all(&[5, 1, 0]).await.unwrap();
+        let mut b = [0u8; 2];
+        ctrl.read_exact(&mut b).await.unwrap();
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut r = [0u8; 10];
+        ctrl.read_exact(&mut r).await.unwrap();
+        let relay = SocketAddr::from(([r[4], r[5], r[6], r[7]], u16::from_be_bytes([r[8], r[9]])));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        (ctrl, client, relay)
+    }
+
+    async fn send(client: &UdpSocket, relay: SocketAddr, to: SocketAddr, data: &[u8]) {
+        let mut f = vec![0, 0, 0];
+        TargetAddr::Ip(to).encode_socks5(&mut f).unwrap();
+        f.extend_from_slice(data);
+        client.send_to(&f, relay).await.unwrap();
+    }
+
+    async fn sender(echo: &UdpSocket) -> SocketAddr {
+        let mut b = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), echo.recv_from(&mut b))
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn an_upstream_idle_past_udp_timeout_is_dialed_again() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        let (_ctrl, client, relay) = associate("1").await;
+        send(&client, relay, to, b"one").await;
+        let first = sender(&echo).await;
+        send(&client, relay, to, b"two").await;
+        assert_eq!(sender(&echo).await, first);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        send(&client, relay, to, b"three").await;
+        assert_ne!(sender(&echo).await, first);
+    }
+
+    #[tokio::test]
+    async fn replies_alone_keep_a_socks_upstream_alive() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        let (_ctrl, client, relay) = associate(r#""1s""#).await;
+        send(&client, relay, to, b"one").await;
+        let first = sender(&echo).await;
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            echo.send_to(b"tick", first).await.unwrap();
+        }
+        send(&client, relay, to, b"two").await;
+        assert_eq!(sender(&echo).await, first);
+    }
 }

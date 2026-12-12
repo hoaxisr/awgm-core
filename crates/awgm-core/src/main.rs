@@ -1146,7 +1146,22 @@ fn awgm_box_version_text(name_only: bool) -> String {
     )
 }
 
+fn lift_nofile() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: l is a valid rlimit for getrlimit to fill and setrlimit to read.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+            l.rlim_cur = l.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
 fn main() {
+    lift_nofile();
     let args = strip_global_flags(std::env::args().skip(1).collect());
     if let Err(e) = real_main(&args) {
         if is_sing_box_subcommand(&args) {
@@ -1241,6 +1256,28 @@ fn real_main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_lifts_the_open_files_soft_limit_to_the_hard_one() {
+        let get = || {
+            let mut l = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: l is a valid rlimit for getrlimit to fill.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
+            l
+        };
+        let hard = get().rlim_max;
+        let low = libc::rlimit {
+            rlim_cur: 64.min(hard),
+            rlim_max: hard,
+        };
+        // SAFETY: low is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        lift_nofile();
+        assert_eq!(get().rlim_cur, hard);
+    }
+
     use super::*;
 
     fn strs(v: &[&str]) -> Vec<String> {

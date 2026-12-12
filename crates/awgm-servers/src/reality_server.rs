@@ -2797,12 +2797,44 @@ impl RealityVlessServer {
         let mut subs: HashMap<u16, MuxSubHandle> = HashMap::new();
         let mut resp_hdr_sent = false;
         let mut uplink_eof = false;
+        let mut backlog: HashMap<u16, VecDeque<Vec<u8>>> = HashMap::new();
+        let mut backlog_end: HashSet<u16> = HashSet::new();
         let idle = IdleTracker::new();
         idle.touch();
 
         loop {
             // Reap finished sub-sessions before checking MUX_MAX_SUBS on new frames.
             subs.retain(|_, s| !s.task.is_finished());
+            backlog.retain(|sid, q| {
+                let Some(tx) = subs.get(sid).and_then(|s| s.tx.as_ref()) else {
+                    return false;
+                };
+                while let Some(chunk) = q.pop_front() {
+                    let dlen = chunk.len() as u64;
+                    match tx.try_send(MuxSubMsg {
+                        data: chunk,
+                        target_override: None,
+                    }) {
+                        Ok(()) => lease.record_activity(dlen, 0),
+                        Err(mpsc::error::TrySendError::Full(m)) => {
+                            q.push_front(m.data);
+                            return true;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                    }
+                }
+                false
+            });
+            backlog_end.retain(|sid| {
+                if backlog.contains_key(sid) {
+                    return true;
+                }
+                if let Some(sub) = subs.get_mut(sid) {
+                    sub.tx = None;
+                }
+                false
+            });
+            let blocked = !backlog.is_empty();
 
             // Parse complete Mux.Cool frames from `acc` without ever blocking on sub-session channels.
             // Coalesce consecutive TCP uplink payloads per `sub_id` into <= 16 KiB chunks so a burst
@@ -2838,7 +2870,7 @@ impl RealityVlessServer {
                     }
                 };
 
-            while let Some(res) = try_pop_mux_frame(&mut acc) {
+            while !blocked && let Some(res) = try_pop_mux_frame(&mut acc) {
                 let Ok(frame) = res else {
                     parse_err = true;
                     break;
@@ -3022,33 +3054,32 @@ impl RealityVlessServer {
 
             // Flush coalesced TCP uplink chunks into sub-session channels.
             for (sid, chunks) in pending_tcp_data {
-                let mut overflowed = false;
                 if let Some(sub) = subs.get(&sid)
                     && let Some(ref tx) = sub.tx
                 {
-                    for chunk in chunks {
+                    let mut chunks = VecDeque::from(chunks);
+                    while let Some(chunk) = chunks.pop_front() {
                         let dlen = chunk.len() as u64;
                         match tx.try_send(MuxSubMsg {
                             data: chunk,
                             target_override: None,
                         }) {
                             Ok(()) => lease.record_activity(dlen, 0),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                overflowed = true;
+                            Err(mpsc::error::TrySendError::Full(m)) => {
+                                chunks.push_front(m.data);
+                                backlog.insert(sid, chunks);
                                 break;
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                 }
-                if overflowed && let Some(sub) = subs.remove(&sid) {
-                    pending_tcp_end.remove(&sid);
-                    sub.cancel.cancel();
-                    sub.task.abort();
-                    local_down.push_back(encode_mux_end(sid, true));
-                }
             }
             for sid in pending_tcp_end {
+                if backlog.contains_key(&sid) {
+                    backlog_end.insert(sid);
+                    continue;
+                }
                 if let Some(sub) = subs.get_mut(&sid)
                     && sub.half_closed
                     && !sub.is_udp
@@ -3076,7 +3107,7 @@ impl RealityVlessServer {
             if paused_for_ctrl {
                 continue;
             }
-            if uplink_eof && down_tx.is_some() {
+            if uplink_eof && down_tx.is_some() && backlog.is_empty() {
                 // Defer uplink half-close and `down_tx` drop until AFTER any buffered bytes
                 // (including `< 21`-byte `VisionState::flush_eof_pre` frames) have been parsed
                 // and dispatched to sub-sessions.
@@ -3124,12 +3155,22 @@ impl RealityVlessServer {
                 break;
             };
 
+            let wait_tx = backlog
+                .keys()
+                .next()
+                .and_then(|sid| subs.get(sid))
+                .and_then(|s| s.tx.clone());
             // Fair randomized select ensures continuous upload on one sub-session never starves
             // `down_rx.recv()` for all multiplexed sub-sessions.
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(rem) => break,
-                c_res = tls.read_event(), if !uplink_eof => match c_res {
+                _ = async {
+                    if let Some(tx) = &wait_tx {
+                        let _ = tx.reserve().await;
+                    }
+                }, if wait_tx.is_some() => idle.touch(),
+                c_res = tls.read_event(), if !uplink_eof && backlog.is_empty() => match c_res {
                     Ok(TlsReadEvent::Eof) => {
                         if let Some(ref mut v) = vision {
                             let _ = v.flush_eof_pre(&mut acc);
@@ -3596,6 +3637,25 @@ async fn run_mux_subsession(
     idle.touch();
     let mut ended_err = false;
     let mut down_failed = false;
+    let uplink = async {
+        while let Some(msg) = rx.recv().await {
+            idle.touch();
+            if !matches!(
+                cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
+                    wr.write_all(&msg.data).await?;
+                    wr.flush().await
+                })
+                .await,
+                Some(Ok(()))
+            ) {
+                return false;
+            }
+        }
+        idle.touch();
+        let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
+        true
+    };
+    tokio::pin!(uplink);
 
     loop {
         if stop.is_cancelled() {
@@ -3612,26 +3672,12 @@ async fn run_mux_subsession(
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(rem) => break,
-            maybe_chunk = rx.recv(), if !up_closed => match maybe_chunk {
-                Some(msg) => {
-                    idle.touch();
-                    if !matches!(
-                        cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
-                            wr.write_all(&msg.data).await?;
-                            wr.flush().await
-                        })
-                        .await,
-                        Some(Ok(()))
-                    ) {
-                        ended_err = true;
-                        break;
-                    }
+            ok = &mut uplink, if !up_closed => {
+                if !ok {
+                    ended_err = true;
+                    break;
                 }
-                None => {
-                    up_closed = true;
-                    idle.touch();
-                    let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
-                }
+                up_closed = true;
             },
             r = rd.read(&mut buf) => match r {
                 Ok(0) => break,
@@ -4751,6 +4797,83 @@ mod tests {
                     .unwrap();
                 assert!(n > 0);
                 recvd += n;
+            }
+            let _w = timeout(Duration::from_secs(10), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(10), talker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        {
+            const TOTAL: usize = 8 * 1024 * 1024;
+            let talker_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let talker_port = talker_lis.local_addr().unwrap().port();
+            let talker = tokio::spawn(async move {
+                let (mut s, _) = talker_lis.accept().await.unwrap();
+                let block = vec![0x6bu8; 64 * 1024];
+                for _ in 0..TOTAL / block.len() {
+                    s.write_all(&block).await.unwrap();
+                }
+                let mut got = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
+                while got < TOTAL {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    got += n;
+                }
+            });
+            let tcp3 = TcpStream::connect(srv_addr).await.unwrap();
+            let tls3 = awgm_crypto::reality::Tls13Stream::connect_reality(tcp3, &cli_cfg)
+                .await
+                .unwrap();
+            let (mut r, mut w) = tokio::io::split(tls3);
+            let mut open = vec![0x00];
+            open.extend_from_slice(client_uuid.as_bytes());
+            open.extend_from_slice(&[0x00, VLESS_CMD_MUX]);
+            open.extend_from_slice(&12u16.to_be_bytes());
+            open.extend_from_slice(&1u16.to_be_bytes());
+            open.extend_from_slice(&[MUX_STATUS_NEW, 0, MUX_NET_TCP]);
+            open.extend_from_slice(&talker_port.to_be_bytes());
+            open.push(VLESS_ADDR_IPV4);
+            open.extend_from_slice(&[127, 0, 0, 1]);
+            w.write_all(&open).await.unwrap();
+            let writer = tokio::spawn(async move {
+                let data = vec![0x5au8; 16 * 1024];
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&4u16.to_be_bytes());
+                frame.extend_from_slice(&1u16.to_be_bytes());
+                frame.extend_from_slice(&[MUX_STATUS_KEEP, MUX_OPT_DATA]);
+                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&data);
+                for _ in 0..TOTAL / data.len() {
+                    w.write_all(&frame).await.unwrap();
+                }
+                w.flush().await.unwrap();
+                w
+            });
+            let mut resp_hdr = [0u8; 2];
+            r.read_exact(&mut resp_hdr).await.unwrap();
+            let mut recvd = 0usize;
+            while recvd < TOTAL {
+                let mut mlen = [0u8; 2];
+                timeout(Duration::from_secs(5), r.read_exact(&mut mlen))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut meta = vec![0u8; u16::from_be_bytes(mlen) as usize];
+                r.read_exact(&mut meta).await.unwrap();
+                assert_eq!(meta[2], MUX_STATUS_KEEP);
+                if meta[3] & MUX_OPT_DATA != 0 {
+                    let mut dlen = [0u8; 2];
+                    r.read_exact(&mut dlen).await.unwrap();
+                    let mut data = vec![0u8; u16::from_be_bytes(dlen) as usize];
+                    r.read_exact(&mut data).await.unwrap();
+                    recvd += data.len();
+                }
             }
             let _w = timeout(Duration::from_secs(10), writer)
                 .await

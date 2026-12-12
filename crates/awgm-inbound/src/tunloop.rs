@@ -61,6 +61,7 @@ impl Wake for FlowWaker {
 
 pub(crate) struct Opts {
     pub tag: String,
+    pub dns_hijack: Vec<IpAddr>,
 }
 
 enum Conn {
@@ -688,7 +689,8 @@ enum Dial {
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial {
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
-    match plan_tcp(rt, &o.tag, peer, target, &f.up, expired) {
+    let dns = o.dns_hijack.contains(&f.key.1.ip()).then_some("dns");
+    match plan_tcp(rt, &o.tag, peer, target, &f.up, expired, dns) {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
             Dial::Drop
@@ -1076,6 +1078,10 @@ mod tests {
     }
 
     fn spawn(rt: Arc<InboundRuntime>, listen: SocketAddr) -> Peer {
+        spawn_with(rt, listen, Vec::new())
+    }
+
+    fn spawn_with(rt: Arc<InboundRuntime>, listen: SocketAddr, dns_hijack: Vec<IpAddr>) -> Peer {
         let mut fds = [0; 2];
         assert_eq!(
             unsafe {
@@ -1092,6 +1098,7 @@ mod tests {
         let ours = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[0])) }.unwrap();
         let opts = Opts {
             tag: "tun-in".into(),
+            dns_hijack,
         };
         tokio::spawn(crate::tun::serve(ours, 1500, opts, rt));
         Peer {
@@ -1406,6 +1413,86 @@ mod tests {
             usize::from(u16::from_be_bytes([d.data[0], d.data[1]])),
             d.data.len() - 2
         );
+        assert_eq!((&d.data[2..4], d.data[5] & 0x0f), (&[0x12, 0x34][..], 5));
+    }
+
+    fn dns_rt() -> Arc<InboundRuntime> {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
+                "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"protocol":"dns","action":"hijack-dns"}],"final":"direct"}}"#,
+        )
+        .unwrap();
+        Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(
+                awgm_router::DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None).unwrap(),
+            )),
+            stats: awgm_proto::StatsRegistry::new(),
+        })
+    }
+
+    fn ads_query() -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x03ads\x07blocked\x00\x00\x01\x00\x01");
+        q
+    }
+
+    #[tokio::test]
+    async fn udp_to_the_tun_dns_address_is_answered_without_any_route_rule() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
+                "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
+            "outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(
+                awgm_router::DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None).unwrap(),
+            )),
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let dns_ip: IpAddr = "192.0.2.202".parse().unwrap();
+        let peer = spawn_with(rt, SocketAddr::new(dns_ip, 5353), vec![dns_ip]);
+        let client = peer.key.0;
+        let pkt =
+            crate::tun::build_ip_udp_packet(client.ip(), client.port(), dns_ip, 5353, &ads_query())
+                .unwrap();
+        let framed = [&[0u8; VNET_LEN][..], &pkt].concat();
+        let w = unsafe { libc::write(peer.fd.as_raw_fd(), framed.as_ptr().cast(), framed.len()) };
+        assert_eq!(w as usize, framed.len());
+        let mut b = vec![0u8; 2000];
+        let n = within(async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await;
+        let ip = &b[VNET_LEN..n];
+        assert_eq!((&ip[12..16], ip[9]), (&[192, 0, 2, 202][..], 17));
+        let dns = &ip[28..];
+        assert_eq!((&dns[..2], dns[3] & 0x0f), (&[0x12, 0x34][..], 5));
+    }
+
+    #[tokio::test]
+    async fn tcp_to_the_tun_dns_address_is_dns_for_the_route_rules() {
+        let dns_ip: IpAddr = "192.0.2.202".parse().unwrap();
+        let peer = spawn_with(dns_rt(), SocketAddr::new(dns_ip, 5353), vec![dns_ip]);
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let q = ads_query();
+        let mut msg = (q.len() as u16).to_be_bytes().to_vec();
+        msg.extend_from_slice(&q);
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], &msg).await;
+        let d = peer.until(|g| !g.data.is_empty()).await;
         assert_eq!((&d.data[2..4], d.data[5] & 0x0f), (&[0x12, 0x34][..], 5));
     }
 

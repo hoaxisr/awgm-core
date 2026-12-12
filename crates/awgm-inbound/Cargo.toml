@@ -19,3 +19,6 @@ log.workspace = true
 awgm-proto.workspace = true
 awgm-router.workspace = true
 awgm-outbound.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -249,6 +249,7 @@ dependencies = [
  "libc",
  "log",
  "portable-atomic",
+ "serde_json",
  "socket2 0.5.10",
  "subtle",
  "thiserror",

@@ -459,6 +459,10 @@ pub struct InboundConfig {
     #[serde(default)]
     pub gso: bool,
     #[serde(default)]
+    pub dns_mode: Option<String>,
+    #[serde(default)]
+    pub dns_address: StringOrVec,
+    #[serde(default)]
     pub sniff_timeout: Option<String>,
     #[serde(default)]
     pub udp_disable_domain_unmapping: bool,

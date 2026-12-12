@@ -61,10 +61,43 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
         addrs,
         mtu,
         cfg.external_configuration,
+        dns_hijack_addrs(&cfg),
         rt,
         None,
     )
     .await
+}
+
+fn dns_hijack_addrs(cfg: &InboundConfig) -> Vec<IpAddr> {
+    let mode = match cfg.dns_mode.as_deref().unwrap_or("") {
+        "" if cfg.auto_route => "hijack",
+        "" => "disabled",
+        m => m,
+    };
+    if mode == "disabled" || !cfg.dns_address.0.is_empty() {
+        return Vec::new();
+    }
+    let nets: Vec<ipnet::IpNet> = cfg
+        .address
+        .0
+        .iter()
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    [true, false]
+        .into_iter()
+        .filter_map(|v4| {
+            let net = nets
+                .iter()
+                .find(|n| matches!(n, ipnet::IpNet::V4(_)) == v4)?;
+            let next = match net.addr() {
+                IpAddr::V4(a) => IpAddr::V4(std::net::Ipv4Addr::from(u32::from(a).checked_add(1)?)),
+                IpAddr::V6(a) => {
+                    IpAddr::V6(std::net::Ipv6Addr::from(u128::from(a).checked_add(1)?))
+                }
+            };
+            net.contains(&next).then_some(next)
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -75,6 +108,7 @@ async fn run_tun_loop(
     _addrs: Vec<String>,
     _mtu: usize,
     _external_configuration: bool,
+    _dns_hijack: Vec<IpAddr>,
     _rt: Arc<InboundRuntime>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
@@ -93,6 +127,7 @@ async fn run_tun_loop(
     addrs: Vec<String>,
     mtu: usize,
     external_configuration: bool,
+    dns_hijack: Vec<IpAddr>,
     rt: Arc<InboundRuntime>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
 ) -> Result<()> {
@@ -131,7 +166,7 @@ async fn run_tun_loop(
         let _ = tx.send(Ok(actual_name.clone()));
     }
 
-    serve(async_fd, mtu, crate::tunloop::Opts { tag }, rt).await
+    serve(async_fd, mtu, crate::tunloop::Opts { tag, dns_hijack }, rt).await
 }
 
 #[cfg(target_os = "linux")]
@@ -143,6 +178,7 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tag = opts.tag.clone();
+    let dns_hijack = opts.dns_hijack.clone();
     let fd = async_fd.as_raw_fd();
     let mut engine = Engine::new(fd, mtu, opts, Arc::clone(&rt));
     let engine_ready = engine.ready();
@@ -193,6 +229,7 @@ pub(crate) async fn serve(
                         fd,
                         mtu,
                         &tag,
+                        &dns_hijack,
                         &rt,
                         &mut udp_flows,
                         &mut l3_mgr,
@@ -766,6 +803,7 @@ fn handle_incoming_ip_packet(
     tun_fd: libc::c_int,
     mtu: usize,
     tag: &str,
+    dns_hijack: &[IpAddr],
     rt: &Arc<InboundRuntime>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>,
     l3_mgr: &mut L3BypassManager,
@@ -909,8 +947,11 @@ fn handle_incoming_ip_packet(
                 udp_flows.remove(&key);
             }
 
+            let to_dns = dns_hijack.contains(&dst_ip);
+
             // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
-            if let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
+            if !to_dns
+                && let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
             {
                 if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
@@ -960,18 +1001,23 @@ fn handle_incoming_ip_packet(
             tokio::spawn(async move {
                 let target = TargetAddr::Ip(key.dst);
                 let (ob_tag, dial_target) = {
-                    let dec = rt_c.router.route(&MatchContext {
-                        inbound: tag_s,
-                        network: Network::Udp,
-                        source_ip: Some(key.src.ip()),
-                        target: target.clone(),
-                        protocol: None,
-                        sniffed_domain: None,
+                    let dec = (!to_dns).then(|| {
+                        rt_c.router.route(&MatchContext {
+                            inbound: tag_s,
+                            network: Network::Udp,
+                            source_ip: Some(key.src.ip()),
+                            target: target.clone(),
+                            protocol: None,
+                            sniffed_domain: None,
+                        })
                     });
-                    if dec.action == RouteAction::Reject {
+                    if dec
+                        .as_ref()
+                        .is_some_and(|d| d.action == RouteAction::Reject)
+                    {
                         return;
                     }
-                    if dec.action == RouteAction::HijackDns {
+                    let Some(dec) = dec.filter(|d| d.action != RouteAction::HijackDns) else {
                         if let Some(dns) = &rt_c.dns {
                             while let Ok(Some(data)) =
                                 tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
@@ -988,7 +1034,7 @@ fn handle_incoming_ip_packet(
                             }
                         }
                         return;
-                    }
+                    };
                     let dt = dec
                         .resolved_domain
                         .map(|d| TargetAddr::Domain(d, dst_port))
@@ -1633,6 +1679,39 @@ mod tests {
                 "1.1.1.1:443".parse().unwrap(),
             )
             .is_none()
+        );
+    }
+
+    fn tun_cfg(extra: &str) -> InboundConfig {
+        serde_json::from_str(&format!(
+            r#"{{"type":"tun","tag":"t","address":["172.19.0.1/30","fdfe::1/126"]{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_dns_address_is_the_next_address_of_each_family_when_enabled() {
+        let both: Vec<IpAddr> = vec!["172.19.0.2".parse().unwrap(), "fdfe::2".parse().unwrap()];
+        assert_eq!(dns_hijack_addrs(&tun_cfg(r#","dns_mode":"hijack""#)), both);
+        assert_eq!(dns_hijack_addrs(&tun_cfg(r#","dns_mode":"native""#)), both);
+        assert_eq!(dns_hijack_addrs(&tun_cfg(r#","auto_route":true"#)), both);
+        assert!(dns_hijack_addrs(&tun_cfg("")).is_empty());
+        assert!(
+            dns_hijack_addrs(&tun_cfg(r#","dns_mode":"disabled","auto_route":true"#)).is_empty()
+        );
+        assert!(
+            dns_hijack_addrs(&tun_cfg(
+                r#","dns_mode":"hijack","dns_address":["1.1.1.1"]"#
+            ))
+            .is_empty()
+        );
+        let host: InboundConfig = serde_json::from_str(
+            r#"{"type":"tun","tag":"t","address":["10.0.0.1/32","fdfe::1/126"],"dns_mode":"hijack"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dns_hijack_addrs(&host),
+            vec!["fdfe::2".parse::<IpAddr>().unwrap()]
         );
     }
 

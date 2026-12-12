@@ -88,13 +88,14 @@ pub(crate) fn plan_tcp(
     target: TargetAddr,
     data: &[u8],
     expired: bool,
+    protocol: Option<&str>,
 ) -> Result<Planned> {
     let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
         network: Network::Tcp,
         source_ip: Some(peer_addr.ip()),
         target: target.clone(),
-        protocol: None,
+        protocol: protocol.map(str::to_string),
         sniffed_domain: None,
     };
     let mut start = 0;
@@ -229,6 +230,7 @@ where
             target.clone(),
             &pre_buf,
             expired,
+            None,
         )? {
             Planned::Ready(p) => break p,
             Planned::Wait(limit) => {

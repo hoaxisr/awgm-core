@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
@@ -32,7 +32,7 @@ const RST: u8 = 0x04;
 const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 
-type Key = (SocketAddrV4, SocketAddrV4);
+type Key = (SocketAddr, SocketAddr);
 
 pub(crate) struct Ready {
     ids: Mutex<Vec<u32>>,
@@ -126,15 +126,20 @@ impl Tx {
         data: &[u8],
         mss: usize,
     ) {
-        let mut h = [0u8; 60];
+        let mut h = [0u8; 80];
         let n = header(&mut h, key, seq, ack, flags, win, opts, data, true);
         let gso = data.len() > mss;
+        let ipl = ip_len(key);
         let mut v = [0u8; VNET_LEN];
         v[0] = 1;
-        v[1] = if gso { 1 } else { 0 };
+        v[1] = match (gso, ipl) {
+            (false, _) => 0,
+            (true, 20) => 1,
+            (true, _) => 4,
+        };
         v[2..4].copy_from_slice(&(n as u16).to_ne_bytes());
         v[4..6].copy_from_slice(&(if gso { mss as u16 } else { 0 }).to_ne_bytes());
-        v[6..8].copy_from_slice(&20u16.to_ne_bytes());
+        v[6..8].copy_from_slice(&(ipl as u16).to_ne_bytes());
         v[8..10].copy_from_slice(&16u16.to_ne_bytes());
         let iov = [
             libc::iovec {
@@ -159,7 +164,7 @@ impl Tx {
 
 #[allow(clippy::too_many_arguments)]
 fn header(
-    h: &mut [u8; 60],
+    h: &mut [u8; 80],
     key: &Key,
     seq: u32,
     ack: u32,
@@ -171,17 +176,45 @@ fn header(
 ) -> usize {
     let (client, remote) = (key.0, key.1);
     let thl = 20 + opts.len();
-    let total = 20 + thl + data.len();
-    h[0] = 0x45;
-    h[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    h[6] = 0x40;
-    h[8] = 64;
-    h[9] = 6;
-    h[12..16].copy_from_slice(&remote.ip().octets());
-    h[16..20].copy_from_slice(&client.ip().octets());
-    let ipc = fold(sum(&h[..20], 0));
-    h[10..12].copy_from_slice(&ipc.to_ne_bytes());
-    let t = &mut h[20..20 + thl];
+    let tcp_len = thl + data.len();
+    let mut ph = [0u8; 40];
+    let (ip_len, ph) = match (client.ip(), remote.ip()) {
+        (IpAddr::V4(c), IpAddr::V4(r)) => {
+            h[0] = 0x45;
+            h[1] = 0;
+            h[2..4].copy_from_slice(&((20 + tcp_len) as u16).to_be_bytes());
+            h[4..6].fill(0);
+            h[6] = 0x40;
+            h[7] = 0;
+            h[8] = 64;
+            h[9] = 6;
+            h[10..12].fill(0);
+            h[12..16].copy_from_slice(&r.octets());
+            h[16..20].copy_from_slice(&c.octets());
+            let ipc = fold(sum(&h[..20], 0));
+            h[10..12].copy_from_slice(&ipc.to_ne_bytes());
+            ph[0..4].copy_from_slice(&r.octets());
+            ph[4..8].copy_from_slice(&c.octets());
+            ph[9] = 6;
+            ph[10..12].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            (20, &ph[..12])
+        }
+        (c, r) => {
+            let c = ipv6(c);
+            let r = ipv6(r);
+            h[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+            h[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            h[6] = 6;
+            h[7] = 64;
+            h[8..24].copy_from_slice(&r.octets());
+            h[24..40].copy_from_slice(&c.octets());
+            ph[0..32].copy_from_slice(&h[8..40]);
+            ph[32..36].copy_from_slice(&(tcp_len as u32).to_be_bytes());
+            ph[39] = 6;
+            (40, &ph[..])
+        }
+    };
+    let t = &mut h[ip_len..ip_len + thl];
     t[0..2].copy_from_slice(&remote.port().to_be_bytes());
     t[2..4].copy_from_slice(&client.port().to_be_bytes());
     t[4..8].copy_from_slice(&seq.to_be_bytes());
@@ -189,19 +222,30 @@ fn header(
     t[12] = ((thl / 4) as u8) << 4;
     t[13] = flags;
     t[14..16].copy_from_slice(&win.to_be_bytes());
+    t[16..20].fill(0);
     t[20..thl].copy_from_slice(opts);
-    let mut ph = [0u8; 12];
-    ph[0..4].copy_from_slice(&remote.ip().octets());
-    ph[4..8].copy_from_slice(&client.ip().octets());
-    ph[9] = 6;
-    ph[10..12].copy_from_slice(&((thl + data.len()) as u16).to_be_bytes());
     let c = if partial {
-        !fold(sum(&ph, 0))
+        !fold(sum(ph, 0))
     } else {
-        fold(sum(data, sum(t, sum(&ph, 0))))
+        fold(sum(data, sum(t, sum(ph, 0))))
     };
     t[16..18].copy_from_slice(&c.to_ne_bytes());
-    20 + thl
+    ip_len + thl
+}
+
+fn ipv6(ip: IpAddr) -> Ipv6Addr {
+    match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+        IpAddr::V6(v6) => v6,
+    }
+}
+
+fn our_mss(mtu: usize, key: &Key) -> usize {
+    mtu.saturating_sub(ip_len(key) + 20).max(536)
+}
+
+fn ip_len(key: &Key) -> usize {
+    if key.0.is_ipv6() { 40 } else { 20 }
 }
 
 fn sum(d: &[u8], mut s: u64) -> u64 {
@@ -285,17 +329,40 @@ impl Liveness {
 }
 
 fn parse(p: &[u8]) -> Option<Seg<'_>> {
-    if p.len() < 40 || p[0] >> 4 != 4 || p[9] != 6 {
-        return None;
-    }
-    let ihl = usize::from(p[0] & 0x0f) * 4;
-    let total = usize::from(u16::from_be_bytes([p[2], p[3]])).min(p.len());
-    if total < ihl + 20 {
-        return None;
-    }
-    let src = Ipv4Addr::new(p[12], p[13], p[14], p[15]);
-    let dst = Ipv4Addr::new(p[16], p[17], p[18], p[19]);
-    let t = &p[ihl..total];
+    let (src, dst, t) = match p.first()? >> 4 {
+        4 => {
+            if p.len() < 40 || p[9] != 6 {
+                return None;
+            }
+            let ihl = usize::from(p[0] & 0x0f) * 4;
+            let total = usize::from(u16::from_be_bytes([p[2], p[3]])).min(p.len());
+            if ihl < 20 || total < ihl + 20 {
+                return None;
+            }
+            (
+                IpAddr::V4(Ipv4Addr::new(p[12], p[13], p[14], p[15])),
+                IpAddr::V4(Ipv4Addr::new(p[16], p[17], p[18], p[19])),
+                &p[ihl..total],
+            )
+        }
+        6 => {
+            if p.len() < 60 || p[6] != 6 {
+                return None;
+            }
+            let total = (40 + usize::from(u16::from_be_bytes([p[4], p[5]]))).min(p.len());
+            if total < 60 {
+                return None;
+            }
+            let a: [u8; 16] = p[8..24].try_into().ok()?;
+            let b: [u8; 16] = p[24..40].try_into().ok()?;
+            (
+                IpAddr::V6(Ipv6Addr::from(a)),
+                IpAddr::V6(Ipv6Addr::from(b)),
+                &p[40..total],
+            )
+        }
+        _ => return None,
+    };
     let doff = usize::from(t[12] >> 4) * 4;
     if doff < 20 || doff > t.len() {
         return None;
@@ -324,8 +391,8 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
     }
     Some(Seg {
         key: (
-            SocketAddrV4::new(src, u16::from_be_bytes([t[0], t[1]])),
-            SocketAddrV4::new(dst, u16::from_be_bytes([t[2], t[3]])),
+            SocketAddr::new(src, u16::from_be_bytes([t[0], t[1]])),
+            SocketAddr::new(dst, u16::from_be_bytes([t[2], t[3]])),
         ),
         seq: u32::from_be_bytes([t[4], t[5], t[6], t[7]]),
         ack: u32::from_be_bytes([t[8], t[9], t[10], t[11]]),
@@ -339,7 +406,7 @@ fn parse(p: &[u8]) -> Option<Seg<'_>> {
 
 pub(crate) struct Engine {
     raw: i32,
-    mss: usize,
+    mtu: usize,
     wait: Duration,
     opts: Opts,
     rt: Arc<InboundRuntime>,
@@ -355,7 +422,7 @@ impl Engine {
     pub(crate) fn new(raw: i32, mtu: usize, opts: Opts, rt: Arc<InboundRuntime>) -> Self {
         Self {
             raw,
-            mss: mtu.saturating_sub(40).max(536),
+            mtu,
             wait: if opts.sniff {
                 SNIFF_WAIT
             } else {
@@ -416,7 +483,7 @@ impl Engine {
 
     pub(crate) fn packet(&mut self, ip: &[u8]) {
         let Some(s) = parse(ip) else { return };
-        let mss = self.mss;
+        let mss = our_mss(self.mtu, &s.key);
         let mut tx = Tx { fd: self.raw };
         if s.flags & SYN != 0 && s.flags & ACK == 0 {
             if self.by_key.contains_key(&s.key) {
@@ -484,7 +551,7 @@ impl Engine {
 
     pub(crate) fn tick(&mut self) {
         let now = Instant::now();
-        let mss = self.mss;
+        let mtu = self.mtu;
         let mut gone = Vec::new();
         for (id, f) in self.flows.iter_mut() {
             if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed()) {
@@ -502,6 +569,7 @@ impl Engine {
                 self.touched.push(*id);
             }
             let mut tx = Tx { fd: self.raw };
+            let mss = our_mss(mtu, &f.key);
             match f.live.check(now) {
                 Live::Ok => {}
                 Live::Probe => {
@@ -548,7 +616,7 @@ impl Engine {
                 continue;
             };
             let mut tx = Tx { fd: self.raw };
-            drive(f, &mut tx, self.mss, &self.rt, &self.opts);
+            drive(f, &mut tx, our_mss(self.mtu, &f.key), &self.rt, &self.opts);
             if f.dead || (f.fin_acked && f.client_fin && f.shut) {
                 self.by_key.remove(&f.key);
                 self.flows.remove(&id);
@@ -616,8 +684,8 @@ fn on_segment(f: &mut Flow, s: &Seg<'_>) {
 }
 
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts) -> Option<Conn> {
-    let peer = SocketAddr::V4(f.key.0);
-    let target = TargetAddr::Ip(SocketAddr::V4(f.key.1));
+    let peer = f.key.0;
+    let target = TargetAddr::Ip(f.key.1);
     let plan = plan_tcp(
         rt,
         &o.tag,
@@ -853,7 +921,7 @@ mod tests {
             } else {
                 vec![]
             };
-            let mut h = [0u8; 60];
+            let mut h = [0u8; 80];
             let n = header(
                 &mut h,
                 &key,
@@ -871,7 +939,7 @@ mod tests {
             seg.extend_from_slice(&data);
             let pseudo = be_sum(&[198, 51, 100, 7, 192, 0, 2, 201]) + 6 + seg.len() as u32;
             assert!(be_ok(pseudo + be_sum(&seg)), "len {len}");
-            let mut hp = [0u8; 60];
+            let mut hp = [0u8; 80];
             header(
                 &mut hp,
                 &key,
@@ -918,7 +986,7 @@ mod tests {
 
     impl Peer {
         async fn send(&self, seq: u32, ack: u32, flags: u8, win: u16, opts: &[u8], data: &[u8]) {
-            let mut h = [0u8; 60];
+            let mut h = [0u8; 80];
             let n = header(
                 &mut h,
                 &(self.key.1, self.key.0),
@@ -998,6 +1066,10 @@ mod tests {
                 .map(|d| Arc::new(awgm_router::DnsServer::from_config(d, None, None).unwrap())),
             stats: awgm_proto::StatsRegistry::new(),
         });
+        (spawn(Arc::clone(&rt), listen, sniff), rt)
+    }
+
+    fn spawn(rt: Arc<InboundRuntime>, listen: SocketAddr, sniff: bool) -> Peer {
         let mut fds = [0; 2];
         assert_eq!(
             unsafe {
@@ -1018,16 +1090,60 @@ mod tests {
             sniff_override: false,
             forced: None,
         };
-        tokio::spawn(crate::tun::serve(ours, 1500, opts, Arc::clone(&rt), None));
-        let SocketAddr::V4(dst) = listen else {
-            unreachable!()
-        };
-        let peer = Peer {
+        tokio::spawn(crate::tun::serve(ours, 1500, opts, rt, None));
+        Peer {
             // SAFETY: fds[1] is a fresh socketpair end owned only by this AsyncFd.
             fd: unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fds[1])) }.unwrap(),
-            key: ("192.0.2.1:40000".parse().unwrap(), dst),
-        };
-        (peer, rt)
+            key: (
+                if listen.is_ipv6() {
+                    "[fd00::1]:40000"
+                } else {
+                    "192.0.2.1:40000"
+                }
+                .parse()
+                .unwrap(),
+                listen,
+            ),
+        }
+    }
+
+    struct Fixed {
+        to: SocketAddr,
+        seen: Mutex<Vec<TargetAddr>>,
+    }
+
+    impl awgm_proto::Outbound for Fixed {
+        fn tag(&self) -> &str {
+            "fixed"
+        }
+        fn kind(&self) -> &'static str {
+            "fixed"
+        }
+        fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            self.seen.lock().unwrap().push(target.clone());
+            Box::pin(async move {
+                Ok(Box::new(tokio::net::TcpStream::connect(self.to).await?) as ProxyStream)
+            })
+        }
+    }
+
+    fn fixed_rt(to: SocketAddr) -> (Arc<InboundRuntime>, Arc<Fixed>) {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"fixed"}],"route":{"final":"fixed"}}"#,
+        )
+        .unwrap();
+        let fixed = Arc::new(Fixed {
+            to,
+            seen: Mutex::new(Vec::new()),
+        });
+        let ob: awgm_proto::OutboundRef = fixed.clone();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_entries(vec![("fixed".into(), ob)]),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        (rt, fixed)
     }
 
     async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -1039,7 +1155,8 @@ mod tests {
     async fn open(peer: &Peer, opts: &[u8], win: u16) -> (u32, u32) {
         peer.send(1000, 0, SYN, 65535, opts, &[]).await;
         let sa = peer.until(|g| g.flags & SYN != 0).await;
-        assert_eq!((sa.ack, sa.mss), (1001, Some(1460)));
+        let ours = if peer.key.0.is_ipv6() { 1440 } else { 1460 };
+        assert_eq!((sa.ack, sa.mss), (1001, Some(ours)));
         peer.send(1001, sa.seq.wrapping_add(1), ACK, win, &[], &[])
             .await;
         (1001, sa.seq.wrapping_add(1))
@@ -1269,7 +1386,7 @@ mod tests {
                 .unwrap();
             b[..n].to_vec()
         });
-        let client = SocketAddr::V4(peer.key.0);
+        let client = peer.key.0;
         let pkt = crate::tun::build_ip_udp_packet(
             client.ip(),
             client.port(),
@@ -1303,5 +1420,67 @@ mod tests {
         assert_eq!(u16::from_be_bytes([ip[20], ip[21]]), addr.port());
         assert_eq!(u16::from_be_bytes([ip[22], ip[23]]), 40000);
         assert_eq!(&ip[28..], b"re:ping");
+    }
+
+    #[test]
+    fn built_ipv6_segments_carry_a_valid_tcp_checksum() {
+        let key: Key = (
+            "[fd00::1]:40000".parse().unwrap(),
+            "[2001:db8::7]:443".parse().unwrap(),
+        );
+        for len in [0usize, 1, 3, 1220] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 5 + 1) as u8).collect();
+            let mut h = [0u8; 80];
+            let n = header(&mut h, &key, 7, 9, ACK | PSH, 512, &[], &data, false);
+            assert_eq!(n, 60);
+            assert_eq!((h[0] >> 4, h[6], h[7]), (6, 6, 64));
+            assert_eq!(usize::from(u16::from_be_bytes([h[4], h[5]])), 20 + len);
+            assert_eq!(
+                &h[8..24],
+                &"2001:db8::7"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+            );
+            assert_eq!(
+                &h[24..40],
+                &"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets()
+            );
+            let mut seg = h[40..n].to_vec();
+            seg.extend_from_slice(&data);
+            let pseudo = be_sum(&h[8..40]) + 6 + seg.len() as u32;
+            assert!(be_ok(pseudo + be_sum(&seg)), "len {len}");
+            let pkt = [&h[..n], &data[..]].concat();
+            let p = parse(&pkt).unwrap();
+            assert_eq!(
+                (p.key, p.seq, p.ack, p.data),
+                ((key.1, key.0), 7, 9, &data[..])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_flows_are_terminated_with_tcpv6_offload() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (rt, fixed) = fixed_rt(l.local_addr().unwrap());
+        let target: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+        let peer = spawn(rt, target, false);
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            c.read_exact(&mut b).await.unwrap();
+            c.write_all(&[9u8; 8000]).await.unwrap();
+            (c, b)
+        });
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x04, 0xc4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        let (_c, got) = within(srv).await.unwrap();
+        assert_eq!(&got, b"abc");
+        assert_eq!(d.data.len(), 8000);
+        assert_eq!(d.vnet[1], 4);
+        assert_eq!(u16::from_ne_bytes([d.vnet[4], d.vnet[5]]), 1220);
+        assert_eq!(u16::from_ne_bytes([d.vnet[6], d.vnet[7]]), 40);
+        assert_eq!(*fixed.seen.lock().unwrap(), vec![TargetAddr::Ip(target)]);
     }
 }

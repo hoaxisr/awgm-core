@@ -15,7 +15,6 @@ portable-atomic.workspace = true
 socket2.workspace = true
 libc.workspace = true
 ipnet.workspace = true
-smoltcp.workspace = true
 log.workspace = true
 awgm-proto.workspace = true
 awgm-router.workspace = true

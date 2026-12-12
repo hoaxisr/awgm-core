@@ -243,6 +243,9 @@ async fn run_tun_loop(
         let _ = tx.send(Ok(actual_name.clone()));
     }
 
+    if std::env::var_os("AWGM_TUNLOOP").is_some() {
+        return crate::tunloop::run(async_fd, mtu, tag, rt).await;
+    }
     let mut device = VirtualTunDevice::new_direct(mtu, async_fd.as_raw_fd());
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     iface_cfg.random_seed = 0x51a7_9b23;
@@ -2133,6 +2136,9 @@ fn open_linux_tun(
         req.ifr_name[i] = b as libc::c_char;
     }
     req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    if std::env::var_os("AWGM_TUNLOOP").is_some() {
+        req.ifr_flags |= 0x4000;
+    }
 
     let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req) };
     if rc < 0 {

@@ -6,6 +6,8 @@ pub mod relay;
 pub mod socks;
 pub mod tproxy;
 pub mod tun;
+#[cfg(target_os = "linux")]
+mod tunloop;
 
 pub use manager::start_inbounds;
 pub use relay::InboundRuntime;

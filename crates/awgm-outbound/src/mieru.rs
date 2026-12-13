@@ -194,6 +194,13 @@ pub struct MieruOutbound {
     net_epoch: AtomicU32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnderlayOrigin {
+    ExistingPooled,
+    FreshPublished,
+    FreshUnpooled,
+}
+
 enum UnderlayHandle {
     Tcp(Arc<TcpUnderlay>),
     Udp(Arc<UdpUnderlay>),
@@ -354,14 +361,191 @@ impl MieruOutbound {
     async fn open_raw_session(
         &self,
         initial_payload: Vec<u8>,
-    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
+    ) -> Result<(ProxyStream, UnderlayHandle, u64, bool)> {
         match self.transport {
             MieruTransport::Tcp => self.open_tcp_session(initial_payload).await,
             MieruTransport::Udp => self.open_udp_session(initial_payload).await,
         }
     }
 
-    async fn pick_or_dial_tcp(&self) -> Result<(Arc<TcpUnderlay>, bool)> {
+    async fn open_fresh_tcp_session(
+        &self,
+        initial_payload: Vec<u8>,
+    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
+        let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
+        let target = self.next_server_target();
+        let fresh = TcpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password.clone(),
+            fresh_epoch,
+        )
+        .await?;
+        let fresh_rx_before = fresh.rx_count();
+        let fresh_sid = self.alloc_session_id();
+        let sess = match fresh
+            .create_session(fresh_sid, initial_payload, self.dial_opts.connect_timeout)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                fresh.evict_from_pool();
+                return Err(e);
+            }
+        };
+        if self.max_sessions_per_underlay > 1 {
+            let pruned: Vec<Arc<TcpUnderlay>> = {
+                let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                let mut p = Vec::new();
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                        i += 1;
+                    } else {
+                        p.push(pool.swap_remove(i));
+                    }
+                }
+                if cur_epoch == fresh_epoch
+                    && fresh.is_pool_eligible()
+                    && pool.len() < MAX_UNDERLAY_POOL_LEN
+                {
+                    pool.push(Arc::clone(&fresh));
+                }
+                p
+            };
+            drop(pruned);
+        }
+        Ok((
+            Box::new(sess) as ProxyStream,
+            UnderlayHandle::Tcp(fresh),
+            fresh_rx_before,
+        ))
+    }
+
+    async fn open_fresh_udp_session(
+        &self,
+        initial_payload: Vec<u8>,
+    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
+        let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
+        let target = self.next_server_target();
+        let fresh = UdpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password.clone(),
+            self.mtu,
+            fresh_epoch,
+        )
+        .await?;
+        let fresh_rx_before = fresh.rx_count();
+        let fresh_sid = self.alloc_session_id();
+        let sess = match fresh.create_session(fresh_sid, initial_payload) {
+            Ok(s) => s,
+            Err(e) => {
+                fresh.evict_from_pool();
+                return Err(e);
+            }
+        };
+        if self.max_sessions_per_underlay > 1 {
+            let pruned: Vec<Arc<UdpUnderlay>> = {
+                let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                let mut p = Vec::new();
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                        i += 1;
+                    } else {
+                        p.push(pool.swap_remove(i));
+                    }
+                }
+                if cur_epoch == fresh_epoch
+                    && fresh.is_pool_eligible()
+                    && pool.len() < MAX_UNDERLAY_POOL_LEN
+                {
+                    pool.push(Arc::clone(&fresh));
+                }
+                p
+            };
+            drop(pruned);
+        }
+        Ok((
+            Box::new(sess) as ProxyStream,
+            UnderlayHandle::Udp(fresh),
+            fresh_rx_before,
+        ))
+    }
+
+    async fn open_fresh_session(
+        &self,
+        initial_payload: Vec<u8>,
+    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
+        match self.transport {
+            MieruTransport::Tcp => self.open_fresh_tcp_session(initial_payload).await,
+            MieruTransport::Udp => self.open_fresh_udp_session(initial_payload).await,
+        }
+    }
+
+    async fn open_socks5_session(&self, req: Vec<u8>, op_label: &str) -> Result<ProxyStream> {
+        let (mut stream, handle, rx_before, used_pooled) =
+            self.open_raw_session(req.clone()).await?;
+        match tokio::time::timeout(
+            self.dial_opts.connect_timeout,
+            read_socks5_reply(&mut stream),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(stream),
+            Ok(Err(e)) => {
+                if handle.rx_count() != rx_before {
+                    return Err(e);
+                }
+                // Zero authenticated segments arrived from server: underlay is stale/blackholed.
+                handle.evict_from_pool();
+                if !used_pooled {
+                    return Err(e);
+                }
+            }
+            Err(_) => {
+                if handle.rx_count() != rx_before {
+                    bail!("mieru {op_label} reply timeout");
+                }
+                handle.evict_from_pool();
+                if !used_pooled {
+                    bail!("mieru {op_label} reply timeout");
+                }
+            }
+        }
+        drop(stream);
+        drop(handle);
+
+        let (mut fresh_stream, fresh_handle, fresh_rx_before) =
+            self.open_fresh_session(req).await?;
+        match tokio::time::timeout(
+            self.dial_opts.connect_timeout,
+            read_socks5_reply(&mut fresh_stream),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(fresh_stream),
+            Ok(Err(e)) => {
+                if fresh_handle.rx_count() == fresh_rx_before {
+                    fresh_handle.evict_from_pool();
+                }
+                Err(e)
+            }
+            Err(_) => {
+                if fresh_handle.rx_count() == fresh_rx_before {
+                    fresh_handle.evict_from_pool();
+                }
+                bail!("mieru {op_label} reply timeout");
+            }
+        }
+    }
+
+    async fn pick_or_dial_tcp(&self) -> Result<(Arc<TcpUnderlay>, UnderlayOrigin)> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         if self.max_sessions_per_underlay <= 1 {
             // MULTIPLEXING_OFF: dial directly without touching the pool.
@@ -374,7 +558,7 @@ impl MieruOutbound {
                 dial_epoch,
             )
             .await?;
-            return Ok((u, false));
+            return Ok((u, UnderlayOrigin::FreshUnpooled));
         }
 
         let (candidate, to_drop) = {
@@ -417,7 +601,7 @@ impl MieruOutbound {
         };
         drop(to_drop);
         if let Some(u) = candidate {
-            return Ok((u, true));
+            return Ok((u, UnderlayOrigin::ExistingPooled));
         }
 
         // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
@@ -432,7 +616,7 @@ impl MieruOutbound {
         )
         .await?;
 
-        let (chosen, reused, redundant, to_drop) = {
+        let (chosen, origin, redundant, to_drop) = {
             let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
             let cur_epoch = self.net_epoch.load(Ordering::Acquire);
             let mut pruned = Vec::new();
@@ -453,35 +637,36 @@ impl MieruOutbound {
                     .max_by_key(|x| x.session_count())
                     .cloned()
                 {
-                    (existing, true, Some(u), pruned)
+                    (existing, UnderlayOrigin::ExistingPooled, Some(u), pruned)
                 } else if pool.len() < MAX_UNDERLAY_POOL_LEN {
                     pool.push(Arc::clone(&u));
-                    // Return `reused = true` once published into the shared pool so a concurrent
-                    // `on_network_change()` idle teardown before `create_session()` triggers the
-                    // single fresh retry cleanly instead of failing the dial.
-                    (u, true, None, pruned)
+                    // Tag as `FreshPublished` so a concurrent `on_network_change()` idle teardown
+                    // before `create_session()` still retries once, while a failed fresh dial in
+                    // `open_socks5_session` does NOT redundantly redial and double connect_timeout.
+                    (u, UnderlayOrigin::FreshPublished, None, pruned)
                 } else {
-                    (u, false, None, pruned)
+                    (u, UnderlayOrigin::FreshUnpooled, None, pruned)
                 }
             } else {
-                (u, false, None, pruned)
+                (u, UnderlayOrigin::FreshUnpooled, None, pruned)
             }
         };
         drop(to_drop);
         if let Some(extra) = redundant {
             extra.shutdown();
         }
-        Ok((chosen, reused))
+        Ok((chosen, origin))
     }
 
     async fn open_tcp_session(
         &self,
         initial_payload: Vec<u8>,
-    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let (underlay, reused) = self.pick_or_dial_tcp().await?;
+    ) -> Result<(ProxyStream, UnderlayHandle, u64, bool)> {
+        let (underlay, origin) = self.pick_or_dial_tcp().await?;
         let rx_before = underlay.rx_count();
         let sid = self.alloc_session_id();
-        let (first_payload, retry_payload) = if reused {
+        let retry_on_create = !matches!(origin, UnderlayOrigin::FreshUnpooled);
+        let (first_payload, retry_payload) = if retry_on_create {
             (initial_payload.clone(), Some(initial_payload))
         } else {
             (initial_payload, None)
@@ -494,6 +679,7 @@ impl MieruOutbound {
                 Box::new(s) as ProxyStream,
                 UnderlayHandle::Tcp(underlay),
                 rx_before,
+                matches!(origin, UnderlayOrigin::ExistingPooled),
             )),
             Err(e) => {
                 // Evict wedged/blackholed/dead underlay from pool without tearing down live siblings.
@@ -501,62 +687,13 @@ impl MieruOutbound {
                 let Some(retry_payload) = retry_payload else {
                     return Err(e);
                 };
-                // Retry once on a fresh underlay when a pooled underlay died concurrently.
-                let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
-                let target = self.next_server_target();
-                let fresh = TcpUnderlay::connect(
-                    &target,
-                    &self.dial_opts,
-                    self.username.clone(),
-                    self.hashed_password.clone(),
-                    fresh_epoch,
-                )
-                .await?;
-                let fresh_rx_before = fresh.rx_count();
-                let fresh_sid = self.alloc_session_id();
-                let sess = match fresh
-                    .create_session(fresh_sid, retry_payload, self.dial_opts.connect_timeout)
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(e2) => {
-                        fresh.evict_from_pool();
-                        return Err(e2);
-                    }
-                };
-                if self.max_sessions_per_underlay > 1 {
-                    let pruned: Vec<Arc<TcpUnderlay>> = {
-                        let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
-                        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                        let mut p = Vec::new();
-                        let mut i = 0;
-                        while i < pool.len() {
-                            if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
-                                i += 1;
-                            } else {
-                                p.push(pool.swap_remove(i));
-                            }
-                        }
-                        if cur_epoch == fresh_epoch
-                            && fresh.is_pool_eligible()
-                            && pool.len() < MAX_UNDERLAY_POOL_LEN
-                        {
-                            pool.push(Arc::clone(&fresh));
-                        }
-                        p
-                    };
-                    drop(pruned);
-                }
-                Ok((
-                    Box::new(sess) as ProxyStream,
-                    UnderlayHandle::Tcp(fresh),
-                    fresh_rx_before,
-                ))
+                let (s, h, rx) = self.open_fresh_tcp_session(retry_payload).await?;
+                Ok((s, h, rx, false))
             }
         }
     }
 
-    async fn pick_or_dial_udp(&self) -> Result<(Arc<UdpUnderlay>, bool)> {
+    async fn pick_or_dial_udp(&self) -> Result<(Arc<UdpUnderlay>, UnderlayOrigin)> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         if self.max_sessions_per_underlay <= 1 {
             let target = self.next_server_target();
@@ -569,7 +706,7 @@ impl MieruOutbound {
                 dial_epoch,
             )
             .await?;
-            return Ok((u, false));
+            return Ok((u, UnderlayOrigin::FreshUnpooled));
         }
 
         let (candidate, to_drop) = {
@@ -611,7 +748,7 @@ impl MieruOutbound {
         };
         drop(to_drop);
         if let Some(u) = candidate {
-            return Ok((u, true));
+            return Ok((u, UnderlayOrigin::ExistingPooled));
         }
 
         // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
@@ -627,7 +764,7 @@ impl MieruOutbound {
         )
         .await?;
 
-        let (chosen, reused, redundant, to_drop) = {
+        let (chosen, origin, redundant, to_drop) = {
             let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
             let cur_epoch = self.net_epoch.load(Ordering::Acquire);
             let mut pruned = Vec::new();
@@ -646,35 +783,33 @@ impl MieruOutbound {
                     .max_by_key(|x| x.session_count())
                     .cloned()
                 {
-                    (existing, true, Some(u), pruned)
+                    (existing, UnderlayOrigin::ExistingPooled, Some(u), pruned)
                 } else if pool.len() < MAX_UNDERLAY_POOL_LEN {
                     pool.push(Arc::clone(&u));
-                    // Return `reused = true` once published into the shared pool so a concurrent
-                    // `on_network_change()` idle teardown before `create_session()` triggers the
-                    // single fresh retry cleanly instead of failing the dial.
-                    (u, true, None, pruned)
+                    (u, UnderlayOrigin::FreshPublished, None, pruned)
                 } else {
-                    (u, false, None, pruned)
+                    (u, UnderlayOrigin::FreshUnpooled, None, pruned)
                 }
             } else {
-                (u, false, None, pruned)
+                (u, UnderlayOrigin::FreshUnpooled, None, pruned)
             }
         };
         drop(to_drop);
         if let Some(extra) = redundant {
             extra.mark_dead();
         }
-        Ok((chosen, reused))
+        Ok((chosen, origin))
     }
 
     async fn open_udp_session(
         &self,
         initial_payload: Vec<u8>,
-    ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let (underlay, reused) = self.pick_or_dial_udp().await?;
+    ) -> Result<(ProxyStream, UnderlayHandle, u64, bool)> {
+        let (underlay, origin) = self.pick_or_dial_udp().await?;
         let rx_before = underlay.rx_count();
         let sid = self.alloc_session_id();
-        let (first_payload, retry_payload) = if reused {
+        let retry_on_create = !matches!(origin, UnderlayOrigin::FreshUnpooled);
+        let (first_payload, retry_payload) = if retry_on_create {
             (initial_payload.clone(), Some(initial_payload))
         } else {
             (initial_payload, None)
@@ -684,60 +819,15 @@ impl MieruOutbound {
                 Box::new(sess) as ProxyStream,
                 UnderlayHandle::Udp(underlay),
                 rx_before,
+                matches!(origin, UnderlayOrigin::ExistingPooled),
             )),
             Err(e) => {
                 underlay.evict_from_pool();
                 let Some(retry_payload) = retry_payload else {
                     return Err(e);
                 };
-                let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
-                let target = self.next_server_target();
-                let fresh = UdpUnderlay::connect(
-                    &target,
-                    &self.dial_opts,
-                    self.username.clone(),
-                    self.hashed_password.clone(),
-                    self.mtu,
-                    fresh_epoch,
-                )
-                .await?;
-                let fresh_rx_before = fresh.rx_count();
-                let fresh_sid = self.alloc_session_id();
-                let sess = match fresh.create_session(fresh_sid, retry_payload) {
-                    Ok(s) => s,
-                    Err(e2) => {
-                        fresh.evict_from_pool();
-                        return Err(e2);
-                    }
-                };
-                if self.max_sessions_per_underlay > 1 {
-                    let pruned: Vec<Arc<UdpUnderlay>> = {
-                        let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
-                        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                        let mut p = Vec::new();
-                        let mut i = 0;
-                        while i < pool.len() {
-                            if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
-                                i += 1;
-                            } else {
-                                p.push(pool.swap_remove(i));
-                            }
-                        }
-                        if cur_epoch == fresh_epoch
-                            && fresh.is_pool_eligible()
-                            && pool.len() < MAX_UNDERLAY_POOL_LEN
-                        {
-                            pool.push(Arc::clone(&fresh));
-                        }
-                        p
-                    };
-                    drop(pruned);
-                }
-                Ok((
-                    Box::new(sess) as ProxyStream,
-                    UnderlayHandle::Udp(fresh),
-                    fresh_rx_before,
-                ))
+                let (s, h, rx) = self.open_fresh_udp_session(retry_payload).await?;
+                Ok((s, h, rx, false))
             }
         }
     }
@@ -788,25 +878,7 @@ impl Outbound for MieruOutbound {
             let mut req = Vec::with_capacity(64);
             req.extend_from_slice(&[0x05, 0x01, 0x00]);
             target.encode_socks5(&mut req)?;
-
-            let (mut stream, handle, rx_before) = self.open_raw_session(req).await?;
-            match tokio::time::timeout(
-                self.dial_opts.connect_timeout,
-                read_socks5_reply(&mut stream),
-            )
-            .await
-            {
-                Ok(Ok(())) => Ok(stream),
-                Ok(Err(e)) => Err(e),
-                Err(_) => {
-                    // Evict from pool (without tearing down live sibling streams) only if ZERO
-                    // valid decrypted segments arrived since session creation (server unresponsive).
-                    if handle.rx_count() == rx_before {
-                        handle.evict_from_pool();
-                    }
-                    bail!("mieru SOCKS5 CONNECT reply timeout");
-                }
-            }
+            self.open_socks5_session(req, "SOCKS5 CONNECT").await
         })
     }
 
@@ -817,27 +889,14 @@ impl Outbound for MieruOutbound {
         Box::pin(async move {
             // Mieru UDP Associate: SOCKS5 CMD=0x03 with 0.0.0.0:0, then PacketOverStreamTunnel
             let req = vec![0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-            let (mut stream, handle, rx_before) = self.open_raw_session(req).await?;
-            match tokio::time::timeout(
-                self.dial_opts.connect_timeout,
-                read_socks5_reply(&mut stream),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    if handle.rx_count() == rx_before {
-                        handle.evict_from_pool();
-                    }
-                    bail!("mieru SOCKS5 UDP ASSOCIATE reply timeout");
-                }
-            }
+            let stream = self
+                .open_socks5_session(req, "SOCKS5 UDP ASSOCIATE")
+                .await?;
 
             let (r, w) = tokio::io::split(stream);
             Ok(Box::new(MieruUdpPacketStream {
                 reader: Mutex::new(crate::replay::ReplayReader::new(r)),
-                writer: Mutex::new(w),
+                writer: Mutex::new(CancelSafeFrameWriter::new(w)),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -863,9 +922,44 @@ async fn read_socks5_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<()> {
 
 // ---- Mieru UDP Associate PacketOverStreamTunnel (`0x00 + len:u16_be + socks5_udp_pkt + 0xff`) ----
 
+struct CancelSafeFrameWriter<W> {
+    inner: W,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl<W: AsyncWrite + Unpin> CancelSafeFrameWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    async fn flush_pending(&mut self) -> io::Result<()> {
+        while self.pos < self.pending.len() {
+            let n = self.inner.write(&self.pending[self.pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "mieru UDP frame writer returned 0 bytes",
+                ));
+            }
+            self.pos += n;
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.pending.shrink_to(2048);
+            self.pos = 0;
+        }
+        Ok(())
+    }
+}
+
 struct MieruUdpPacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
     reader: Mutex<crate::replay::ReplayReader<R>>,
-    writer: Mutex<W>,
+    writer: Mutex<CancelSafeFrameWriter<W>>,
 }
 
 impl<R, W> PacketStream for MieruUdpPacketStream<R, W>
@@ -879,6 +973,12 @@ where
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
+            if data.len() > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "mieru UDP datagram exceeds u16::MAX",
+                ));
+            }
             let mut inner = Vec::with_capacity(32 + data.len());
             inner.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV + FRAG=0
             target.encode_socks5(&mut inner)?;
@@ -896,8 +996,11 @@ where
             framed.push(0xff);
 
             let mut w = self.writer.lock().await;
-            w.write_all(&framed).await?;
-            w.flush().await?;
+            w.flush_pending().await?;
+            w.pending = framed;
+            w.pos = 0;
+            w.flush_pending().await?;
+            w.inner.flush().await?;
             Ok(data.len())
         })
     }
@@ -2749,6 +2852,7 @@ impl UdpUnderlay {
             rx_pos: 0,
             tx: Some(app_tx),
             write_closed: false,
+            shutdown_completed: false,
             reserve_fut: None,
             flush_reserve_fut: None,
             flush_rx: None,
@@ -3518,6 +3622,7 @@ struct MieruUdpSession {
     rx_pos: usize,
     tx: Option<mpsc::Sender<UdpAppMsg>>,
     write_closed: bool,
+    shutdown_completed: bool,
     reserve_fut: Option<UdpMsgReserveFut>,
     flush_reserve_fut: Option<UdpMsgReserveFut>,
     flush_rx: Option<oneshot::Receiver<()>>,
@@ -3644,7 +3749,14 @@ impl AsyncWrite for MieruUdpSession {
         if this.flush_rx.is_none() {
             if this.flush_reserve_fut.is_none() {
                 let Some(tx) = this.tx.clone() else {
-                    return Poll::Ready(Ok(()));
+                    return if this.shutdown_completed {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "mieru UDP session closed",
+                        )))
+                    };
                 };
                 this.flush_reserve_fut = Some(Box::pin(async move { tx.reserve_owned().await }));
             }
@@ -3693,6 +3805,9 @@ impl AsyncWrite for MieruUdpSession {
         match Pin::new(&mut *this).poll_flush(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(res) => {
+                if res.is_ok() {
+                    this.shutdown_completed = true;
+                }
                 this.tx = None;
                 Poll::Ready(res)
             }
@@ -3889,11 +4004,11 @@ mod tests {
         let (br, bw) = tokio::io::split(b);
         let client = MieruUdpPacketStream {
             reader: Mutex::new(crate::replay::ReplayReader::new(ar)),
-            writer: Mutex::new(aw),
+            writer: Mutex::new(CancelSafeFrameWriter::new(aw)),
         };
         let server = MieruUdpPacketStream {
             reader: Mutex::new(crate::replay::ReplayReader::new(br)),
-            writer: Mutex::new(bw),
+            writer: Mutex::new(CancelSafeFrameWriter::new(bw)),
         };
         let target = TargetAddr::Domain("example.org".to_string(), 5353);
         client.send_to(b"mieru-udp-payload", &target).await.unwrap();

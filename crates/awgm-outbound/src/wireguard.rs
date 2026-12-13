@@ -50,6 +50,11 @@ const MSG_RESPONSE_TYPE: u32 = 2;
 const MSG_COOKIE_REPLY_TYPE: u32 = 3;
 const MSG_TRANSPORT_TYPE: u32 = 4;
 
+#[cfg(target_pointer_width = "64")]
+const WG_TUNNEL_CHAN_CAP: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_TUNNEL_CHAN_CAP: usize = 256;
+
 const MSG_INITIATION_SIZE: usize = 148;
 const MSG_RESPONSE_SIZE: usize = 92;
 const MSG_COOKIE_REPLY_SIZE: usize = 64;
@@ -714,6 +719,75 @@ impl AwgObfConfig {
                 cfg.jc
             );
         }
+        if cfg.jc > 0 && (cfg.jmin > cfg.jmax || cfg.jmax > 1450) {
+            bail!(
+                "{} '{}' invalid junk size bounds jmin={} jmax={} (must satisfy jmin <= jmax <= 1450)",
+                ep.endpoint_type,
+                ep.tag,
+                cfg.jmin,
+                cfg.jmax
+            );
+        }
+        for (name, s) in [
+            ("s1", cfg.s1),
+            ("s2", cfg.s2),
+            ("s3", cfg.s3),
+            ("s4", cfg.s4),
+        ] {
+            if s > 1280 {
+                bail!(
+                    "{} '{}' {name}={s} exceeds maximum allowed 1280",
+                    ep.endpoint_type,
+                    ep.tag
+                );
+            }
+        }
+        let hs = [
+            ("h1", cfg.h1),
+            ("h2", cfg.h2),
+            ("h3", cfg.h3),
+            ("h4", cfg.h4),
+        ];
+        for (name, r) in hs {
+            if r.min == 0 {
+                bail!(
+                    "{} '{}' {name} range must be >= 1",
+                    ep.endpoint_type,
+                    ep.tag
+                );
+            }
+        }
+        for i in 0..hs.len() {
+            for j in (i + 1)..hs.len() {
+                if hs[i].1.overlaps(hs[j].1) {
+                    bail!(
+                        "{} '{}' {} and {} ranges overlap",
+                        ep.endpoint_type,
+                        ep.tag,
+                        hs[i].0,
+                        hs[j].0
+                    );
+                }
+            }
+        }
+        for (name, r) in [
+            ("content_padding_addition", cfg.content_padding_addition),
+            ("rekey_after_time", cfg.rekey_after_time),
+            ("rekey_timeout", cfg.rekey_timeout),
+            ("reject_after_time", cfg.reject_after_time),
+            ("keepalive_timeout", cfg.keepalive_timeout),
+            ("max_handshake_attempts", cfg.max_handshake_attempts),
+        ] {
+            if r.max > u32::from(u16::MAX) {
+                bail!(
+                    "{} '{}' {name} max={} exceeds {}",
+                    ep.endpoint_type,
+                    ep.tag,
+                    r.max,
+                    u16::MAX
+                );
+            }
+        }
         if let Some(hpk_str) = ep
             .header_protection_key
             .as_deref()
@@ -847,13 +921,15 @@ impl AwgObfConfig {
             ),
         };
         let size = pkt.len();
-        let expected = padding + msg_size;
+        let Some(expected) = padding.checked_add(msg_size) else {
+            return false;
+        };
         let len_ok = if is_transport {
             size >= expected
         } else {
             size == expected || (self.random_trailers && size > expected)
         };
-        if !len_ok || size < padding + 4 {
+        if !len_ok || padding.checked_add(4).is_none_or(|end| size < end) {
             return false;
         }
         let raw_bytes = [
@@ -1101,6 +1177,7 @@ struct PeerState {
     staged: VecDeque<Vec<u8>>,
     activity: Arc<PeerActivity>,
     last_hs_sent: Option<Instant>,
+    hs_emit_abort: Option<tokio::task::AbortHandle>,
     hs_retry_delay: Duration,
     hs_attempts: u32,
     max_hs_attempts: u32,
@@ -1112,8 +1189,14 @@ struct PeerState {
 
 impl Drop for PeerState {
     fn drop(&mut self) {
+        if let Some(h) = self.hs_emit_abort.take() {
+            h.abort();
+        }
         self.mac1_key.zeroize();
         self.cookie_key.zeroize();
+        if let Some((c, _)) = self.cookie.as_mut() {
+            c.zeroize();
+        }
     }
 }
 
@@ -1160,6 +1243,7 @@ impl PeerState {
             staged: VecDeque::with_capacity(32),
             activity: Arc::new(PeerActivity::new()),
             last_hs_sent: None,
+            hs_emit_abort: None,
             hs_retry_delay: Duration::from_secs(u64::from(pick_range(obf.rekey_timeout).max(1))),
             hs_attempts: 0,
             max_hs_attempts: pick_range(obf.max_handshake_attempts).max(1),
@@ -1774,19 +1858,21 @@ impl WireGuardOutbound {
                 anyhow::anyhow!("{} '{}' missing peer_public_key", ep.endpoint_type, ep.tag)
             })?;
             let public_key = decode_wg_key(peer_pk_str)?;
-            let preshared_key = match ep
-                .pre_shared_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(s) => decode_wg_key(s)?,
-                None => [0u8; 32],
-            };
+            let mut preshared_key = Zeroizing::new(
+                match ep
+                    .pre_shared_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(s) => decode_wg_key(s)?,
+                    None => [0u8; 32],
+                },
+            );
             peers.push(PeerConfig {
                 endpoint_target: TargetAddr::from_host_port(host, port),
                 public_key,
-                preshared_key,
+                preshared_key: std::mem::take(&mut *preshared_key),
                 allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
                 persistent_keepalive: UintRangeField::single(0),
                 reserved: ep.reserved.map(|r| r.0),
@@ -1799,20 +1885,22 @@ impl WireGuardOutbound {
                         ep.endpoint_type, ep.tag
                     )
                 })?;
-                let preshared_key = match p
-                    .preshared_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(s) => decode_wg_key(s).with_context(|| {
-                        format!(
-                            "{} '{}' peers[{idx}] invalid preshared_key",
-                            ep.endpoint_type, ep.tag
-                        )
-                    })?,
-                    None => [0u8; 32],
-                };
+                let mut preshared_key = Zeroizing::new(
+                    match p
+                        .preshared_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(s) => decode_wg_key(s).with_context(|| {
+                            format!(
+                                "{} '{}' peers[{idx}] invalid preshared_key",
+                                ep.endpoint_type, ep.tag
+                            )
+                        })?,
+                        None => [0u8; 32],
+                    },
+                );
                 let (host, port) = if let Some(addr) = p
                     .address
                     .as_deref()
@@ -1845,14 +1933,24 @@ impl WireGuardOutbound {
                         allowed_ips.push(IpNet::new(ip, pfx)?);
                     }
                 }
+                let persistent_keepalive = p
+                    .persistent_keepalive_interval
+                    .unwrap_or(UintRangeField::single(0));
+                if persistent_keepalive.max > u32::from(u16::MAX) {
+                    bail!(
+                        "{} '{}' peers[{idx}] persistent_keepalive_interval max={} exceeds {}",
+                        ep.endpoint_type,
+                        ep.tag,
+                        persistent_keepalive.max,
+                        u16::MAX
+                    );
+                }
                 peers.push(PeerConfig {
                     endpoint_target: TargetAddr::from_host_port(&host, port),
                     public_key,
-                    preshared_key,
+                    preshared_key: std::mem::take(&mut *preshared_key),
                     allowed_ips,
-                    persistent_keepalive: p
-                        .persistent_keepalive_interval
-                        .unwrap_or(UintRangeField::single(0)),
+                    persistent_keepalive,
                     reserved: p.reserved.map(|r| r.0),
                 });
             }
@@ -1903,8 +2001,8 @@ impl WireGuardOutbound {
         }
 
         let udp = UdpPair::bind(&self.dial_opts)?;
-        let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
-        let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(1024);
+        let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(WG_TUNNEL_CHAN_CAP);
+        let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(WG_TUNNEL_CHAN_CAP);
         let l3_hub = L3Hub::new(self.ip_cfg.clone(), tx_to_tunnel.clone());
         let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub));
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
@@ -3686,7 +3784,12 @@ async fn run_wg_control(
             let swapped = cur_swap_epoch != seen_swap_epoch;
             seen_epoch = cur_epoch;
             seen_swap_epoch = cur_swap_epoch;
-            hs_emit_tasks.abort_all();
+            if net_changed {
+                hs_emit_tasks.abort_all();
+                for p in &mut peers {
+                    p.hs_emit_abort = None;
+                }
+            }
             dns_tasks = tokio::task::JoinSet::new();
             let mut peer0_was_active_before_swap = false;
 
@@ -3697,6 +3800,9 @@ async fn run_wg_control(
                 };
                 seen_swap_epoch = fresh_swap_epoch;
                 if let (Some(new_cfg), Some(peer)) = (updated.first(), peers.first_mut()) {
+                    if let Some(h) = peer.hs_emit_abort.take() {
+                        h.abort();
+                    }
                     let was_active = peer.current.is_some()
                         || peer.pending_hs.is_some()
                         || peer.rehandshake_on_dns
@@ -3733,6 +3839,14 @@ async fn run_wg_control(
                     peer.cookie = None;
                     peer.hs_attempts = 0;
                     peer.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
+                    peer.activity
+                        .udp_window
+                        .store(DEFAULT_UDP_WINDOW, Ordering::Relaxed);
+                    peer.activity
+                        .needs_passive_ka
+                        .store(false, Ordering::Relaxed);
+                    peer.activity.last_any_sent_sec.store(0, Ordering::Relaxed);
+                    peer.keepalive_deadline = None;
                 }
                 has_reserved =
                     obf.reserved.is_some() || peers.iter().any(|p| p.cfg.reserved.is_some());
@@ -3793,6 +3907,9 @@ async fn run_wg_control(
                 for peer_idx in 0..peer_count {
                     let was_active = {
                         let peer = &mut peers[peer_idx];
+                        peer.activity
+                            .udp_window
+                            .store(DEFAULT_UDP_WINDOW, Ordering::Relaxed);
                         peer.dns_in_flight = false;
                         peer.dns_backoff = Duration::from_secs(1);
                         peer.next_dns_retry = None;
@@ -3957,6 +4074,20 @@ async fn run_wg_control(
                                     let addr_obsolete = peer.pending_hs.is_some()
                                         && prev_addr.is_none_or(|a| !peer.resolved_addrs.contains(&a));
                                     let needs_hs = peer.needs_handshake();
+                                    if let Some(active) = prev_addr
+                                        && udp.supports_addr(active)
+                                    {
+                                        if let Some(pos) =
+                                            peer.resolved_addrs.iter().position(|&a| a == active)
+                                        {
+                                            peer.addr_idx = pos;
+                                        } else if !needs_hs
+                                            && peer.pending_hs.is_none()
+                                            && !want_rehs
+                                        {
+                                            peer.set_active_addr(active);
+                                        }
+                                    }
                                     let has_work = !peer.staged.is_empty()
                                         || peer.next_persistent_keepalive.is_some();
                                     (want_rehs, addr_obsolete, needs_hs, has_work)
@@ -3964,6 +4095,9 @@ async fn run_wg_control(
                                 publish_snapshot(&snap_tx, &udp, &peers, &obf);
 
                                 if addr_obsolete {
+                                    if let Some(h) = peers[peer_idx].hs_emit_abort.take() {
+                                        h.abort();
+                                    }
                                     peers[peer_idx].pending_hs = None;
                                     peers[peer_idx].hs_attempts = 0;
                                     peers[peer_idx].max_hs_attempts =
@@ -4074,6 +4208,9 @@ async fn run_wg_control(
                         1 => {
                             let peer = &mut peers[peer_idx];
                             log::warn!("WG '{tag}': handshake attempts exhausted for peer {}", peer.cfg.endpoint_target);
+                            if let Some(h) = peer.hs_emit_abort.take() {
+                                h.abort();
+                            }
                             peer.pending_hs = None;
                             peer.staged.clear();
                             peer.hs_attempts = 0;
@@ -4657,10 +4794,13 @@ async fn initiate_peer_handshake(
     // worker never misses a sub-millisecond loopback/LAN handshake response.
     publish_snapshot(snap_tx, udp, peers, obf);
 
+    if let Some(prev_h) = peers[peer_idx].hs_emit_abort.take() {
+        prev_h.abort();
+    }
     if !total_wait.is_zero() {
         let udp_c = udp.clone();
         let tag_c = tag.to_string();
-        hs_emit_tasks.spawn(async move {
+        let abort_handle = hs_emit_tasks.spawn(async move {
             for step in cps_steps {
                 match step {
                     CpsStep::SendPacket(data) => {
@@ -4676,6 +4816,7 @@ async fn initiate_peer_handshake(
                 log::warn!("WG '{tag_c}' async handshake send to {addr} failed: {e}");
             }
         });
+        peers[peer_idx].hs_emit_abort = Some(abort_handle);
         return Ok(());
     }
 

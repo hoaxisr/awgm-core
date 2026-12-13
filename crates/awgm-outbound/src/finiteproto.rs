@@ -12,7 +12,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,12 +53,32 @@ const FP_RESP_FLAG_TARGET_EOF: u8 = 1 << 0;
 const FP_RESP_FLAG_TARGET_RESET: u8 = 1 << 1;
 const FP_RESP_FLAG_SESSION_CLOSED: u8 = 1 << 2;
 
+#[cfg(target_pointer_width = "64")]
 const FP_MAX_RESP_PAYLOAD: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const FP_MAX_RESP_PAYLOAD: usize = 128 * 1024;
+#[cfg(target_pointer_width = "64")]
 const FP_DOWN_CHUNK_BODY: u32 = 262_144;
+#[cfg(not(target_pointer_width = "64"))]
+const FP_DOWN_CHUNK_BODY: u32 = 65_536;
 const FP_DOWN_CHUNK_HEAD: u32 = 2048;
+#[cfg(target_pointer_width = "64")]
 const FP_UP_CHUNK_BODY: usize = 65_536;
+#[cfg(not(target_pointer_width = "64"))]
+const FP_UP_CHUNK_BODY: usize = 16_384;
 const FP_UP_CHUNK_HEADER: usize = 2048;
+#[cfg(target_pointer_width = "64")]
+const DOWN_CHAN_CAP: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const DOWN_CHAN_CAP: usize = 3;
+#[cfg(target_pointer_width = "64")]
+const UP_CHAN_CAP: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const UP_CHAN_CAP: usize = 4;
+#[cfg(target_pointer_width = "64")]
 const MAX_POOL_CONNS: usize = 24;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_POOL_CONNS: usize = 8;
 const MAX_CONCURRENT_CLOSE_RPCS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(35);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -255,7 +275,7 @@ struct FpParsedResp {
     down_offset_start: u64,
     down_offset_end: u64,
     target_eof_offset: u64,
-    payload: Vec<u8>,
+    payload: Bytes,
 }
 
 fn decode_fp_resp_header(hdr: &[u8]) -> Result<(FpParsedResp, usize)> {
@@ -281,7 +301,7 @@ fn decode_fp_resp_header(hdr: &[u8]) -> Result<(FpParsedResp, usize)> {
             down_offset_start,
             down_offset_end,
             target_eof_offset,
-            payload: Vec::new(),
+            payload: Bytes::new(),
         },
         payload_len,
     ))
@@ -293,15 +313,17 @@ struct BufferedConn {
     buf: Vec<u8>,
     pos: usize,
     last_used: Instant,
+    epoch: u32,
 }
 
 impl BufferedConn {
-    fn new(stream: ProxyStream) -> Self {
+    fn new(stream: ProxyStream, epoch: u32) -> Self {
         Self {
             stream,
             buf: Vec::with_capacity(8192),
             pos: 0,
             last_used: Instant::now(),
+            epoch,
         }
     }
 
@@ -396,6 +418,7 @@ struct FpClientShared {
     /// Atomically packs `(active_method: bits 0..7, method_locked: bit 7)` so `on_network_change()`
     /// never exposes a torn `(Post, locked=true)` state.
     method_state: AtomicU8,
+    net_epoch: AtomicU32,
     pool: AsyncMutex<VecDeque<BufferedConn>>,
     close_sem: Arc<Semaphore>,
 }
@@ -414,27 +437,30 @@ impl FpClientShared {
             .store(pack_method_state(mode, locked), Ordering::Release);
     }
     async fn dial_fresh_conn(&self) -> Result<BufferedConn> {
+        let epoch = self.net_epoch.load(Ordering::Acquire);
         let hs_timeout = self.dial_opts.connect_timeout;
         let label = format!("finiteproto '{}'", self.tag);
         let secured = self
             .security
             .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
             .await?;
-        Ok(BufferedConn::new(secured))
+        Ok(BufferedConn::new(secured, epoch))
     }
 
     async fn acquire_conn(&self) -> Result<(BufferedConn, bool)> {
         let now = Instant::now();
+        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut pool = self.pool.lock().await;
-            while pool
-                .front()
-                .is_some_and(|c| now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL)
-            {
+            while pool.front().is_some_and(|c| {
+                c.epoch != cur_epoch || now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL
+            }) {
                 pool.pop_front();
             }
             while let Some(conn) = pool.pop_back() {
-                if now.saturating_duration_since(conn.last_used) <= POOL_IDLE_TTL {
+                if conn.epoch == cur_epoch
+                    && now.saturating_duration_since(conn.last_used) <= POOL_IDLE_TTL
+                {
                     return Ok((conn, true));
                 }
             }
@@ -444,17 +470,20 @@ impl FpClientShared {
     }
 
     async fn release_conn(&self, mut conn: BufferedConn) {
-        // Never return a connection with unread/unsolicited trailing bytes back to the pool.
-        if conn.pos < conn.buf.len() {
+        // Never return a connection with unread/unsolicited trailing bytes or stale epoch to the pool.
+        if conn.pos < conn.buf.len() || conn.epoch != self.net_epoch.load(Ordering::Acquire) {
             return;
         }
         let now = Instant::now();
         conn.last_used = now;
         let mut pool = self.pool.lock().await;
-        while pool
-            .front()
-            .is_some_and(|c| now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL)
-        {
+        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+        if conn.epoch != cur_epoch {
+            return;
+        }
+        while pool.front().is_some_and(|c| {
+            c.epoch != cur_epoch || now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL
+        }) {
             pool.pop_front();
         }
         if pool.len() >= MAX_POOL_CONNS {
@@ -639,7 +668,7 @@ impl FpClientShared {
                             payload_len
                         );
                     }
-                    resp.payload = decoded;
+                    resp.payload = Bytes::from(decoded);
                 }
                 return Ok(RpcOnceOutcome::Ok {
                     resp,
@@ -713,7 +742,7 @@ impl FpClientShared {
                 bail!("FP01 payload_len {payload_len} != body remainder {rem}");
             }
             if rem > 0 {
-                resp.payload = full_body[FP_RESP_HEADER_SIZE..].to_vec();
+                resp.payload = Bytes::from(full_body).slice(FP_RESP_HEADER_SIZE..);
             }
             Ok(RpcOnceOutcome::Ok {
                 resp,
@@ -809,6 +838,7 @@ impl FpClientShared {
                 } else {
                     (self.dial_fresh_conn().await?, false)
                 };
+                let conn_epoch = conn.epoch;
                 match self
                     .rpc_once(
                         &mut conn,
@@ -824,13 +854,16 @@ impl FpClientShared {
                         if keep_alive {
                             self.release_conn(conn).await;
                         }
-                        if !locked {
+                        if !locked && conn_epoch == self.net_epoch.load(Ordering::Acquire) {
                             self.store_method_state(mode, true);
                         }
                         return Ok(resp);
                     }
                     RpcOnceOutcome::MethodRejected => {
-                        if self.configured_method == FpMethodMode::Auto && locked {
+                        if self.configured_method == FpMethodMode::Auto
+                            && locked
+                            && conn_epoch == self.net_epoch.load(Ordering::Acquire)
+                        {
                             self.store_method_state(cur_mode, false);
                         }
                         last_err = anyhow::anyhow!(
@@ -858,6 +891,7 @@ impl FpClientShared {
 
 enum UpCmd {
     Data(Bytes),
+    Flush(oneshot::Sender<io::Result<()>>),
     Eof(oneshot::Sender<io::Result<()>>),
 }
 
@@ -878,6 +912,8 @@ struct FiniteProtoStream {
     read_buf: Bytes,
     up_tx: Option<mpsc::Sender<UpCmd>>,
     pending_reserve: Option<ReserveFuture>,
+    pending_flush_reserve: Option<ReserveFuture>,
+    pending_flush: Option<oneshot::Receiver<io::Result<()>>>,
     pending_shutdown: Option<oneshot::Receiver<io::Result<()>>>,
     shutdown_completed: bool,
     down_handle: tokio::task::JoinHandle<()>,
@@ -889,9 +925,9 @@ impl FiniteProtoStream {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let close_sent = Arc::new(AtomicBool::new(false));
-        let (down_tx, down_rx) = mpsc::channel::<io::Result<Bytes>>(8);
+        let (down_tx, down_rx) = mpsc::channel::<io::Result<Bytes>>(DOWN_CHAN_CAP);
         let (up_err_tx, up_err_rx) = oneshot::channel::<io::Error>();
-        let (up_tx, mut up_rx) = mpsc::channel::<UpCmd>(8);
+        let (up_tx, mut up_rx) = mpsc::channel::<UpCmd>(UP_CHAN_CAP);
 
         let d_shared = Arc::clone(&shared);
         let d_stop = Arc::clone(&stop_flag);
@@ -992,7 +1028,7 @@ impl FiniteProtoStream {
                         let skip = usize::try_from(down_cursor - resp.down_offset_start)
                             .unwrap_or(usize::MAX);
                         if skip < resp.payload.len() {
-                            let slice = Bytes::copy_from_slice(&resp.payload[skip..]);
+                            let slice = resp.payload.slice(skip..);
                             let n = slice.len() as u64;
                             if down_tx.send(Ok(slice)).await.is_err() {
                                 break;
@@ -1034,11 +1070,14 @@ impl FiniteProtoStream {
             let mut up_offset: u64 = 0;
             while let Some(cmd) = up_rx.recv().await {
                 if u_stop.load(Ordering::Acquire) {
-                    if let UpCmd::Eof(ack) = cmd {
-                        let _ = ack.send(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "FiniteProto session closed",
-                        )));
+                    match cmd {
+                        UpCmd::Flush(ack) | UpCmd::Eof(ack) => {
+                            let _ = ack.send(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "FiniteProto session closed",
+                            )));
+                        }
+                        UpCmd::Data(_) => {}
                     }
                     break;
                 }
@@ -1047,6 +1086,13 @@ impl FiniteProtoStream {
                         let mut pos = 0usize;
                         let mut fail_err: Option<io::Error> = None;
                         while pos < data.len() {
+                            if u_stop.load(Ordering::Acquire) {
+                                fail_err = Some(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "FiniteProto session closed",
+                                ));
+                                break;
+                            }
                             let limit = u_shared.effective_up_chunk_limit().max(256);
                             let end = (pos + limit).min(data.len());
                             let chunk = &data[pos..end];
@@ -1061,6 +1107,13 @@ impl FiniteProtoStream {
                             let mut ok = false;
                             let mut chunk_err: Option<io::Error> = None;
                             for _ in 0..BACKPRESSURE_RETRIES {
+                                if u_stop.load(Ordering::Acquire) {
+                                    chunk_err = Some(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "FiniteProto session closed",
+                                    ));
+                                    break;
+                                }
                                 match u_shared
                                     .rpc(FP_OP_UP, 0, &sid, up_offset, 0, 0, 0, chunk)
                                     .await
@@ -1139,6 +1192,9 @@ impl FiniteProtoStream {
                             break;
                         }
                     }
+                    UpCmd::Flush(ack) => {
+                        let _ = ack.send(Ok(()));
+                    }
                     UpCmd::Eof(ack) => {
                         let res = u_shared
                             .rpc(FP_OP_UP, FP_REQ_FLAG_EOF, &sid, up_offset, 0, 0, 0, &[])
@@ -1205,6 +1261,8 @@ impl FiniteProtoStream {
             read_buf: Bytes::new(),
             up_tx: Some(up_tx),
             pending_reserve: None,
+            pending_flush_reserve: None,
+            pending_flush: None,
             pending_shutdown: None,
             shutdown_completed: false,
             down_handle,
@@ -1244,6 +1302,9 @@ impl AsyncRead for FiniteProtoStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
         if !this.read_buf.is_empty() {
             let n = this.read_buf.len().min(buf.remaining());
@@ -1303,12 +1364,18 @@ impl AsyncWrite for FiniteProtoStream {
             return Poll::Ready(Ok(0));
         }
         if this.stop_flag.load(Ordering::Acquire) {
+            this.pending_reserve = None;
+            this.pending_flush_reserve = None;
+            this.pending_flush = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "FiniteProto uplink closed",
             )));
         }
         let Some(tx) = this.up_tx.as_ref() else {
+            this.pending_reserve = None;
+            this.pending_flush_reserve = None;
+            this.pending_flush = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "FiniteProto uplink already shut down",
@@ -1328,6 +1395,8 @@ impl AsyncWrite for FiniteProtoStream {
             }
             Poll::Ready(Ok(permit)) => {
                 this.pending_reserve = None;
+                this.pending_flush_reserve = None;
+                this.pending_flush = None;
                 let take = buf.len().min(FP_UP_CHUNK_BODY);
                 permit.send(UpCmd::Data(Bytes::copy_from_slice(&buf[..take])));
                 Poll::Ready(Ok(take))
@@ -1335,12 +1404,76 @@ impl AsyncWrite for FiniteProtoStream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        this.pending_reserve = None;
+        if this.stop_flag.load(Ordering::Acquire) {
+            this.pending_flush_reserve = None;
+            this.pending_flush = None;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "FiniteProto uplink closed",
+            )));
+        }
+        if this.pending_flush.is_none() {
+            if this.pending_flush_reserve.is_none() {
+                let Some(tx) = this.up_tx.as_ref() else {
+                    return if this.shutdown_completed {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "FiniteProto uplink closed",
+                        )))
+                    };
+                };
+                if tx.is_closed() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "FiniteProto uplink closed",
+                    )));
+                }
+                this.pending_flush_reserve = Some(Box::pin(tx.clone().reserve_owned()));
+            }
+            let fut = this.pending_flush_reserve.as_mut().unwrap();
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    this.pending_flush_reserve = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "FiniteProto uplink worker exited",
+                    )));
+                }
+                Poll::Ready(Ok(permit)) => {
+                    this.pending_flush_reserve = None;
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    permit.send(UpCmd::Flush(ack_tx));
+                    this.pending_flush = Some(ack_rx);
+                }
+            }
+        }
+        let rx = this.pending_flush.as_mut().unwrap();
+        match Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(res)) => {
+                this.pending_flush = None;
+                Poll::Ready(res)
+            }
+            Poll::Ready(Err(_)) => {
+                this.pending_flush = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "FiniteProto uplink failed before flush confirmation",
+                )))
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.pending_flush_reserve = None;
+        this.pending_flush = None;
         if let Some(rx) = this.pending_shutdown.as_mut() {
             return match Pin::new(rx).poll(cx) {
                 Poll::Pending => Poll::Pending,
@@ -1541,6 +1674,7 @@ impl FiniteProtoOutbound {
                 dial_opts,
                 configured_method,
                 method_state: AtomicU8::new(initial_method_state),
+                net_epoch: AtomicU32::new(0),
                 pool: AsyncMutex::new(VecDeque::new()),
                 close_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CLOSE_RPCS)),
             }),
@@ -1573,6 +1707,10 @@ impl Outbound for FiniteProtoOutbound {
 
     fn supports_udp(&self) -> bool {
         false
+    }
+
+    fn detour_tag(&self) -> Option<&str> {
+        self.shared.dial_opts.detour_tag()
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
@@ -1628,6 +1766,7 @@ impl Outbound for FiniteProtoOutbound {
 
     fn on_network_change(&self) {
         let shared = Arc::clone(&self.shared);
+        shared.net_epoch.fetch_add(1, Ordering::AcqRel);
         if shared.configured_method == FpMethodMode::Auto {
             shared.store_method_state(FpMethodMode::Post, false);
         }
@@ -1670,7 +1809,7 @@ mod tests {
                 let reject = reject_methods.clone();
                 let sessions = Arc::clone(&sessions);
                 tokio::spawn(async move {
-                    let mut conn = BufferedConn::new(Box::new(stream));
+                    let mut conn = BufferedConn::new(Box::new(stream), 0);
                     loop {
                         let Ok(req_line) = conn.read_line(MAX_HTTP_LINE_LEN).await else {
                             break;
@@ -1978,9 +2117,10 @@ mod tests {
         drop(p1);
         drop(p2);
         {
+            let cur_epoch = ob.shared.net_epoch.load(Ordering::Acquire);
             let mut pool = ob.shared.pool.lock().await;
-            pool.push_back(BufferedConn::new(Box::new(s1)));
-            pool.push_back(BufferedConn::new(Box::new(s2)));
+            pool.push_back(BufferedConn::new(Box::new(s1), cur_epoch));
+            pool.push_back(BufferedConn::new(Box::new(s2), cur_epoch));
         }
         let mut stream = ob
             .dial_tcp(&TargetAddr::from_host_port("stale.example.com", 443))
@@ -2140,7 +2280,7 @@ mod tests {
         let rst_srv = tokio::spawn(async move {
             while let Ok((stream, _)) = rst_listener.accept().await {
                 tokio::spawn(async move {
-                    let mut conn = BufferedConn::new(Box::new(stream));
+                    let mut conn = BufferedConn::new(Box::new(stream), 0);
                     while let Ok(req_line) = conn.read_line(MAX_HTTP_LINE_LEN).await {
                         if req_line.is_empty() {
                             break;
@@ -2241,7 +2381,7 @@ mod tests {
         let eof_srv = tokio::spawn(async move {
             while let Ok((stream, _)) = eof_listener.accept().await {
                 tokio::spawn(async move {
-                    let mut conn = BufferedConn::new(Box::new(stream));
+                    let mut conn = BufferedConn::new(Box::new(stream), 0);
                     while let Ok(req_line) = conn.read_line(MAX_HTTP_LINE_LEN).await {
                         if req_line.is_empty() {
                             break;
@@ -2334,7 +2474,7 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let handler = Arc::clone(&handler);
                 tokio::spawn(async move {
-                    let mut conn = BufferedConn::new(Box::new(stream));
+                    let mut conn = BufferedConn::new(Box::new(stream), 0);
                     while let Ok(req_line) = conn.read_line(MAX_HTTP_LINE_LEN).await {
                         if req_line.is_empty() {
                             break;
@@ -2529,7 +2669,7 @@ mod tests {
             let mut pool = ob_pool.shared.pool.lock().await;
             for _ in 0..MAX_POOL_CONNS {
                 let (s, _p) = tokio::io::duplex(16);
-                let mut bc = BufferedConn::new(Box::new(s));
+                let mut bc = BufferedConn::new(Box::new(s), 0);
                 bc.last_used = expired_ts;
                 pool.push_back(bc);
             }
@@ -2538,7 +2678,7 @@ mod tests {
         let (fresh_s, _fresh_p) = tokio::io::duplex(16);
         ob_pool
             .shared
-            .release_conn(BufferedConn::new(Box::new(fresh_s)))
+            .release_conn(BufferedConn::new(Box::new(fresh_s), 0))
             .await;
         assert_eq!(
             ob_pool.shared.pool.lock().await.len(),

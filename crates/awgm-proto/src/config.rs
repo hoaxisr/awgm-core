@@ -2554,21 +2554,26 @@ impl Config {
                     ob.outbound_type == "masque" && !ob.to_endpoint_config().masque_uses_h2();
                 if matches!(
                     ob.outbound_type.as_str(),
-                    "hysteria2"
-                        | "tuic"
-                        | "wireguard"
-                        | "awg"
-                        | "desync"
-                        | "selector"
-                        | "urltest"
-                        | "fallback"
-                        | "block"
+                    "hysteria2" | "tuic" | "desync" | "selector" | "urltest" | "fallback" | "block"
                 ) || (ob.outbound_type == "naive" && ob.quic)
                     || mieru_udp
                     || masque_h3
                 {
                     bail!(
                         "outbound '{}' ({}) does not support detour '{}'",
+                        ob.tag,
+                        ob.outbound_type,
+                        detour
+                    );
+                }
+                if matches!(ob.outbound_type.as_str(), "wireguard" | "awg")
+                    && self.outbounds.iter().any(|target| {
+                        target.tag == detour
+                            && matches!(target.outbound_type.as_str(), "http" | "block")
+                    })
+                {
+                    bail!(
+                        "outbound '{}' ({}) detour '{}' does not support UDP",
                         ob.tag,
                         ob.outbound_type,
                         detour
@@ -2616,9 +2621,29 @@ impl Config {
                         detour
                     );
                 }
-                if ep.endpoint_type != "masque" || !ep.masque_uses_h2() {
+                if ep.endpoint_type == "masque" && !ep.masque_uses_h2() {
                     bail!(
-                        "endpoint '{}' ({}) does not support detour '{}' (only MASQUE HTTP/2 supports detour)",
+                        "endpoint '{}' (masque HTTP/3) does not support detour '{}'",
+                        ep.tag,
+                        detour
+                    );
+                }
+                if !matches!(ep.endpoint_type.as_str(), "wireguard" | "awg" | "masque") {
+                    bail!(
+                        "endpoint '{}' ({}) does not support detour '{}'",
+                        ep.tag,
+                        ep.endpoint_type,
+                        detour
+                    );
+                }
+                if matches!(ep.endpoint_type.as_str(), "wireguard" | "awg")
+                    && self.outbounds.iter().any(|target| {
+                        target.tag == detour
+                            && matches!(target.outbound_type.as_str(), "http" | "block")
+                    })
+                {
+                    bail!(
+                        "endpoint '{}' ({}) detour '{}' does not support UDP",
                         ep.tag,
                         ep.endpoint_type,
                         detour
@@ -3321,5 +3346,76 @@ mod tests {
             "endpoints": [{"type": "masque", "tag": "m-h3", "server": "162.159.198.1", "transport": "h3", "detour": "direct"}]
         }"#;
         assert!(Config::from_json_str(bad_masque_detour).is_err());
+
+        // WireGuard/AWG over MASQUE/WG detour must be accepted (in-memory cascade)
+        let wg_over_masque = format!(
+            r#"{{
+            "endpoints": [
+                {{
+                    "type": "masque", "tag": "warp-h3",
+                    "endpoint_v4": "162.159.198.1", "ipv4": "172.16.0.2", "transport": "h3"
+                }},
+                {{
+                    "type": "wireguard", "tag": "proton-no",
+                    "address": ["10.2.0.2/32"], "private_key": "{valid_key}",
+                    "detour": "warp-h3",
+                    "peers": [{{"address": "185.159.158.1", "port": 51820, "public_key": "{valid_key}"}}]
+                }}
+            ],
+            "outbounds": [
+                {{
+                    "type": "awg", "tag": "awg-cascade",
+                    "address": ["10.9.0.2/32"], "private_key": "{valid_key}",
+                    "detour": "proton-no",
+                    "peers": [{{"address": "198.51.100.1", "port": 51820, "public_key": "{valid_key}"}}]
+                }}
+            ]
+        }}"#
+        );
+        let cfg_cascade = Config::from_json_str(&wg_over_masque).unwrap();
+        assert_eq!(cfg_cascade.endpoints[1].detour.as_deref(), Some("warp-h3"));
+        assert_eq!(
+            cfg_cascade.outbounds[0].detour.as_deref(),
+            Some("proton-no")
+        );
+
+        // WireGuard detour cycle must be rejected
+        let wg_cycle = format!(
+            r#"{{
+            "endpoints": [
+                {{
+                    "type": "wireguard", "tag": "wg-a",
+                    "address": ["10.2.0.2/32"], "private_key": "{valid_key}",
+                    "detour": "wg-b",
+                    "peers": [{{"address": "1.2.3.4", "port": 51820, "public_key": "{valid_key}"}}]
+                }},
+                {{
+                    "type": "wireguard", "tag": "wg-b",
+                    "address": ["10.2.0.3/32"], "private_key": "{valid_key}",
+                    "detour": "wg-a",
+                    "peers": [{{"address": "5.6.7.8", "port": 51820, "public_key": "{valid_key}"}}]
+                }}
+            ]
+        }}"#
+        );
+        assert!(Config::from_json_str(&wg_cycle).is_err());
+
+        // WireGuard detour to HTTP (TCP-only) must be rejected
+        let wg_http = format!(
+            r#"{{
+            "outbounds": [
+                {{"type": "http", "tag": "http-only", "server": "127.0.0.1", "server_port": 8080}}
+            ],
+            "endpoints": [
+                {{
+                    "type": "wireguard", "tag": "wg-bad",
+                    "address": ["10.2.0.2/32"], "private_key": "{valid_key}",
+                    "detour": "http-only",
+                    "peers": [{{"address": "1.2.3.4", "port": 51820, "public_key": "{valid_key}"}}]
+                }}
+            ]
+        }}"#
+        );
+        assert!(Config::from_json_str(&wg_http).is_err());
     }
 }

@@ -37,7 +37,9 @@ use awgm_proto::{
     ProxyStream, TargetAddr,
 };
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{
+    DialOptions, bind_udp_with_opts, dial_udp_via_detour, resolve_target_with_opts,
+};
 use crate::ip_stack::{L3Dispatcher, L3Hub, VirtualIpConfig, VirtualIpStack};
 
 const NOISE_CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
@@ -72,6 +74,11 @@ const PADDING_MULTIPLE: usize = 16;
 const WG_BATCH_SIZE: usize = 64;
 const WG_PARALLEL_MIN_BATCH: usize = 4;
 const WG_CRYPTO_WORKER_STACK: usize = 128 * 1024;
+const DEFAULT_DIRECT_WG_MTU: u32 = 1408;
+const DEFAULT_DETOUR_WG_MTU: u32 = 1220;
+const DETOUR_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const DETOUR_MAX_BACKOFF: Duration = Duration::from_secs(10);
+const DETOUR_HEALTHY_RESET_SECS: u64 = 5;
 const WG_UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
 const CSPRNG_BUF_LEN: usize = 4096;
 /// Rekey ChaCha20 from its own keystream every 64 MiB (16,384 × 4 KiB refills),
@@ -1092,6 +1099,7 @@ struct PeerState {
     addr_idx: usize,
     dns_in_flight: bool,
     rehandshake_on_dns: bool,
+    rehandshake_on_transport: bool,
     next_dns_retry: Option<Instant>,
     dns_backoff: Duration,
     pending_hs: Option<PendingHandshake>,
@@ -1151,6 +1159,7 @@ impl PeerState {
             addr_idx: 0,
             dns_in_flight: false,
             rehandshake_on_dns: false,
+            rehandshake_on_transport: false,
             next_dns_retry: None,
             dns_backoff: Duration::from_secs(1),
             pending_hs: None,
@@ -1170,14 +1179,14 @@ impl PeerState {
         })
     }
 
-    fn current_addr(&self, udp: &UdpPair) -> Option<SocketAddr> {
+    fn current_addr(&self, transport: &WgTransport) -> Option<SocketAddr> {
         if self.resolved_addrs.is_empty() {
             return None;
         }
         for offset in 0..self.resolved_addrs.len() {
             let idx = (self.addr_idx + offset) % self.resolved_addrs.len();
             let sa = self.resolved_addrs[idx];
-            if udp.supports_addr(sa) {
+            if transport.supports_addr_family(sa) {
                 return Some(sa);
             }
         }
@@ -1714,13 +1723,6 @@ impl Drop for WireGuardOutbound {
 
 impl WireGuardOutbound {
     pub fn from_endpoint(ep: &EndpointConfig, dial_opts: DialOptions) -> Result<Self> {
-        if dial_opts.detour.is_some() {
-            bail!(
-                "{} '{}' does not support detour (raw UDP tunnel)",
-                ep.endpoint_type,
-                ep.tag
-            );
-        }
         let kind: &'static str = if ep.endpoint_type == "awg" {
             "AmneziaWG"
         } else {
@@ -1754,7 +1756,12 @@ impl WireGuardOutbound {
             );
         }
 
-        let mtu = ep.mtu.unwrap_or(1408).clamp(576, 9000) as usize;
+        let default_mtu = if dial_opts.detour.is_some() {
+            DEFAULT_DETOUR_WG_MTU
+        } else {
+            DEFAULT_DIRECT_WG_MTU
+        };
+        let mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
         let obf = AwgObfConfig::from_endpoint(ep)?;
 
         let mut peers = Vec::new();
@@ -1902,7 +1909,11 @@ impl WireGuardOutbound {
             peer_states.push(PeerState::new(&self.local_priv, pcfg, &self.obf)?);
         }
 
-        let udp = UdpPair::bind(&self.dial_opts)?;
+        let transport = if self.dial_opts.detour.is_some() {
+            WgTransport::disconnected_detour(&self.dial_opts)
+        } else {
+            WgTransport::Direct(UdpPair::bind(&self.dial_opts)?)
+        };
         let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
         let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(1024);
         let l3_hub = L3Hub::new(self.ip_cfg.clone(), tx_to_tunnel.clone());
@@ -1910,7 +1921,7 @@ impl WireGuardOutbound {
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
 
         let start_instant = Instant::now();
-        let initial_snap = build_snapshot(&udp, &peer_states, &self.obf);
+        let initial_snap = build_snapshot(&transport, &peer_states, &self.obf);
         let (snap_tx, snap_rx_tx) = watch::channel(initial_snap);
         let snap_rx_rx = snap_rx_tx.clone();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlEvent>(128);
@@ -1961,7 +1972,7 @@ impl WireGuardOutbound {
                 mtu,
                 obf,
                 dial_opts,
-                udp,
+                transport,
                 peer_states,
                 shared_peers,
                 snap_tx,
@@ -1997,7 +2008,14 @@ impl Outbound for WireGuardOutbound {
     }
 
     fn supports_udp(&self) -> bool {
+        if let Some(detour) = &self.dial_opts.detour {
+            return detour.supports_udp();
+        }
         true
+    }
+
+    fn detour_tag(&self) -> Option<&str> {
+        self.dial_opts.detour_tag()
     }
 
     fn supports_l3(&self) -> bool {
@@ -2528,15 +2546,200 @@ impl PeerFastEntry {
     }
 }
 
+#[derive(Clone)]
+struct DetourUdpState {
+    stream: Option<Arc<dyn PacketStream>>,
+    stream_id: u64,
+    bound_target: Option<SocketAddr>,
+    multiplexes: bool,
+    allow_v4: bool,
+    allow_v6: bool,
+}
+
+#[derive(Clone)]
+enum WgTransport {
+    Direct(UdpPair),
+    Detour(DetourUdpState),
+}
+
+impl WgTransport {
+    fn disconnected_detour(opts: &DialOptions) -> Self {
+        let (multiplexes, allow_v4, allow_v6) = opts
+            .detour
+            .as_ref()
+            .and_then(|d| d.resolve().ok())
+            .map(|ob| {
+                let (v4, v6) = if ob.supports_l3() {
+                    ob.l3_families()
+                } else {
+                    (true, true)
+                };
+                (ob.udp_multiplexes_targets(), v4, v6)
+            })
+            .unwrap_or((true, true, true));
+        Self::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            bound_target: None,
+            multiplexes,
+            allow_v4,
+            allow_v6,
+        })
+    }
+
+    fn is_detour(&self) -> bool {
+        matches!(self, Self::Detour(_))
+    }
+
+    fn detour_stream_id(&self) -> Option<u64> {
+        match self {
+            Self::Detour(det) if det.stream.is_some() => Some(det.stream_id),
+            _ => None,
+        }
+    }
+
+    fn supports_addr_family(&self, addr: SocketAddr) -> bool {
+        match self {
+            Self::Direct(udp) => udp.supports_addr(addr),
+            Self::Detour(det) => {
+                if addr.is_ipv6() {
+                    det.allow_v6
+                } else {
+                    det.allow_v4
+                }
+            }
+        }
+    }
+
+    fn is_ready_for(&self, addr: SocketAddr) -> bool {
+        match self {
+            Self::Direct(udp) => udp.supports_addr(addr),
+            Self::Detour(det) => {
+                self.supports_addr_family(addr)
+                    && det.stream.is_some()
+                    && (det.multiplexes || det.bound_target == Some(addr))
+            }
+        }
+    }
+
+    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        match self {
+            Self::Direct(udp) => udp.send_to(data, addr).await,
+            Self::Detour(det) => {
+                if !self.is_ready_for(addr) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "detour UDP stream not ready",
+                    ));
+                }
+                let Some(stream) = det.stream.as_ref() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "detour UDP stream disconnected",
+                    ));
+                };
+                let target = TargetAddr::Ip(addr);
+                stream.send_to(data, &target).await
+            }
+        }
+    }
+}
+
+fn is_fatal_detour_io_err(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::AddrNotAvailable
+    ) {
+        return false;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EMSGSIZE) {
+        return false;
+    }
+    true
+}
+
+fn resolve_detour_src_addr(src: TargetAddr, snap: &DataPlaneSnapshot) -> Option<SocketAddr> {
+    match src {
+        TargetAddr::Ip(sa) => Some(sa),
+        TargetAddr::Domain(host, port) => {
+            let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                return Some(SocketAddr::new(ip, port));
+            }
+            snap.peers
+                .iter()
+                .filter_map(|p| p.active_addr)
+                .find(|sa| sa.port() == port)
+                .or_else(|| snap.peers.first().and_then(|p| p.active_addr))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn send_transport_batch(
+    transport: &WgTransport,
+    bufs: &[Vec<u8>],
+    addrs: &[SocketAddr],
+    scratch_addrs: &mut Option<Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>>,
+) -> Option<u64> {
+    match transport {
+        WgTransport::Direct(udp) => {
+            let scratch = scratch_addrs.get_or_insert_with(alloc_zeroed_sockaddr_batch);
+            send_udp_batch(udp, bufs, addrs, scratch).await;
+            None
+        }
+        WgTransport::Detour(det) => send_detour_batch(det, bufs, addrs).await,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn send_transport_batch(
+    transport: &WgTransport,
+    bufs: &[Vec<u8>],
+    addrs: &[SocketAddr],
+) -> Option<u64> {
+    match transport {
+        WgTransport::Direct(udp) => {
+            send_udp_batch(udp, bufs, addrs).await;
+            None
+        }
+        WgTransport::Detour(det) => send_detour_batch(det, bufs, addrs).await,
+    }
+}
+
+async fn send_detour_batch(
+    det: &DetourUdpState,
+    bufs: &[Vec<u8>],
+    addrs: &[SocketAddr],
+) -> Option<u64> {
+    let stream = det.stream.as_ref()?;
+    for (buf, &addr) in bufs.iter().zip(addrs.iter()) {
+        if !det.multiplexes && det.bound_target != Some(addr) {
+            continue;
+        }
+        let target = TargetAddr::Ip(addr);
+        if let Err(e) = stream.send_to(buf, &target).await
+            && is_fatal_detour_io_err(&e)
+        {
+            return Some(det.stream_id);
+        }
+    }
+    None
+}
+
 struct DataPlaneSnapshot {
-    udp: UdpPair,
+    transport: WgTransport,
     has_reserved: bool,
     any_pending_hs: bool,
     peers: Vec<PeerFastEntry>,
 }
 
 fn build_snapshot(
-    udp: &UdpPair,
+    transport: &WgTransport,
     peers: &[PeerState],
     obf: &AwgObfConfig,
 ) -> Arc<DataPlaneSnapshot> {
@@ -2547,7 +2750,7 @@ fn build_snapshot(
         .map(|p| PeerFastEntry {
             allowed_ips: p.cfg.allowed_ips.clone(),
             reserved: p.cfg.reserved,
-            active_addr: p.current_addr(udp),
+            active_addr: p.current_addr(transport),
             roam_notified: AtomicBool::new(false),
             current: p.current.as_ref().map(Arc::clone),
             previous: p.previous.as_ref().map(Arc::clone),
@@ -2555,7 +2758,7 @@ fn build_snapshot(
         })
         .collect();
     Arc::new(DataPlaneSnapshot {
-        udp: udp.clone(),
+        transport: transport.clone(),
         has_reserved,
         any_pending_hs,
         peers: fast_peers,
@@ -2564,11 +2767,11 @@ fn build_snapshot(
 
 fn publish_snapshot(
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
-    udp: &UdpPair,
+    transport: &WgTransport,
     peers: &[PeerState],
     obf: &AwgObfConfig,
 ) {
-    let _ = snap_tx.send(build_snapshot(udp, peers, obf));
+    let _ = snap_tx.send(build_snapshot(transport, peers, obf));
 }
 
 enum CtrlEvent {
@@ -2581,6 +2784,9 @@ enum CtrlEvent {
         peer_idx: usize,
         src_addr: SocketAddr,
         local_index: u32,
+    },
+    DetourClosed {
+        stream_id: u64,
     },
 }
 
@@ -3210,7 +3416,7 @@ async fn run_tx_worker(
         .collect();
     let mut wire_addrs: Vec<SocketAddr> = Vec::with_capacity(WG_BATCH_SIZE);
     #[cfg(target_os = "linux")]
-    let mut scratch_addrs = alloc_zeroed_sockaddr_batch();
+    let mut scratch_addrs: Option<Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>> = None;
     let pool = WgCryptoPool::global();
 
     loop {
@@ -3255,7 +3461,7 @@ async fn run_tx_worker(
                 if let Some(kp) = peer.current.as_ref()
                     && !kp.is_expired()
                     && let Some(addr) = peer.active_addr
-                    && snap.udp.supports_addr(addr)
+                    && snap.transport.is_ready_for(addr)
                 {
                     let Some(nonce_val) = kp.next_send_nonce() else {
                         let _ = stage_tx.try_send((peer_idx, pkt));
@@ -3335,7 +3541,7 @@ async fn run_tx_worker(
                 if let Some(kp) = peer.current.as_ref()
                     && !kp.is_expired()
                     && let Some(addr) = peer.active_addr
-                    && snap.udp.supports_addr(addr)
+                    && snap.transport.is_ready_for(addr)
                 {
                     match encrypt_transport_into(
                         kp,
@@ -3373,20 +3579,23 @@ async fn run_tx_worker(
 
         if wire_count > 0 {
             #[cfg(target_os = "linux")]
-            send_udp_batch(
-                &snap.udp,
+            let failed_sid = send_transport_batch(
+                &snap.transport,
                 &wire_bufs[..wire_count],
                 &wire_addrs[..wire_count],
                 &mut scratch_addrs,
             )
             .await;
             #[cfg(not(target_os = "linux"))]
-            send_udp_batch(
-                &snap.udp,
+            let failed_sid = send_transport_batch(
+                &snap.transport,
                 &wire_bufs[..wire_count],
                 &wire_addrs[..wire_count],
             )
             .await;
+            if let Some(stream_id) = failed_sid {
+                let _ = ctrl_tx.try_send(CtrlEvent::DetourClosed { stream_id });
+            }
         }
     }
 }
@@ -3484,97 +3693,232 @@ async fn run_rx_worker(
 ) {
     let obf = Arc::new(obf);
     let mut snap = snap_rx.borrow_and_update().clone();
+    let max_pad = obf.s4.max(obf.s2).max(obf.s3);
+    let detour_pkt_cap = (mtu + max_pad + 512).clamp(4096, 65_536);
+    let mut detour_buf: Option<Vec<u8>> = None;
+    let mut closed_stream_id: Option<u64> = None;
     #[cfg(target_os = "linux")]
-    let mut rx_bufs = {
-        let max_pad = obf.s4.max(obf.s2).max(obf.s3);
-        let pkt_cap = (mtu + max_pad + 512).clamp(2560, 65_536);
-        RxBatchBuffers::new(pkt_cap)
-    };
+    let mut rx_bufs: Option<RxBatchBuffers> = None;
+    #[cfg(target_os = "linux")]
+    let linux_pkt_cap = (mtu + max_pad + 512).clamp(2560, 65_536);
     #[cfg(not(target_os = "linux"))]
-    let mut udp_buf_v4 =
-        vec![0u8; (mtu + obf.s4.max(obf.s2).max(obf.s3) + 512).clamp(4096, 65_536)];
+    let mut udp_buf_v4: Option<Vec<u8>> = None;
     #[cfg(not(target_os = "linux"))]
-    let mut udp_buf_v6 = vec![0u8; udp_buf_v4.len()];
+    let mut udp_buf_v6: Option<Vec<u8>> = None;
 
     loop {
-        #[cfg(target_os = "linux")]
-        {
-            tokio::select! {
-                changed = snap_rx.changed() => {
-                    if changed.is_err() {
+        match &snap.transport {
+            WgTransport::Detour(det) => {
+                let active_stream = det
+                    .stream
+                    .as_ref()
+                    .filter(|_| closed_stream_id != Some(det.stream_id))
+                    .cloned();
+                if let Some(stream) = active_stream {
+                    let sid = det.stream_id;
+                    let buf = detour_buf.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
+                    tokio::select! {
+                        changed = snap_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            snap = snap_rx.borrow_and_update().clone();
+                        }
+                        recv_res = stream.recv_from(buf) => {
+                            match recv_res {
+                                Ok((n, src_target)) => {
+                                    if snap_rx.has_changed().unwrap_or(false) {
+                                        snap = snap_rx.borrow_and_update().clone();
+                                    }
+                                    if let Some(src_addr) = resolve_detour_src_addr(src_target, &snap) {
+                                        handle_rx_datagram(
+                                            &mut buf[..n],
+                                            src_addr,
+                                            &snap,
+                                            &obf,
+                                            &inbound_disp,
+                                            &ctrl_tx,
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    if is_fatal_detour_io_err(&e) {
+                                        closed_stream_id = Some(sid);
+                                        tokio::select! {
+                                            _ = ctrl_tx.send(CtrlEvent::DetourClosed { stream_id: sid }) => {}
+                                            changed = snap_rx.changed() => {
+                                                if changed.is_err() {
+                                                    break;
+                                                }
+                                                snap = snap_rx.borrow_and_update().clone();
+                                            }
+                                        }
+                                    } else {
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if snap_rx.changed().await.is_err() {
                         break;
                     }
                     snap = snap_rx.borrow_and_update().clone();
                 }
-                res = wait_readable_opt(snap.udp.v4.as_deref()) => {
-                    if res.is_err() {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    if snap_rx.has_changed().unwrap_or(false) {
-                        snap = snap_rx.borrow_and_update().clone();
-                    }
-                    if let Some(sock) = snap.udp.v4.clone() {
-                        for _ in 0..8 {
-                            match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), &mut rx_bufs)) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if snap_rx.has_changed().unwrap_or(false) {
-                                        snap = snap_rx.borrow_and_update().clone();
-                                    }
-                                    process_rx_batch(
-                                        &mut rx_bufs,
-                                        n,
-                                        &snap,
-                                        &obf,
-                                        &inbound_disp,
-                                        &ctrl_tx,
-                                    );
-                                    if !snap.udp.v4.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sock)) {
-                                        break;
+            }
+            WgTransport::Direct(udp) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let v4 = udp.v4.clone();
+                    let v6 = udp.v6.clone();
+                    tokio::select! {
+                        changed = snap_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            snap = snap_rx.borrow_and_update().clone();
+                        }
+                        res = wait_readable_opt(v4.as_deref()) => {
+                            if res.is_err() {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            if snap_rx.has_changed().unwrap_or(false) {
+                                snap = snap_rx.borrow_and_update().clone();
+                            }
+                            if let WgTransport::Direct(cur_udp) = &snap.transport
+                                && let Some(sock) = cur_udp.v4.clone()
+                            {
+                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(linux_pkt_cap));
+                                for _ in 0..8 {
+                                    match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if snap_rx.has_changed().unwrap_or(false) {
+                                                snap = snap_rx.borrow_and_update().clone();
+                                            }
+                                            process_rx_batch(
+                                                bufs,
+                                                n,
+                                                &snap,
+                                                &obf,
+                                                &inbound_disp,
+                                                &ctrl_tx,
+                                            );
+                                            let still_same = matches!(
+                                                &snap.transport,
+                                                WgTransport::Direct(u) if u.v4.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sock))
+                                            );
+                                            if !still_same {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                        Err(_) => {
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            break;
+                                        }
                                     }
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                    break;
+                            }
+                        }
+                        res = wait_readable_opt(v6.as_deref()) => {
+                            if res.is_err() {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            if snap_rx.has_changed().unwrap_or(false) {
+                                snap = snap_rx.borrow_and_update().clone();
+                            }
+                            if let WgTransport::Direct(cur_udp) = &snap.transport
+                                && let Some(sock) = cur_udp.v6.clone()
+                            {
+                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(linux_pkt_cap));
+                                for _ in 0..8 {
+                                    match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if snap_rx.has_changed().unwrap_or(false) {
+                                                snap = snap_rx.borrow_and_update().clone();
+                                            }
+                                            process_rx_batch(
+                                                bufs,
+                                                n,
+                                                &snap,
+                                                &obf,
+                                                &inbound_disp,
+                                                &ctrl_tx,
+                                            );
+                                            let still_same = matches!(
+                                                &snap.transport,
+                                                WgTransport::Direct(u) if u.v6.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sock))
+                                            );
+                                            if !still_same {
+                                                break;
+                                            }
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                        Err(_) => {
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                res = wait_readable_opt(snap.udp.v6.as_deref()) => {
-                    if res.is_err() {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    if snap_rx.has_changed().unwrap_or(false) {
-                        snap = snap_rx.borrow_and_update().clone();
-                    }
-                    if let Some(sock) = snap.udp.v6.clone() {
-                        for _ in 0..8 {
-                            match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), &mut rx_bufs)) {
-                                Ok(0) => break,
-                                Ok(n) => {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let v4 = udp.v4.clone();
+                    let v6 = udp.v6.clone();
+                    let buf_v4 = udp_buf_v4.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
+                    let buf_v6 = udp_buf_v6.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
+                    tokio::select! {
+                        changed = snap_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            snap = snap_rx.borrow_and_update().clone();
+                        }
+                        recv_res = recv_udp_opt(v4.as_deref(), buf_v4) => {
+                            match recv_res {
+                                Ok((n, src_addr)) => {
                                     if snap_rx.has_changed().unwrap_or(false) {
                                         snap = snap_rx.borrow_and_update().clone();
                                     }
-                                    process_rx_batch(
-                                        &mut rx_bufs,
-                                        n,
+                                    handle_rx_datagram(
+                                        &mut buf_v4[..n],
+                                        src_addr,
                                         &snap,
                                         &obf,
                                         &inbound_disp,
                                         &ctrl_tx,
                                     );
-                                    if !snap.udp.v6.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sock)) {
-                                        break;
-                                    }
                                 }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                                 Err(_) => {
                                     tokio::time::sleep(Duration::from_millis(50)).await;
-                                    break;
+                                }
+                            }
+                        }
+                        recv_res = recv_udp_opt(v6.as_deref(), buf_v6) => {
+                            match recv_res {
+                                Ok((n, src_addr)) => {
+                                    if snap_rx.has_changed().unwrap_or(false) {
+                                        snap = snap_rx.borrow_and_update().clone();
+                                    }
+                                    handle_rx_datagram(
+                                        &mut buf_v6[..n],
+                                        src_addr,
+                                        &snap,
+                                        &obf,
+                                        &inbound_disp,
+                                        &ctrl_tx,
+                                    );
+                                }
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
                                 }
                             }
                         }
@@ -3582,56 +3926,194 @@ async fn run_rx_worker(
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            tokio::select! {
-                changed = snap_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    snap = snap_rx.borrow_and_update().clone();
-                }
-                recv_res = recv_udp_opt(snap.udp.v4.as_deref(), &mut udp_buf_v4) => {
-                    match recv_res {
-                        Ok((n, src_addr)) => {
-                            if snap_rx.has_changed().unwrap_or(false) {
-                                snap = snap_rx.borrow_and_update().clone();
-                            }
-                            handle_rx_datagram(
-                                &mut udp_buf_v4[..n],
-                                src_addr,
-                                &snap,
-                                &obf,
-                                &inbound_disp,
-                                &ctrl_tx,
-                            );
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                    }
-                }
-                recv_res = recv_udp_opt(snap.udp.v6.as_deref(), &mut udp_buf_v6) => {
-                    match recv_res {
-                        Ok((n, src_addr)) => {
-                            if snap_rx.has_changed().unwrap_or(false) {
-                                snap = snap_rx.borrow_and_update().clone();
-                            }
-                            handle_rx_datagram(
-                                &mut udp_buf_v6[..n],
-                                src_addr,
-                                &snap,
-                                &obf,
-                                &inbound_disp,
-                                &ctrl_tx,
-                            );
-                        }
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                    }
-                }
+    }
+}
+
+struct DetourDialResult {
+    dial_epoch: u64,
+    outcome: Result<(Box<dyn PacketStream>, bool, bool, bool)>,
+    bound_target: Option<SocketAddr>,
+}
+
+struct DetourCtrlState {
+    dial_tasks: tokio::task::JoinSet<DetourDialResult>,
+    dial_epoch: u64,
+    in_flight: bool,
+    backoff: Duration,
+    next_retry: Option<Instant>,
+    connected_at: Option<Instant>,
+}
+
+impl DetourCtrlState {
+    fn new() -> Self {
+        Self {
+            dial_tasks: tokio::task::JoinSet::new(),
+            dial_epoch: 0,
+            in_flight: false,
+            backoff: DETOUR_INITIAL_BACKOFF,
+            next_retry: None,
+            connected_at: None,
+        }
+    }
+
+    fn reset_for_redial(&mut self) {
+        self.dial_tasks.abort_all();
+        self.dial_epoch = self.dial_epoch.wrapping_add(1);
+        self.in_flight = false;
+        self.backoff = DETOUR_INITIAL_BACKOFF;
+        self.next_retry = None;
+        self.connected_at = None;
+    }
+}
+
+fn has_active_or_waiting_peer(peers: &[PeerState]) -> bool {
+    peers.iter().any(|p| {
+        p.current.is_some()
+            || p.pending_hs.is_some()
+            || p.rehandshake_on_transport
+            || p.rehandshake_on_dns
+            || !p.staged.is_empty()
+            || p.next_persistent_keepalive.is_some()
+    })
+}
+
+fn select_detour_dial_target(transport: &WgTransport, peers: &[PeerState]) -> Option<SocketAddr> {
+    peers
+        .iter()
+        .find(|p| {
+            !p.staged.is_empty()
+                || p.rehandshake_on_transport
+                || p.rekey_requested()
+                || (p.needs_handshake() && p.next_persistent_keepalive.is_some())
+        })
+        .and_then(|p| p.current_addr(transport))
+        .or_else(|| peers.iter().find_map(|p| p.current_addr(transport)))
+}
+
+fn schedule_detour_dial(
+    transport: &WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
+    peers: &mut [PeerState],
+    dial_opts: &DialOptions,
+    dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
+    force_now: bool,
+) {
+    if !transport.is_detour() || detour_ctrl.in_flight {
+        return;
+    }
+    if !force_now && detour_ctrl.next_retry.is_some_and(|t| Instant::now() < t) {
+        return;
+    }
+    let Some(detour) = dial_opts.detour.as_ref() else {
+        return;
+    };
+    let multiplexes_hint = detour.udp_multiplexes_targets();
+    let resolved_addr = select_detour_dial_target(transport, peers);
+    if !multiplexes_hint && resolved_addr.is_none() {
+        for (peer_idx, peer) in peers.iter_mut().enumerate() {
+            if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
+                schedule_peer_dns(peer_idx, peer, dial_opts, dns_tasks);
             }
+        }
+        return;
+    }
+    let dial_target = resolved_addr
+        .map(TargetAddr::Ip)
+        .or_else(|| peers.first().map(|p| p.cfg.endpoint_target.clone()))
+        .unwrap_or_else(|| TargetAddr::Ip(SocketAddr::from(([0, 0, 0, 0], 0))));
+    detour_ctrl.in_flight = true;
+    detour_ctrl.next_retry = None;
+    let dial_epoch = detour_ctrl.dial_epoch;
+    let opts = dial_opts.clone();
+    detour_ctrl.dial_tasks.spawn(async move {
+        let outcome = async {
+            let Some(det) = opts.detour.as_ref() else {
+                bail!("missing detour target");
+            };
+            let ob = det.resolve()?;
+            if !ob.supports_udp() {
+                bail!("detour '{}' ({}) does not support UDP", ob.tag(), ob.kind());
+            }
+            let multiplexes = ob.udp_multiplexes_targets();
+            let (allow_v4, allow_v6) = if ob.supports_l3() {
+                ob.l3_families()
+            } else {
+                (true, true)
+            };
+            if !multiplexes && resolved_addr.is_none() {
+                bail!(
+                    "non-multiplexing detour '{}' requires a resolved peer IP address",
+                    ob.tag()
+                );
+            }
+            let stream = dial_udp_via_detour(&dial_target, &opts).await?;
+            Ok((stream, multiplexes, allow_v4, allow_v6))
+        }
+        .await;
+        DetourDialResult {
+            dial_epoch,
+            outcome,
+            bound_target: resolved_addr,
+        }
+    });
+}
+
+fn handle_detour_closed(
+    tag: &str,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
+    peers: &[PeerState],
+    snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
+    obf: &AwgObfConfig,
+    stream_id: u64,
+) {
+    let closed = match transport {
+        WgTransport::Detour(det) if det.stream.is_some() && det.stream_id == stream_id => {
+            det.stream = None;
+            det.bound_target = None;
+            det.stream_id = det.stream_id.wrapping_add(1);
+            true
+        }
+        _ => false,
+    };
+    if !closed {
+        return;
+    }
+    if detour_ctrl
+        .connected_at
+        .is_some_and(|t| t.elapsed() >= Duration::from_secs(DETOUR_HEALTHY_RESET_SECS))
+    {
+        detour_ctrl.backoff = DETOUR_INITIAL_BACKOFF;
+    }
+    detour_ctrl.connected_at = None;
+    publish_snapshot(snap_tx, transport, peers, obf);
+    log::debug!("WG '{tag}': detour UDP stream #{stream_id} closed");
+    if has_active_or_waiting_peer(peers) && !detour_ctrl.in_flight {
+        detour_ctrl.next_retry = Some(Instant::now() + detour_ctrl.backoff);
+        detour_ctrl.backoff = (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_control_packet(
+    tag: &str,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
+    peers: &[PeerState],
+    snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
+    obf: &AwgObfConfig,
+    data: &[u8],
+    addr: SocketAddr,
+) -> bool {
+    match transport.send_to(data, addr).await {
+        Ok(_) => true,
+        Err(e) => {
+            if is_fatal_detour_io_err(&e)
+                && let Some(sid) = transport.detour_stream_id()
+            {
+                handle_detour_closed(tag, transport, detour_ctrl, peers, snap_tx, obf, sid);
+            }
+            false
         }
     }
 }
@@ -3644,7 +4126,7 @@ async fn run_wg_control(
     mtu: usize,
     obf: AwgObfConfig,
     dial_opts: DialOptions,
-    mut udp: UdpPair,
+    mut transport: WgTransport,
     mut peers: Vec<PeerState>,
     shared_peers: Arc<StdRwLock<Vec<PeerConfig>>>,
     snap_tx: watch::Sender<Arc<DataPlaneSnapshot>>,
@@ -3664,7 +4146,8 @@ async fn run_wg_control(
     let cps_counter = AtomicU32::new(0);
     let mut dns_tasks: tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)> =
         tokio::task::JoinSet::new();
-    let mut hs_emit_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut hs_emit_tasks: tokio::task::JoinSet<Option<u64>> = tokio::task::JoinSet::new();
+    let mut detour_ctrl = DetourCtrlState::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -3673,7 +4156,19 @@ async fn run_wg_control(
     net_notified.as_mut().enable();
 
     loop {
-        while hs_emit_tasks.try_join_next().is_some() {}
+        while let Some(res) = hs_emit_tasks.try_join_next() {
+            if let Ok(Some(failed_sid)) = res {
+                handle_detour_closed(
+                    &tag,
+                    &mut transport,
+                    &mut detour_ctrl,
+                    &peers,
+                    &snap_tx,
+                    &obf,
+                    failed_sid,
+                );
+            }
+        }
 
         let cur_epoch = net_epoch.load(Ordering::Acquire);
         let cur_swap_epoch = swap_epoch.load(Ordering::Acquire);
@@ -3700,6 +4195,7 @@ async fn run_wg_control(
                     let was_active = peer.current.is_some()
                         || peer.pending_hs.is_some()
                         || peer.rehandshake_on_dns
+                        || peer.rehandshake_on_transport
                         || !peer.staged.is_empty()
                         || peer.next_persistent_keepalive.is_some();
                     peer0_was_active_before_swap = was_active;
@@ -3725,6 +4221,7 @@ async fn run_wg_control(
                     peer.addr_idx = 0;
                     peer.dns_in_flight = false;
                     peer.rehandshake_on_dns = false;
+                    peer.rehandshake_on_transport = false;
                     peer.dns_backoff = Duration::from_secs(1);
                     peer.next_dns_retry = None;
                     peer.current = None;
@@ -3736,32 +4233,56 @@ async fn run_wg_control(
                 }
                 has_reserved =
                     obf.reserved.is_some() || peers.iter().any(|p| p.cfg.reserved.is_some());
-                publish_snapshot(&snap_tx, &udp, &peers, &obf);
 
                 if !net_changed {
+                    let peer0_addr = peers.first().and_then(|p| p.current_addr(&transport));
+                    if let WgTransport::Detour(det) = &mut transport
+                        && !det.multiplexes
+                        && det.bound_target != peer0_addr
+                    {
+                        det.stream = None;
+                        det.bound_target = None;
+                        det.stream_id = det.stream_id.wrapping_add(1);
+                        detour_ctrl.reset_for_redial();
+                    }
+                    publish_snapshot(&snap_tx, &transport, &peers, &obf);
+
                     if let Some(peer) = peers.first_mut() {
                         if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
                             schedule_peer_dns(0, peer, &dial_opts, &mut dns_tasks);
                         }
                         if peer0_was_active_before_swap {
-                            if peer.current_addr(&udp).is_none() {
-                                peer.rehandshake_on_dns = true;
+                            if let Some(addr) = peer.current_addr(&transport) {
+                                if transport.is_ready_for(addr) {
+                                    let _ = initiate_peer_handshake(
+                                        &tag,
+                                        &mut transport,
+                                        &mut detour_ctrl,
+                                        0,
+                                        &mut peers,
+                                        &local_pub,
+                                        &obf,
+                                        &dial_opts,
+                                        &mut clock,
+                                        &cps_counter,
+                                        &mut dns_tasks,
+                                        &mut hs_emit_tasks,
+                                        &snap_tx,
+                                    )
+                                    .await;
+                                } else {
+                                    peer.rehandshake_on_transport = true;
+                                    schedule_detour_dial(
+                                        &transport,
+                                        &mut detour_ctrl,
+                                        &mut peers,
+                                        &dial_opts,
+                                        &mut dns_tasks,
+                                        true,
+                                    );
+                                }
                             } else {
-                                let _ = initiate_peer_handshake(
-                                    &tag,
-                                    &udp,
-                                    0,
-                                    &mut peers,
-                                    &local_pub,
-                                    &obf,
-                                    &dial_opts,
-                                    &mut clock,
-                                    &cps_counter,
-                                    &mut dns_tasks,
-                                    &mut hs_emit_tasks,
-                                    &snap_tx,
-                                )
-                                .await;
+                                peer.rehandshake_on_dns = true;
                             }
                         }
                     }
@@ -3773,22 +4294,34 @@ async fn run_wg_control(
                             }
                         }
                     }
+                } else {
+                    publish_snapshot(&snap_tx, &transport, &peers, &obf);
                 }
             }
 
             if net_changed {
-                match UdpPair::bind(&dial_opts) {
-                    Ok(fresh_udp) => {
-                        udp = fresh_udp;
-                        log::info!("WG '{tag}': rebound UDP sockets after network change");
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "WG '{tag}': UDP rebind after network change failed: {e:#}; keeping existing sockets"
-                        );
+                match &mut transport {
+                    WgTransport::Direct(udp) => match UdpPair::bind(&dial_opts) {
+                        Ok(fresh_udp) => {
+                            *udp = fresh_udp;
+                            log::info!("WG '{tag}': rebound UDP sockets after network change");
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "WG '{tag}': UDP rebind after network change failed: {e:#}; keeping existing sockets"
+                            );
+                        }
+                    },
+                    WgTransport::Detour(det) => {
+                        det.stream = None;
+                        det.bound_target = None;
+                        det.stream_id = det.stream_id.wrapping_add(1);
+                        detour_ctrl.reset_for_redial();
+                        log::info!("WG '{tag}': resetting detour UDP stream after network change");
                     }
                 }
-                publish_snapshot(&snap_tx, &udp, &peers, &obf);
+                publish_snapshot(&snap_tx, &transport, &peers, &obf);
+                let mut need_detour_redial = false;
                 let peer_count = peers.len();
                 for peer_idx in 0..peer_count {
                     let was_active = {
@@ -3800,6 +4333,7 @@ async fn run_wg_control(
                             || peer.current.is_some()
                             || peer.pending_hs.is_some()
                             || peer.rehandshake_on_dns
+                            || peer.rehandshake_on_transport
                             || !peer.staged.is_empty()
                             || peer.next_persistent_keepalive.is_some();
                         if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
@@ -3814,28 +4348,44 @@ async fn run_wg_control(
                         active
                     };
                     if was_active {
-                        if peers[peer_idx].current_addr(&udp).is_none() {
-                            peers[peer_idx].rehandshake_on_dns = true;
+                        if let Some(addr) = peers[peer_idx].current_addr(&transport) {
+                            if transport.is_ready_for(addr) {
+                                let _ = initiate_peer_handshake(
+                                    &tag,
+                                    &mut transport,
+                                    &mut detour_ctrl,
+                                    peer_idx,
+                                    &mut peers,
+                                    &local_pub,
+                                    &obf,
+                                    &dial_opts,
+                                    &mut clock,
+                                    &cps_counter,
+                                    &mut dns_tasks,
+                                    &mut hs_emit_tasks,
+                                    &snap_tx,
+                                )
+                                .await;
+                            } else {
+                                peers[peer_idx].rehandshake_on_transport = true;
+                                need_detour_redial = true;
+                            }
                         } else {
-                            let _ = initiate_peer_handshake(
-                                &tag,
-                                &udp,
-                                peer_idx,
-                                &mut peers,
-                                &local_pub,
-                                &obf,
-                                &dial_opts,
-                                &mut clock,
-                                &cps_counter,
-                                &mut dns_tasks,
-                                &mut hs_emit_tasks,
-                                &snap_tx,
-                            )
-                            .await;
+                            peers[peer_idx].rehandshake_on_dns = true;
                         }
                     }
                 }
-                publish_snapshot(&snap_tx, &udp, &peers, &obf);
+                if need_detour_redial {
+                    schedule_detour_dial(
+                        &transport,
+                        &mut detour_ctrl,
+                        &mut peers,
+                        &dial_opts,
+                        &mut dns_tasks,
+                        true,
+                    );
+                }
+                publish_snapshot(&snap_tx, &transport, &peers, &obf);
             }
             continue;
         }
@@ -3845,6 +4395,132 @@ async fn run_wg_control(
                 net_notified.set(net_change.notified());
                 net_notified.as_mut().enable();
             }
+            Some(hs_res) = hs_emit_tasks.join_next(), if !hs_emit_tasks.is_empty() => {
+                if let Ok(Some(failed_sid)) = hs_res {
+                    handle_detour_closed(
+                        &tag,
+                        &mut transport,
+                        &mut detour_ctrl,
+                        &peers,
+                        &snap_tx,
+                        &obf,
+                        failed_sid,
+                    );
+                }
+            }
+            Some(dial_join) = detour_ctrl.dial_tasks.join_next(), if !detour_ctrl.dial_tasks.is_empty() => {
+                match dial_join {
+                    Ok(res) if res.dial_epoch == detour_ctrl.dial_epoch => {
+                        detour_ctrl.in_flight = false;
+                        match res.outcome {
+                            Ok((stream, multiplexes, allow_v4, allow_v6)) => {
+                                if let WgTransport::Detour(det) = &mut transport {
+                                    det.stream = Some(Arc::from(stream));
+                                    det.stream_id = det.stream_id.wrapping_add(1);
+                                    det.bound_target = res.bound_target;
+                                    det.multiplexes = multiplexes;
+                                    det.allow_v4 = allow_v4;
+                                    det.allow_v6 = allow_v6;
+                                }
+                                detour_ctrl.connected_at = Some(Instant::now());
+                                detour_ctrl.next_retry = None;
+                                publish_snapshot(&snap_tx, &transport, &peers, &obf);
+                                log::debug!(
+                                    "WG '{tag}': detour UDP stream connected (mux={multiplexes}, v4={allow_v4}, v6={allow_v6})"
+                                );
+
+                                let peer_count = peers.len();
+                                for peer_idx in 0..peer_count {
+                                    let want_rehs =
+                                        std::mem::take(&mut peers[peer_idx].rehandshake_on_transport);
+                                    let needs_hs = peers[peer_idx].needs_handshake();
+                                    let has_work = !peers[peer_idx].staged.is_empty()
+                                        || peers[peer_idx].next_persistent_keepalive.is_some()
+                                        || peers[peer_idx].rekey_requested();
+                                    let Some(addr) = peers[peer_idx].current_addr(&transport) else {
+                                        if want_rehs || has_work {
+                                            peers[peer_idx].rehandshake_on_dns = true;
+                                            schedule_peer_dns(
+                                                peer_idx,
+                                                &mut peers[peer_idx],
+                                                &dial_opts,
+                                                &mut dns_tasks,
+                                            );
+                                        }
+                                        continue;
+                                    };
+                                    if !transport.is_ready_for(addr) {
+                                        if want_rehs {
+                                            peers[peer_idx].rehandshake_on_transport = true;
+                                        }
+                                        continue;
+                                    }
+                                    if want_rehs || (has_work && needs_hs) {
+                                        if want_rehs || peers[peer_idx].pending_hs.is_none() {
+                                            peers[peer_idx].pending_hs = None;
+                                            peers[peer_idx].hs_attempts = 0;
+                                            peers[peer_idx].max_hs_attempts =
+                                                rng.pick_range(obf.max_handshake_attempts).max(1);
+                                            let _ = initiate_peer_handshake(
+                                                &tag,
+                                                &mut transport,
+                                                &mut detour_ctrl,
+                                                peer_idx,
+                                                &mut peers,
+                                                &local_pub,
+                                                &obf,
+                                                &dial_opts,
+                                                &mut clock,
+                                                &cps_counter,
+                                                &mut dns_tasks,
+                                                &mut hs_emit_tasks,
+                                                &snap_tx,
+                                            )
+                                            .await;
+                                        }
+                                    } else if !peers[peer_idx].staged.is_empty() {
+                                        let now_sec = elapsed_sec_nonzero(start_instant);
+                                        while let Some(staged_pkt) =
+                                            peers[peer_idx].staged.pop_front()
+                                        {
+                                            if let Ok(Some(wire)) = peers[peer_idx]
+                                                .encrypt_transport_with_rng(
+                                                    &staged_pkt,
+                                                    mtu,
+                                                    &obf,
+                                                    &mut rng,
+                                                    now_sec,
+                                                )
+                                                && !send_control_packet(
+                                                    &tag,
+                                                    &mut transport,
+                                                    &mut detour_ctrl,
+                                                    &peers,
+                                                    &snap_tx,
+                                                    &obf,
+                                                    &wire,
+                                                    addr,
+                                                )
+                                                .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("WG '{tag}': detour UDP dial failed: {e:#}");
+                                detour_ctrl.next_retry =
+                                    Some(Instant::now() + detour_ctrl.backoff);
+                                detour_ctrl.backoff =
+                                    (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             maybe_staged = stage_rx.recv() => {
                 let Some((peer_idx, pkt)) = maybe_staged else {
                     break;
@@ -3853,7 +4529,8 @@ async fn run_wg_control(
                     let now_sec = elapsed_sec_nonzero(start_instant);
                     handle_staged_outbound_packet(
                         &tag,
-                        &udp,
+                        &mut transport,
+                        &mut detour_ctrl,
                         peer_idx,
                         &mut peers,
                         pkt,
@@ -3879,9 +4556,10 @@ async fn run_wg_control(
                 let now_sec = elapsed_sec_nonzero(start_instant);
                 match ev {
                     CtrlEvent::HandshakePacket { raw, src_addr } => {
-                        process_handshake_udp_packet(
+                        let established = process_handshake_udp_packet(
                             &tag,
-                            &udp,
+                            &mut transport,
+                            &mut detour_ctrl,
                             &raw,
                             src_addr,
                             &local_priv,
@@ -3895,12 +4573,16 @@ async fn run_wg_control(
                             now_sec,
                         )
                         .await;
+                        if established && transport.is_detour() {
+                            detour_ctrl.backoff = DETOUR_INITIAL_BACKOFF;
+                        }
                     }
                     CtrlEvent::NeedRekey(peer_idx) => {
                         if peer_idx < peers.len() {
                             trigger_rekey_if_needed(
                                 &tag,
-                                &udp,
+                                &mut transport,
+                                &mut detour_ctrl,
                                 peer_idx,
                                 &mut peers,
                                 &local_pub,
@@ -3914,6 +4596,7 @@ async fn run_wg_control(
                             )
                             .await;
                             if peers[peer_idx].pending_hs.is_none()
+                                && !peers[peer_idx].rehandshake_on_transport
                                 && let Some(kp) = peers[peer_idx].current.as_ref()
                             {
                                 kp.rekey_notified.store(false, Ordering::Relaxed);
@@ -3925,14 +4608,32 @@ async fn run_wg_control(
                         src_addr,
                         local_index,
                     } => {
+                        let allow_roam = match &transport {
+                            WgTransport::Direct(udp) => udp.supports_addr(src_addr),
+                            WgTransport::Detour(det) => {
+                                transport.supports_addr_family(src_addr)
+                                    && (det.multiplexes || det.bound_target == Some(src_addr))
+                            }
+                        };
                         if let Some(peer) = peers.get_mut(peer_idx)
-                            && udp.supports_addr(src_addr)
+                            && allow_roam
                             && peer.matches_session_index(local_index)
-                            && peer.current_addr(&udp) != Some(src_addr)
+                            && peer.current_addr(&transport) != Some(src_addr)
                         {
                             peer.set_active_addr(src_addr);
-                            publish_snapshot(&snap_tx, &udp, &peers, &obf);
+                            publish_snapshot(&snap_tx, &transport, &peers, &obf);
                         }
+                    }
+                    CtrlEvent::DetourClosed { stream_id } => {
+                        handle_detour_closed(
+                            &tag,
+                            &mut transport,
+                            &mut detour_ctrl,
+                            &peers,
+                            &snap_tx,
+                            &obf,
+                            stream_id,
+                        );
                     }
                 }
             }
@@ -3943,12 +4644,12 @@ async fn run_wg_control(
                         Ok(addrs) => {
                             let compat: Vec<SocketAddr> = addrs
                                 .into_iter()
-                                .filter(|&a| udp.supports_addr(a))
+                                .filter(|&a| transport.supports_addr_family(a))
                                 .collect();
                             if !compat.is_empty() {
                                 let (want_rehs, addr_obsolete, needs_hs, has_work) = {
                                     let peer = &mut peers[peer_idx];
-                                    let prev_addr = peer.current_addr(&udp);
+                                    let prev_addr = peer.current_addr(&transport);
                                     peer.resolved_addrs = compat;
                                     peer.addr_idx = 0;
                                     peer.dns_backoff = Duration::from_secs(1);
@@ -3961,7 +4662,7 @@ async fn run_wg_control(
                                         || peer.next_persistent_keepalive.is_some();
                                     (want_rehs, addr_obsolete, needs_hs, has_work)
                                 };
-                                publish_snapshot(&snap_tx, &udp, &peers, &obf);
+                                publish_snapshot(&snap_tx, &transport, &peers, &obf);
 
                                 if addr_obsolete {
                                     peers[peer_idx].pending_hs = None;
@@ -3970,7 +4671,8 @@ async fn run_wg_control(
                                         rng.pick_range(obf.max_handshake_attempts).max(1);
                                     let _ = initiate_peer_handshake(
                                         &tag,
-                                        &udp,
+                                        &mut transport,
+                                        &mut detour_ctrl,
                                         peer_idx,
                                         &mut peers,
                                         &local_pub,
@@ -3991,7 +4693,8 @@ async fn run_wg_control(
                                                 rng.pick_range(obf.max_handshake_attempts).max(1);
                                             let _ = initiate_peer_handshake(
                                                 &tag,
-                                                &udp,
+                                                &mut transport,
+                                                &mut detour_ctrl,
                                                 peer_idx,
                                                 &mut peers,
                                                 &local_pub,
@@ -4005,19 +4708,41 @@ async fn run_wg_control(
                                             )
                                             .await;
                                         }
-                                    } else if let Some(addr) = peers[peer_idx].current_addr(&udp) {
-                                        let now_sec = elapsed_sec_nonzero(start_instant);
-                                        while let Some(staged_pkt) = peers[peer_idx].staged.pop_front() {
-                                            if let Ok(Some(wire)) = peers[peer_idx]
-                                                .encrypt_transport_with_rng(
-                                                    &staged_pkt,
-                                                    mtu,
-                                                    &obf,
-                                                    &mut rng,
-                                                    now_sec,
-                                                )
-                                            {
-                                                let _ = udp.send_to(&wire, addr).await;
+                                    } else if let Some(addr) = peers[peer_idx].current_addr(&transport) {
+                                        if !transport.is_ready_for(addr) {
+                                            schedule_detour_dial(
+                                                &transport,
+                                                &mut detour_ctrl,
+                                                &mut peers,
+                                                &dial_opts,
+                                                &mut dns_tasks,
+                                                false,
+                                            );
+                                        } else {
+                                            let now_sec = elapsed_sec_nonzero(start_instant);
+                                            while let Some(staged_pkt) = peers[peer_idx].staged.pop_front() {
+                                                if let Ok(Some(wire)) = peers[peer_idx]
+                                                    .encrypt_transport_with_rng(
+                                                        &staged_pkt,
+                                                        mtu,
+                                                        &obf,
+                                                        &mut rng,
+                                                        now_sec,
+                                                    )
+                                                    && !send_control_packet(
+                                                        &tag,
+                                                        &mut transport,
+                                                        &mut detour_ctrl,
+                                                        &peers,
+                                                        &snap_tx,
+                                                        &obf,
+                                                        &wire,
+                                                        addr,
+                                                    )
+                                                    .await
+                                                {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -4042,6 +4767,33 @@ async fn run_wg_control(
                 let now = Instant::now();
                 let now_sec = elapsed_sec_nonzero(start_instant);
                 let mut snap_dirty = false;
+
+                if transport.is_detour()
+                    && !detour_ctrl.in_flight
+                    && has_active_or_waiting_peer(&peers)
+                    && detour_ctrl.next_retry.is_none_or(|t| now >= t)
+                {
+                    let need_dial = match &transport {
+                        WgTransport::Detour(det) => {
+                            det.stream.is_none()
+                                || (!det.multiplexes
+                                    && select_detour_dial_target(&transport, &peers)
+                                        .is_some_and(|a| det.bound_target != Some(a)))
+                        }
+                        WgTransport::Direct(_) => false,
+                    };
+                    if need_dial {
+                        schedule_detour_dial(
+                            &transport,
+                            &mut detour_ctrl,
+                            &mut peers,
+                            &dial_opts,
+                            &mut dns_tasks,
+                            false,
+                        );
+                    }
+                }
+
                 let peer_count = peers.len();
                 for peer_idx in 0..peer_count {
                     // 1. Handshake retransmission while waiting for response
@@ -4058,12 +4810,12 @@ async fn run_wg_control(
                             }
                         } else if peer.pending_hs.is_none()
                             && (!peer.staged.is_empty() || peer.rekey_requested())
-                            && peer.current_addr(&udp).is_none()
+                            && peer.current_addr(&transport).is_none()
                         {
                             3u8
                         } else if peer.pending_hs.is_none()
                             && peer.rekey_requested()
-                            && peer.current_addr(&udp).is_some()
+                            && peer.current_addr(&transport).is_some()
                         {
                             4u8
                         } else {
@@ -4108,7 +4860,8 @@ async fn run_wg_control(
                             }
                             let _ = initiate_peer_handshake(
                                 &tag,
-                                &udp,
+                                &mut transport,
+                                &mut detour_ctrl,
                                 peer_idx,
                                 &mut peers,
                                 &local_pub,
@@ -4128,7 +4881,8 @@ async fn run_wg_control(
                         4 => {
                             trigger_rekey_if_needed(
                                 &tag,
-                                &udp,
+                                &mut transport,
+                                &mut detour_ctrl,
                                 peer_idx,
                                 &mut peers,
                                 &local_pub,
@@ -4151,14 +4905,14 @@ async fn run_wg_control(
                         if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _))
                             && !peer.dns_in_flight
                             && peer.next_dns_retry.is_some_and(|t| now >= t)
-                            && (peer.pending_hs.is_some() || peer.current_addr(&udp).is_none())
+                            && (peer.pending_hs.is_some() || peer.current_addr(&transport).is_none())
                         {
                             schedule_peer_dns(peer_idx, peer, &dial_opts, &mut dns_tasks);
                         }
                     }
 
                     // 2. Passive keepalive after receiving data without sending a reply
-                    {
+                    let passive_ka_wire = {
                         let peer = &mut peers[peer_idx];
                         if peer.activity.needs_passive_ka.load(Ordering::Relaxed) {
                             if let Some(deadline) = peer.keepalive_deadline {
@@ -4175,12 +4929,14 @@ async fn run_wg_control(
                                         let rem = ka_secs.saturating_sub(idle_secs).max(1);
                                         peer.keepalive_deadline =
                                             Some(now + Duration::from_secs(rem));
+                                        None
                                     } else {
                                         peer.keepalive_deadline = None;
                                         peer.activity
                                             .needs_passive_ka
                                             .store(false, Ordering::Relaxed);
-                                        if let Some(addr) = peer.current_addr(&udp)
+                                        if let Some(addr) = peer.current_addr(&transport)
+                                            && transport.is_ready_for(addr)
                                             && let Ok(Some(ka)) = peer.encrypt_transport_with_rng(
                                                 &[],
                                                 mtu,
@@ -4189,18 +4945,37 @@ async fn run_wg_control(
                                                 now_sec,
                                             )
                                         {
-                                            let _ = udp.send_to(&ka, addr).await;
+                                            Some((ka, addr))
+                                        } else {
+                                            None
                                         }
                                     }
+                                } else {
+                                    None
                                 }
                             } else {
                                 let ka_secs = u64::from(rng.pick_range(obf.keepalive_timeout).max(1));
                                 peer.passive_ka_interval_secs = ka_secs;
                                 peer.keepalive_deadline = Some(now + Duration::from_secs(ka_secs));
+                                None
                             }
                         } else {
                             peer.keepalive_deadline = None;
+                            None
                         }
+                    };
+                    if let Some((ka, addr)) = passive_ka_wire {
+                        let _ = send_control_packet(
+                            &tag,
+                            &mut transport,
+                            &mut detour_ctrl,
+                            &peers,
+                            &snap_tx,
+                            &obf,
+                            &ka,
+                            addr,
+                        )
+                        .await;
                     }
 
                     // 3. Persistent keepalive (and proactive rekey while idle)
@@ -4226,7 +5001,8 @@ async fn run_wg_control(
                             if peers[peer_idx].pending_hs.is_none() {
                                 let _ = initiate_peer_handshake(
                                     &tag,
-                                    &udp,
+                                    &mut transport,
+                                    &mut detour_ctrl,
                                     peer_idx,
                                     &mut peers,
                                     &local_pub,
@@ -4246,28 +5022,50 @@ async fn run_wg_control(
                             peers[peer_idx].persistent_ka_interval_secs = secs;
                             peers[peer_idx].next_persistent_keepalive =
                                 Some(now + Duration::from_secs(secs));
-                        } else if let Some(addr) = peers[peer_idx].current_addr(&udp) {
-                            if let Ok(Some(ka)) = peers[peer_idx]
-                                .encrypt_transport_with_rng(&[], mtu, &obf, &mut rng, now_sec)
-                            {
-                                let _ = udp.send_to(&ka, addr).await;
-                            }
-                            if peers[peer_idx].should_rekey() {
-                                trigger_rekey_if_needed(
-                                    &tag,
-                                    &udp,
-                                    peer_idx,
+                        } else if let Some(addr) = peers[peer_idx].current_addr(&transport) {
+                            if !transport.is_ready_for(addr) {
+                                schedule_detour_dial(
+                                    &transport,
+                                    &mut detour_ctrl,
                                     &mut peers,
-                                    &local_pub,
-                                    &obf,
                                     &dial_opts,
-                                    &mut clock,
-                                    &cps_counter,
                                     &mut dns_tasks,
-                                    &mut hs_emit_tasks,
-                                    &snap_tx,
-                                )
-                                .await;
+                                    false,
+                                );
+                            } else {
+                                if let Ok(Some(ka)) = peers[peer_idx]
+                                    .encrypt_transport_with_rng(&[], mtu, &obf, &mut rng, now_sec)
+                                {
+                                    let _ = send_control_packet(
+                                        &tag,
+                                        &mut transport,
+                                        &mut detour_ctrl,
+                                        &peers,
+                                        &snap_tx,
+                                        &obf,
+                                        &ka,
+                                        addr,
+                                    )
+                                    .await;
+                                }
+                                if peers[peer_idx].should_rekey() {
+                                    trigger_rekey_if_needed(
+                                        &tag,
+                                        &mut transport,
+                                        &mut detour_ctrl,
+                                        peer_idx,
+                                        &mut peers,
+                                        &local_pub,
+                                        &obf,
+                                        &dial_opts,
+                                        &mut clock,
+                                        &cps_counter,
+                                        &mut dns_tasks,
+                                        &mut hs_emit_tasks,
+                                        &snap_tx,
+                                    )
+                                    .await;
+                                }
                             }
                         } else {
                             schedule_peer_dns(peer_idx, &mut peers[peer_idx], &dial_opts, &mut dns_tasks);
@@ -4296,7 +5094,7 @@ async fn run_wg_control(
                     }
                 }
                 if snap_dirty {
-                    publish_snapshot(&snap_tx, &udp, &peers, &obf);
+                    publish_snapshot(&snap_tx, &transport, &peers, &obf);
                 }
             }
         }
@@ -4306,7 +5104,8 @@ async fn run_wg_control(
 #[allow(clippy::too_many_arguments)]
 async fn process_handshake_udp_packet(
     tag: &str,
-    udp: &UdpPair,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
     raw: &[u8],
     src_addr: SocketAddr,
     local_priv: &[u8; 32],
@@ -4341,7 +5140,7 @@ async fn process_handshake_udp_packet(
                 peers[peer_idx].activity.note_recv(false);
                 // Publish new session keypair BEFORE sending staged packets or initial keepalive
                 // so the RX worker is guaranteed to recognize immediate peer replies.
-                publish_snapshot(snap_tx, udp, peers, obf);
+                publish_snapshot(snap_tx, transport, peers, obf);
                 log::debug!(
                     "{} '{}': handshake established with {src_addr}",
                     if obf.header_protection_key.is_some() {
@@ -4351,20 +5150,39 @@ async fn process_handshake_udp_packet(
                     },
                     tag
                 );
-                let peer = &mut peers[peer_idx];
-                if peer.staged.is_empty() {
-                    if let Ok(Some(ka)) =
-                        peer.encrypt_transport_with_rng(&[], mtu, obf, rng, now_sec)
-                    {
-                        let _ = udp.send_to(&ka, src_addr).await;
-                    }
-                } else {
-                    while let Some(staged_pkt) = peer.staged.pop_front() {
-                        if let Ok(Some(wire)) =
-                            peer.encrypt_transport_with_rng(&staged_pkt, mtu, obf, rng, now_sec)
+                let mut to_send = Vec::new();
+                {
+                    let peer = &mut peers[peer_idx];
+                    if peer.staged.is_empty() {
+                        if let Ok(Some(ka)) =
+                            peer.encrypt_transport_with_rng(&[], mtu, obf, rng, now_sec)
                         {
-                            let _ = udp.send_to(&wire, src_addr).await;
+                            to_send.push(ka);
                         }
+                    } else {
+                        while let Some(staged_pkt) = peer.staged.pop_front() {
+                            if let Ok(Some(wire)) =
+                                peer.encrypt_transport_with_rng(&staged_pkt, mtu, obf, rng, now_sec)
+                            {
+                                to_send.push(wire);
+                            }
+                        }
+                    }
+                }
+                for wire in to_send {
+                    if !send_control_packet(
+                        tag,
+                        transport,
+                        detour_ctrl,
+                        peers,
+                        snap_tx,
+                        obf,
+                        &wire,
+                        src_addr,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
                 return true;
@@ -4405,10 +5223,12 @@ async fn process_incoming_udp_packet(
     cps_counter: &AtomicU32,
     inbound_disp: &L3Dispatcher,
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
-    hs_emit_tasks: &mut tokio::task::JoinSet<()>,
+    hs_emit_tasks: &mut tokio::task::JoinSet<Option<u64>>,
 ) {
     let start_instant = Instant::now();
-    let snap = build_snapshot(udp, peers, obf);
+    let mut transport = WgTransport::Direct(udp.clone());
+    let mut detour_ctrl = DetourCtrlState::new();
+    let snap = build_snapshot(&transport, peers, obf);
     let (snap_tx, _snap_rx) = watch::channel(Arc::clone(&snap));
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
     handle_rx_datagram(raw, src_addr, &snap, obf, inbound_disp, &ctrl_tx);
@@ -4422,7 +5242,8 @@ async fn process_incoming_udp_packet(
             } => {
                 let _ = process_handshake_udp_packet(
                     tag,
-                    udp,
+                    &mut transport,
+                    &mut detour_ctrl,
                     &hs_raw,
                     sa,
                     local_priv,
@@ -4443,7 +5264,7 @@ async fn process_incoming_udp_packet(
                 local_index,
             } => {
                 if let Some(p) = peers.get_mut(peer_idx)
-                    && udp.supports_addr(sa)
+                    && transport.supports_addr_family(sa)
                     && p.matches_session_index(local_index)
                 {
                     p.set_active_addr(sa);
@@ -4453,7 +5274,8 @@ async fn process_incoming_udp_packet(
                 if peer_idx < peers.len() {
                     trigger_rekey_if_needed(
                         tag,
-                        udp,
+                        &mut transport,
+                        &mut detour_ctrl,
                         peer_idx,
                         peers,
                         local_pub,
@@ -4468,6 +5290,7 @@ async fn process_incoming_udp_packet(
                     .await;
                 }
             }
+            CtrlEvent::DetourClosed { .. } => {}
         }
     }
 }
@@ -4498,7 +5321,8 @@ fn schedule_peer_dns(
 #[allow(clippy::too_many_arguments)]
 async fn trigger_rekey_if_needed(
     tag: &str,
-    udp: &UdpPair,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
     peer_idx: usize,
     peers: &mut [PeerState],
     local_pub: &[u8; 32],
@@ -4507,7 +5331,7 @@ async fn trigger_rekey_if_needed(
     clock: &mut Tai64nClock,
     cps_counter: &AtomicU32,
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
-    hs_emit_tasks: &mut tokio::task::JoinSet<()>,
+    hs_emit_tasks: &mut tokio::task::JoinSet<Option<u64>>,
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
 ) {
     if !peers[peer_idx].should_rekey() || peers[peer_idx].pending_hs.is_some() {
@@ -4515,7 +5339,8 @@ async fn trigger_rekey_if_needed(
     }
     if initiate_peer_handshake(
         tag,
-        udp,
+        transport,
+        detour_ctrl,
         peer_idx,
         peers,
         local_pub,
@@ -4539,7 +5364,8 @@ async fn trigger_rekey_if_needed(
 #[allow(clippy::too_many_arguments)]
 async fn handle_staged_outbound_packet(
     tag: &str,
-    udp: &UdpPair,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
     peer_idx: usize,
     peers: &mut [PeerState],
     pkt: Vec<u8>,
@@ -4551,7 +5377,7 @@ async fn handle_staged_outbound_packet(
     rng: &mut FastCsprng,
     cps_counter: &AtomicU32,
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
-    hs_emit_tasks: &mut tokio::task::JoinSet<()>,
+    hs_emit_tasks: &mut tokio::task::JoinSet<Option<u64>>,
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
     now_sec: u32,
 ) {
@@ -4566,7 +5392,8 @@ async fn handle_staged_outbound_packet(
             peer.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
             let _ = initiate_peer_handshake(
                 tag,
-                udp,
+                transport,
+                detour_ctrl,
                 peer_idx,
                 peers,
                 local_pub,
@@ -4583,7 +5410,7 @@ async fn handle_staged_outbound_packet(
         return;
     }
 
-    let Some(addr) = peers[peer_idx].current_addr(udp) else {
+    let Some(addr) = peers[peer_idx].current_addr(transport) else {
         let peer = &mut peers[peer_idx];
         if peer.staged.len() >= MAX_STAGED_PACKETS {
             peer.staged.pop_front();
@@ -4593,15 +5420,47 @@ async fn handle_staged_outbound_packet(
         return;
     };
 
+    if !transport.is_ready_for(addr) {
+        let peer = &mut peers[peer_idx];
+        if peer.staged.len() >= MAX_STAGED_PACKETS {
+            peer.staged.pop_front();
+        }
+        peer.staged.push_back(pkt);
+        if let WgTransport::Detour(det) = transport
+            && det.stream.is_some()
+            && !det.multiplexes
+            && det.bound_target != Some(addr)
+        {
+            det.stream = None;
+            det.bound_target = None;
+            det.stream_id = det.stream_id.wrapping_add(1);
+            detour_ctrl.reset_for_redial();
+            publish_snapshot(snap_tx, transport, peers, obf);
+        }
+        schedule_detour_dial(transport, detour_ctrl, peers, dial_opts, dns_tasks, false);
+        return;
+    }
+
     if let Ok(Some(wire)) = peers[peer_idx].encrypt_transport_with_rng(&pkt, mtu, obf, rng, now_sec)
     {
-        let _ = udp.send_to(&wire, addr).await;
+        let _ = send_control_packet(
+            tag,
+            transport,
+            detour_ctrl,
+            peers,
+            snap_tx,
+            obf,
+            &wire,
+            addr,
+        )
+        .await;
     }
 
     if peers[peer_idx].should_rekey() {
         trigger_rekey_if_needed(
             tag,
-            udp,
+            transport,
+            detour_ctrl,
             peer_idx,
             peers,
             local_pub,
@@ -4620,7 +5479,8 @@ async fn handle_staged_outbound_packet(
 #[allow(clippy::too_many_arguments)]
 async fn initiate_peer_handshake(
     tag: &str,
-    udp: &UdpPair,
+    transport: &mut WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
     peer_idx: usize,
     peers: &mut [PeerState],
     local_pub: &[u8; 32],
@@ -4629,13 +5489,30 @@ async fn initiate_peer_handshake(
     clock: &mut Tai64nClock,
     cps_counter: &AtomicU32,
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
-    hs_emit_tasks: &mut tokio::task::JoinSet<()>,
+    hs_emit_tasks: &mut tokio::task::JoinSet<Option<u64>>,
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
 ) -> Result<()> {
-    let Some(addr) = peers[peer_idx].current_addr(udp) else {
+    let Some(addr) = peers[peer_idx].current_addr(transport) else {
         schedule_peer_dns(peer_idx, &mut peers[peer_idx], dial_opts, dns_tasks);
         return Ok(());
     };
+
+    if !transport.is_ready_for(addr) {
+        peers[peer_idx].rehandshake_on_transport = true;
+        if let WgTransport::Detour(det) = transport
+            && det.stream.is_some()
+            && !det.multiplexes
+            && det.bound_target != Some(addr)
+        {
+            det.stream = None;
+            det.bound_target = None;
+            det.stream_id = det.stream_id.wrapping_add(1);
+            detour_ctrl.reset_for_redial();
+            publish_snapshot(snap_tx, transport, peers, obf);
+        }
+        schedule_detour_dial(transport, detour_ctrl, peers, dial_opts, dns_tasks, false);
+        return Ok(());
+    }
 
     let mut cps_steps = Vec::new();
     let mut total_wait = Duration::ZERO;
@@ -4649,47 +5526,92 @@ async fn initiate_peer_handshake(
     }
     let junks = obf.build_junk_packets();
     let init_pkt = peers[peer_idx].build_handshake_initiation(local_pub, clock, obf)?;
+    peers[peer_idx].rehandshake_on_transport = false;
     if !total_wait.is_zero() {
         // Account for `<wt N>` delays so retransmit timer does not fire before init leaves.
         peers[peer_idx].hs_retry_delay = peers[peer_idx].hs_retry_delay.saturating_add(total_wait);
     }
     // Publish `any_pending_hs = true` BEFORE sending initiation onto the wire so the RX
     // worker never misses a sub-millisecond loopback/LAN handshake response.
-    publish_snapshot(snap_tx, udp, peers, obf);
+    publish_snapshot(snap_tx, transport, peers, obf);
 
     if !total_wait.is_zero() {
-        let udp_c = udp.clone();
+        let transport_c = transport.clone();
         let tag_c = tag.to_string();
         hs_emit_tasks.spawn(async move {
+            let sid = transport_c.detour_stream_id();
             for step in cps_steps {
                 match step {
                     CpsStep::SendPacket(data) => {
-                        let _ = udp_c.send_to(&data, addr).await;
+                        if let Err(e) = transport_c.send_to(&data, addr).await
+                            && is_fatal_detour_io_err(&e)
+                        {
+                            return sid;
+                        }
                     }
                     CpsStep::Sleep(dur) => tokio::time::sleep(dur).await,
                 }
             }
             for junk in junks {
-                let _ = udp_c.send_to(&junk, addr).await;
+                if let Err(e) = transport_c.send_to(&junk, addr).await
+                    && is_fatal_detour_io_err(&e)
+                {
+                    return sid;
+                }
             }
-            if let Err(e) = udp_c.send_to(&init_pkt, addr).await {
+            if let Err(e) = transport_c.send_to(&init_pkt, addr).await {
                 log::warn!("WG '{tag_c}' async handshake send to {addr} failed: {e}");
+                if is_fatal_detour_io_err(&e) {
+                    return sid;
+                }
             }
+            None
         });
         return Ok(());
     }
 
     for step in cps_steps {
-        if let CpsStep::SendPacket(data) = step {
-            let _ = udp.send_to(&data, addr).await;
+        if let CpsStep::SendPacket(data) = step
+            && !send_control_packet(
+                tag,
+                transport,
+                detour_ctrl,
+                peers,
+                snap_tx,
+                obf,
+                &data,
+                addr,
+            )
+            .await
+        {
+            return Ok(());
         }
     }
     for junk in junks {
-        let _ = udp.send_to(&junk, addr).await;
-    }
-    udp.send_to(&init_pkt, addr)
+        if !send_control_packet(
+            tag,
+            transport,
+            detour_ctrl,
+            peers,
+            snap_tx,
+            obf,
+            &junk,
+            addr,
+        )
         .await
-        .with_context(|| format!("WG '{tag}' failed to send handshake initiation to {addr}"))?;
+        {
+            return Ok(());
+        }
+    }
+    if let Err(e) = transport.send_to(&init_pkt, addr).await {
+        if is_fatal_detour_io_err(&e)
+            && let Some(sid) = transport.detour_stream_id()
+        {
+            handle_detour_closed(tag, transport, detour_ctrl, peers, snap_tx, obf, sid);
+        }
+        return Err(e)
+            .with_context(|| format!("WG '{tag}' failed to send handshake initiation to {addr}"));
+    }
     Ok(())
 }
 
@@ -5815,7 +6737,7 @@ mod tests {
             v6: None,
         };
         let snap = DataPlaneSnapshot {
-            udp,
+            transport: WgTransport::Direct(udp),
             has_reserved: false,
             any_pending_hs: false,
             peers: vec![PeerFastEntry {
@@ -6182,7 +7104,7 @@ mod tests {
 
         let udp = UdpPair::bind(&DialOptions::default()).unwrap();
         let snap = Arc::new(DataPlaneSnapshot {
-            udp,
+            transport: WgTransport::Direct(udp),
             has_reserved: false,
             any_pending_hs: false,
             peers: vec![PeerFastEntry {
@@ -6305,5 +7227,433 @@ mod tests {
             ps.resolved_addrs.contains(&orig_sa),
             "configured static endpoint must remain reachable after roaming"
         );
+    }
+
+    type MockInboundItem = std::io::Result<(Vec<u8>, TargetAddr)>;
+    type MockInboundTx = mpsc::UnboundedSender<MockInboundItem>;
+    type MockInboundRx = mpsc::UnboundedReceiver<MockInboundItem>;
+    type MockServerPacket = (usize, Vec<u8>, TargetAddr);
+    type MockStreamSenderList = Arc<StdMutex<Vec<(MockInboundTx, Arc<AtomicBool>)>>>;
+
+    struct MockDetourPacketStream {
+        peer_tx: mpsc::UnboundedSender<(Vec<u8>, TargetAddr)>,
+        inbound_rx: Mutex<MockInboundRx>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl PacketStream for MockDetourPacketStream {
+        fn send_to<'a>(
+            &'a self,
+            data: &'a [u8],
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, std::io::Result<usize>> {
+            let payload = data.to_vec();
+            let dst = target.clone();
+            Box::pin(async move {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "mock detour stream closed",
+                    ));
+                }
+                self.peer_tx.send((payload, dst)).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "mock peer dropped")
+                })?;
+                Ok(data.len())
+            })
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+            Box::pin(async move {
+                let mut rx = self.inbound_rx.lock().await;
+                match rx.recv().await {
+                    Some(Ok((pkt, src))) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok((n, src))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "mock detour EOF",
+                    )),
+                }
+            })
+        }
+    }
+
+    struct MockUdpDetourOutbound {
+        tag: String,
+        multiplexes: bool,
+        dial_count: Arc<AtomicUsize>,
+        dialed_targets: Arc<StdMutex<Vec<TargetAddr>>>,
+        to_server: mpsc::UnboundedSender<MockServerPacket>,
+        stream_senders: MockStreamSenderList,
+    }
+
+    impl MockUdpDetourOutbound {
+        fn new(
+            tag: &str,
+            multiplexes: bool,
+        ) -> (Arc<Self>, mpsc::UnboundedReceiver<MockServerPacket>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let ob = Arc::new(Self {
+                tag: tag.to_string(),
+                multiplexes,
+                dial_count: Arc::new(AtomicUsize::new(0)),
+                dialed_targets: Arc::new(StdMutex::new(Vec::new())),
+                to_server: tx,
+                stream_senders: Arc::new(StdMutex::new(Vec::new())),
+            });
+            (ob, rx)
+        }
+
+        fn inject_from_server(&self, stream_idx: usize, pkt: Vec<u8>, src: SocketAddr) {
+            let guard = self.stream_senders.lock().unwrap();
+            if let Some((tx, _)) = guard.get(stream_idx) {
+                let _ = tx.send(Ok((pkt, TargetAddr::Ip(src))));
+            }
+        }
+
+        fn break_stream(&self, stream_idx: usize) {
+            let guard = self.stream_senders.lock().unwrap();
+            if let Some((tx, closed)) = guard.get(stream_idx) {
+                closed.store(true, Ordering::Release);
+                let _ = tx.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "simulated detour drop",
+                )));
+            }
+        }
+    }
+
+    impl Outbound for MockUdpDetourOutbound {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        fn kind(&self) -> &'static str {
+            "MockDetour"
+        }
+
+        fn supports_udp(&self) -> bool {
+            true
+        }
+
+        fn udp_multiplexes_targets(&self) -> bool {
+            self.multiplexes
+        }
+
+        fn dial_tcp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async { bail!("mock detour TCP unused") })
+        }
+
+        fn dial_udp<'a>(
+            &'a self,
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+            let target = target.clone();
+            Box::pin(async move {
+                let idx = self.dial_count.fetch_add(1, Ordering::AcqRel);
+                self.dialed_targets.lock().unwrap().push(target);
+                let (in_tx, in_rx) = mpsc::unbounded_channel();
+                let closed = Arc::new(AtomicBool::new(false));
+                self.stream_senders
+                    .lock()
+                    .unwrap()
+                    .push((in_tx, Arc::clone(&closed)));
+                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Vec<u8>, TargetAddr)>();
+                let srv_tx = self.to_server.clone();
+                tokio::spawn(async move {
+                    while let Some((pkt, dst)) = out_rx.recv().await {
+                        if srv_tx.send((idx, pkt, dst)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(Box::new(MockDetourPacketStream {
+                    peer_tx: out_tx,
+                    inbound_rx: Mutex::new(in_rx),
+                    closed,
+                }) as Box<dyn PacketStream>)
+            })
+        }
+    }
+
+    fn build_test_wg_endpoint(
+        tag: &str,
+        cli_priv_b64: &str,
+        srv_pub_b64: &str,
+        peer_addr: SocketAddr,
+        mtu: Option<u32>,
+    ) -> EndpointConfig {
+        EndpointConfig {
+            endpoint_type: "wireguard".to_string(),
+            tag: tag.to_string(),
+            address: awgm_proto::config::StringOrVec(vec!["10.2.0.2/32".to_string()]),
+            mtu,
+            private_key: Some(cli_priv_b64.to_string()),
+            peers: vec![awgm_proto::config::EndpointPeerConfig {
+                address: Some(peer_addr.ip().to_string()),
+                port: Some(peer_addr.port()),
+                public_key: srv_pub_b64.to_string(),
+                allowed_ips: awgm_proto::config::StringOrVec(vec!["0.0.0.0/0".to_string()]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn wireguard_over_detour_defaults_mtu_to_1220_and_completes_handshake_and_reconnect() {
+        let (cli_priv_b64, cli_pub_b64) = awgm_crypto::generate_wg_keypair();
+        let (srv_priv_b64, srv_pub_b64) = awgm_crypto::generate_wg_keypair();
+        let cli_pub = decode_wg_key(&cli_pub_b64).unwrap();
+        let srv_priv = decode_wg_key(&srv_priv_b64).unwrap();
+        let srv_pub = decode_wg_key(&srv_pub_b64).unwrap();
+        let peer_addr: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+
+        let (detour_ob, mut srv_rx) = MockUdpDetourOutbound::new("warp-mock", true);
+        let mut reg_map = std::collections::HashMap::new();
+        reg_map.insert(
+            "warp-mock".to_string(),
+            Arc::clone(&detour_ob) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "warp-mock".to_string(),
+                registry: Arc::new(StdRwLock::new(reg_map)),
+            }),
+            ..Default::default()
+        };
+
+        // 1. Default MTU with detour must be 1220 (and explicit MTU still overrides)
+        let ep_default = build_test_wg_endpoint(
+            "proton-detour",
+            &cli_priv_b64,
+            &srv_pub_b64,
+            peer_addr,
+            None,
+        );
+        let wg = WireGuardOutbound::from_endpoint(&ep_default, dial_opts.clone()).unwrap();
+        assert_eq!(wg.ip_cfg.mtu, DEFAULT_DETOUR_WG_MTU as usize);
+        assert_eq!(wg.detour_tag(), Some("warp-mock"));
+
+        let ep_direct = build_test_wg_endpoint(
+            "proton-direct",
+            &cli_priv_b64,
+            &srv_pub_b64,
+            peer_addr,
+            None,
+        );
+        let wg_direct =
+            WireGuardOutbound::from_endpoint(&ep_direct, DialOptions::default()).unwrap();
+        assert_eq!(wg_direct.ip_cfg.mtu, DEFAULT_DIRECT_WG_MTU as usize);
+
+        let ep_explicit = build_test_wg_endpoint(
+            "proton-custom",
+            &cli_priv_b64,
+            &srv_pub_b64,
+            peer_addr,
+            Some(1280),
+        );
+        let wg_custom = WireGuardOutbound::from_endpoint(&ep_explicit, dial_opts).unwrap();
+        assert_eq!(wg_custom.ip_cfg.mtu, 1280);
+
+        // 2. Full Noise handshake + L3 IPv4 packet roundtrip over detour PacketStream
+        let mut l3 = wg.open_l3().await.unwrap();
+        assert_eq!(l3.info.mtu, DEFAULT_DETOUR_WG_MTU as usize);
+
+        let req_ip = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 2, 0, 2),
+            40000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            b"hello-detour",
+            1,
+        )
+        .unwrap();
+        l3.tx.send(req_ip.clone()).await.unwrap();
+
+        let mock_srv = MockAwg31Server {
+            server_priv: srv_priv,
+            server_pub: srv_pub,
+            client_pub: cli_pub,
+            psk: [0u8; 32],
+            obf: AwgObfConfig::default(),
+        };
+
+        // Receive WG initiation on mock detour stream #0 and respond
+        let (sid0, mut init_pkt, init_dst) =
+            tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sid0, 0);
+        assert_eq!(init_dst, TargetAddr::Ip(peer_addr));
+        let (resp_pkt, srv_send, srv_recv, cli_idx) =
+            mock_srv.handle_initiation(&mut init_pkt).unwrap();
+        detour_ob.inject_from_server(0, resp_pkt, peer_addr);
+
+        // Receive encrypted transport packet containing `req_ip`
+        let (sid_data, mut wire_data, data_dst) =
+            tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sid_data, 0);
+        assert_eq!(data_dst, TargetAddr::Ip(peer_addr));
+        let counter = u64::from_le_bytes(wire_data[8..16].try_into().unwrap());
+        let mut nonce = [0u8; 12];
+        nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+        let end = wire_data.len() - AEAD_TAG_SIZE;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&wire_data[end..]);
+        srv_recv
+            .decrypt_in_place_detached((&nonce).into(), &[], &mut wire_data[16..end], (&tag).into())
+            .unwrap();
+        assert!(wire_data[16..end].starts_with(&req_ip));
+
+        // Server sends encrypted IPv4 reply back through detour -> must arrive on L3 rx
+        let reply_ip = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 2, 0, 2),
+            40000,
+            b"pong-detour",
+            2,
+        )
+        .unwrap();
+        let seal_reply = |ctr: u64, plain: &[u8]| -> Vec<u8> {
+            let mut out = vec![0u8; 16 + plain.len() + 16];
+            out[0..4].copy_from_slice(&MSG_TRANSPORT_TYPE.to_le_bytes());
+            out[4..8].copy_from_slice(&cli_idx.to_le_bytes());
+            out[8..16].copy_from_slice(&ctr.to_le_bytes());
+            out[16..16 + plain.len()].copy_from_slice(plain);
+            let mut n = [0u8; 12];
+            n[4..12].copy_from_slice(&ctr.to_le_bytes());
+            let t = srv_send
+                .encrypt_in_place_detached((&n).into(), &[], &mut out[16..16 + plain.len()])
+                .unwrap();
+            out[16 + plain.len()..].copy_from_slice(t.as_slice());
+            out
+        };
+        detour_ob.inject_from_server(0, seal_reply(0, &reply_ip), peer_addr);
+        let got_reply = tokio::time::timeout(Duration::from_secs(3), l3.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_reply, reply_ip);
+
+        // 3. Simulate detour stream drop -> WG must auto-redial stream #1 and resume traffic
+        detour_ob.break_stream(0);
+        let req_ip2 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 2, 0, 2),
+            40001,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            b"after-reconnect",
+            3,
+        )
+        .unwrap();
+        // Send packet after drop; allow backoff (500ms) + redial
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        l3.tx.send(req_ip2.clone()).await.unwrap();
+
+        let (sid_reconn, mut wire_data2, _) = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let item = srv_rx.recv().await.unwrap();
+                if item.0 >= 1 {
+                    return item;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sid_reconn, 1, "expected fresh redialed detour stream #1");
+        let counter2 = u64::from_le_bytes(wire_data2[8..16].try_into().unwrap());
+        let mut nonce2 = [0u8; 12];
+        nonce2[4..12].copy_from_slice(&counter2.to_le_bytes());
+        let end2 = wire_data2.len() - AEAD_TAG_SIZE;
+        let mut tag2 = [0u8; 16];
+        tag2.copy_from_slice(&wire_data2[end2..]);
+        srv_recv
+            .decrypt_in_place_detached(
+                (&nonce2).into(),
+                &[],
+                &mut wire_data2[16..end2],
+                (&tag2).into(),
+            )
+            .unwrap();
+        assert!(wire_data2[16..end2].starts_with(&req_ip2));
+    }
+
+    #[tokio::test]
+    async fn wireguard_swap_endpoint_over_non_mux_detour_redials_to_new_target() {
+        let (cli_priv_b64, _cli_pub_b64) = awgm_crypto::generate_wg_keypair();
+        let (_srv_priv_b64, srv_pub_b64) = awgm_crypto::generate_wg_keypair();
+        let peer1: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let peer2: SocketAddr = "198.51.100.22:51820".parse().unwrap();
+
+        let (detour_ob, mut srv_rx) = MockUdpDetourOutbound::new("vless-mock", false);
+        let mut reg_map = std::collections::HashMap::new();
+        reg_map.insert(
+            "vless-mock".to_string(),
+            Arc::clone(&detour_ob) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "vless-mock".to_string(),
+                registry: Arc::new(StdRwLock::new(reg_map)),
+            }),
+            ..Default::default()
+        };
+
+        let ep = build_test_wg_endpoint("wg-nomux", &cli_priv_b64, &srv_pub_b64, peer1, None);
+        let wg = WireGuardOutbound::from_endpoint(&ep, dial_opts).unwrap();
+        let l3 = wg.open_l3().await.unwrap();
+
+        let pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 2, 0, 2),
+            40000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            b"trigger",
+            1,
+        )
+        .unwrap();
+        l3.tx.send(pkt).await.unwrap();
+
+        let (sid0, _, dst0) = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sid0, 0);
+        assert_eq!(dst0, TargetAddr::Ip(peer1));
+
+        // Swap endpoint while active: non-multiplexing detour MUST redial to peer2
+        wg.swap_endpoint(&EndpointSwapSpec {
+            endpoint: peer2.to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (sid1, _, dst1) = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let item = srv_rx.recv().await.unwrap();
+                if item.0 >= 1 {
+                    return item;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sid1, 1);
+        assert_eq!(dst1, TargetAddr::Ip(peer2));
+        let dialed = detour_ob.dialed_targets.lock().unwrap().clone();
+        assert_eq!(dialed, vec![TargetAddr::Ip(peer1), TargetAddr::Ip(peer2)]);
     }
 }

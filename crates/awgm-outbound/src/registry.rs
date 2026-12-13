@@ -344,6 +344,45 @@ impl OutboundRegistry {
             }
         }
 
+        // Validate that WireGuard/AWG detours reference an existing UDP-capable outbound.
+        {
+            let guard = map.read().unwrap_or_else(|e| e.into_inner());
+            let wg_detours = cfg
+                .endpoints
+                .iter()
+                .filter(|ep| matches!(ep.endpoint_type.as_str(), "wireguard" | "awg"))
+                .filter_map(|ep| {
+                    ep.detour
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|d| (ep.endpoint_type.as_str(), ep.tag.as_str(), d))
+                })
+                .chain(
+                    cfg.outbounds
+                        .iter()
+                        .filter(|ob| matches!(ob.outbound_type.as_str(), "wireguard" | "awg"))
+                        .filter_map(|ob| {
+                            ob.detour
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|d| (ob.outbound_type.as_str(), ob.tag.as_str(), d))
+                        }),
+                );
+            for (kind, tag, detour_tag) in wg_detours {
+                let Some(target) = guard.get(detour_tag) else {
+                    bail!("{kind} '{tag}' detour references unknown outbound '{detour_tag}'");
+                };
+                if !target.supports_udp() {
+                    bail!(
+                        "{kind} '{tag}' detour '{detour_tag}' ({}) does not support UDP",
+                        target.kind()
+                    );
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             map,
             order,
@@ -1880,5 +1919,62 @@ mod tests {
             "remote proxy probes must never invoke local DNS resolver"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn wireguard_detour_validates_udp_capability_and_resolves_chain() {
+        let (priv_a, pub_a) = awgm_crypto::generate_wg_keypair();
+        let (_, pub_b) = awgm_crypto::generate_wg_keypair();
+
+        // Valid cascade: proton-no (wireguard) -> warp-h3 (masque)
+        let ok_raw = format!(
+            r#"{{
+                "endpoints": [
+                    {{"type": "masque", "tag": "warp-h3", "endpoint_v4": "162.159.198.1", "ipv4": "172.16.0.2", "transport": "h3"}},
+                    {{
+                        "type": "wireguard", "tag": "proton-no",
+                        "address": ["10.2.0.2/32"], "private_key": "{priv_a}",
+                        "detour": "warp-h3",
+                        "peers": [{{"address": "185.159.158.1", "port": 51820, "public_key": "{pub_b}"}}]
+                    }}
+                ]
+            }}"#
+        );
+        let cfg = awgm_proto::Config::from_json_str(&ok_raw).unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let proton = reg.get("proton-no").unwrap();
+        assert_eq!(proton.detour_tag(), Some("warp-h3"));
+        assert!(proton.supports_udp());
+        assert!(proton.supports_l3());
+        assert_eq!(
+            reg.resolve_chain("proton-no"),
+            vec!["proton-no".to_string(), "warp-h3".to_string()]
+        );
+
+        // Invalid cascade: wireguard detouring into TCP-only Naive (udp_over_tcp = false)
+        let bad_raw = format!(
+            r#"{{
+                "outbounds": [
+                    {{"type": "naive", "tag": "naive-tcp", "server": "example.com", "server_port": 443, "username": "u", "password": "p"}}
+                ],
+                "endpoints": [
+                    {{
+                        "type": "wireguard", "tag": "wg-via-naive",
+                        "address": ["10.2.0.2/32"], "private_key": "{priv_a}",
+                        "detour": "naive-tcp",
+                        "peers": [{{"address": "185.159.158.1", "port": 51820, "public_key": "{pub_a}"}}]
+                    }}
+                ]
+            }}"#
+        );
+        let bad_cfg = awgm_proto::Config::from_json_str(&bad_raw).unwrap();
+        let err = OutboundRegistry::from_config(&bad_cfg)
+            .err()
+            .expect("wireguard over TCP-only detour must fail")
+            .to_string();
+        assert!(
+            err.contains("does not support UDP"),
+            "unexpected error: {err}"
+        );
     }
 }

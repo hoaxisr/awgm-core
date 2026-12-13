@@ -263,7 +263,6 @@ impl Outbound for SocksOutbound {
                 ctrl_closed_rx,
                 ctrl_task,
                 backend,
-                rx_scratch: tokio::sync::Mutex::new(vec![0u8; 65_535]),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -278,7 +277,6 @@ struct Socks5UdpStream {
     ctrl_closed_rx: watch::Receiver<bool>,
     ctrl_task: tokio::task::JoinHandle<()>,
     backend: SocksUdpBackend,
-    rx_scratch: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl Drop for Socks5UdpStream {
@@ -344,8 +342,9 @@ impl PacketStream for Socks5UdpStream {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let mut raw = self.rx_scratch.lock().await;
             let mut closed_rx = self.ctrl_closed_rx.clone();
+            // Worst-case SOCKS5 UDP header is 262 bytes (3B RSV/FRAG + 1B ATYP + 1B len + 255B domain + 2B port).
+            let raw_cap = buf.len().saturating_add(262).min(65_535);
             loop {
                 if *closed_rx.borrow() {
                     return Err(io::Error::new(
@@ -353,11 +352,9 @@ impl PacketStream for Socks5UdpStream {
                         "SOCKS5 UDP control TCP connection closed",
                     ));
                 }
-                if raw.len() < 65_535 {
-                    raw.resize(65_535, 0);
-                }
-                let n = match &self.backend {
+                let (raw, n) = match &self.backend {
                     SocksUdpBackend::Direct(sock) => {
+                        // Await socket readiness before allocating so idle UDP flows hold 0 heap bytes.
                         tokio::select! {
                             biased;
                             _ = closed_rx.wait_for(|&closed| closed) => {
@@ -366,10 +363,17 @@ impl PacketStream for Socks5UdpStream {
                                     "SOCKS5 UDP control TCP connection closed",
                                 ));
                             }
-                            res = sock.recv(&mut raw) => res?,
+                            res = sock.readable() => res?,
+                        }
+                        let mut raw = vec![0u8; raw_cap];
+                        match sock.try_recv(&mut raw) {
+                            Ok(n) => (raw, n),
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e) => return Err(e),
                         }
                     }
                     SocksUdpBackend::Detour(ps, relay) => {
+                        let mut raw = vec![0u8; raw_cap];
                         let (rn, from_addr) = tokio::select! {
                             biased;
                             _ = closed_rx.wait_for(|&closed| closed) => {
@@ -383,7 +387,7 @@ impl PacketStream for Socks5UdpStream {
                         if !socks_relay_matches(relay, &from_addr) {
                             continue;
                         }
-                        rn
+                        (raw, rn)
                     }
                 };
                 if n < 4 || raw[0] != 0 || raw[1] != 0 || raw[2] != 0 {
@@ -509,10 +513,12 @@ impl Outbound for HttpOutbound {
                 stream.flush().await?;
 
                 let mut buf = Vec::with_capacity(512);
+                let mut scan_from = 0usize;
                 let header_end = loop {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos;
+                    if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                        break scan_from + rel;
                     }
+                    scan_from = buf.len().saturating_sub(3);
                     if buf.len() >= MAX_HTTP_CONNECT_HDR {
                         bail!(
                             "http '{}' CONNECT response headers exceeded {MAX_HTTP_CONNECT_HDR} bytes",
@@ -530,14 +536,19 @@ impl Outbound for HttpOutbound {
                     buf.extend_from_slice(&tmp[..n]);
                 };
 
-                let head = std::str::from_utf8(&buf[..header_end])
-                    .context("HTTP CONNECT response not UTF-8")?;
-                let status_line = head.split("\r\n").next().unwrap_or("");
-                let code = status_line
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(0);
+                let head_bytes = &buf[..header_end];
+                let line_end = head_bytes
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .unwrap_or(head_bytes.len());
+                let status_line = std::str::from_utf8(&head_bytes[..line_end])
+                    .context("HTTP CONNECT status line not UTF-8")?;
+                let code = parse_http_connect_status_code(status_line).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "http '{}' invalid CONNECT status line ({status_line})",
+                        self.tag
+                    )
+                })?;
                 if !(200..300).contains(&code) {
                     bail!(
                         "http '{}' CONNECT rejected with HTTP {code} ({status_line})",
@@ -556,6 +567,24 @@ impl Outbound for HttpOutbound {
             }
         })
     }
+}
+
+fn parse_http_connect_status_code(status_line: &str) -> Option<u16> {
+    let rest = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+    {
+        return None;
+    }
+    if bytes.len() > 3 && bytes[3] != b' ' {
+        return None;
+    }
+    rest[..3].parse::<u16>().ok()
 }
 
 fn format_validated_connect_authority(target: &TargetAddr) -> Result<String> {
@@ -810,5 +839,19 @@ mod tests {
                 .unwrap(),
             "[2001:db8::1]:443"
         );
+
+        // Strict HTTP CONNECT status-line parser rejects non-HTTP banners and malformed codes.
+        assert_eq!(
+            parse_http_connect_status_code("HTTP/1.1 200 Connection established"),
+            Some(200)
+        );
+        assert_eq!(parse_http_connect_status_code("HTTP/1.0 200"), Some(200));
+        assert_eq!(
+            parse_http_connect_status_code("HTTP/1.1 407 Proxy Auth"),
+            Some(407)
+        );
+        assert_eq!(parse_http_connect_status_code("SSH-2.0 200 Banner"), None);
+        assert_eq!(parse_http_connect_status_code("HTTP/1.1 2000 OK"), None);
+        assert_eq!(parse_http_connect_status_code("HTTP/1.1 20 OK"), None);
     }
 }

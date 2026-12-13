@@ -15,6 +15,7 @@ use sha3::Shake128;
 use sha3::digest::{ExtendableOutput, Update as ShakeUpdate, XofReader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex;
+use zeroize::{Zeroize, Zeroizing};
 
 use awgm_crypto::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher};
 use awgm_crypto::random_bytes;
@@ -104,11 +105,13 @@ impl VmessSecurity {
         match self {
             Self::Aes128Gcm => Some(AeadCipher::new_aes128_gcm(key16)),
             Self::ChaCha20Poly1305 => {
-                let mut k32 = [0u8; 32];
-                let d1 = Md5::digest(key16);
-                let d2 = Md5::digest(d1);
+                let mut k32 = Zeroizing::new([0u8; 32]);
+                let mut d1 = Md5::digest(key16);
+                let mut d2 = Md5::digest(d1);
                 k32[..16].copy_from_slice(&d1);
                 k32[16..].copy_from_slice(&d2);
+                d1.as_mut_slice().zeroize();
+                d2.as_mut_slice().zeroize();
                 Some(AeadCipher::new_chacha20_poly1305(&k32))
             }
             Self::None | Self::Zero => None,
@@ -140,33 +143,33 @@ pub fn vmess_kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
             return out;
         }
         let (&salt, parent) = path.split_last().expect("non-empty path");
-        let mut key_block = [0u8; 64];
+        let mut key_block = Zeroizing::new([0u8; 64]);
         if salt.len() > 64 {
-            let hashed = eval_recursive(parent, salt);
-            key_block[..32].copy_from_slice(&hashed);
+            let hashed = Zeroizing::new(eval_recursive(parent, salt));
+            key_block[..32].copy_from_slice(&hashed[..]);
         } else {
             key_block[..salt.len()].copy_from_slice(salt);
         }
-        let mut inner_in = Vec::with_capacity(64 + data.len());
-        for &b in &key_block {
+        let mut inner_in = Zeroizing::new(Vec::with_capacity(64 + data.len()));
+        for &b in key_block.iter() {
             inner_in.push(b ^ 0x36);
         }
         inner_in.extend_from_slice(data);
-        let inner_hash = eval_recursive(parent, &inner_in);
+        let inner_hash = Zeroizing::new(eval_recursive(parent, &inner_in));
 
-        let mut outer_in = [0u8; 96];
+        let mut outer_in = Zeroizing::new([0u8; 96]);
         for (i, &b) in key_block.iter().enumerate() {
             outer_in[i] = b ^ 0x5c;
         }
-        outer_in[64..].copy_from_slice(&inner_hash);
-        eval_recursive(parent, &outer_in)
+        outer_in[64..].copy_from_slice(&inner_hash[..]);
+        eval_recursive(parent, &outer_in[..])
     }
 
     eval_recursive(path, key)
 }
 
 pub fn vmess_kdf16(key: &[u8], path: &[&[u8]]) -> [u8; 16] {
-    let full = vmess_kdf(key, path);
+    let full = Zeroizing::new(vmess_kdf(key, path));
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
     out
@@ -200,8 +203,8 @@ fn create_auth_id(cmd_key: &[u8; 16], unix_ts: u64, rand4: [u8; 4]) -> [u8; 16] 
     let crc = crc32_ieee(&plain[..12]);
     plain[12..16].copy_from_slice(&crc.to_be_bytes());
 
-    let auth_key = vmess_kdf16(cmd_key, &[b"AES Auth ID Encryption"]);
-    let cipher = Aes128::new(GenericArray::from_slice(&auth_key));
+    let auth_key = Zeroizing::new(vmess_kdf16(cmd_key, &[b"AES Auth ID Encryption"]));
+    let cipher = Aes128::new(GenericArray::from_slice(&auth_key[..]));
     let mut block = GenericArray::clone_from_slice(&plain);
     cipher.encrypt_block(&mut block);
     let mut out = [0u8; 16];
@@ -295,6 +298,15 @@ struct VmessHeaderSecrets {
     opt: u8,
 }
 
+impl Drop for VmessHeaderSecrets {
+    fn drop(&mut self) {
+        self.body_key.zeroize();
+        self.body_iv.zeroize();
+        self.resp_key.zeroize();
+        self.resp_iv.zeroize();
+    }
+}
+
 fn build_vmess_aead_request(
     cmd_key: &[u8; 16],
     cmd: u8,
@@ -303,11 +315,11 @@ fn build_vmess_aead_request(
     global_padding: bool,
     authenticated_length: bool,
 ) -> Result<(Vec<u8>, VmessHeaderSecrets)> {
-    let mut body_iv = [0u8; 16];
-    let mut body_key = [0u8; 16];
+    let mut body_iv = Zeroizing::new([0u8; 16]);
+    let mut body_key = Zeroizing::new([0u8; 16]);
     let mut rand_misc = [0u8; 14]; // [0]=response_v, [1]=pad_len_seed, [2..6]=auth_rand, [6..14]=nonce
-    random_bytes(&mut body_iv)?;
-    random_bytes(&mut body_key)?;
+    random_bytes(&mut body_iv[..])?;
+    random_bytes(&mut body_key[..])?;
     random_bytes(&mut rand_misc)?;
 
     let response_v = rand_misc[0];
@@ -334,10 +346,21 @@ fn build_vmess_aead_request(
         o
     };
 
-    let mut header = Vec::with_capacity(64 + pad_len);
+    // Pre-allocate exact header size so `Vec` never reallocates unzeroized copies of
+    // `body_iv`/`body_key` while encoding long domains.
+    let addr_est = if cmd == VMESS_CMD_MUX {
+        0
+    } else {
+        match target {
+            TargetAddr::Ip(SocketAddr::V4(_)) => 7,
+            TargetAddr::Ip(SocketAddr::V6(_)) => 19,
+            TargetAddr::Domain(h, _) => 4 + h.len().min(255),
+        }
+    };
+    let mut header = Zeroizing::new(Vec::with_capacity(38 + addr_est + pad_len + 4));
     header.push(0x01); // version
-    header.extend_from_slice(&body_iv);
-    header.extend_from_slice(&body_key);
+    header.extend_from_slice(&body_iv[..]);
+    header.extend_from_slice(&body_key[..]);
     header.push(response_v);
     header.push(opt);
     header.push(((pad_len as u8) << 4) | (security.wire_byte() & 0x0f));
@@ -361,42 +384,47 @@ fn build_vmess_aead_request(
     let auth_id = create_auth_id(cmd_key, unix_ts, auth_rand);
 
     // Seal 2-byte header length with AES-128-GCM
-    let len_key = vmess_kdf16(
+    let len_key = Zeroizing::new(vmess_kdf16(
         cmd_key,
         &[b"VMess Header AEAD Key_Length", &auth_id, &nonce],
-    );
-    let len_nonce_full = vmess_kdf(
+    ));
+    let len_nonce_full = Zeroizing::new(vmess_kdf(
         cmd_key,
         &[b"VMess Header AEAD Nonce_Length", &auth_id, &nonce],
-    );
+    ));
     let len_nonce: [u8; 12] = len_nonce_full[..12].try_into().unwrap();
     let len_cipher = AeadCipher::new_aes128_gcm(&len_key);
     let mut len_buf = (header.len() as u16).to_be_bytes();
     let len_tag = len_cipher.seal_in_place_detached(&len_nonce, &auth_id, &mut len_buf)?;
 
     // Seal header body with AES-128-GCM
-    let hdr_key = vmess_kdf16(cmd_key, &[b"VMess Header AEAD Key", &auth_id, &nonce]);
-    let hdr_nonce_full = vmess_kdf(cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &nonce]);
+    let hdr_key = Zeroizing::new(vmess_kdf16(
+        cmd_key,
+        &[b"VMess Header AEAD Key", &auth_id, &nonce],
+    ));
+    let hdr_nonce_full = Zeroizing::new(vmess_kdf(
+        cmd_key,
+        &[b"VMess Header AEAD Nonce", &auth_id, &nonce],
+    ));
     let hdr_nonce: [u8; 12] = hdr_nonce_full[..12].try_into().unwrap();
     let hdr_cipher = AeadCipher::new_aes128_gcm(&hdr_key);
-    let mut enc_hdr = header;
-    let hdr_tag = hdr_cipher.seal_in_place_detached(&hdr_nonce, &auth_id, &mut enc_hdr)?;
+    let hdr_tag = hdr_cipher.seal_in_place_detached(&hdr_nonce, &auth_id, &mut header)?;
 
-    let mut wire = Vec::with_capacity(16 + 18 + 8 + enc_hdr.len() + 16);
+    let mut wire = Vec::with_capacity(16 + 18 + 8 + header.len() + 16);
     wire.extend_from_slice(&auth_id);
     wire.extend_from_slice(&len_buf);
     wire.extend_from_slice(&len_tag);
     wire.extend_from_slice(&nonce);
-    wire.extend_from_slice(&enc_hdr);
+    wire.extend_from_slice(&header);
     wire.extend_from_slice(&hdr_tag);
 
-    let resp_key = sha256_first16(&body_key);
-    let resp_iv = sha256_first16(&body_iv);
+    let resp_key = sha256_first16(&body_key[..]);
+    let resp_iv = sha256_first16(&body_iv[..]);
     Ok((
         wire,
         VmessHeaderSecrets {
-            body_key,
-            body_iv,
+            body_key: std::mem::take(&mut *body_key),
+            body_iv: std::mem::take(&mut *body_iv),
             resp_key,
             resp_iv,
             response_v,
@@ -410,8 +438,8 @@ fn decrypt_vmess_aead_response_len(
     resp_iv: &[u8; 16],
     buf18: &[u8; 18],
 ) -> Result<usize> {
-    let k = vmess_kdf16(resp_key, &[b"AEAD Resp Header Len Key"]);
-    let iv_full = vmess_kdf(resp_iv, &[b"AEAD Resp Header Len IV"]);
+    let k = Zeroizing::new(vmess_kdf16(resp_key, &[b"AEAD Resp Header Len Key"]));
+    let iv_full = Zeroizing::new(vmess_kdf(resp_iv, &[b"AEAD Resp Header Len IV"]));
     let nonce: [u8; 12] = iv_full[..12].try_into().unwrap();
     let cip = AeadCipher::new_aes128_gcm(&k);
     let mut pt = [buf18[0], buf18[1]];
@@ -431,8 +459,8 @@ fn decrypt_vmess_aead_response_body(
     if ct_and_tag.len() < AEAD_TAG_LEN + 4 {
         bail!("VMess AEAD response header too short");
     }
-    let k = vmess_kdf16(resp_key, &[b"AEAD Resp Header Key"]);
-    let iv_full = vmess_kdf(resp_iv, &[b"AEAD Resp Header IV"]);
+    let k = Zeroizing::new(vmess_kdf16(resp_key, &[b"AEAD Resp Header Key"]));
+    let iv_full = Zeroizing::new(vmess_kdf(resp_iv, &[b"AEAD Resp Header IV"]));
     let nonce: [u8; 12] = iv_full[..12].try_into().unwrap();
     let cip = AeadCipher::new_aes128_gcm(&k);
     let split = ct_and_tag.len() - AEAD_TAG_LEN;
@@ -460,8 +488,8 @@ enum SizeCodec {
     },
     AuthLen {
         cipher: AeadCipher,
-        iv: [u8; 16],
-        count: u16,
+        iv: Zeroizing<[u8; 16]>,
+        count: u32,
         xof: Option<Box<dyn XofReader + Send>>,
     },
 }
@@ -489,13 +517,13 @@ impl SizeCodec {
         };
 
         if auth_len {
-            let lk = vmess_kdf16(auth_len_key, &[b"auth_len"]);
+            let lk = Zeroizing::new(vmess_kdf16(auth_len_key, &[b"auth_len"]));
             let cipher = security
                 .build_cipher(&lk)
                 .unwrap_or_else(|| AeadCipher::new_aes128_gcm(&lk));
             Self::AuthLen {
                 cipher,
-                iv: *auth_len_iv,
+                iv: Zeroizing::new(*auth_len_iv),
                 count: 0,
                 xof: global_padding.then(make_xof),
             }
@@ -567,12 +595,15 @@ impl SizeCodec {
             Self::AuthLen {
                 cipher, iv, count, ..
             } => {
+                if *count > u32::from(u16::MAX) {
+                    bail!("VMess AuthLen AEAD nonce counter exhausted (65536 chunks)");
+                }
                 let val = body_wire_len
                     .checked_sub(aead_overhead)
                     .ok_or_else(|| anyhow::anyhow!("VMess AuthLen underflow"))?
                     as u16;
-                let nonce = vmess_chunk_nonce(*count, iv);
-                *count = count.wrapping_add(1);
+                let nonce = vmess_chunk_nonce(*count as u16, iv);
+                *count += 1;
                 let mut pt = val.to_be_bytes();
                 let tag = cipher.seal_in_place_detached(&nonce, &[], &mut pt)?;
                 out.extend_from_slice(&pt);
@@ -594,8 +625,11 @@ impl SizeCodec {
             Self::AuthLen {
                 cipher, iv, count, ..
             } => {
-                let nonce = vmess_chunk_nonce(*count, iv);
-                *count = count.wrapping_add(1);
+                if *count > u32::from(u16::MAX) {
+                    bail!("VMess AuthLen AEAD nonce counter exhausted (65536 chunks)");
+                }
+                let nonce = vmess_chunk_nonce(*count as u16, iv);
+                *count += 1;
                 let mut pt = [hdr[0], hdr[1]];
                 let mut tag = [0u8; AEAD_TAG_LEN];
                 tag.copy_from_slice(&hdr[2..18]);
@@ -610,8 +644,8 @@ impl SizeCodec {
 
 struct ChunkEncoder {
     cipher: Option<AeadCipher>,
-    iv: [u8; 16],
-    count: u16,
+    iv: Zeroizing<[u8; 16]>,
+    count: u32,
     size_codec: SizeCodec,
 }
 
@@ -626,13 +660,16 @@ impl ChunkEncoder {
     ) -> Self {
         Self {
             cipher: security.build_cipher(stream_key),
-            iv: *stream_iv,
+            iv: Zeroizing::new(*stream_iv),
             count: 0,
             size_codec: SizeCodec::new(security, opt, auth_len_key, auth_len_iv, stream_iv),
         }
     }
 
     fn encode_chunk(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if self.cipher.is_some() && self.count > u32::from(u16::MAX) {
+            bail!("VMess AEAD TX chunk nonce counter exhausted (65536 chunks)");
+        }
         let overhead = if self.cipher.is_some() {
             AEAD_TAG_LEN
         } else {
@@ -652,8 +689,8 @@ impl ChunkEncoder {
         if let Some(ref cip) = self.cipher {
             let start = out.len();
             out.extend_from_slice(plaintext);
-            let nonce = vmess_chunk_nonce(self.count, &self.iv);
-            self.count = self.count.wrapping_add(1);
+            let nonce = vmess_chunk_nonce(self.count as u16, &self.iv);
+            self.count += 1;
             let tag = cip.seal_in_place_detached(&nonce, &[], &mut out[start..])?;
             out.extend_from_slice(&tag);
         } else {
@@ -671,8 +708,8 @@ impl ChunkEncoder {
 
 struct ChunkDecoder {
     cipher: Option<AeadCipher>,
-    iv: [u8; 16],
-    count: u16,
+    iv: Zeroizing<[u8; 16]>,
+    count: u32,
     size_codec: SizeCodec,
 }
 
@@ -687,7 +724,7 @@ impl ChunkDecoder {
     ) -> Self {
         Self {
             cipher: security.build_cipher(stream_key),
-            iv: *stream_iv,
+            iv: Zeroizing::new(*stream_iv),
             count: 0,
             size_codec: SizeCodec::new(security, opt, auth_len_key, auth_len_iv, stream_iv),
         }
@@ -711,11 +748,14 @@ impl ChunkDecoder {
         if ct_len == overhead {
             // EOF marker chunk (0 bytes plaintext + optional AEAD tag, which still gets authenticated if AEAD!)
             if let Some(ref cip) = self.cipher {
+                if self.count > u32::from(u16::MAX) {
+                    bail!("VMess AEAD RX chunk nonce counter exhausted (65536 chunks)");
+                }
                 let mut tag = [0u8; AEAD_TAG_LEN];
                 tag.copy_from_slice(&body_with_pad[..AEAD_TAG_LEN]);
                 body_with_pad.clear();
-                let nonce = vmess_chunk_nonce(self.count, &self.iv);
-                self.count = self.count.wrapping_add(1);
+                let nonce = vmess_chunk_nonce(self.count as u16, &self.iv);
+                self.count += 1;
                 cip.open_in_place_detached(&nonce, &[], body_with_pad, &tag)
                     .context("VMess AEAD EOF chunk auth failed")?;
             } else {
@@ -724,12 +764,15 @@ impl ChunkDecoder {
             return Ok(true);
         }
         if let Some(ref cip) = self.cipher {
+            if self.count > u32::from(u16::MAX) {
+                bail!("VMess AEAD RX chunk nonce counter exhausted (65536 chunks)");
+            }
             let split = body_with_pad.len() - AEAD_TAG_LEN;
             let mut tag = [0u8; AEAD_TAG_LEN];
             tag.copy_from_slice(&body_with_pad[split..]);
             body_with_pad.truncate(split);
-            let nonce = vmess_chunk_nonce(self.count, &self.iv);
-            self.count = self.count.wrapping_add(1);
+            let nonce = vmess_chunk_nonce(self.count as u16, &self.iv);
+            self.count += 1;
             cip.open_in_place_detached(&nonce, &[], body_with_pad, &tag)
                 .context("VMess AEAD chunk decryption failed")?;
         }
@@ -767,8 +810,8 @@ enum VmessReadPhase {
 struct VmessTcpStream {
     inner: ProxyStream,
     security: VmessSecurity,
-    resp_key: [u8; 16],
-    resp_iv: [u8; 16],
+    resp_key: Zeroizing<[u8; 16]>,
+    resp_iv: Zeroizing<[u8; 16]>,
     response_v: u8,
     read_phase: VmessReadPhase,
     decoder: ChunkDecoder,
@@ -808,8 +851,8 @@ impl VmessTcpStream {
         Self {
             inner,
             security,
-            resp_key: secrets.resp_key,
-            resp_iv: secrets.resp_iv,
+            resp_key: Zeroizing::new(secrets.resp_key),
+            resp_iv: Zeroizing::new(secrets.resp_iv),
             response_v: secrets.response_v,
             read_phase: VmessReadPhase::RespLen {
                 buf: [0u8; 18],
@@ -948,6 +991,8 @@ impl AsyncRead for VmessTcpStream {
                         &mut body,
                     )
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    this.resp_key.zeroize();
+                    this.resp_iv.zeroize();
                     if this.security == VmessSecurity::Zero {
                         this.read_phase = VmessReadPhase::RawPassthrough;
                     } else {
@@ -1218,8 +1263,8 @@ struct VmessUdpReadState {
     rd: ReplayReader<tokio::io::ReadHalf<ProxyStream>>,
     resp_verified: bool,
     pending_chunk: Option<(usize, usize)>,
-    resp_key: [u8; 16],
-    resp_iv: [u8; 16],
+    resp_key: Zeroizing<[u8; 16]>,
+    resp_iv: Zeroizing<[u8; 16]>,
     response_v: u8,
     decoder: ChunkDecoder,
 }
@@ -1294,6 +1339,8 @@ impl PacketStream for VmessUdpStream {
                     &mut body,
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                st.resp_key.zeroize();
+                st.resp_iv.zeroize();
                 st.resp_verified = true;
             }
             // Commit length header & cache `(body_len, pad_len)` before reading body so
@@ -1607,7 +1654,7 @@ enum VmessPacketEncoding {
 pub struct VmessOutbound {
     tag: String,
     server: TargetAddr,
-    cmd_key: [u8; 16],
+    cmd_key: Zeroizing<[u8; 16]>,
     security: VmessSecurity,
     global_padding: bool,
     authenticated_length: bool,
@@ -1669,7 +1716,7 @@ impl VmessOutbound {
         Ok(Self {
             tag: cfg.tag.clone(),
             server: TargetAddr::from_host_port(host, port),
-            cmd_key: vmess_cmd_key(parsed_uuid.as_bytes()),
+            cmd_key: Zeroizing::new(vmess_cmd_key(parsed_uuid.as_bytes())),
             security,
             global_padding: cfg.global_padding,
             authenticated_length: cfg.authenticated_length,
@@ -1756,8 +1803,8 @@ impl VmessOutbound {
                 rd: ReplayReader::new(rd),
                 resp_verified: false,
                 pending_chunk: None,
-                resp_key: secrets.resp_key,
-                resp_iv: secrets.resp_iv,
+                resp_key: Zeroizing::new(secrets.resp_key),
+                resp_iv: Zeroizing::new(secrets.resp_iv),
                 response_v: secrets.response_v,
                 decoder,
             }),
@@ -2078,8 +2125,8 @@ mod tests {
                     rd: ReplayReader::new(rd),
                     resp_verified: false,
                     pending_chunk: None,
-                    resp_key: secrets.resp_key,
-                    resp_iv: secrets.resp_iv,
+                    resp_key: Zeroizing::new(secrets.resp_key),
+                    resp_iv: Zeroizing::new(secrets.resp_iv),
                     response_v: secrets.response_v,
                     decoder: dec,
                 }),
@@ -2221,5 +2268,49 @@ mod tests {
         // Next read surfaces the deferred InvalidData AEAD failure.
         let err = cli.read(&mut big).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Response handshake secrets were wiped immediately after header verification.
+        assert_eq!(*cli.resp_key, [0u8; 16]);
+        assert_eq!(*cli.resp_iv, [0u8; 16]);
+    }
+
+    #[test]
+    fn vmess_aead_chunk_counter_refuses_u16_nonce_wraparound() {
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        let opt = VMESS_OPT_CHUNK_STREAM | VMESS_OPT_CHUNK_MASKING | VMESS_OPT_AUTH_LENGTH;
+
+        let mut enc = ChunkEncoder::new(VmessSecurity::Aes128Gcm, opt, &key, &iv, &key, &iv);
+        let mut dec = ChunkDecoder::new(VmessSecurity::Aes128Gcm, opt, &key, &iv, &key, &iv);
+        // Advance both counters to the last legal 16-bit nonce (65535 = u16::MAX).
+        enc.count = u32::from(u16::MAX);
+        dec.count = u32::from(u16::MAX);
+        if let SizeCodec::AuthLen { ref mut count, .. } = enc.size_codec {
+            *count = u32::from(u16::MAX);
+        }
+        if let SizeCodec::AuthLen { ref mut count, .. } = dec.size_codec {
+            *count = u32::from(u16::MAX);
+        }
+
+        // Chunk 65535 succeeds cleanly (both AuthLen and body AEAD).
+        let mut wire = Vec::new();
+        enc.encode_chunk(b"last-ok", &mut wire).unwrap();
+        let body_len = dec
+            .size_codec
+            .decode_len(&wire[..18], AEAD_TAG_LEN)
+            .unwrap();
+        let mut body = wire[18..18 + body_len].to_vec();
+        assert!(!dec.decrypt_body(&mut body, 0).unwrap());
+        assert_eq!(body, b"last-ok");
+
+        // Chunk 65536 MUST fail instead of wrapping nonce back to 0.
+        let mut overflow_wire = Vec::new();
+        assert!(enc.encode_chunk(b"wrap", &mut overflow_wire).is_err());
+        assert!(
+            dec.size_codec
+                .decode_len(&wire[..18], AEAD_TAG_LEN)
+                .is_err()
+        );
+        let mut dummy = vec![0u8; AEAD_TAG_LEN + 4];
+        assert!(dec.decrypt_body(&mut dummy, 0).is_err());
     }
 }

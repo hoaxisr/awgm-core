@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use anyhow::{Context, Result};
 use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
+use zeroize::Zeroizing;
 
 use awgm_crypto::aead::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, SsCipherKind, increment_nonce_le,
@@ -23,6 +25,62 @@ use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
 const MAX_SS_PAYLOAD: usize = 0x3FFF; // 16383 bytes (Shadowsocks AEAD spec max chunk)
 const SS2022_MAX_TIME_DIFF_SECS: u64 = 30;
 const SS2022_MAX_REPLAY_SESSIONS: usize = 8;
+#[cfg(target_pointer_width = "64")]
+const LEGACY_UDP_SALT_RING_CAP: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const LEGACY_UDP_SALT_RING_CAP: usize = 256;
+const SS_RETAIN_BUF_CAP: usize = 32 * 1024;
+
+#[derive(Default)]
+struct LegacySaltRing {
+    order: VecDeque<Vec<u8>>,
+    set: HashSet<Vec<u8>>,
+}
+
+impl LegacySaltRing {
+    fn contains(&self, salt: &[u8]) -> bool {
+        self.set.contains(salt)
+    }
+
+    fn insert(&mut self, salt: &[u8]) {
+        if self.set.contains(salt) {
+            return;
+        }
+        if self.order.len() >= LEGACY_UDP_SALT_RING_CAP
+            && let Some(old) = self.order.pop_front()
+        {
+            self.set.remove(&old);
+        }
+        let owned = salt.to_vec();
+        self.order.push_back(owned.clone());
+        self.set.insert(owned);
+    }
+}
+
+#[derive(Default)]
+struct LegacyUdpSaltFilter {
+    sent: LegacySaltRing,
+    recv: LegacySaltRing,
+}
+
+impl LegacyUdpSaltFilter {
+    fn record_sent(&mut self, salt: &[u8]) {
+        self.sent.insert(salt);
+    }
+
+    fn is_reflected_or_replayed(&self, salt: &[u8]) -> bool {
+        self.sent.contains(salt) || self.recv.contains(salt)
+    }
+
+    /// Atomically checks and records a verified incoming salt (MUST only be called after AEAD auth succeeds).
+    fn check_and_record_verified_rx(&mut self, salt: &[u8]) -> bool {
+        if self.is_reflected_or_replayed(salt) {
+            return false;
+        }
+        self.recv.insert(salt);
+        true
+    }
+}
 
 #[derive(Default)]
 struct Ss2022ReplayWindow {
@@ -80,7 +138,7 @@ pub struct ShadowsocksOutbound {
     tag: String,
     server: TargetAddr,
     cipher_kind: SsCipherKind,
-    master_key: Arc<Vec<u8>>,
+    master_key: Arc<Zeroizing<Vec<u8>>>,
     dial_opts: DialOptions,
     mux: Option<Arc<MuxPool>>,
 }
@@ -127,7 +185,7 @@ impl ShadowsocksOutbound {
         dial_opts: DialOptions,
     ) -> Result<Self> {
         let cipher_kind = SsCipherKind::parse(method)?;
-        let master_key = Arc::new(cipher_kind.derive_master_key(password)?);
+        let master_key = Arc::new(Zeroizing::new(cipher_kind.derive_master_key(password)?));
         Ok(Self {
             tag,
             server,
@@ -230,6 +288,7 @@ impl Outbound for ShadowsocksOutbound {
                 session_id: u64::from_be_bytes(session_id),
                 packet_id: AtomicU64::new(0),
                 replay: std::sync::Mutex::new(Ss2022ReplayWindow::default()),
+                legacy_salts: std::sync::Mutex::new(LegacyUdpSaltFilter::default()),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -246,7 +305,7 @@ enum RxPhase {
 struct ShadowsocksTcpStream {
     io: ProxyStream,
     kind: SsCipherKind,
-    master_key: Arc<Vec<u8>>,
+    master_key: Arc<Zeroizing<Vec<u8>>>,
     target: TargetAddr,
 
     // Write state
@@ -261,8 +320,10 @@ struct ShadowsocksTcpStream {
     rx_phase: RxPhase,
     rx_cipher: Option<AeadCipher>,
     rx_nonce: [u8; AEAD_NONCE_LEN],
+    /// Lazily allocated initialized receive buffer; valid received bytes live in `raw_pos..raw_end`.
     raw_in: Vec<u8>,
     raw_pos: usize,
+    raw_end: usize,
     plain_in: Vec<u8>,
     plain_pos: usize,
     read_eof: bool,
@@ -272,7 +333,7 @@ impl ShadowsocksTcpStream {
     fn new(
         io: ProxyStream,
         kind: SsCipherKind,
-        master_key: Arc<Vec<u8>>,
+        master_key: Arc<Zeroizing<Vec<u8>>>,
         target: TargetAddr,
     ) -> Result<Self> {
         let mut salt = vec![0u8; kind.salt_len()];
@@ -287,20 +348,23 @@ impl ShadowsocksTcpStream {
             tx_nonce: [0u8; AEAD_NONCE_LEN],
             tx_salt: salt,
             tx_header_sent: false,
-            tx_buf: Vec::with_capacity(36 * 1024),
+            tx_buf: Vec::new(),
             tx_pos: 0,
             rx_phase: RxPhase::ReadSalt,
             rx_cipher: None,
             rx_nonce: [0u8; AEAD_NONCE_LEN],
-            raw_in: Vec::with_capacity(36 * 1024),
+            raw_in: Vec::new(),
             raw_pos: 0,
-            plain_in: Vec::with_capacity(36 * 1024),
+            raw_end: 0,
+            plain_in: Vec::new(),
             plain_pos: 0,
             read_eof: false,
         })
     }
 
     fn encrypt_aead_chunk(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.tx_buf
+            .reserve(2 + AEAD_TAG_LEN + payload.len() + AEAD_TAG_LEN);
         let len_u16 = payload.len() as u16;
         let mut len_bytes = len_u16.to_be_bytes();
         let len_tag = self
@@ -324,8 +388,6 @@ impl ShadowsocksTcpStream {
     }
 
     fn encode_initial_tx(&mut self, first_payload: &[u8]) -> io::Result<usize> {
-        self.tx_buf.extend_from_slice(&self.tx_salt);
-
         if self.kind.is_2022() {
             // SS-2022 TCP client request stream:
             // [salt][fixed_hdr: type(0) + ts(8B) + var_len(2B) + tag(16B)]
@@ -350,6 +412,10 @@ impl ShadowsocksTcpStream {
                 var_hdr.extend_from_slice(&pad);
             }
             var_hdr.extend_from_slice(&first_payload[..take]);
+
+            self.tx_buf
+                .reserve(self.tx_salt.len() + 11 + AEAD_TAG_LEN + var_hdr.len() + AEAD_TAG_LEN);
+            self.tx_buf.extend_from_slice(&self.tx_salt);
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -385,6 +451,9 @@ impl ShadowsocksTcpStream {
             let max_init = MAX_SS_PAYLOAD.saturating_sub(first_chunk.len());
             let take = first_payload.len().min(max_init);
             first_chunk.extend_from_slice(&first_payload[..take]);
+            self.tx_buf
+                .reserve(self.tx_salt.len() + 2 + AEAD_TAG_LEN + first_chunk.len() + AEAD_TAG_LEN);
+            self.tx_buf.extend_from_slice(&self.tx_salt);
             self.encrypt_aead_chunk(&first_chunk)?;
             self.tx_header_sent = true;
             Ok(take)
@@ -393,13 +462,31 @@ impl ShadowsocksTcpStream {
 
     fn compact_raw_in(&mut self) {
         if self.raw_pos > 0 {
-            if self.raw_pos >= self.raw_in.len() {
-                self.raw_in.clear();
+            if self.raw_pos >= self.raw_end {
+                self.reset_raw_in();
             } else {
-                self.raw_in.drain(..self.raw_pos);
+                self.raw_in.copy_within(self.raw_pos..self.raw_end, 0);
+                self.raw_end -= self.raw_pos;
+                self.raw_pos = 0;
             }
-            self.raw_pos = 0;
         }
+    }
+
+    fn reset_raw_in(&mut self) {
+        if self.raw_in.capacity() > SS_RETAIN_BUF_CAP {
+            self.raw_in = Vec::new();
+        }
+        self.raw_pos = 0;
+        self.raw_end = 0;
+    }
+
+    fn clear_tx_buf(&mut self) {
+        if self.tx_buf.capacity() > SS_RETAIN_BUF_CAP {
+            self.tx_buf = Vec::new();
+        } else {
+            self.tx_buf.clear();
+        }
+        self.tx_pos = 0;
     }
 }
 
@@ -409,6 +496,9 @@ impl AsyncRead for ShadowsocksTcpStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
 
         if this.plain_pos < this.plain_in.len() {
@@ -417,7 +507,11 @@ impl AsyncRead for ShadowsocksTcpStream {
             buf.put_slice(&avail[..n]);
             this.plain_pos += n;
             if this.plain_pos == this.plain_in.len() {
-                this.plain_in.clear();
+                if this.plain_in.capacity() > SS_RETAIN_BUF_CAP {
+                    this.plain_in = Vec::new();
+                } else {
+                    this.plain_in.clear();
+                }
                 this.plain_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -428,13 +522,20 @@ impl AsyncRead for ShadowsocksTcpStream {
         }
 
         loop {
-            let avail = this.raw_in.len() - this.raw_pos;
+            let avail = this.raw_end - this.raw_pos;
             match this.rx_phase {
                 RxPhase::ReadSalt => {
                     let salt_len = this.kind.salt_len();
                     if avail >= salt_len {
                         let salt = this.raw_in[this.raw_pos..this.raw_pos + salt_len].to_vec();
                         this.raw_pos += salt_len;
+                        // Reject reflected client salt (prevents Shadowsocks AEAD reflection attacks).
+                        if salt == this.tx_salt {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Shadowsocks server reflected client TCP salt",
+                            )));
+                        }
                         let cipher = this
                             .kind
                             .derive_session_cipher(&this.master_key, &salt)
@@ -511,7 +612,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         let mut tag = [0u8; AEAD_TAG_LEN];
                         tag.copy_from_slice(&this.raw_in[start + plen..start + need]);
                         this.raw_pos += need;
-                        let reset_raw = this.raw_pos == this.raw_in.len();
+                        let reset_raw = this.raw_pos == this.raw_end;
                         let cipher = this.rx_cipher.as_ref().unwrap();
                         let data = &mut this.raw_in[start..start + plen];
                         if let Err(e) =
@@ -527,8 +628,7 @@ impl AsyncRead for ShadowsocksTcpStream {
 
                         if data.is_empty() {
                             if reset_raw {
-                                this.raw_in.clear();
-                                this.raw_pos = 0;
+                                this.reset_raw_in();
                             }
                             continue;
                         }
@@ -539,8 +639,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                             this.plain_pos = 0;
                         }
                         if reset_raw {
-                            this.raw_in.clear();
-                            this.raw_pos = 0;
+                            this.reset_raw_in();
                         }
                         return Poll::Ready(Ok(()));
                     }
@@ -582,33 +681,35 @@ impl AsyncRead for ShadowsocksTcpStream {
                 }
             }
 
-            if this.raw_pos > 16_384 {
+            if this.raw_pos >= this.raw_end {
+                this.reset_raw_in();
+            } else if this.raw_pos >= 16_384 {
                 this.compact_raw_in();
             }
-            let old_len = this.raw_in.len();
-            this.raw_in.resize(old_len + 16_384, 0);
-            let mut rbuf = ReadBuf::new(&mut this.raw_in[old_len..]);
+            let min_buf_len = this.raw_end + 16_384;
+            if this.raw_in.len() < min_buf_len {
+                this.raw_in.resize(min_buf_len, 0);
+            }
+            let read_end = (this.raw_end + 16_384).min(this.raw_in.len());
+            let mut rbuf = ReadBuf::new(&mut this.raw_in[this.raw_end..read_end]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
-                Poll::Pending => {
-                    this.raw_in.truncate(old_len);
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(e)) => {
-                    this.raw_in.truncate(old_len);
-                    return Poll::Ready(Err(e));
-                }
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
                     let n = rbuf.filled().len();
-                    this.raw_in.truncate(old_len + n);
+                    this.raw_end += n;
                     if n == 0 {
                         this.read_eof = true;
-                        let truncated = this.raw_pos < this.raw_in.len()
+                        let truncated = this.raw_pos < this.raw_end
                             || matches!(
                                 this.rx_phase,
                                 RxPhase::Read2022FixedHeader
                                     | RxPhase::Read2022FirstChunk(_)
                                     | RxPhase::ReadChunkPayload(_)
                             );
+                        this.raw_in = Vec::new();
+                        this.raw_pos = 0;
+                        this.raw_end = 0;
                         if truncated {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -644,8 +745,7 @@ impl AsyncWrite for ShadowsocksTcpStream {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        this.clear_tx_buf();
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -663,13 +763,11 @@ impl AsyncWrite for ShadowsocksTcpStream {
             match Pin::new(&mut this.io).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) => {
-                    this.tx_buf.clear();
-                    this.tx_pos = 0;
+                    this.clear_tx_buf();
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(0)) => {
-                    this.tx_buf.clear();
-                    this.tx_pos = 0;
+                    this.clear_tx_buf();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "shadowsocks TCP closed",
@@ -679,8 +777,7 @@ impl AsyncWrite for ShadowsocksTcpStream {
             }
         }
         if this.tx_pos == this.tx_buf.len() {
-            this.tx_buf.clear();
-            this.tx_pos = 0;
+            this.clear_tx_buf();
         }
         Poll::Ready(Ok(consumed))
     }
@@ -707,8 +804,7 @@ impl AsyncWrite for ShadowsocksTcpStream {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        this.clear_tx_buf();
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -730,10 +826,11 @@ enum SsUdpBackend {
 struct ShadowsocksUdpStream {
     backend: SsUdpBackend,
     cipher_kind: SsCipherKind,
-    master_key: Arc<Vec<u8>>,
+    master_key: Arc<Zeroizing<Vec<u8>>>,
     session_id: u64,
     packet_id: AtomicU64,
     replay: std::sync::Mutex<Ss2022ReplayWindow>,
+    legacy_salts: std::sync::Mutex<LegacyUdpSaltFilter>,
 }
 
 impl PacketStream for ShadowsocksUdpStream {
@@ -758,11 +855,11 @@ impl PacketStream for ShadowsocksUdpStream {
 
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&hdr[4..16]);
-                let subkey = awgm_crypto::aead::ss2022_session_subkey(
+                let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
                     &self.master_key,
                     &hdr[0..8],
                     self.cipher_kind.key_len(),
-                );
+                ));
                 let cipher = AeadCipher::new(self.cipher_kind, &subkey)
                     .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -792,6 +889,10 @@ impl PacketStream for ShadowsocksUdpStream {
                     .cipher_kind
                     .derive_session_cipher(&self.master_key, &salt)
                     .map_err(|e| io::Error::other(e.to_string()))?;
+                {
+                    let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                    filt.record_sent(&salt);
+                }
                 pkt.extend_from_slice(&salt);
                 let body_start = pkt.len();
                 target.encode_socks5(&mut pkt)?;
@@ -825,14 +926,36 @@ impl PacketStream for ShadowsocksUdpStream {
                     "SS-2022 ChaCha20 UDP is not supported",
                 ));
             }
-            let mut raw = vec![0u8; 65_535];
             loop {
-                raw.resize(65_535, 0);
-                let n = match &self.backend {
-                    SsUdpBackend::Direct(sock) => sock.recv(&mut raw).await?,
-                    SsUdpBackend::Detour(ps, _) => ps.recv_from(&mut raw).await?.0,
+                // Allocate the 64 KiB receive scratch ONLY after readiness for direct UDP sockets
+                // so idle UDP flows pin 0 heap bytes on 64 MiB routers.
+                let mut raw = match &self.backend {
+                    SsUdpBackend::Direct(sock) => {
+                        sock.readable().await?;
+                        let mut tmp = vec![0u8; 65_535];
+                        match sock.try_recv(&mut tmp) {
+                            Ok(n) => {
+                                tmp.truncate(n);
+                                tmp
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    SsUdpBackend::Detour(ps, _) => {
+                        // SIP022 permits up to 900B padding + 16B hdr + 19B fixed + 259B domain + 16B tag.
+                        let overhead = if self.cipher_kind.is_2022() {
+                            1280
+                        } else {
+                            512
+                        };
+                        let cap = buf.len().saturating_add(overhead).clamp(2048, 65_535);
+                        let mut tmp = vec![0u8; cap];
+                        let (n, _) = ps.recv_from(&mut tmp).await?;
+                        tmp.truncate(n);
+                        tmp
+                    }
                 };
-                raw.truncate(n);
 
                 if self.cipher_kind.is_2022() {
                     if raw.len() < 16 + AEAD_TAG_LEN + 19 {
@@ -847,11 +970,11 @@ impl PacketStream for ShadowsocksUdpStream {
                     let pkt_id = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
                     let mut nonce = [0u8; 12];
                     nonce.copy_from_slice(&hdr[4..16]);
-                    let subkey = awgm_crypto::aead::ss2022_session_subkey(
+                    let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
                         &self.master_key,
                         &hdr[0..8],
                         self.cipher_kind.key_len(),
-                    );
+                    ));
                     let Ok(cipher) = AeadCipher::new(self.cipher_kind, &subkey) else {
                         continue;
                     };
@@ -902,6 +1025,12 @@ impl PacketStream for ShadowsocksUdpStream {
                         continue;
                     }
                     let salt = &raw[..slen];
+                    {
+                        let filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                        if filt.is_reflected_or_replayed(salt) {
+                            continue;
+                        }
+                    }
                     let Ok(cipher) = self
                         .cipher_kind
                         .derive_session_cipher(&self.master_key, salt)
@@ -918,6 +1047,13 @@ impl PacketStream for ShadowsocksUdpStream {
                     {
                         continue;
                     }
+                    {
+                        let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                        if !filt.check_and_record_verified_rx(&raw[..slen]) {
+                            continue;
+                        }
+                    }
+                    let body = &raw[slen..tag_start];
                     let Ok((addr, consumed)) = TargetAddr::decode_socks5_slice(body) else {
                         continue;
                     };
@@ -947,5 +1083,42 @@ mod tests {
         assert!(!w.check_and_accept(1, 36)); // 100 - 36 == 64 -> outside window
         assert!(w.check_and_accept(1, 37)); // 100 - 37 == 63 -> inside window
         assert!(w.check_and_accept(2, 0)); // independent server session
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_legacy_rejects_tcp_salt_reflection_and_udp_salt_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let kind = SsCipherKind::Aes128Gcm;
+        let master_key = Arc::new(Zeroizing::new(kind.derive_master_key("pw").unwrap()));
+        let (cli, mut srv) = tokio::io::duplex(4096);
+        let mut ss = ShadowsocksTcpStream::new(
+            Box::new(cli),
+            kind,
+            Arc::clone(&master_key),
+            TargetAddr::from_host_port("example.com", 443),
+        )
+        .unwrap();
+        // Lazy TCP buffers start at 0 capacity.
+        assert_eq!(ss.tx_buf.capacity(), 0);
+        assert_eq!(ss.raw_in.capacity(), 0);
+        assert_eq!(ss.plain_in.capacity(), 0);
+
+        let reflected_salt = ss.tx_salt.clone();
+        srv.write_all(&reflected_salt).await.unwrap();
+        srv.flush().await.unwrap();
+        let mut out = [0u8; 16];
+        let err = ss.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Legacy UDP salt filter rejects reflected sent salts and replayed verified RX salts.
+        let mut filt = LegacyUdpSaltFilter::default();
+        let sent_salt = [0x11u8; 16];
+        let rx_salt = [0x22u8; 16];
+        filt.record_sent(&sent_salt);
+        assert!(filt.is_reflected_or_replayed(&sent_salt));
+        assert!(!filt.check_and_record_verified_rx(&sent_salt));
+        assert!(filt.check_and_record_verified_rx(&rx_salt));
+        assert!(!filt.check_and_record_verified_rx(&rx_salt));
     }
 }

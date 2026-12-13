@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
+use zeroize::{Zeroize, Zeroizing};
 
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -23,7 +24,7 @@ const TROJAN_CMD_UDP: u8 = 0x03;
 pub struct TrojanOutbound {
     tag: String,
     server: TargetAddr,
-    password_hash: [u8; 56],
+    password_hash: Zeroizing<[u8; 56]>,
     security: StreamSecurity,
     transport: StreamTransport,
     dial_opts: DialOptions,
@@ -47,8 +48,8 @@ impl TrojanOutbound {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("trojan '{}' missing password", cfg.tag))?;
 
-        let hash_hex = hex::encode(Sha224::digest(password.as_bytes()));
-        let mut password_hash = [0u8; 56];
+        let hash_hex = Zeroizing::new(hex::encode(Sha224::digest(password.as_bytes())));
+        let mut password_hash = Zeroizing::new([0u8; 56]);
         password_hash.copy_from_slice(hash_hex.as_bytes());
 
         let transport_cfg = match &cfg.transport {
@@ -78,9 +79,16 @@ impl TrojanOutbound {
         })
     }
 
-    fn build_request_header(&self, cmd: u8, target: &TargetAddr) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(96);
-        buf.extend_from_slice(&self.password_hash);
+    fn build_request_header(&self, cmd: u8, target: &TargetAddr) -> Result<Zeroizing<Vec<u8>>> {
+        // Pre-allocate exact worst-case header size so `Vec` never reallocates unzeroized
+        // copies of `password_hash` while encoding long domains.
+        let addr_est = match target {
+            TargetAddr::Domain(h, _) => 1 + 1 + h.len() + 2,
+            TargetAddr::Ip(std::net::SocketAddr::V4(_)) => 7,
+            TargetAddr::Ip(std::net::SocketAddr::V6(_)) => 19,
+        };
+        let mut buf = Zeroizing::new(Vec::with_capacity(56 + 2 + 1 + addr_est + 2));
+        buf.extend_from_slice(&self.password_hash[..]);
         buf.extend_from_slice(b"\r\n");
         buf.push(cmd);
         target.encode_socks5(&mut buf)?;
@@ -108,7 +116,7 @@ impl TrojanOutbound {
     async fn dial_raw_trojan_tcp(&self, target: &TargetAddr) -> Result<ProxyStream> {
         let req_hdr = self.build_request_header(TROJAN_CMD_TCP, target)?;
         let (stream, consumed) = self.dial_underlay(&req_hdr).await?;
-        let rem = req_hdr[consumed..].to_vec();
+        let rem = Zeroizing::new(req_hdr[consumed..].to_vec());
         Ok(Box::new(TrojanTcpStream::new(stream, rem)) as ProxyStream)
     }
 }
@@ -186,13 +194,19 @@ impl Outbound for TrojanOutbound {
 /// (or flushes header on `poll_flush` for server-speaks-first protocols).
 struct TrojanTcpStream<S> {
     inner: S,
-    pending_req: Option<Vec<u8>>,
+    pending_req: Option<Zeroizing<Vec<u8>>>,
     tx_buf: Vec<u8>,
     tx_pos: usize,
 }
 
+impl<S> Drop for TrojanTcpStream<S> {
+    fn drop(&mut self) {
+        self.tx_buf.zeroize();
+    }
+}
+
 impl<S> TrojanTcpStream<S> {
-    fn new(inner: S, req_hdr: Vec<u8>) -> Self {
+    fn new(inner: S, req_hdr: Zeroizing<Vec<u8>>) -> Self {
         Self {
             inner,
             pending_req: if req_hdr.is_empty() {
@@ -203,6 +217,12 @@ impl<S> TrojanTcpStream<S> {
             tx_buf: Vec::new(),
             tx_pos: 0,
         }
+    }
+
+    fn release_tx_buf(&mut self) {
+        self.tx_buf.zeroize();
+        self.tx_buf = Vec::new();
+        self.tx_pos = 0;
     }
 }
 
@@ -236,10 +256,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
+            this.release_tx_buf();
+        }
 
         if let Some(hdr) = this.pending_req.take() {
+            this.tx_buf.reserve_exact(hdr.len() + buf.len());
             this.tx_buf.extend_from_slice(&hdr);
             this.tx_buf.extend_from_slice(buf);
             while this.tx_pos < this.tx_buf.len() {
@@ -256,8 +278,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
                 }
             }
             if this.tx_pos == this.tx_buf.len() {
-                this.tx_buf.clear();
-                this.tx_pos = 0;
+                this.release_tx_buf();
             }
             return Poll::Ready(Ok(buf.len()));
         }
@@ -283,8 +304,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
+            this.release_tx_buf();
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -384,11 +406,16 @@ mod tests {
         assert_eq!(&hdr[56..59], b"\r\n\x01");
         assert_eq!(&hdr[hdr.len() - 2..], b"\r\n");
 
-        // Verify TrojanTcpStream bundles header + payload on first write
+        // Verify TrojanTcpStream bundles header + payload on first write and releases tx_buf afterward
         let (mut srv, cli) = tokio::io::duplex(2048);
         let mut s = TrojanTcpStream::new(cli, hdr.clone());
         s.write_all(b"HELLO").await.unwrap();
         s.flush().await.unwrap();
+        assert_eq!(
+            s.tx_buf.capacity(),
+            0,
+            "TrojanTcpStream must release tx_buf capacity after flushing initial header"
+        );
         let mut got = vec![0u8; hdr.len() + 5];
         srv.read_exact(&mut got).await.unwrap();
         assert_eq!(&got[..hdr.len()], hdr.as_slice());

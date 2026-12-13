@@ -103,6 +103,12 @@ pub async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Resul
             let mut len_b = [0u8; 1];
             r.read_exact(&mut len_b).await?;
             let dlen = len_b[0] as usize;
+            if dlen == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty domain in UoT v2 address",
+                ));
+            }
             let mut buf = vec![0u8; dlen + 2];
             r.read_exact(&mut buf).await?;
             let host = String::from_utf8(buf[..dlen].to_vec()).map_err(|_| {
@@ -195,5 +201,10 @@ mod tests {
             assert_eq!(&buf[..n], msg.as_bytes());
             assert_eq!(&got_t, t);
         }
+
+        // Empty domain length (dlen == 0) must be rejected with InvalidData.
+        let mut empty_dom = std::io::Cursor::new(&[UOT_ATYP_DOMAIN, 0x00, 0x00, 0x35][..]);
+        let err = decode_uot_addr_async(&mut empty_dom).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

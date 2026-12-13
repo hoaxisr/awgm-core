@@ -408,3 +408,25 @@ pub fn frames(
     }
     fragment(&frame, size, next_id)
 }
+
+pub fn syn_frame(src: SocketAddr, dst: SocketAddr, payload: &[u8], ttl: u8, seq: u32) -> Vec<u8> {
+    let info = Info {
+        seq,
+        ack: 0,
+        corrupt: true,
+        options: Vec::new(),
+    };
+    let p = RawPacket {
+        payload: payload.to_vec(),
+        ttl: if ttl == 0 { 3 } else { ttl },
+        ..RawPacket::default()
+    };
+    let mut f = build(src, dst, &info, &p, &mut |_| {});
+    let t = if src.is_ipv4() { 20 } else { 40 };
+    f[t + 13] = 0x02;
+    f[t + 16] = 0;
+    f[t + 17] = 0;
+    let c = tcp_checksum(src.ip(), dst.ip(), &f[t..], true);
+    f[t + 16..t + 18].copy_from_slice(&c.to_be_bytes());
+    f
+}

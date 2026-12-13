@@ -8,12 +8,13 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use awgm_desync::v2::fake::os_rng;
 use awgm_desync::v2::flight::{
     MAX_FLIGHT, flight_complete, initial_tls_record, matching_stages, select_profile,
 };
 use awgm_desync::v2::gojson::J;
 use awgm_desync::v2::options::{self, Options};
-use awgm_desync::v2::raw::Session;
+use awgm_desync::v2::raw::{self, Session};
 use awgm_desync::v2::tcp::{self, Step};
 use awgm_desync::v2::udp;
 use awgm_proto::config::OutboundConfig;
@@ -78,19 +79,10 @@ impl Outbound for Desync2Outbound {
             let inner = if self.dial.detour.is_some() {
                 Inner::Other(dial_tcp_stream(target, &self.dial).await?)
             } else {
-                let socket = self.opts.socket.clone();
-                let hook = move |s: &socket2::Socket| -> io::Result<()> {
-                    match &socket {
-                        #[cfg(target_os = "linux")]
-                        Some(cfg) => {
-                            options::set_socket_window(std::os::fd::AsRawFd::as_raw_fd(s), cfg)
-                                .map_err(io::Error::other)
-                        }
-                        _ => {
-                            let _ = s;
-                            Ok(())
-                        }
-                    }
+                let opts = Arc::clone(&self.opts);
+                let hook = move |s: &socket2::Socket, dst: SocketAddr| -> io::Result<()> {
+                    pre_syn(&opts, std::os::fd::AsRawFd::as_raw_fd(s), dst)
+                        .map_err(io::Error::other)
                 };
                 Inner::Tcp(dial_tcp_with_hook(target, &self.dial, &hook).await?)
             };
@@ -99,8 +91,12 @@ impl Outbound for Desync2Outbound {
             }
             let mut ipv6 = matches!(target, TargetAddr::Ip(SocketAddr::V6(_)));
             let mut session = None;
+            let mut incoming_ttl = 0;
             if let Inner::Tcp(t) = &inner {
                 let peer = t.peer_addr()?;
+                if tcp::needs_ttl(&self.opts) {
+                    incoming_ttl = observed_ttl(peer, t.local_addr()?).await;
+                }
                 ipv6 = peer.ip().to_canonical().is_ipv6();
                 if tcp::needs_raw(&self.opts) {
                     session = Some(
@@ -117,6 +113,7 @@ impl Outbound for Desync2Outbound {
                 inner,
                 session,
                 ipv6,
+                incoming_ttl,
                 opts: Arc::clone(&self.opts),
                 port: target.port(),
                 state: State::Buffering {
@@ -231,10 +228,37 @@ enum State {
     Failed(io::ErrorKind, String),
 }
 
+fn pre_syn(opts: &Options, fd: std::os::fd::RawFd, dst: SocketAddr) -> Result<(), String> {
+    if let Some(cfg) = &opts.socket {
+        options::set_socket_window(fd, cfg)?;
+        if !cfg.syndata.is_empty() {
+            let payload = awgm_desync::v2::fake::resolve_blob(&[], &cfg.syndata, "", &mut os_rng)?;
+            raw::inject_syn(fd, dst, None, &payload, cfg.syn_ttl as u8)?;
+        }
+    }
+    if tcp::needs_ttl(opts) {
+        raw::observe_syn_ack(dst)?;
+    }
+    Ok(())
+}
+
+async fn observed_ttl(remote: SocketAddr, local: SocketAddr) -> i32 {
+    for attempt in 0..5 {
+        if let Some(ttl) = raw::observed_ttl(remote, local) {
+            return i32::from(ttl);
+        }
+        if attempt != 4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    0
+}
+
 struct FlightStream {
     inner: Inner,
     session: Option<Session>,
     ipv6: bool,
+    incoming_ttl: i32,
     opts: Arc<Options>,
     port: u16,
     state: State,
@@ -252,7 +276,14 @@ impl FlightStream {
         };
         let buf = std::mem::take(buf);
         let profiles = self.opts.profiles.as_deref().unwrap_or(&[]);
-        match tcp::plan(profiles, self.port, self.ipv6, buf, transform) {
+        match tcp::plan(
+            profiles,
+            self.port,
+            self.ipv6,
+            self.incoming_ttl,
+            buf,
+            transform,
+        ) {
             Ok(steps) => {
                 self.state = State::Flushing {
                     steps: steps.into(),
@@ -655,13 +686,15 @@ mod tests {
     }
 
     #[test]
-    fn autottl_presets_are_refused_until_syn_ack_observation_lands() {
-        let e = outbound(json!({"preset": "fake-autottl"})).err().unwrap();
+    fn udp_ipv6_ext_is_refused_until_the_udp_injector_lands() {
+        let e = outbound(json!({"profiles": [{"network": "udp", "stages": [{"kind": "fake", "blob": "hex:00", "ipv6_ext": "hopbyhop"}]}]}))
+            .err()
+            .unwrap();
         assert_eq!(
             e.to_string(),
-            "desync2: ip_autottl is not supported by this build yet"
+            "desync2: UDP ipv6_ext is not supported by this build yet"
         );
-        assert!(outbound(json!({"preset": "fake-md5"})).is_ok());
+        assert!(outbound(json!({"preset": "fake-autottl"})).is_ok());
     }
 
     #[tokio::test]

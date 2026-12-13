@@ -23,6 +23,7 @@ pub fn plan(
     profiles: &[Profile],
     port: u16,
     ipv6: bool,
+    incoming_ttl: i32,
     b: Vec<u8>,
     transform: bool,
 ) -> Result<Vec<Step>, String> {
@@ -49,7 +50,7 @@ pub fn plan(
         if stages.is_empty() {
             return Ok(vec![Step::Write(b)]);
         }
-        return flush_stages(b, &stages, ipv6);
+        return flush_stages(b, &stages, ipv6, incoming_ttl);
     };
     let delay = Duration::from_nanos(stage.delay.max(0) as u64);
     match stage.kind.as_str() {
@@ -108,12 +109,17 @@ pub fn plan(
             }
             Ok(steps)
         }
-        _ => flush_stages(b, &stages, ipv6),
+        _ => flush_stages(b, &stages, ipv6, incoming_ttl),
     }
 }
 
-fn flush_stages(b: Vec<u8>, stages: &[&Stage], ipv6: bool) -> Result<Vec<Step>, String> {
-    let (packets, consumed) = chain_plan(&b, stages, 0, &mut os_rng)?;
+fn flush_stages(
+    b: Vec<u8>,
+    stages: &[&Stage],
+    ipv6: bool,
+    incoming_ttl: i32,
+) -> Result<Vec<Step>, String> {
+    let (packets, consumed) = chain_plan(&b, stages, incoming_ttl, &mut os_rng)?;
     if !ipv6 && packets.iter().any(|p| !p.ipv6_ext.is_empty()) {
         return Err("desync: IPv6 extensions require an IPv6 destination".into());
     }
@@ -157,22 +163,23 @@ pub fn unsupported(o: &Options) -> Option<String> {
     let profiles = o.profiles.as_deref().unwrap_or(&[]);
     for p in profiles {
         for s in p.stages.as_deref().unwrap_or(&[]) {
-            if !s.ip_autottl.is_empty() {
-                return Some("ip_autottl".into());
-            }
             if p.network == "udp" && !s.ipv6_ext.is_empty() {
                 return Some("UDP ipv6_ext".into());
             }
         }
     }
-    let s = o.socket.as_ref()?;
-    if !s.syndata.is_empty() {
-        return Some("socket syndata".into());
-    }
-    if s.observe_ttl {
-        return Some("socket observe_ttl".into());
-    }
     None
+}
+
+pub fn needs_ttl(o: &Options) -> bool {
+    o.socket.as_ref().is_some_and(|s| s.observe_ttl)
+        || o.profiles.as_deref().unwrap_or(&[]).iter().any(|p| {
+            p.stages
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|s| !s.ip_autottl.is_empty())
+        })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

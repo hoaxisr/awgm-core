@@ -669,13 +669,13 @@ async fn resolve_via_resolv_conf_udp(
 }
 
 pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Result<TcpStream> {
-    dial_tcp_with_hook(target, opts, &|_| Ok(())).await
+    dial_tcp_with_hook(target, opts, &|_, _| Ok(())).await
 }
 
 pub(crate) async fn dial_tcp_with_hook(
     target: &TargetAddr,
     opts: &DialOptions,
-    hook: &(dyn Fn(&Socket) -> io::Result<()> + Sync),
+    hook: &(dyn Fn(&Socket, SocketAddr) -> io::Result<()> + Sync),
 ) -> Result<TcpStream> {
     let addrs = resolve_target_with_opts(target, opts).await?;
     // Linux `TCP_FASTOPEN_CONNECT` makes `connect()` return 0 immediately before transmitting SYN,
@@ -776,7 +776,7 @@ async fn connect_one_tcp(
     sa: SocketAddr,
     opts: &DialOptions,
     allow_tfo: bool,
-    hook: &(dyn Fn(&Socket) -> io::Result<()> + Sync),
+    hook: &(dyn Fn(&Socket, SocketAddr) -> io::Result<()> + Sync),
 ) -> Result<TcpStream> {
     let domain = if sa.is_ipv6() {
         Domain::IPV6
@@ -788,7 +788,7 @@ async fn connect_one_tcp(
     apply_socket_options(&sock, opts)?;
     apply_tcp_fast_open(&sock, allow_tfo);
     let _ = sock.set_nodelay(true);
-    hook(&sock)?;
+    hook(&sock, sa)?;
 
     let std_sock: std::net::TcpStream = sock.into();
     let tokio_sock = TcpSocket::from_std_stream(std_sock);

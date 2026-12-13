@@ -511,3 +511,50 @@ fn raw_frames_match_the_reference() {
     }
     assert_eq!(checked, 56);
 }
+
+#[test]
+fn fake_syn_frames_match_the_reference() {
+    use awgm_desync::v2::frame::syn_frame;
+    let payload: Vec<u8> = (0..300).map(|i| (i * 13 + 1) as u8).collect();
+    let v4 = (
+        "10.0.0.2:51000".parse().unwrap(),
+        "8.8.8.8:443".parse().unwrap(),
+    );
+    let v6 = (
+        "[2001:db8::1]:51000".parse().unwrap(),
+        "[2001:db8::2]:443".parse().unwrap(),
+    );
+    assert_eq!(
+        hex::encode(syn_frame(v4.0, v4.1, &payload, 0, 0xdead_beef)),
+        "450001540000000003069c930a00000208080808c73801bbdeadbeef000000005002ffffa85f0000010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc09162330"
+    );
+    assert_eq!(
+        hex::encode(syn_frame(v4.0, v4.1, &payload[..7], 9, 1)),
+        "4500002f00000000090697b80a00000208080808c73801bb00000001000000005002ffffd3a20000010e1b2835424f"
+    );
+    assert_eq!(
+        hex::encode(syn_frame(v6.0, v6.1, &payload[..33], 200, 77)),
+        "60000000003506c820010db800000000000000000000000120010db8000000000000000000000002c73801bb0000004d000000005002ffff5d0a0000010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653606d7a8794a1"
+    );
+}
+
+#[test]
+fn observed_incoming_ttl_reaches_the_fake_packets() {
+    let profiles = awgm_desync::v2::presets::preset("fake-autottl").unwrap();
+    let hello = fake::embedded("tls_google").unwrap().to_vec();
+    let ttls = |incoming: i32| -> Vec<u8> {
+        tcp::plan(&profiles, 443, false, incoming, hello.clone(), true)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| match s {
+                tcp::Step::Raw(p) if p.ttl != 0 => Some(p.ttl),
+                _ => None,
+            })
+            .collect()
+    };
+    let near = ttls(40);
+    assert!(!near.is_empty());
+    assert!(near.iter().all(|&t| t == 10), "{near:?}");
+    assert!(ttls(120).iter().all(|&t| t == 7));
+    assert!(ttls(0).iter().all(|&t| t == 3));
+}

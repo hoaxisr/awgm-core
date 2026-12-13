@@ -572,11 +572,11 @@ async fn handle_socks5_udp_associate(
                                 {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(e))
-                                        if can_mux
-                                            && is_nonfatal_mux_udp_send_err(&e) =>
+                                        if crate::is_oversize_udp_err(&e)
+                                            || (can_mux && is_nonfatal_mux_udp_send_err(&e)) =>
                                     {
                                         log::debug!(
-                                            "socks5 udp mux ignored per-target send error to {tgt}: {e}"
+                                            "socks5 udp ignored per-datagram send error to {tgt}: {e}"
                                         );
                                         continue;
                                     }
@@ -603,14 +603,15 @@ async fn handle_socks5_udp_associate(
 }
 
 fn is_nonfatal_mux_udp_send_err(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::InvalidInput
-    )
+    crate::is_oversize_udp_err(e)
+        || matches!(
+            e.kind(),
+            io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidInput
+        )
 }
 
 #[cfg(test)]
@@ -676,5 +677,18 @@ mod tests {
         let (dial_ob, _, _, can_mux) = resolve_socks_udp_mux_policy("auto-all-udp", &reg).unwrap();
         assert_eq!(dial_ob.tag(), "auto-all-udp");
         assert!(can_mux);
+    }
+
+    #[test]
+    fn oversize_udp_err_is_treated_as_nonfatal() {
+        #[cfg(unix)]
+        let emsgsize = io::Error::from_raw_os_error(libc::EMSGSIZE);
+        #[cfg(not(unix))]
+        let emsgsize = io::Error::new(io::ErrorKind::InvalidInput, "oversize");
+        assert!(crate::is_oversize_udp_err(&emsgsize));
+        assert!(is_nonfatal_mux_udp_send_err(&emsgsize));
+        let broken = io::Error::new(io::ErrorKind::BrokenPipe, "closed");
+        assert!(!crate::is_oversize_udp_err(&broken));
+        assert!(!is_nonfatal_mux_udp_send_err(&broken));
     }
 }

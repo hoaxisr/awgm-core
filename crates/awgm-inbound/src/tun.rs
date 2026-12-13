@@ -1968,15 +1968,19 @@ fn handle_incoming_ip_packet(
                                 break;
                             };
                             deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                            if !matches!(
-                                tokio::time::timeout(
-                                    TUN_UDP_SEND_TIMEOUT,
-                                    pkt_arc.send_to(&data, &dial_target)
-                                )
-                                .await,
-                                Ok(Ok(_))
-                            ) {
-                                break;
+                            match tokio::time::timeout(
+                                TUN_UDP_SEND_TIMEOUT,
+                                pkt_arc.send_to(&data, &dial_target),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                    log::debug!(
+                                        "tun udp dropped oversize datagram to {dial_target}: {e}"
+                                    );
+                                }
+                                _ => break,
                             }
                         }
                     }

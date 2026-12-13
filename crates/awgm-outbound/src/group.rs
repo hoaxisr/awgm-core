@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use tokio::sync::{Notify, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
 
 use awgm_proto::traits::OutboundRef;
 use awgm_proto::{BoxFuture, L3Channel, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -489,8 +489,8 @@ impl AutoGroupOutbound {
 
     /// Probes all members concurrently (bounded concurrency) and updates selection & delay history.
     pub async fn probe_once(&self) {
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
-        let mut tasks = Vec::with_capacity(self.members.len());
+        let mut join_set = JoinSet::new();
+        let mut results = Vec::with_capacity(self.members.len());
 
         for member in &self.members {
             let member_tag = member.clone();
@@ -505,21 +505,23 @@ impl AutoGroupOutbound {
                     continue;
                 }
             };
-            let sem_c = Arc::clone(&sem);
+            // Keep at most `MAX_CONCURRENT_PROBES` tasks spawned at once so large groups never
+            // allocate O(N) task frames upfront, and `JoinSet` aborts all in-flight tasks on drop.
+            while join_set.len() >= MAX_CONCURRENT_PROBES {
+                if let Some(Ok(r)) = join_set.join_next().await {
+                    results.push(r);
+                }
+            }
             let url = self.probe_url.clone();
             let timeout_ms = self.probe_timeout_ms;
-            tasks.push(tokio::spawn(async move {
-                let Ok(_permit) = sem_c.acquire_owned().await else {
-                    return (member_tag, Err(anyhow::anyhow!("probe semaphore closed")));
-                };
+            join_set.spawn(async move {
                 let res = probe_outbound_delay(ob, &url, timeout_ms).await;
                 (member_tag, res)
-            }));
+            });
         }
 
-        let mut results = Vec::with_capacity(tasks.len());
-        for t in tasks {
-            if let Ok(r) = t.await {
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(r) = res {
                 results.push(r);
             }
         }

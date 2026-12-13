@@ -299,6 +299,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]

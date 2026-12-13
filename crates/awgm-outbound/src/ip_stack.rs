@@ -440,6 +440,7 @@ impl VirtualIpStack {
             local_port,
             local_v4: self.cfg.ipv4_addr(),
             local_v6: self.cfg.ipv6_addr(),
+            mtu: self.cfg.mtu,
             tx_to_tunnel: self.tx_to_tunnel.clone(),
             cmd_tx: self.cmd_tx.clone(),
             rx: Mutex::new(pkt_rx),
@@ -453,6 +454,7 @@ struct VirtualUdpStream {
     local_port: u16,
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
+    mtu: usize,
     tx_to_tunnel: mpsc::Sender<Vec<u8>>,
     cmd_tx: mpsc::Sender<StackCommand>,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
@@ -493,6 +495,24 @@ impl PacketStream for VirtualUdpStream {
                         format!("no compatible IP family for UDP target {target}"),
                     )
                 })?;
+
+            let hdr_len = match remote {
+                SocketAddr::V4(_) => 28usize,
+                SocketAddr::V6(_) => 48usize,
+            };
+            let wire_len = hdr_len.saturating_add(data.len());
+            if self.mtu > 0 && wire_len > self.mtu {
+                #[cfg(unix)]
+                return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+                #[cfg(not(unix))]
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "UDP packet ({wire_len} bytes) exceeds tunnel MTU ({})",
+                        self.mtu
+                    ),
+                ));
+            }
 
             let pkt = match remote {
                 SocketAddr::V4(dst) => {
@@ -545,9 +565,27 @@ struct TcpClientFlow {
     from_app: Option<mpsc::Receiver<Vec<u8>>>,
     graceful_shutdown: Arc<AtomicBool>,
     pending_up: Vec<u8>,
+    pending_up_pos: usize,
     up_eof: bool,
     connected_ever: bool,
-    orphaned_fin_wait2_since: Option<Instant>,
+    orphaned_since: Option<Instant>,
+    time_wait_since: Option<SmolInstant>,
+}
+
+fn reclaim_time_wait_ports(
+    time_wait_ports: &mut VecDeque<(u16, Instant)>,
+    used_tcp_ports: &mut HashSet<u16>,
+) {
+    let now = Instant::now();
+    while let Some(&(_, exp)) = time_wait_ports.front() {
+        if now >= exp {
+            if let Some((port, _)) = time_wait_ports.pop_front() {
+                used_tcp_ports.remove(&port);
+            }
+        } else {
+            break;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,11 +625,13 @@ async fn run_ip_stack_loop(
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_flows: Vec<TcpClientFlow> = Vec::new();
     let mut used_tcp_ports: HashSet<u16> = HashSet::new();
+    let mut time_wait_ports: VecDeque<(u16, Instant)> = VecDeque::new();
     let mut udp_ports: HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
     let mut next_tcp_port: u16 = EPHEMERAL_PORT_MIN;
     let mut next_udp_port: u16 = EPHEMERAL_PORT_MIN;
 
     loop {
+        reclaim_time_wait_ports(&mut time_wait_ports, &mut used_tcp_ports);
         // 1. Poll smoltcp state machine
         let now = smol_now(start_instant);
         iface.poll(now, &mut device, &mut sockets);
@@ -638,11 +678,17 @@ async fn run_ip_stack_loop(
                 // Pump app -> smoltcp FIRST so a graceful write_all + shutdown + drop drains
                 // queued upload bytes before observing `to_app.is_closed()`.
                 while sock.can_send() {
-                    if !flow.pending_up.is_empty() {
-                        match sock.send_slice(&flow.pending_up) {
+                    if flow.pending_up_pos < flow.pending_up.len() {
+                        match sock.send_slice(&flow.pending_up[flow.pending_up_pos..]) {
                             Ok(sent) if sent > 0 => {
-                                flow.pending_up.drain(..sent);
-                                if !flow.pending_up.is_empty() {
+                                flow.pending_up_pos += sent;
+                                if flow.pending_up_pos >= flow.pending_up.len() {
+                                    flow.pending_up.clear();
+                                    flow.pending_up_pos = 0;
+                                    if flow.pending_up.capacity() > 16_384 {
+                                        flow.pending_up = Vec::new();
+                                    }
+                                } else {
                                     break;
                                 }
                             }
@@ -662,6 +708,8 @@ async fn run_ip_stack_loop(
                             if let Ok(sent) = sock.send_slice(&chunk)
                                 && sent < chunk.len()
                             {
+                                flow.pending_up.clear();
+                                flow.pending_up_pos = 0;
                                 flow.pending_up.extend_from_slice(&chunk[sent..]);
                                 break;
                             }
@@ -684,12 +732,18 @@ async fn run_ip_stack_loop(
                         };
                         match sender.try_reserve() {
                             Ok(permit) => {
-                                let mut tmp = vec![0u8; 16_384];
-                                match sock.recv_slice(&mut tmp) {
-                                    Ok(n) if n > 0 => {
-                                        tmp.truncate(n);
-                                        permit.send(tmp);
-                                    }
+                                match sock.recv(|data| {
+                                    let n = data.len().min(16_384);
+                                    (
+                                        n,
+                                        if n > 0 {
+                                            Some(data[..n].to_vec())
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                }) {
+                                    Ok(Some(chunk)) => permit.send(chunk),
                                     _ => break,
                                 }
                             }
@@ -720,7 +774,7 @@ async fn run_ip_stack_loop(
                 let app_tx_gone = flow.from_app.is_none()
                     || flow.from_app.as_ref().is_some_and(|rx| rx.is_closed());
                 let tx_empty = flow.from_app.as_ref().is_none_or(|rx| rx.is_empty());
-                let has_unsent_up = !flow.pending_up.is_empty() || !tx_empty;
+                let has_unsent_up = flow.pending_up_pos < flow.pending_up.len() || !tx_empty;
                 if app_rx_closed || app_tx_gone {
                     if !graceful_shutdown
                         && app_rx_closed
@@ -730,6 +784,7 @@ async fn run_ip_stack_loop(
                         // Abrupt drop without shutdown while remote may still send (or stalled TX):
                         // abort immediately to free 256 KiB buffers + ephemeral port.
                         flow.pending_up.clear();
+                        flow.pending_up_pos = 0;
                         flow.to_app = None;
                         flow.from_app = None;
                         flow.up_eof = true;
@@ -741,8 +796,9 @@ async fn run_ip_stack_loop(
                         // Ungraceful drop with full TX, or remote already rejected/closed writes:
                         // abort to avoid leaking buffers. Graceful shutdown while `sock.may_send()`
                         // is preserved so uploads > 128 KiB drain cleanly before FIN (bounded by
-                        // smoltcp's 60s socket timeout if the peer stops ACKing).
+                        // `orphaned_since` if the peer advertises zero window / stops ACKing).
                         flow.pending_up.clear();
+                        flow.pending_up_pos = 0;
                         flow.to_app = None;
                         flow.from_app = None;
                         flow.up_eof = true;
@@ -761,30 +817,49 @@ async fn run_ip_stack_loop(
                     .as_ref()
                     .is_none_or(|rx| rx.is_closed() && rx.is_empty());
                 if sock.state() == TcpState::CloseWait
-                    && flow.pending_up.is_empty()
+                    && flow.pending_up_pos >= flow.pending_up.len()
                     && (flow.up_eof || from_app_done)
                 {
                     sock.close();
                 }
 
-                // RFC 1122 §4.2.2.13 + bounded FIN_WAIT_2 timeout (Linux tcp_fin_timeout):
-                // once the application has both gracefully closed writes (FIN ACKed -> FinWait2)
-                // and dropped its reader (`to_app` is None), abort immediately on unread peer data
-                // or once `fin_wait2_timeout` elapses while the peer stays silently open, so
-                // 256 KiB buffers / ports cannot be pinned indefinitely.
-                if flow.to_app.is_none() && flow.up_eof && sock.state() == TcpState::FinWait2 {
-                    if sock.can_recv() {
+                // RFC 1122 §4.2.2.13 + bounded orphan teardown timeout across all closing/draining
+                // states (Established/CloseWait post-shutdown drain, FinWait1, FinWait2, Closing, LastAck):
+                // once the application has dropped both halves (`to_app` is None and `app_tx_gone`),
+                // a zero-window or slow-ACK peer cannot pin socket buffers / flow slots forever.
+                let cur_state = sock.state();
+                if flow.to_app.is_none()
+                    && app_tx_gone
+                    && matches!(
+                        cur_state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                    )
+                {
+                    if matches!(cur_state, TcpState::FinWait1 | TcpState::FinWait2)
+                        && sock.can_recv()
+                    {
+                        flow.pending_up.clear();
+                        flow.pending_up_pos = 0;
+                        flow.from_app = None;
+                        flow.up_eof = true;
                         sock.abort();
                     } else {
-                        let since = *flow
-                            .orphaned_fin_wait2_since
-                            .get_or_insert_with(Instant::now);
+                        let since = *flow.orphaned_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= fin_wait2_timeout {
+                            flow.pending_up.clear();
+                            flow.pending_up_pos = 0;
+                            flow.from_app = None;
+                            flow.up_eof = true;
                             sock.abort();
                         }
                     }
                 } else {
-                    flow.orphaned_fin_wait2_since = None;
+                    flow.orphaned_since = None;
                 }
             }
 
@@ -796,6 +871,7 @@ async fn run_ip_stack_loop(
         const MAX_EGRESS_BURST_POLLS: usize = 64;
         let poll_ts = smol_now(start_instant);
         let _ = iface.poll(poll_ts, &mut device, &mut sockets);
+        let mut egress_drained = false;
         for _ in 0..MAX_EGRESS_BURST_POLLS {
             while device.tx_queue.front().is_some() {
                 match tx_to_tunnel.try_reserve() {
@@ -817,6 +893,7 @@ async fn run_ip_stack_loop(
                 == smoltcp::iface::PollResult::None
                 && device.tx_queue.is_empty()
             {
+                egress_drained = true;
                 break;
             }
         }
@@ -834,22 +911,44 @@ async fn run_ip_stack_loop(
             }
         }
 
-        // Reap sockets that transitioned to Closed after smoltcp has emitted any final segments
-        // and all remaining buffered download bytes have been drained to the app (or app dropped).
+        // Reap sockets that transitioned to Closed, or to TimeWait once smoltcp's delayed-ACK
+        // timer has expired and Step 3 drained all egress packets (guaranteeing the final FIN-ACK
+        // has already been transmitted to `tx_to_tunnel`) and all buffered download bytes have
+        // been drained.
+        // TimeWait sockets release their 128–256 KiB buffers and flow slot promptly while parking
+        // only the 2-byte local port for 10s so rapid short-lived connections cannot exhaust flow slots.
         let mut idx = 0;
+        let mut any_pending_time_wait = false;
         while idx < tcp_flows.len() {
             let sock = sockets.get::<tcp::Socket>(tcp_flows[idx].handle);
+            let st = sock.state();
+            let can_recv = sock.can_recv();
+            let ack_delay = sock.ack_delay().unwrap_or(SmolDuration::ZERO);
             let has_download_sink = tcp_flows[idx]
                 .to_app
                 .as_ref()
                 .is_some_and(|tx| !tx.is_closed());
-            if sock.state() == TcpState::Closed
-                && tcp_flows[idx].connecting.is_none()
-                && !(sock.can_recv() && has_download_sink)
-            {
+            let can_reap = match st {
+                TcpState::Closed => true,
+                TcpState::TimeWait => {
+                    let entered = *tcp_flows[idx].time_wait_since.get_or_insert(poll_ts);
+                    let ack_elapsed = poll_ts >= entered + ack_delay + SmolDuration::from_millis(1);
+                    if !(egress_drained && ack_elapsed) {
+                        any_pending_time_wait = true;
+                    }
+                    egress_drained && ack_elapsed
+                }
+                _ => false,
+            };
+            if can_reap && tcp_flows[idx].connecting.is_none() && !(can_recv && has_download_sink) {
                 let removed = tcp_flows.swap_remove(idx);
                 sockets.remove(removed.handle);
-                used_tcp_ports.remove(&removed.local_port);
+                if st == TcpState::TimeWait {
+                    time_wait_ports
+                        .push_back((removed.local_port, Instant::now() + Duration::from_secs(10)));
+                } else {
+                    used_tcp_ports.remove(&removed.local_port);
+                }
             } else {
                 idx += 1;
             }
@@ -862,15 +961,18 @@ async fn run_ip_stack_loop(
         } else if tcp_flows.is_empty() {
             Duration::from_secs(60)
         } else {
+            let max_wait = if any_pending_time_wait {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(50)
+            };
             match iface.poll_delay(smol_now(start_instant), &sockets) {
                 Some(d) if d == SmolDuration::ZERO => {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                Some(d) => {
-                    Duration::from_micros(d.total_micros().max(250)).min(Duration::from_millis(50))
-                }
-                None => Duration::from_millis(50),
+                Some(d) => Duration::from_micros(d.total_micros().max(250)).min(max_wait),
+                None => max_wait,
             }
         };
 
@@ -883,6 +985,7 @@ async fn run_ip_stack_loop(
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
+                reclaim_time_wait_ports(&mut time_wait_ports, &mut used_tcp_ports);
                 handle_stack_command(
                     cmd,
                     &cfg,
@@ -989,9 +1092,11 @@ fn handle_stack_command(
                 from_app: None,
                 graceful_shutdown: Arc::new(AtomicBool::new(false)),
                 pending_up: Vec::new(),
+                pending_up_pos: 0,
                 up_eof: false,
                 connected_ever: false,
-                orphaned_fin_wait2_since: None,
+                orphaned_since: None,
+                time_wait_since: None,
             });
         }
         StackCommand::BindUdp { tx, reply } => {
@@ -1057,11 +1162,25 @@ fn dispatch_inbound_ip_packet(
             if pkt[9] == 17 && (frag & 0x3fff) == 0 && total_len >= ihl + 8 {
                 let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
                 if cfg.ipv4_addr() == Some(dst_ip) {
+                    if internet_checksum_fold(internet_checksum_sum(&pkt[..ihl])) != 0 {
+                        return;
+                    }
                     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
                     let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                     let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                     let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
                     if udp_len >= 8 && ihl + udp_len <= total_len {
+                        let udp_csum = u16::from_be_bytes([pkt[ihl + 6], pkt[ihl + 7]]);
+                        if udp_csum != 0 {
+                            let sum = internet_checksum_sum(&pkt[12..16])
+                                + internet_checksum_sum(&pkt[16..20])
+                                + 17u32
+                                + (udp_len as u32)
+                                + internet_checksum_sum(&pkt[ihl..ihl + udp_len]);
+                            if internet_checksum_fold(sum) != 0 {
+                                return;
+                            }
+                        }
                         let mut remove_port = false;
                         if let Some(tx) = udp_ports.get(&dst_port) {
                             let payload = pkt[ihl + 8..ihl + udp_len].to_vec();
@@ -1102,6 +1221,19 @@ fn dispatch_inbound_ip_packet(
                     let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                     let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
                     if udp_len >= 8 && 40 + udp_len <= total_len {
+                        // RFC 8200 §8.1: IPv6 UDP checksum is mandatory (0x0000 MUST be discarded).
+                        let udp_csum = u16::from_be_bytes([pkt[46], pkt[47]]);
+                        if udp_csum == 0 {
+                            return;
+                        }
+                        let sum = internet_checksum_sum(&pkt[8..24])
+                            + internet_checksum_sum(&pkt[24..40])
+                            + (udp_len as u32)
+                            + 17u32
+                            + internet_checksum_sum(&pkt[40..40 + udp_len]);
+                        if internet_checksum_fold(sum) != 0 {
+                            return;
+                        }
                         let mut remove_port = false;
                         if let Some(tx) = udp_ports.get(&dst_port) {
                             let payload = pkt[48..40 + udp_len].to_vec();
@@ -1293,6 +1425,9 @@ impl AsyncRead for VirtualTcpStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
         if this.read_pos < this.read_buf.len() {
             let avail = &this.read_buf[this.read_pos..];
@@ -2217,5 +2352,361 @@ mod tests {
         drop(ch0);
         let ch_reclaimed = hub.attach().unwrap();
         assert_eq!(ch_reclaimed.info.nat_port_min, 40_000);
+    }
+
+    #[tokio::test]
+    async fn virtual_udp_rejects_oversize_mtu_and_corrupted_checksums() {
+        let (tx_out, mut rx_out) = mpsc::channel(32);
+        let (tx_in, rx_in) = mpsc::channel(32);
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 10, 0, 2), 32)),
+                local_v6: Some(("fd01::2".parse().unwrap(), 128)),
+                mtu: 1280,
+            },
+            tx_out,
+            rx_in,
+        )
+        .unwrap();
+
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let dst4 = TargetAddr::Ip("1.1.1.1:53".parse().unwrap());
+        // 1. Oversize payload (> 1280 - 28 = 1252 bytes) must be rejected instead of blackholed.
+        let oversize = vec![0xABu8; 1300];
+        assert!(udp.send_to(&oversize, &dst4).await.is_err());
+
+        // Learn assigned ephemeral port from a small valid packet
+        udp.send_to(b"hi", &dst4).await.unwrap();
+        let out_pkt = tokio::time::timeout(Duration::from_secs(1), rx_out.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let local_port = u16::from_be_bytes([out_pkt[20], out_pkt[21]]);
+
+        // 2. Corrupted IPv4 header checksum -> dropped
+        let mut bad_ip4 = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 10, 0, 2),
+            local_port,
+            b"bad-ip-csum",
+            1,
+        )
+        .unwrap();
+        bad_ip4[10] ^= 0xFF;
+        tx_in.send(bad_ip4).await.unwrap();
+
+        // 3. Corrupted IPv4 UDP checksum -> dropped
+        let mut bad_udp4 = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 10, 0, 2),
+            local_port,
+            b"bad-udp-csum",
+            2,
+        )
+        .unwrap();
+        bad_udp4[26] ^= 0x01;
+        tx_in.send(bad_udp4).await.unwrap();
+
+        // 4. IPv6 UDP with zero checksum (RFC 8200 §8.1 forbidden) -> dropped
+        let mut zero_udp6 = build_ipv6_udp_packet(
+            "2606:4700:4700::1111".parse().unwrap(),
+            53,
+            "fd01::2".parse().unwrap(),
+            local_port,
+            b"zero-v6-csum",
+        )
+        .unwrap();
+        zero_udp6[46] = 0;
+        zero_udp6[47] = 0;
+        tx_in.send(zero_udp6).await.unwrap();
+
+        // 5. Valid IPv4 UDP whose header checksum is RFC 1141 `-0` (`0xFFFF`) -> accepted
+        let mut rfc1141_pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 10, 0, 2),
+            local_port,
+            b"rfc1141",
+            3,
+        )
+        .unwrap();
+        // Adjust IPv4 ID field so the 1's-complement sum of the rest of the header is 0xFFFF,
+        // meaning both 0x0000 and RFC 1141 0xFFFF are valid header checksums.
+        let cur_csum = u16::from_be_bytes([rfc1141_pkt[10], rfc1141_pkt[11]]);
+        let cur_id = u16::from_be_bytes([rfc1141_pkt[4], rfc1141_pkt[5]]);
+        let mut s = u32::from(cur_id) + u32::from(cur_csum);
+        while (s >> 16) != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        rfc1141_pkt[4..6].copy_from_slice(&(s as u16).to_be_bytes());
+        rfc1141_pkt[10..12].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        assert_eq!(
+            internet_checksum_fold(internet_checksum_sum(&rfc1141_pkt[..20])),
+            0
+        );
+        tx_in.send(rfc1141_pkt).await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"rfc1141");
+
+        // 6. Valid IPv6 UDP arrives cleanly right after the dropped corrupted ones
+        let good6 = build_ipv6_udp_packet(
+            "2606:4700:4700::1111".parse().unwrap(),
+            53,
+            "fd01::2".parse().unwrap(),
+            local_port,
+            b"good-v6",
+        )
+        .unwrap();
+        tx_in.send(good6).await.unwrap();
+
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"good-v6");
+    }
+
+    #[tokio::test]
+    async fn orphaned_zero_window_close_wait_socket_is_reaped_on_timeout() {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(64);
+
+        let stack = VirtualIpStack::spawn_inner(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 25, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0x5566_7788;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 25, 0, 1), 32));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(10, 25, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            // Tiny 1 KiB RX buffer that we never drain, plus immediate server FIN ->
+            // client enters CloseWait with queued upload bytes facing a zero window.
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 1024]),
+            );
+            sock.listen(9394).unwrap();
+            let h = sockets.add(sock);
+            let mut closed_once = false;
+
+            for _ in 0..160 {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                if !closed_once && s.state() == TcpState::Established {
+                    s.close();
+                    closed_once = true;
+                }
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => { dev.rx_queue.push_back(pkt); }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+        });
+
+        let mut stream = stack
+            .dial_tcp(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 25, 0, 1)),
+                    9394,
+                )),
+                &DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        // Exceed the 128 KiB smoltcp TX buffer so `has_unsent_up` stays true under zero window.
+        let payload = vec![0x5Au8; 160 * 1024];
+        stream.write_all(&payload).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        let mut freed = false;
+        for _ in 0..100 {
+            if stack.active_tcp_flows() == 0 {
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            freed,
+            "orphaned zero-window CloseWait socket must be aborted and reaped after timeout"
+        );
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn active_close_time_wait_emits_final_ack_before_reap() {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(64);
+
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 26, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+        )
+        .unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0xCAFE_BABE;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 26, 0, 1), 32));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(10, 26, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 4096]),
+                tcp::SocketBuffer::new(vec![0u8; 4096]),
+            );
+            sock.listen(9395).unwrap();
+            let h = sockets.add(sock);
+
+            let mut received = Vec::new();
+            let mut closed_srv = false;
+            let mut saw_rst = false;
+            let mut reached_closed = false;
+
+            for _ in 0..250 {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                while s.can_recv() {
+                    let mut tmp = [0u8; 256];
+                    let n = s.recv_slice(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&tmp[..n]);
+                }
+                if !closed_srv && s.state() == TcpState::CloseWait {
+                    s.close();
+                    closed_srv = true;
+                }
+                if closed_srv && s.state() == TcpState::Closed {
+                    reached_closed = true;
+                    break;
+                }
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => {
+                        if pkt.len() >= 34 && (pkt[0] >> 4) == 4 && pkt[9] == 6 {
+                            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+                            if pkt.len() >= ihl + 14 && (pkt[ihl + 13] & 0x04) != 0 {
+                                saw_rst = true;
+                            }
+                        }
+                        dev.rx_queue.push_back(pkt);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            (received, reached_closed, saw_rst, s_tx)
+        });
+
+        let mut stream = stack
+            .dial_tcp(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 26, 0, 1)),
+                    9395,
+                )),
+                &DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"bye").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut eof_buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut eof_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        drop(stream);
+
+        let (received, reached_closed, saw_rst, _keep_tunnel_alive) =
+            tokio::time::timeout(Duration::from_secs(2), srv_task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(received, b"bye");
+        assert!(
+            !saw_rst,
+            "client must emit clean final ACK in TimeWait instead of RST"
+        );
+        assert!(
+            reached_closed,
+            "server must receive client's final ACK and transition cleanly from LastAck to Closed"
+        );
+
+        let mut freed = false;
+        for _ in 0..80 {
+            if stack.active_tcp_flows() == 0 {
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            freed,
+            "TimeWait socket must still be reaped promptly after final ACK"
+        );
+    }
+
+    #[tokio::test]
+    async fn virtual_tcp_poll_read_zero_len_returns_immediately() {
+        let (_tx_to_app, rx_to_app) = mpsc::channel(4);
+        let (tx_from_app, _rx_from_app) = mpsc::channel(4);
+        let (wake_tx, _wake_rx) = mpsc::channel(4);
+        let mut stream = VirtualTcpStream::new(
+            rx_to_app,
+            tx_from_app,
+            wake_tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut empty = [];
+        let n = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut empty))
+            .await
+            .expect("zero-len poll_read must not block")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

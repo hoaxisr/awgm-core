@@ -626,15 +626,24 @@ async fn serve_tproxy_udp(
                         };
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                         deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        let sent = tokio::select! {
+                        let keep_alive = tokio::select! {
                             biased;
                             _ = &mut evict_rx => false,
                             r = tokio::time::timeout(
                                 TPROXY_UDP_SEND_TIMEOUT,
                                 pkt_arc.send_to(&data, &dial_target)
-                            ) => matches!(r, Ok(Ok(_))),
+                            ) => match r {
+                                Ok(Ok(_)) => true,
+                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                    log::debug!(
+                                        "tproxy udp dropped oversize datagram to {dial_target}: {e}"
+                                    );
+                                    true
+                                }
+                                _ => false,
+                            },
                         };
-                        if !sent {
+                        if !keep_alive {
                             break;
                         }
                     }
@@ -646,15 +655,24 @@ async fn serve_tproxy_udp(
                         };
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                         deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        let sent = tokio::select! {
+                        let keep_alive = tokio::select! {
                             biased;
                             _ = &mut evict_rx => false,
                             r = tokio::time::timeout(
                                 TPROXY_UDP_SEND_TIMEOUT,
                                 pkt_arc.send_to(&direct_buf[..rn], &dial_target)
-                            ) => matches!(r, Ok(Ok(_))),
+                            ) => match r {
+                                Ok(Ok(_)) => true,
+                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                    log::debug!(
+                                        "tproxy udp dropped oversize datagram to {dial_target}: {e}"
+                                    );
+                                    true
+                                }
+                                _ => false,
+                            },
                         };
-                        if !sent {
+                        if !keep_alive {
                             break;
                         }
                     }

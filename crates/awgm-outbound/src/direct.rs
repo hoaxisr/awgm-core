@@ -316,8 +316,12 @@ pub async fn resolve_target_with_opts(
     }
 }
 
+const MAX_RESOLVED_DNS_IPS: usize = 16;
+
 type ResolvConfCacheEntry = (std::time::Instant, Vec<SocketAddr>);
 static RESOLV_CONF_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ResolvConfCacheEntry>>> =
+    std::sync::OnceLock::new();
+static RESOLV_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
 pub fn invalidate_resolv_conf_cache() {
@@ -326,7 +330,7 @@ pub fn invalidate_resolv_conf_cache() {
     }
 }
 
-fn read_resolv_conf_servers() -> Vec<SocketAddr> {
+async fn read_resolv_conf_servers() -> Vec<SocketAddr> {
     use std::sync::Mutex as StdMutex;
     use std::time::Instant;
 
@@ -339,8 +343,22 @@ fn read_resolv_conf_servers() -> Vec<SocketAddr> {
         return servers.clone();
     }
 
+    // Single-flight async refresh so expired TTL does not stampede blocking disk I/O across workers.
+    let refresh_mu = RESOLV_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _refresh_guard = refresh_mu.lock().await;
+    let now = Instant::now();
+    if let Some((ts, servers)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && now.saturating_duration_since(*ts) < RESOLV_CACHE_TTL
+    {
+        return servers.clone();
+    }
+
     let mut out = Vec::new();
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+    let content_opt = tokio::task::spawn_blocking(|| std::fs::read_to_string("/etc/resolv.conf"))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if let Some(content) = content_opt {
         for line in content.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("nameserver") {
@@ -354,7 +372,7 @@ fn read_resolv_conf_servers() -> Vec<SocketAddr> {
             }
         }
     }
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, out.clone()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out.clone()));
     out
 }
 
@@ -447,14 +465,14 @@ fn parse_udp_dns_ips(pkt: &[u8], expected_qtype: u16) -> (u8, Vec<IpAddr>) {
                     pkt[pos + 2],
                     pkt[pos + 3],
                 ));
-                if !ips.contains(&ip) {
+                if ips.len() < MAX_RESOLVED_DNS_IPS && !ips.contains(&ip) {
                     ips.push(ip);
                 }
             } else if rtype == 28 && rdlen == 16 {
                 let mut octs = [0u8; 16];
                 octs.copy_from_slice(&pkt[pos..pos + 16]);
                 let ip = IpAddr::V6(Ipv6Addr::from(octs));
-                if !ips.contains(&ip) {
+                if ips.len() < MAX_RESOLVED_DNS_IPS && !ips.contains(&ip) {
                     ips.push(ip);
                 }
             }
@@ -524,7 +542,10 @@ async fn resolve_via_resolv_conf_udp(
     opts: &DialOptions,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<IpAddr>> {
-    let servers = read_resolv_conf_servers();
+    let servers = match tokio::time::timeout_at(deadline, read_resolv_conf_servers()).await {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
     if servers.is_empty() {
         return Ok(Vec::new());
     }
@@ -622,20 +643,70 @@ async fn resolve_via_resolv_conf_udp(
     Ok(Vec::new())
 }
 
+fn cap_resolved_addrs(addrs: &mut Vec<SocketAddr>, max: usize) {
+    if addrs.len() <= max {
+        return;
+    }
+    if max == 0 {
+        addrs.clear();
+        return;
+    }
+    let first_is_v4 = addrs[0].is_ipv4();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for sa in addrs.drain(..) {
+        if sa.is_ipv4() == first_is_v4 {
+            primary.push(sa);
+        } else {
+            secondary.push(sa);
+        }
+    }
+    let keep_secondary = secondary.len().min(max / 2);
+    let keep_primary = primary.len().min(max - keep_secondary);
+    let extra_secondary =
+        (max - keep_primary - keep_secondary).min(secondary.len() - keep_secondary);
+    addrs.extend(primary.into_iter().take(keep_primary));
+    addrs.extend(secondary.into_iter().take(keep_secondary + extra_secondary));
+}
+
+fn per_attempt_tcp_timeout(remaining: Duration, left: usize) -> Duration {
+    if left <= 1 {
+        return remaining;
+    }
+    let divisor = u32::try_from(left).unwrap_or(u32::MAX);
+    let share = remaining / divisor;
+    if share.is_zero() && !remaining.is_zero() {
+        Duration::from_millis(1).min(remaining)
+    } else {
+        share
+    }
+}
+
 pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Result<TcpStream> {
-    let addrs = resolve_target_with_opts(target, opts).await?;
+    let mut addrs = resolve_target_with_opts(target, opts).await?;
+    cap_resolved_addrs(&mut addrs, MAX_RESOLVED_DNS_IPS);
     // Linux `TCP_FASTOPEN_CONNECT` makes `connect()` return 0 immediately before transmitting SYN,
     // which would bypass multi-IP fallback and `TCP_USER_TIMEOUT` post-ESTABLISHED invariants.
     // Only apply TFO on single-endpoint client-speaks-first dials without `tcp_user_timeout`.
     let allow_tfo = opts.tcp_fast_open && addrs.len() == 1 && opts.tcp_user_timeout.is_none();
+    let total_addrs = addrs.len();
+    let dial_deadline = tokio::time::Instant::now() + opts.connect_timeout;
     let mut last_err = None;
-    for sa in addrs {
-        match connect_one_tcp(sa, opts, allow_tfo).await {
+    for (idx, sa) in addrs.into_iter().enumerate() {
+        let Some(remaining) = dial_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        let left = total_addrs - idx;
+        let per_attempt = per_attempt_tcp_timeout(remaining, left);
+        match connect_one_tcp(sa, opts, allow_tfo, per_attempt).await {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to connect to {target}")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("TCP connect timeout to {target}")))
 }
 
 /// Dials a TCP stream to `target`, routing through `opts.detour` when configured (with recursion guard)
@@ -803,7 +874,12 @@ fn apply_tcp_fast_open(sock: &Socket, allow_tfo: bool) {
 #[cfg(not(target_os = "linux"))]
 fn apply_tcp_fast_open(_sock: &Socket, _allow_tfo: bool) {}
 
-async fn connect_one_tcp(sa: SocketAddr, opts: &DialOptions, allow_tfo: bool) -> Result<TcpStream> {
+async fn connect_one_tcp(
+    sa: SocketAddr,
+    opts: &DialOptions,
+    allow_tfo: bool,
+    attempt_timeout: Duration,
+) -> Result<TcpStream> {
     let domain = if sa.is_ipv6() {
         Domain::IPV6
     } else {
@@ -817,7 +893,7 @@ async fn connect_one_tcp(sa: SocketAddr, opts: &DialOptions, allow_tfo: bool) ->
 
     let std_sock: std::net::TcpStream = sock.into();
     let tokio_sock = TcpSocket::from_std_stream(std_sock);
-    let stream = tokio::time::timeout(opts.connect_timeout, tokio_sock.connect(sa))
+    let stream = tokio::time::timeout(attempt_timeout, tokio_sock.connect(sa))
         .await
         .with_context(|| format!("TCP connect timeout to {sa}"))?
         .with_context(|| format!("TCP connect failed to {sa}"))?;
@@ -1077,5 +1153,136 @@ mod tests {
         let bad_dom = TargetAddr::Domain("nonexistent.invalid".to_string(), 53);
         let err = ps.send_to(b"q", &bad_dom).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+    }
+
+    #[test]
+    fn parse_udp_dns_ips_caps_answer_count() {
+        // Synthesize a DNS response containing 30 distinct A records.
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes()); // txid
+        pkt.extend_from_slice(&0x8180u16.to_be_bytes()); // flags: response, NOERROR
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // qdcount = 0
+        pkt.extend_from_slice(&30u16.to_be_bytes()); // ancount = 30
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        for i in 1u8..=30u8 {
+            pkt.push(0); // root name
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // A
+            pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+            pkt.extend_from_slice(&60u32.to_be_bytes()); // ttl
+            pkt.extend_from_slice(&4u16.to_be_bytes()); // rdlen
+            pkt.extend_from_slice(&[93, 184, 216, i]);
+        }
+        let (rcode, ips) = parse_udp_dns_ips(&pkt, 1);
+        assert_eq!(rcode, 0);
+        assert_eq!(ips.len(), MAX_RESOLVED_DNS_IPS);
+    }
+
+    #[test]
+    fn per_attempt_tcp_timeout_splits_evenly_without_starving_later_ips() {
+        // 3 IPs over 9s -> 3s each (3rd IP still gets 3s, never starved)
+        let mut rem = Duration::from_secs(9);
+        let t0 = per_attempt_tcp_timeout(rem, 3);
+        assert_eq!(t0, Duration::from_secs(3));
+        rem -= t0;
+        let t1 = per_attempt_tcp_timeout(rem, 2);
+        assert_eq!(t1, Duration::from_secs(3));
+        rem -= t1;
+        let t2 = per_attempt_tcp_timeout(rem, 1);
+        assert_eq!(t2, Duration::from_secs(3));
+
+        // Short connect_timeout (1.5s) with 2 IPs -> 750ms each (2nd IP never starved)
+        let short0 = per_attempt_tcp_timeout(Duration::from_millis(1500), 2);
+        assert_eq!(short0, Duration::from_millis(750));
+        let short1 = per_attempt_tcp_timeout(Duration::from_millis(750), 1);
+        assert_eq!(short1, Duration::from_millis(750));
+    }
+
+    struct StaticListResolver(Vec<IpAddr>);
+
+    impl awgm_proto::traits::DomainResolver for StaticListResolver {
+        fn resolve_host<'a>(
+            &'a self,
+            _host: &'a str,
+            _server_tag: Option<&'a str>,
+            _strategy: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Vec<IpAddr>>> {
+            let ips = self.0.clone();
+            Box::pin(async move { Ok(ips) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_with_opts_reaches_third_ip_within_short_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+        });
+
+        // Two RFC 5737 blackhole / unreachable IPs ahead of working 127.0.0.1.
+        let ips = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let resolver_slot: DomainResolverSlot =
+            Arc::new(RwLock::new(Some(Arc::new(StaticListResolver(ips)))));
+        let opts = DialOptions {
+            connect_timeout: Duration::from_millis(1200),
+            domain_resolver: Some(resolver_slot),
+            ..DialOptions::default()
+        };
+        let target = TargetAddr::Domain("multi.example.invalid".to_string(), port);
+        let stream = tokio::time::timeout(
+            Duration::from_millis(1800),
+            dial_tcp_with_opts(&target, &opts),
+        )
+        .await
+        .expect("overall dial_tcp_with_opts must complete within shared connect_timeout budget")
+        .expect("3rd IP must still be attempted within 1200ms connect_timeout");
+        assert_eq!(
+            stream.peer_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        accept_task.await.unwrap();
+    }
+
+    #[test]
+    fn cap_resolved_addrs_preserves_secondary_ip_family() {
+        // 16 preferred IPv6 + 2 fallback IPv4 -> must retain both IPv4 addresses and keep order.
+        let mut addrs: Vec<SocketAddr> = (1u16..=16)
+            .map(|i| {
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)),
+                    443,
+                )
+            })
+            .collect();
+        let v4_a: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let v4_b: SocketAddr = "93.184.216.35:443".parse().unwrap();
+        addrs.push(v4_a);
+        addrs.push(v4_b);
+
+        cap_resolved_addrs(&mut addrs, MAX_RESOLVED_DNS_IPS);
+        assert_eq!(addrs.len(), MAX_RESOLVED_DNS_IPS);
+        assert!(addrs[..14].iter().all(SocketAddr::is_ipv6));
+        assert_eq!(addrs[14], v4_a);
+        assert_eq!(addrs[15], v4_b);
+
+        // 16 preferred IPv4 + 16 fallback IPv6 -> 8 of each, preferred family first.
+        let mut balanced: Vec<SocketAddr> = (1u8..=16)
+            .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)), 443))
+            .collect();
+        balanced.extend((1u16..=16).map(|i| {
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)),
+                443,
+            )
+        }));
+        cap_resolved_addrs(&mut balanced, MAX_RESOLVED_DNS_IPS);
+        assert_eq!(balanced.len(), MAX_RESOLVED_DNS_IPS);
+        assert!(balanced[..8].iter().all(SocketAddr::is_ipv4));
+        assert!(balanced[8..].iter().all(SocketAddr::is_ipv6));
     }
 }

@@ -44,6 +44,7 @@ aes.workspace = true
 md-5.workspace = true
 getrandom.workspace = true
 log.workspace = true
+zeroize.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
 awgm-desync = { workspace = true, optional = true }

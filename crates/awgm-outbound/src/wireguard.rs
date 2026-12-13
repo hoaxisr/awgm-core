@@ -25,6 +25,7 @@ use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use awgm_crypto::aead::AeadCipher;
 use awgm_crypto::{decode_wg_key, random_bytes};
@@ -108,23 +109,25 @@ fn hmac_blake2s(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-fn kdf1(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
-    let prk = hmac_blake2s(key, &[input]);
-    hmac_blake2s(&prk, &[&[0x01]])
+type Secret32 = Zeroizing<[u8; 32]>;
+
+fn kdf1(key: &[u8; 32], input: &[u8]) -> Secret32 {
+    let prk = Zeroizing::new(hmac_blake2s(key, &[input]));
+    Zeroizing::new(hmac_blake2s(&prk[..], &[&[0x01]]))
 }
 
-fn kdf2(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let prk = hmac_blake2s(key, &[input]);
-    let t1 = hmac_blake2s(&prk, &[&[0x01]]);
-    let t2 = hmac_blake2s(&prk, &[&t1, &[0x02]]);
+fn kdf2(key: &[u8; 32], input: &[u8]) -> (Secret32, Secret32) {
+    let prk = Zeroizing::new(hmac_blake2s(key, &[input]));
+    let t1 = Zeroizing::new(hmac_blake2s(&prk[..], &[&[0x01]]));
+    let t2 = Zeroizing::new(hmac_blake2s(&prk[..], &[&t1[..], &[0x02]]));
     (t1, t2)
 }
 
-fn kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
-    let prk = hmac_blake2s(key, &[input]);
-    let t1 = hmac_blake2s(&prk, &[&[0x01]]);
-    let t2 = hmac_blake2s(&prk, &[&t1, &[0x02]]);
-    let t3 = hmac_blake2s(&prk, &[&t2, &[0x03]]);
+fn kdf3(key: &[u8; 32], input: &[u8]) -> (Secret32, Secret32, Secret32) {
+    let prk = Zeroizing::new(hmac_blake2s(key, &[input]));
+    let t1 = Zeroizing::new(hmac_blake2s(&prk[..], &[&[0x01]]));
+    let t2 = Zeroizing::new(hmac_blake2s(&prk[..], &[&t1[..], &[0x02]]));
+    let t3 = Zeroizing::new(hmac_blake2s(&prk[..], &[&t2[..], &[0x03]]));
     (t1, t2, t3)
 }
 
@@ -134,10 +137,10 @@ fn initial_noise_state() -> ([u8; 32], [u8; 32]) {
     (ck, h)
 }
 
-fn x25519_shared(priv_bytes: &[u8; 32], pub_bytes: &[u8; 32]) -> Result<[u8; 32]> {
+fn x25519_shared(priv_bytes: &[u8; 32], pub_bytes: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     let sk = StaticSecret::from(*priv_bytes);
     let pk = PublicKey::from(*pub_bytes);
-    let ss = sk.diffie_hellman(&pk).to_bytes();
+    let ss = Zeroizing::new(sk.diffie_hellman(&pk).to_bytes());
     if bool::from(ss.ct_eq(&[0u8; 32])) {
         bail!("X25519 low-order point produced all-zero shared secret");
     }
@@ -598,7 +601,7 @@ pub struct AwgObfConfig {
     pub h3: UintRangeField,
     pub h4: UintRangeField,
     ipackets: Vec<CpsChain>,
-    pub header_protection_key: Option<[u8; 32]>,
+    pub header_protection_key: Option<Zeroizing<[u8; 32]>>,
     pub content_padding_addition: UintRangeField,
     pub random_trailers: bool,
     pub disable_cookies: bool,
@@ -717,12 +720,12 @@ impl AwgObfConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let key = decode_wg_key(hpk_str).with_context(|| {
+            let key = Zeroizing::new(decode_wg_key(hpk_str).with_context(|| {
                 format!(
                     "{} '{}' invalid header_protection_key",
                     ep.endpoint_type, ep.tag
                 )
-            })?;
+            })?);
             if cfg.s1 < HEADER_CIPHER_NONCE_SIZE
                 || cfg.s2 < HEADER_CIPHER_NONCE_SIZE
                 || cfg.s3 < HEADER_CIPHER_NONCE_SIZE
@@ -795,7 +798,7 @@ impl AwgObfConfig {
     }
 
     fn init_header_cipher(&self, pkt: &[u8]) -> Option<ChaCha20> {
-        let hpk = self.header_protection_key.as_ref()?;
+        let hpk: &[u8; 32] = self.header_protection_key.as_deref()?;
         if pkt.len() < HEADER_CIPHER_NONCE_SIZE {
             return None;
         }
@@ -970,12 +973,27 @@ struct PeerConfig {
     reserved: Option<[u8; 3]>,
 }
 
+impl Drop for PeerConfig {
+    fn drop(&mut self) {
+        self.preshared_key.zeroize();
+    }
+}
+
 struct PendingHandshake {
     local_index: u32,
     local_ephemeral: [u8; 32],
     chain_key: [u8; 32],
     hash: [u8; 32],
     last_mac1: [u8; 16],
+}
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        self.local_ephemeral.zeroize();
+        self.chain_key.zeroize();
+        self.hash.zeroize();
+        self.last_mac1.zeroize();
+    }
 }
 
 struct SessionKeypair {
@@ -1002,7 +1020,8 @@ impl SessionKeypair {
 
     #[inline]
     fn should_rekey(&self) -> bool {
-        !self.rekey_triggered.load(Ordering::Relaxed)
+        !self.is_expired()
+            && !self.rekey_triggered.load(Ordering::Relaxed)
             && (self.send_nonce.load(Ordering::Relaxed) >= REKEY_AFTER_MESSAGES
                 || self.created.elapsed() >= self.rekey_after)
     }
@@ -1066,7 +1085,7 @@ impl PeerActivity {
 
 struct PeerState {
     cfg: PeerConfig,
-    precomputed_ss: [u8; 32],
+    precomputed_ss: Zeroizing<[u8; 32]>,
     mac1_key: [u8; 32],
     cookie_key: [u8; 32],
     resolved_addrs: Vec<SocketAddr>,
@@ -1089,6 +1108,13 @@ struct PeerState {
     passive_ka_interval_secs: u64,
     next_persistent_keepalive: Option<Instant>,
     persistent_ka_interval_secs: u64,
+}
+
+impl Drop for PeerState {
+    fn drop(&mut self) {
+        self.mac1_key.zeroize();
+        self.cookie_key.zeroize();
+    }
 }
 
 impl PeerState {
@@ -1159,12 +1185,28 @@ impl PeerState {
     }
 
     fn set_active_addr(&mut self, addr: SocketAddr) {
+        const MAX_RESOLVED_ADDRS: usize = 8;
         if let Some(pos) = self.resolved_addrs.iter().position(|&a| a == addr) {
             self.addr_idx = pos;
+        } else if self.resolved_addrs.len() >= MAX_RESOLVED_ADDRS {
+            // Replace the most-recent roamed slot while keeping configured/DNS endpoints at the tail
+            // reachable within `max_hs_attempts` retries.
+            self.resolved_addrs[0] = addr;
+            self.addr_idx = 0;
         } else {
             self.resolved_addrs.insert(0, addr);
             self.addr_idx = 0;
         }
+    }
+
+    fn matches_session_index(&self, local_index: u32) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|kp| kp.local_index == local_index)
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|kp| kp.local_index == local_index)
     }
 
     fn rotate_addr(&mut self) {
@@ -1204,18 +1246,19 @@ impl PeerState {
         clock: &mut Tai64nClock,
         obf: &AwgObfConfig,
     ) -> Result<Vec<u8>> {
-        let (mut ck, mut hash) = initial_noise_state();
+        let (ck_init, mut hash) = initial_noise_state();
+        let mut ck = Zeroizing::new(ck_init);
         hash = blake2s256_pair(&hash, &self.cfg.public_key);
 
         let e_priv = StaticSecret::random_from_rng(OsRng);
         let e_pub = PublicKey::from(&e_priv).to_bytes();
-        let e_priv_bytes = e_priv.to_bytes();
+        let mut e_priv_bytes = Zeroizing::new(e_priv.to_bytes());
 
         ck = kdf1(&ck, &e_pub);
         hash = blake2s256_pair(&hash, &e_pub);
 
         let ss_ephem = x25519_shared(&e_priv_bytes, &self.cfg.public_key)?;
-        let (ck_next, k1) = kdf2(&ck, &ss_ephem);
+        let (ck_next, k1) = kdf2(&ck, &ss_ephem[..]);
         ck = ck_next;
 
         let mut enc_static = [0u8; 48];
@@ -1226,7 +1269,7 @@ impl PeerState {
         enc_static[32..48].copy_from_slice(&tag1);
         hash = blake2s256_pair(&hash, &enc_static);
 
-        let (ck_next, k2) = kdf2(&ck, &self.precomputed_ss);
+        let (ck_next, k2) = kdf2(&ck, &self.precomputed_ss[..]);
         ck = ck_next;
 
         let ts = clock.now();
@@ -1291,8 +1334,8 @@ impl PeerState {
 
         self.pending_hs = Some(PendingHandshake {
             local_index,
-            local_ephemeral: e_priv_bytes,
-            chain_key: ck,
+            local_ephemeral: std::mem::take(&mut *e_priv_bytes),
+            chain_key: std::mem::take(&mut *ck),
             hash,
             last_mac1: mac1,
         });
@@ -1343,26 +1386,26 @@ impl PeerState {
         let mut enc_nothing = [0u8; 16];
         enc_nothing.copy_from_slice(&msg[44..60]);
 
-        let mut hash = blake2s256_pair(&hs.hash, &remote_ephem);
+        let mut hash = Zeroizing::new(blake2s256_pair(&hs.hash, &remote_ephem));
         let mut ck = kdf1(&hs.chain_key, &remote_ephem);
 
         let Ok(ss_ee) = x25519_shared(&hs.local_ephemeral, &remote_ephem) else {
             return false;
         };
-        ck = kdf1(&ck, &ss_ee);
+        ck = kdf1(&ck, &ss_ee[..]);
 
         let Ok(ss_se) = x25519_shared(local_priv, &remote_ephem) else {
             return false;
         };
-        ck = kdf1(&ck, &ss_se);
+        ck = kdf1(&ck, &ss_se[..]);
 
         let (ck_next, tau, key) = kdf3(&ck, &self.cfg.preshared_key);
         ck = ck_next;
-        hash = blake2s256_pair(&hash, &tau);
+        *hash = blake2s256_pair(&hash[..], &tau[..]);
 
         let mut empty = [];
         if AeadCipher::new_chacha20_poly1305(&key)
-            .open_in_place_detached(&[0u8; 12], &hash, &mut empty, &enc_nothing)
+            .open_in_place_detached(&[0u8; 12], &*hash, &mut empty, &enc_nothing)
             .is_err()
         {
             return false;
@@ -1517,7 +1560,7 @@ fn decrypt_transport_with_entry(
     peer: &PeerFastEntry,
     msg: &mut [u8],
     padding: usize,
-) -> Option<(Option<Vec<u8>>, bool)> {
+) -> Option<(Option<Vec<u8>>, bool, u32)> {
     if msg.len() < MSG_TRANSPORT_MIN_SIZE {
         return None;
     }
@@ -1579,7 +1622,7 @@ fn decrypt_transport_with_entry(
 
     if plain.is_empty() || plain[0] == 0 {
         peer.activity.note_recv(false);
-        return Some((None, need_rekey));
+        return Some((None, need_rekey, receiver_index));
     }
 
     // Trim IPv4/IPv6 packet to exact IP length (stripping WG/AWG trailing zero padding)
@@ -1588,12 +1631,12 @@ fn decrypt_transport_with_entry(
         4 => {
             if plain.len() < 20 {
                 peer.activity.note_recv(false);
-                return Some((None, need_rekey));
+                return Some((None, need_rekey, receiver_index));
             }
             let total_len = u16::from_be_bytes([plain[2], plain[3]]) as usize;
             if total_len < 20 || total_len > plain.len() {
                 peer.activity.note_recv(false);
-                return Some((None, need_rekey));
+                return Some((None, need_rekey, receiver_index));
             }
             let src = IpAddr::V4(Ipv4Addr::new(plain[12], plain[13], plain[14], plain[15]));
             (&plain[..total_len], src)
@@ -1601,13 +1644,13 @@ fn decrypt_transport_with_entry(
         6 => {
             if plain.len() < 40 {
                 peer.activity.note_recv(false);
-                return Some((None, need_rekey));
+                return Some((None, need_rekey, receiver_index));
             }
             let payload_len = u16::from_be_bytes([plain[4], plain[5]]) as usize;
             let total_len = 40 + payload_len;
             if total_len > plain.len() {
                 peer.activity.note_recv(false);
-                return Some((None, need_rekey));
+                return Some((None, need_rekey, receiver_index));
             }
             let mut src_b = [0u8; 16];
             src_b.copy_from_slice(&plain[8..24]);
@@ -1616,17 +1659,17 @@ fn decrypt_transport_with_entry(
         }
         _ => {
             peer.activity.note_recv(false);
-            return Some((None, need_rekey));
+            return Some((None, need_rekey, receiver_index));
         }
     };
 
     if peer.matches_allowed_ip(src_ip).is_none() {
         peer.activity.note_recv(false);
-        return Some((None, need_rekey));
+        return Some((None, need_rekey, receiver_index));
     }
 
     peer.activity.note_recv(true);
-    Some((Some(trimmed.to_vec()), need_rekey))
+    Some((Some(trimmed.to_vec()), need_rekey, receiver_index))
 }
 
 // ---- WireGuard / AmneziaWG Outbound ----
@@ -1663,6 +1706,12 @@ pub struct WireGuardOutbound {
     runtime: Mutex<Option<Arc<WgRuntime>>>,
 }
 
+impl Drop for WireGuardOutbound {
+    fn drop(&mut self) {
+        self.local_priv.zeroize();
+    }
+}
+
 impl WireGuardOutbound {
     pub fn from_endpoint(ep: &EndpointConfig, dial_opts: DialOptions) -> Result<Self> {
         if dial_opts.detour.is_some() {
@@ -1681,9 +1730,11 @@ impl WireGuardOutbound {
         let pk_str = ep.private_key.as_deref().ok_or_else(|| {
             anyhow::anyhow!("{} '{}' missing private_key", ep.endpoint_type, ep.tag)
         })?;
-        let local_priv = decode_wg_key(pk_str)
-            .with_context(|| format!("{} '{}' invalid private_key", ep.endpoint_type, ep.tag))?;
-        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let mut local_priv =
+            Zeroizing::new(decode_wg_key(pk_str).with_context(|| {
+                format!("{} '{}' invalid private_key", ep.endpoint_type, ep.tag)
+            })?);
+        let local_pub = PublicKey::from(&StaticSecret::from(*local_priv)).to_bytes();
 
         let mut local_v4 = None;
         let mut local_v6 = None;
@@ -1815,7 +1866,7 @@ impl WireGuardOutbound {
         Ok(Self {
             tag: ep.tag.clone(),
             kind,
-            local_priv,
+            local_priv: std::mem::take(&mut *local_priv),
             local_pub,
             ip_cfg: VirtualIpConfig {
                 local_v4,
@@ -1893,7 +1944,7 @@ impl WireGuardOutbound {
         };
 
         let tag = self.tag.clone();
-        let local_priv = self.local_priv;
+        let local_priv = Zeroizing::new(self.local_priv);
         let local_pub = self.local_pub;
         let mtu = self.ip_cfg.mtu;
         let obf = self.obf.clone();
@@ -2036,11 +2087,11 @@ impl Outbound for WireGuardOutbound {
             Some(raw) => {
                 let t = raw.trim();
                 if t.is_empty() {
-                    Some([0u8; 32])
+                    Some(Zeroizing::new([0u8; 32]))
                 } else {
-                    Some(decode_wg_key(t).with_context(|| {
+                    Some(Zeroizing::new(decode_wg_key(t).with_context(|| {
                         format!("{} '{}': invalid swap preshared_key", self.kind, self.tag)
-                    })?)
+                    })?))
                 }
             }
             None => None,
@@ -2055,8 +2106,9 @@ impl Outbound for WireGuardOutbound {
             if let Some(pk) = new_pub {
                 primary.public_key = pk;
             }
-            if let Some(psk) = new_psk {
-                primary.preshared_key = psk;
+            if let Some(mut psk) = new_psk {
+                primary.preshared_key.zeroize();
+                primary.preshared_key = std::mem::take(&mut *psk);
             }
             if let Some(res) = spec.reserved {
                 primary.reserved = Some(res);
@@ -2528,6 +2580,7 @@ enum CtrlEvent {
     PeerRoamed {
         peer_idx: usize,
         src_addr: SocketAddr,
+        local_index: u32,
     },
 }
 
@@ -2948,6 +3001,7 @@ fn finalize_decrypted_rx(
             .try_send(CtrlEvent::PeerRoamed {
                 peer_idx: meta.peer_idx,
                 src_addr,
+                local_index: kp.local_index,
             })
             .is_err()
     {
@@ -3159,7 +3213,21 @@ async fn run_tx_worker(
     let mut scratch_addrs = alloc_zeroed_sockaddr_batch();
     let pool = WgCryptoPool::global();
 
-    while let Some(first_pkt) = rx_from_stack.recv().await {
+    loop {
+        let first_pkt = tokio::select! {
+            biased;
+            changed = snap_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                snap = snap_rx.borrow_and_update().clone();
+                continue;
+            }
+            maybe_pkt = rx_from_stack.recv() => match maybe_pkt {
+                Some(p) => p,
+                None => break,
+            },
+        };
         ip_batch.clear();
         ip_batch.push(first_pkt);
         while ip_batch.len() < WG_BATCH_SIZE {
@@ -3373,11 +3441,17 @@ fn handle_rx_datagram(
     let msg = &mut raw[padding..];
 
     for (peer_idx, peer) in snap.peers.iter().enumerate() {
-        if let Some((maybe_ip, need_rekey)) = decrypt_transport_with_entry(peer, msg, padding) {
+        if let Some((maybe_ip, need_rekey, local_index)) =
+            decrypt_transport_with_entry(peer, msg, padding)
+        {
             if peer.active_addr != Some(src_addr)
                 && !peer.roam_notified.swap(true, Ordering::Relaxed)
                 && ctrl_tx
-                    .try_send(CtrlEvent::PeerRoamed { peer_idx, src_addr })
+                    .try_send(CtrlEvent::PeerRoamed {
+                        peer_idx,
+                        src_addr,
+                        local_index,
+                    })
                     .is_err()
             {
                 peer.roam_notified.store(false, Ordering::Relaxed);
@@ -3565,7 +3639,7 @@ async fn run_rx_worker(
 #[allow(clippy::too_many_arguments)]
 async fn run_wg_control(
     tag: String,
-    local_priv: [u8; 32],
+    local_priv: Zeroizing<[u8; 32]>,
     local_pub: [u8; 32],
     mtu: usize,
     obf: AwgObfConfig,
@@ -3846,8 +3920,14 @@ async fn run_wg_control(
                             }
                         }
                     }
-                    CtrlEvent::PeerRoamed { peer_idx, src_addr } => {
+                    CtrlEvent::PeerRoamed {
+                        peer_idx,
+                        src_addr,
+                        local_index,
+                    } => {
                         if let Some(peer) = peers.get_mut(peer_idx)
+                            && udp.supports_addr(src_addr)
+                            && peer.matches_session_index(local_index)
                             && peer.current_addr(&udp) != Some(src_addr)
                         {
                             peer.set_active_addr(src_addr);
@@ -3998,8 +4078,12 @@ async fn run_wg_control(
                             peer.staged.clear();
                             peer.hs_attempts = 0;
                             if let Some(kp) = peer.current.as_ref() {
+                                kp.rekey_needed.store(false, Ordering::Relaxed);
                                 kp.rekey_triggered.store(false, Ordering::Relaxed);
                                 kp.rekey_notified.store(false, Ordering::Relaxed);
+                                if kp.is_expired() {
+                                    peer.current = None;
+                                }
                             }
                             if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
                                 peer.resolved_addrs.clear();
@@ -4196,11 +4280,18 @@ async fn run_wg_control(
                         }
                     }
 
-                    // 4. Expire stale previous keypair
+                    // 4. Expire stale previous and expired current keypairs so dead idle peers
+                    // do not loop handshakes or look active on future WAN flaps.
                     if let Some(prev) = &peers[peer_idx].previous
                         && prev.created.elapsed() >= prev.reject_after
                     {
                         peers[peer_idx].previous = None;
+                        snap_dirty = true;
+                    }
+                    if let Some(cur) = &peers[peer_idx].current
+                        && cur.is_expired()
+                    {
+                        peers[peer_idx].current = None;
                         snap_dirty = true;
                     }
                 }
@@ -4349,8 +4440,12 @@ async fn process_incoming_udp_packet(
             CtrlEvent::PeerRoamed {
                 peer_idx,
                 src_addr: sa,
+                local_index,
             } => {
-                if let Some(p) = peers.get_mut(peer_idx) {
+                if let Some(p) = peers.get_mut(peer_idx)
+                    && udp.supports_addr(sa)
+                    && p.matches_session_index(local_index)
+                {
                     p.set_active_addr(sa);
                 }
             }
@@ -4649,20 +4744,21 @@ mod tests {
             client_ephem.copy_from_slice(&msg[8..40]);
 
             // Noise_IKpsk2 responder consumption
-            let (mut ck, mut hash) = initial_noise_state();
+            let (ck_init, mut hash) = initial_noise_state();
+            let mut ck = Zeroizing::new(ck_init);
             hash = blake2s256_pair(&hash, &self.server_pub);
             hash = blake2s256_pair(&hash, &client_ephem);
             ck = kdf1(&ck, &client_ephem);
 
             let ss_es = x25519_shared(&self.server_priv, &client_ephem).unwrap();
-            let (ck_next, k1) = kdf2(&ck, &ss_es);
+            let (ck_next, k1) = kdf2(&ck, &ss_es[..]);
             ck = ck_next;
 
             let mut static_pt = [0u8; 32];
             static_pt.copy_from_slice(&msg[40..72]);
             let mut tag1 = [0u8; 16];
             tag1.copy_from_slice(&msg[72..88]);
-            ChaCha20Poly1305::new((&k1).into())
+            ChaCha20Poly1305::new((&*k1).into())
                 .decrypt_in_place_detached(
                     (&[0u8; 12]).into(),
                     &hash,
@@ -4674,14 +4770,14 @@ mod tests {
             hash = blake2s256_pair(&hash, &msg[40..88]);
 
             let ss_ss = x25519_shared(&self.server_priv, &self.client_pub).unwrap();
-            let (ck_next, k2) = kdf2(&ck, &ss_ss);
+            let (ck_next, k2) = kdf2(&ck, &ss_ss[..]);
             ck = ck_next;
 
             let mut ts_pt = [0u8; 12];
             ts_pt.copy_from_slice(&msg[88..100]);
             let mut tag2 = [0u8; 16];
             tag2.copy_from_slice(&msg[100..116]);
-            ChaCha20Poly1305::new((&k2).into())
+            ChaCha20Poly1305::new((&*k2).into())
                 .decrypt_in_place_detached((&[0u8; 12]).into(), &hash, &mut ts_pt, (&tag2).into())
                 .unwrap();
             hash = blake2s256_pair(&hash, &msg[88..116]);
@@ -4694,18 +4790,18 @@ mod tests {
             ck = kdf1(&ck, &srv_ephem_pub);
             ck = kdf1(
                 &ck,
-                &x25519_shared(&srv_ephem_bytes, &client_ephem).unwrap(),
+                &x25519_shared(&srv_ephem_bytes, &client_ephem).unwrap()[..],
             );
             ck = kdf1(
                 &ck,
-                &x25519_shared(&srv_ephem_bytes, &self.client_pub).unwrap(),
+                &x25519_shared(&srv_ephem_bytes, &self.client_pub).unwrap()[..],
             );
             let (ck_next, tau, k3) = kdf3(&ck, &self.psk);
             ck = ck_next;
-            hash = blake2s256_pair(&hash, &tau);
+            hash = blake2s256_pair(&hash, &tau[..]);
 
             let mut empty = [];
-            let empty_tag = ChaCha20Poly1305::new((&k3).into())
+            let empty_tag = ChaCha20Poly1305::new((&*k3).into())
                 .encrypt_in_place_detached((&[0u8; 12]).into(), &hash, &mut empty)
                 .unwrap();
             let _ = blake2s256_pair(&hash, empty_tag.as_slice());
@@ -4736,8 +4832,8 @@ mod tests {
 
             Some((
                 wire,
-                ChaCha20Poly1305::new((&send_key).into()),
-                ChaCha20Poly1305::new((&recv_key).into()),
+                ChaCha20Poly1305::new((&*send_key).into()),
+                ChaCha20Poly1305::new((&*recv_key).into()),
                 sender_idx,
             ))
         }
@@ -4974,7 +5070,7 @@ mod tests {
             h2: UintRangeField::range(0x1000, 0x2000),
             h3: UintRangeField::range(300, 400),
             h4: UintRangeField::single(0x5555),
-            header_protection_key: Some(hpk),
+            header_protection_key: Some(Zeroizing::new(hpk)),
             random_trailers: true,
             ..Default::default()
         };
@@ -5143,23 +5239,24 @@ mod tests {
         let mut cli_ephem = [0u8; 32];
         cli_ephem.copy_from_slice(&init[8..40]);
 
-        let (mut ck, mut h) = initial_noise_state();
+        let (ck_init, mut h) = initial_noise_state();
+        let mut ck = Zeroizing::new(ck_init);
         h = blake2s256_pair(&h, &srv_pub);
         h = blake2s256_pair(&h, &cli_ephem);
         ck = kdf1(&ck, &cli_ephem);
         let ss_es = x25519_shared(&srv_priv, &cli_ephem).unwrap();
-        let (ck_next, k1) = kdf2(&ck, &ss_es);
+        let (ck_next, k1) = kdf2(&ck, &ss_es[..]);
         ck = ck_next;
         let mut static_plain = [0u8; 32];
         static_plain.copy_from_slice(&init[40..72]);
         let tag1 = &init[72..88];
-        ChaCha20Poly1305::new((&k1).into())
+        ChaCha20Poly1305::new((&*k1).into())
             .decrypt_in_place_detached((&[0u8; 12]).into(), &h, &mut static_plain, tag1.into())
             .unwrap();
         assert_eq!(static_plain, cli_pub);
         h = blake2s256_pair(&h, &init[40..88]);
         let ss_ss = x25519_shared(&srv_priv, &cli_pub).unwrap();
-        let (ck_next, _k2) = kdf2(&ck, &ss_ss);
+        let (ck_next, _k2) = kdf2(&ck, &ss_ss[..]);
         ck = ck_next;
         h = blake2s256_pair(&h, &init[88..116]);
 
@@ -5168,11 +5265,11 @@ mod tests {
         let srv_e_pub = decode_wg_key(&srv_e_pub_b64).unwrap();
         h = blake2s256_pair(&h, &srv_e_pub);
         ck = kdf1(&ck, &srv_e_pub);
-        ck = kdf1(&ck, &x25519_shared(&srv_e_priv, &cli_ephem).unwrap());
-        ck = kdf1(&ck, &x25519_shared(&srv_e_priv, &cli_pub).unwrap());
+        ck = kdf1(&ck, &x25519_shared(&srv_e_priv, &cli_ephem).unwrap()[..]);
+        ck = kdf1(&ck, &x25519_shared(&srv_e_priv, &cli_pub).unwrap()[..]);
         let (_ck_final, tau, key) = kdf3(&ck, &[0u8; 32]);
-        h = blake2s256_pair(&h, &tau);
-        let empty_tag = ChaCha20Poly1305::new((&key).into())
+        h = blake2s256_pair(&h, &tau[..]);
+        let empty_tag = ChaCha20Poly1305::new((&*key).into())
             .encrypt_in_place_detached((&[0u8; 12]).into(), &h, &mut [])
             .unwrap();
 
@@ -6000,7 +6097,7 @@ mod tests {
         let obf = Arc::new(AwgObfConfig {
             s4: 16,
             h4: UintRangeField::range(5000, 5099),
-            header_protection_key: Some([0x5a; 32]),
+            header_protection_key: Some(Zeroizing::new([0x5a; 32])),
             ..AwgObfConfig::default()
         });
         let key = [0x33u8; 32];
@@ -6157,5 +6254,56 @@ mod tests {
         let wt0_bomb = "<r 4096><wt 0>".repeat(80);
         assert!(CpsChain::parse(&wt0_bomb).is_err());
         assert!(CpsChain::parse("<r 64><wt 500><b 0xdeadbeef>").is_ok());
+    }
+
+    #[test]
+    fn expired_keypair_suppresses_rekey_and_roam_caps_resolved_addrs() {
+        let local_priv = [0x11u8; 32];
+        let peer_pub = PublicKey::from(&StaticSecret::from([0x22u8; 32])).to_bytes();
+        let orig_sa: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let peer_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip(orig_sa),
+            public_key: peer_pub,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let mut ps = PeerState::new(&local_priv, peer_cfg, &AwgObfConfig::default()).unwrap();
+
+        // 1. Expired keypair must NOT trigger should_rekey() (prevents infinite dead-peer loop)
+        let expired_kp = Arc::new(SessionKeypair {
+            local_index: 42,
+            remote_index: 99,
+            send_cipher: AeadCipher::new_chacha20_poly1305(&[0xAAu8; 32]),
+            recv_cipher: AeadCipher::new_chacha20_poly1305(&[0xBBu8; 32]),
+            send_nonce: PortableAtomicU64::new(REJECT_AFTER_MESSAGES),
+            replay: StdMutex::new(ReplayFilter::new()),
+            created: Instant::now(),
+            rekey_after: Duration::from_secs(120),
+            reject_after: Duration::from_secs(180),
+            rekey_triggered: AtomicBool::new(false),
+            rekey_notified: AtomicBool::new(false),
+            rekey_needed: AtomicBool::new(true),
+        });
+        assert!(expired_kp.is_expired());
+        assert!(!expired_kp.should_rekey());
+        ps.current = Some(expired_kp);
+        assert!(!ps.rekey_requested());
+        assert!(ps.matches_session_index(42));
+        assert!(!ps.matches_session_index(777));
+        ps.current = None;
+        assert!(!ps.matches_session_index(42));
+
+        // 2. Repeated roaming caps `resolved_addrs` and retains the original static endpoint
+        for port in 40_000u16..40_032u16 {
+            let roamed: SocketAddr = format!("198.51.100.10:{port}").parse().unwrap();
+            ps.set_active_addr(roamed);
+        }
+        assert!(ps.resolved_addrs.len() <= 8);
+        assert!(
+            ps.resolved_addrs.contains(&orig_sa),
+            "configured static endpoint must remain reachable after roaming"
+        );
     }
 }

@@ -1,3 +1,4 @@
+pub mod fake;
 pub mod flight;
 pub mod godur;
 pub mod gojson;

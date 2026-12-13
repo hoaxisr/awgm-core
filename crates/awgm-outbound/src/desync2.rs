@@ -499,7 +499,9 @@ mod tests {
     }
 
     fn hello() -> Vec<u8> {
-        udp::embedded("tls_google").unwrap().to_vec()
+        awgm_desync::v2::fake::embedded("tls_google")
+            .unwrap()
+            .to_vec()
     }
 
     async fn listener(oob_inline: bool) -> (TcpListener, TargetAddr) {

@@ -1,3 +1,4 @@
+use super::fake::{os_rng, repeat_pattern, resolve_stage_blob, stage_pattern};
 use super::options::Stage;
 
 const MAX_UDP: usize = 65507;
@@ -74,69 +75,6 @@ pub fn udp_payload_type(b: &[u8]) -> &'static str {
     "unknown"
 }
 
-pub fn embedded(name: &str) -> Option<&'static [u8]> {
-    Some(match name {
-        "tls_google" => include_bytes!("../../blobs/tls_google.bin"),
-        "tls_4pda" => include_bytes!("../../blobs/tls_4pda.bin"),
-        "tls_sferum" => include_bytes!("../../blobs/tls_sferum.bin"),
-        "quic_google" => include_bytes!("../../blobs/quic_google.bin"),
-        "quic_google2" => include_bytes!("../../blobs/quic_google2.bin"),
-        "quic_google3" => include_bytes!("../../blobs/quic_google3.bin"),
-        "discord" => include_bytes!("../../blobs/discord.bin"),
-        "stun" => include_bytes!("../../blobs/stun.bin"),
-        _ => return None,
-    })
-}
-
-pub fn resolve_blob(real: &[u8], name: &str) -> Result<Vec<u8>, String> {
-    if name == "udp_opaque" {
-        let mut data = vec![0u8; 24];
-        getrandom::getrandom(&mut data).map_err(|e| e.to_string())?;
-        return Ok(data);
-    }
-    if name == "reasm_data" && !super::flight::initial_tls_record(real) {
-        return Ok(real.to_vec());
-    }
-    if name == "zero4" {
-        return Ok(vec![0; 4]);
-    }
-    if let Some(h) = name.strip_prefix("hex:") {
-        return hex::decode(h).map_err(|e| e.to_string());
-    }
-    if let Some(b) = name.strip_prefix("base64:") {
-        return super::options::b64(b).map_err(|e| e.to_string());
-    }
-    if let Some(data) = embedded(name) {
-        return Ok(data.to_vec());
-    }
-    if matches!(
-        name,
-        "quic_initial" | "quic_initial_v2" | "fake_default_tls" | "reasm_data" | "0x00000000"
-    ) {
-        return Err(format!(
-            "desync: blob {name} is not supported by this build"
-        ));
-    }
-    Err(format!(
-        "desync: unknown blob {}",
-        super::options::go_quote(name)
-    ))
-}
-
-pub fn repeat_pattern(pattern: &[u8], length: usize) -> Vec<u8> {
-    if pattern.is_empty() {
-        return vec![0; length];
-    }
-    pattern.iter().copied().cycle().take(length).collect()
-}
-
-pub fn stage_pattern(real: &[u8], name: &str) -> Result<Vec<u8>, String> {
-    if name.is_empty() {
-        return Ok(vec![0]);
-    }
-    resolve_blob(real, name)
-}
-
 pub fn pad_stun(b: &[u8], stage: &Stage) -> Result<Vec<u8>, String> {
     if udp_payload_type(b) != "stun" || !b.len().is_multiple_of(4) {
         return Ok(b.to_vec());
@@ -209,7 +147,7 @@ pub fn plan(b: &[u8], stages: &[&Stage]) -> Result<(Vec<Fake>, Vec<u8>), String>
                 let data = if stage.blob == "reasm_data" {
                     wire.clone()
                 } else {
-                    resolve_blob(&wire, &stage.blob)?
+                    resolve_stage_blob(&wire, stage, &mut os_rng)?
                 };
                 if data.len() > MAX_UDP {
                     return Err("desync: fake exceeds UDP payload size".into());

@@ -1,10 +1,12 @@
 use std::time::Duration;
 
+use super::fake::{Rng, repeat_pattern, resolve_stage_blob, stage_pattern};
 use super::flight::{
-    cuts, initial_tls_record, matching_stages, payload_type, raw_stage, record_split,
-    select_profile,
+    HelloView, HostPositions, client_hello, cuts, flight_hostname, initial_tls_record,
+    matching_stages, payload_type, position, raw_stage, record_split, select_profile,
+    tls_positions,
 };
-use super::options::{Options, Profile};
+use super::options::{Options, Profile, Stage, validate_chain};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -103,4 +105,347 @@ pub fn unsupported(o: &Options) -> Option<String> {
         return Some("socket observe_ttl".into());
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Mods {
+    pub seq: i64,
+    pub ack: i64,
+    pub ts: i64,
+    pub ts_first: bool,
+    pub md5: bool,
+    pub badsum: bool,
+    pub random_ipid: bool,
+    pub zero_ipid: bool,
+    pub flags_set: u8,
+    pub flags_unset: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Packet {
+    pub payload: Vec<u8>,
+    pub offset: i64,
+    pub ttl: u8,
+    pub mods: Mods,
+    pub fragment: usize,
+    pub ipv6_ext: String,
+    pub delay: Duration,
+    pub fake: bool,
+}
+
+pub fn chain_ttl(stage: &Stage, incoming: i32) -> i64 {
+    if stage.ip_autottl.is_empty() || incoming == 0 {
+        return stage.ip_ttl;
+    }
+    let initial = match incoming {
+        224.. => 255,
+        97..=128 => 128,
+        33..=64 => 64,
+        _ => return stage.ip_ttl,
+    };
+    let parsed = (|| {
+        let (d, rest) = stage.ip_autottl.split_once(',')?;
+        let (lo, hi) = rest.split_once('-')?;
+        Some((
+            d.parse::<i64>().ok()?,
+            lo.parse::<i64>().ok()?,
+            hi.parse::<i64>().ok()?,
+        ))
+    })();
+    let Some((delta, low, high)) = parsed else {
+        return stage.ip_ttl;
+    };
+    let hops = i64::from(initial - incoming);
+    let ttl = low.max(high.min(hops + delta));
+    if (delta < 0 && ttl >= hops) || (delta >= 0 && ttl < hops) {
+        return stage.ip_ttl;
+    }
+    ttl
+}
+
+fn chain_host(n: usize, template: &str, rng: Rng) -> Vec<u8> {
+    if !template.is_empty() && n <= template.len() {
+        return template.as_bytes()[template.len() - n..].to_vec();
+    }
+    if !template.is_empty() && n == template.len() + 1 {
+        return format!(".{template}").into_bytes();
+    }
+    let mut template = template.to_string();
+    if template.is_empty() && n >= 7 {
+        let mut c = [0u8];
+        rng(&mut c);
+        template = ["com", "org", "net", "edu", "gov", "biz"][usize::from(c[0]) % 6].into();
+    }
+    let prefix = if template.is_empty() {
+        n
+    } else {
+        n.saturating_sub(template.len() + 1)
+    };
+    let mut value = vec![0u8; prefix];
+    rng(&mut value);
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    for (i, v) in value.iter_mut().enumerate() {
+        let alphabet = if i == 0 { &ALPHABET[..26] } else { ALPHABET };
+        *v = alphabet[usize::from(*v) % alphabet.len()];
+    }
+    if !template.is_empty() {
+        value.push(b'.');
+        value.extend_from_slice(template.as_bytes());
+    }
+    value
+}
+
+fn chain_host_part(
+    data: &[u8],
+    hp: HostPositions,
+    template: &str,
+    rng: Rng,
+) -> Result<Vec<u8>, String> {
+    if !initial_tls_record(data) {
+        return Ok(chain_host(hp.end - hp.start, template, rng));
+    }
+    let v = client_hello(data)
+        .ok()
+        .flatten()
+        .ok_or("desync: incomplete host fake ClientHello")?;
+    let logical = tls_positions(&HelloView {
+        wire: (0..v.handshake.len()).collect(),
+        handshake: v.handshake.clone(),
+        end: 0,
+    })
+    .ok_or("desync: malformed ClientHello or missing SNI")?;
+    let host = chain_host(logical.end - logical.start, template, rng);
+    let mut part = data[hp.start..hp.end].to_vec();
+    for (i, c) in host.iter().enumerate() {
+        if let Some(slot) = v
+            .wire
+            .get(logical.start + i)
+            .and_then(|w| part.get_mut(w - hp.start))
+        {
+            *slot = *c;
+        }
+    }
+    Ok(part)
+}
+
+fn chain_flags(spec: &str) -> u8 {
+    spec.split(',').fold(0, |f, x| {
+        f | match x {
+            "FIN" => 1,
+            "SYN" => 2,
+            "RST" => 4,
+            "PSH" => 8,
+            "ACK" => 16,
+            "URG" => 32,
+            "ECE" => 64,
+            "CWR" => 128,
+            _ => 0,
+        }
+    })
+}
+
+fn overlap_part(
+    b: &[u8],
+    stage: &Stage,
+    part: &[u8],
+    offset: usize,
+    len: i64,
+) -> Result<(Vec<u8>, i64), String> {
+    if len <= 0 {
+        return Ok((part.to_vec(), offset as i64));
+    }
+    let pattern = stage_pattern(b, &stage.seqovl_pattern)?;
+    let mut out = repeat_pattern(&pattern, len as usize);
+    out.extend_from_slice(part);
+    Ok((out, offset as i64 - len))
+}
+
+pub fn chain_plan(
+    full: &[u8],
+    stages: &[&Stage],
+    incoming_ttl: i32,
+    rng: Rng,
+) -> Result<(Vec<Packet>, usize), String> {
+    let owned: Vec<Stage> = stages.iter().map(|s| (*s).clone()).collect();
+    validate_chain(&owned).map_err(|e| e.to_string())?;
+    let mut end = full.len();
+    if initial_tls_record(full) {
+        match client_hello(full)? {
+            Some(v) => end = v.end,
+            None => return Ok((Vec::new(), 0)),
+        }
+    } else if let Some(at) = full.windows(4).position(|w| w == b"\r\n\r\n") {
+        end = at + 4;
+    }
+    let b = &full[..end];
+    let mut packets = Vec::new();
+    let mut consumed = 0;
+    for stage in stages {
+        let blob;
+        let data: &[u8] = if stage.blob.is_empty() {
+            b
+        } else {
+            blob = resolve_stage_blob(b, stage, rng)?;
+            &blob
+        };
+        let mods = Mods {
+            seq: stage.tcp_seq,
+            ack: stage.tcp_ack,
+            ts: stage.tcp_ts,
+            ts_first: stage.tcp_ts_up,
+            md5: stage.tcp_md5,
+            badsum: stage.badsum,
+            random_ipid: stage.ip_id == "rnd",
+            zero_ipid: stage.ip_id == "zero",
+            flags_set: chain_flags(&stage.tcp_flags_set),
+            flags_unset: chain_flags(&stage.tcp_flags_unset),
+        };
+        let real_mods = Mods {
+            ts_first: stage.tcp_ts_up,
+            random_ipid: stage.ip_id == "rnd",
+            zero_ipid: stage.ip_id == "zero",
+            ..Mods::default()
+        };
+        let ttl = chain_ttl(stage, incoming_ttl);
+        let delay = Duration::from_nanos(stage.delay.max(0) as u64);
+        let mut add = |payload: &[u8], offset: i64, fake: bool| {
+            if payload.is_empty() {
+                return;
+            }
+            let (m, hop, repeats) = if !fake
+                && matches!(
+                    stage.kind.as_str(),
+                    "hostfakesplit" | "fakedsplit" | "fakeddisorder"
+                ) {
+                (real_mods, 0, 1)
+            } else {
+                (mods, ttl, stage.repeats.max(1))
+            };
+            for (i, part) in payload.chunks(60000).enumerate() {
+                for _ in 0..repeats {
+                    packets.push(Packet {
+                        payload: part.to_vec(),
+                        offset: offset + (i * 60000) as i64,
+                        ttl: hop as u8,
+                        mods: m,
+                        fragment: stage.ip_fragment as usize,
+                        ipv6_ext: stage.ipv6_ext.clone(),
+                        delay,
+                        fake,
+                    });
+                }
+            }
+        };
+        let mut handled = false;
+        match stage.kind.as_str() {
+            "fake" => add(data, 0, true),
+            "split" | "multisplit" | "multidisorder" => {
+                let at = cuts(data, &stage.pos);
+                if at.is_empty() {
+                    continue;
+                }
+                let mut bounds = vec![0];
+                bounds.extend_from_slice(&at);
+                bounds.push(data.len());
+                for step in 0..bounds.len() - 1 {
+                    let idx = if stage.kind == "multidisorder" {
+                        bounds.len() - 2 - step
+                    } else {
+                        step
+                    };
+                    let (start, stop) = (bounds[idx], bounds[idx + 1]);
+                    let splits = stage.kind == "multisplit" || stage.kind == "split";
+                    let overlaps = (splits && idx == 0)
+                        || (stage.kind == "multidisorder"
+                            && idx == 1
+                            && stage.seqovl < at[0] as i64);
+                    let overlap = if overlaps { stage.seqovl } else { 0 };
+                    let (part, offset) =
+                        overlap_part(b, stage, &data[start..stop], start, overlap)?;
+                    add(&part, offset, !stage.blob.is_empty());
+                }
+                handled = true;
+            }
+            "fakedsplit" | "fakeddisorder" => {
+                let first = stage.pos.split(',').next().unwrap_or_default();
+                let Some(pos) = position(data, first).filter(|p| *p != 0) else {
+                    continue;
+                };
+                let bounds = [0, pos, data.len()];
+                let order: &[usize] = if stage.kind == "fakeddisorder" {
+                    &[1, 0]
+                } else {
+                    &[0, 1]
+                };
+                for (step, &idx) in order.iter().enumerate() {
+                    let (start, stop) = (bounds[idx], bounds[idx + 1]);
+                    let zero = vec![0u8; stop - start];
+                    add(&zero, start as i64, true);
+                    let ovl = stage.seqovl > 0
+                        && ((stage.kind == "fakedsplit" && idx == 0)
+                            || (stage.kind == "fakeddisorder"
+                                && idx == 1
+                                && stage.seqovl < pos as i64));
+                    let (part, offset) = overlap_part(
+                        b,
+                        stage,
+                        &data[start..stop],
+                        start,
+                        if ovl { stage.seqovl } else { 0 },
+                    )?;
+                    add(&part, offset, false);
+                    if step != 0 || !stage.nofake2 {
+                        add(&zero, start as i64, true);
+                    }
+                }
+                handled = true;
+            }
+            "hostfakesplit" => {
+                let Some(hp) = flight_hostname(data) else {
+                    continue;
+                };
+                let host = chain_host_part(data, hp, &stage.host, rng)?;
+                add(&data[..hp.start], 0, false);
+                add(&host, hp.start as i64, true);
+                match position(data, &stage.midhost) {
+                    Some(mid) if !stage.midhost.is_empty() && mid > hp.start && mid < hp.end => {
+                        add(&data[hp.start..mid], hp.start as i64, false);
+                        add(&data[mid..hp.end], mid as i64, false);
+                    }
+                    _ => add(&data[hp.start..hp.end], hp.start as i64, false),
+                }
+                if !stage.nofake2 {
+                    add(&host, hp.start as i64, true);
+                }
+                if stage.disorder_after && data.len() - 1 > hp.end {
+                    add(&data[data.len() - 1..], data.len() as i64 - 1, false);
+                    add(&data[hp.end..data.len() - 1], hp.end as i64, false);
+                } else {
+                    add(&data[hp.end..], hp.end as i64, false);
+                }
+                handled = true;
+            }
+            "tcpseg" => {
+                let mut parts = stage.pos.split(',');
+                let a = position(data, parts.next().unwrap_or_default());
+                let z = position(data, parts.next().unwrap_or_default());
+                if a.is_none() && z.is_none() {
+                    continue;
+                }
+                let start = a.unwrap_or(0);
+                let stop = z.unwrap_or(data.len().saturating_sub(1));
+                if start <= stop {
+                    let (part, offset) =
+                        overlap_part(b, stage, &data[start..=stop], start, stage.seqovl)?;
+                    add(&part, offset, !stage.blob.is_empty());
+                }
+            }
+            _ => {}
+        }
+        if handled && !stage.nodrop {
+            consumed = b.len();
+            break;
+        }
+    }
+    Ok((packets, consumed))
 }

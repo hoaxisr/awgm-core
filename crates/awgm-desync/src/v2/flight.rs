@@ -87,7 +87,7 @@ pub fn middle_sld(host: &[u8]) -> usize {
     prefix + labels[idx].len() / 2
 }
 
-fn tls_positions(v: &HelloView) -> Option<HostPositions> {
+pub fn tls_positions(v: &HelloView) -> Option<HostPositions> {
     let h = &v.handshake;
     if h.len() < 39 {
         return None;
@@ -165,7 +165,7 @@ fn http_positions(b: &[u8]) -> Option<HostPositions> {
     }
 }
 
-fn flight_hostname(b: &[u8]) -> Option<HostPositions> {
+pub fn flight_hostname(b: &[u8]) -> Option<HostPositions> {
     if initial_tls_record(b) {
         return tls_positions(&client_hello(b).ok()??);
     }
@@ -220,7 +220,7 @@ fn second_last_label_is_short(host: &[u8]) -> bool {
     labels.len() >= 2 && labels[labels.len() - 2].len() == 1
 }
 
-fn position(b: &[u8], token: &str) -> Option<usize> {
+pub fn position(b: &[u8], token: &str) -> Option<usize> {
     let len = b.len() as i64;
     let bounded = |n: i64| (n >= 0 && n < len).then_some(n as usize);
     if let Ok(n) = token.parse::<i64>() {

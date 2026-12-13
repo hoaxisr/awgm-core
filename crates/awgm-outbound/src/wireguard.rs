@@ -2661,14 +2661,20 @@ impl WgTransport {
         }
     }
 
-    fn is_ready_for(&self, addr: SocketAddr) -> bool {
+    fn can_roam_to(&self, addr: SocketAddr) -> bool {
         match self {
             Self::Direct(udp) => udp.supports_addr(addr),
             Self::Detour(det) => {
                 self.supports_addr_family(addr)
-                    && det.stream.is_some()
                     && (det.multiplexes || det.bound_target == Some(addr))
             }
+        }
+    }
+
+    fn is_ready_for(&self, addr: SocketAddr) -> bool {
+        match self {
+            Self::Direct(udp) => udp.supports_addr(addr),
+            Self::Detour(det) => self.can_roam_to(addr) && det.stream.is_some(),
         }
     }
 
@@ -2768,7 +2774,12 @@ async fn send_detour_batch(
 ) -> Option<u64> {
     let stream = det.stream.as_ref()?;
     for (buf, &addr) in bufs.iter().zip(addrs.iter()) {
-        if !det.multiplexes && det.bound_target != Some(addr) {
+        let family_ok = if addr.is_ipv6() {
+            det.allow_v6
+        } else {
+            det.allow_v4
+        };
+        if !family_ok || (!det.multiplexes && det.bound_target != Some(addr)) {
             continue;
         }
         let target = TargetAddr::Ip(addr);
@@ -4179,6 +4190,9 @@ async fn send_control_packet(
     data: &[u8],
     addr: SocketAddr,
 ) -> bool {
+    if !transport.is_ready_for(addr) {
+        return false;
+    }
     match transport.send_to(data, addr).await {
         Ok(_) => true,
         Err(e) => {
@@ -4696,15 +4710,8 @@ async fn run_wg_control(
                         src_addr,
                         local_index,
                     } => {
-                        let allow_roam = match &transport {
-                            WgTransport::Direct(udp) => udp.supports_addr(src_addr),
-                            WgTransport::Detour(det) => {
-                                transport.supports_addr_family(src_addr)
-                                    && (det.multiplexes || det.bound_target == Some(src_addr))
-                            }
-                        };
                         if let Some(peer) = peers.get_mut(peer_idx)
-                            && allow_roam
+                            && transport.can_roam_to(src_addr)
                             && peer.matches_session_index(local_index)
                             && peer.current_addr(&transport) != Some(src_addr)
                         {
@@ -5201,53 +5208,67 @@ async fn process_handshake_udp_packet(
                 &resp_copy,
                 obf,
             ) {
-                peers[peer_idx].set_active_addr(src_addr);
+                if transport.can_roam_to(src_addr) {
+                    peers[peer_idx].set_active_addr(src_addr);
+                }
                 peers[peer_idx].activity.note_recv(false);
                 // Publish new session keypair BEFORE sending staged packets or initial keepalive
                 // so the RX worker is guaranteed to recognize immediate peer replies.
                 publish_snapshot(snap_tx, transport, peers, obf);
+                let send_addr = peers[peer_idx].current_addr(transport);
                 log::debug!(
-                    "{} '{}': handshake established with {src_addr}",
+                    "{} '{}': handshake established with {} (from {src_addr})",
                     if obf.header_protection_key.is_some() {
                         "AWG3"
                     } else {
                         "WG"
                     },
-                    tag
+                    tag,
+                    send_addr
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| src_addr.to_string())
                 );
-                let mut to_send = Vec::new();
+                if let Some(target_addr) = send_addr
+                    && transport.is_ready_for(target_addr)
                 {
-                    let peer = &mut peers[peer_idx];
-                    if peer.staged.is_empty() {
-                        if let Ok(Some(ka)) =
-                            peer.encrypt_transport_with_rng(&[], mtu, obf, rng, now_sec)
-                        {
-                            to_send.push(ka);
-                        }
-                    } else {
-                        while let Some(staged_pkt) = peer.staged.pop_front() {
-                            if let Ok(Some(wire)) =
-                                peer.encrypt_transport_with_rng(&staged_pkt, mtu, obf, rng, now_sec)
+                    let mut to_send = Vec::new();
+                    {
+                        let peer = &mut peers[peer_idx];
+                        if peer.staged.is_empty() {
+                            if let Ok(Some(ka)) =
+                                peer.encrypt_transport_with_rng(&[], mtu, obf, rng, now_sec)
                             {
-                                to_send.push(wire);
+                                to_send.push(ka);
+                            }
+                        } else {
+                            while let Some(staged_pkt) = peer.staged.pop_front() {
+                                if let Ok(Some(wire)) = peer.encrypt_transport_with_rng(
+                                    &staged_pkt,
+                                    mtu,
+                                    obf,
+                                    rng,
+                                    now_sec,
+                                ) {
+                                    to_send.push(wire);
+                                }
                             }
                         }
                     }
-                }
-                for wire in to_send {
-                    if !send_control_packet(
-                        tag,
-                        transport,
-                        detour_ctrl,
-                        peers,
-                        snap_tx,
-                        obf,
-                        &wire,
-                        src_addr,
-                    )
-                    .await
-                    {
-                        break;
+                    for wire in to_send {
+                        if !send_control_packet(
+                            tag,
+                            transport,
+                            detour_ctrl,
+                            peers,
+                            snap_tx,
+                            obf,
+                            &wire,
+                            target_addr,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                 }
                 return true;
@@ -7915,5 +7936,142 @@ mod tests {
         assert_eq!(peer.tick_hs_action(&detour_transport, expired_now), 1);
         peer.hs_attempts = 1;
         assert_eq!(peer.tick_hs_action(&detour_transport, expired_now), 2);
+    }
+
+    #[tokio::test]
+    async fn handshake_response_from_mismatched_non_mux_src_does_not_roam_or_teardown_detour() {
+        let local_priv = [11u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let local_mac1_key = blake2s256_pair(WG_LABEL_MAC1, &local_pub);
+        let srv_priv = [22u8; 32];
+        let srv_pub = PublicKey::from(&StaticSecret::from(srv_priv)).to_bytes();
+        let bound_addr: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let mismatched_src: SocketAddr = "203.0.113.99:44444".parse().unwrap();
+        let v6_addr: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let (tx_sent, mut rx_sent) = mpsc::unbounded_channel::<(Vec<u8>, TargetAddr)>();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel::<std::io::Result<(Vec<u8>, TargetAddr)>>();
+        let stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx_sent,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mut transport = WgTransport::Detour(DetourUdpState {
+            stream: Some(stream),
+            stream_id: 42,
+            multiplexes: false,
+            bound_target: Some(bound_addr),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut detour_ctrl = DetourCtrlState::new();
+
+        let mut peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(bound_addr),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut clock = Tai64nClock::new();
+        let mut init_pkt = peer
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        let mock_srv = MockAwg31Server {
+            server_priv: srv_priv,
+            server_pub: srv_pub,
+            client_pub: local_pub,
+            psk: [0u8; 32],
+            obf: AwgObfConfig::default(),
+        };
+        let (resp_pkt, _, _, _) = mock_srv.handle_initiation(&mut init_pkt).unwrap();
+        let staged_ip = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 2, 0, 2),
+            40000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            b"post-hs",
+            1,
+        )
+        .unwrap();
+        peer.staged.push_back(staged_ip);
+
+        let mut peers = vec![peer];
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: true,
+            peers: Vec::new(),
+        }));
+        let mut rng = FastCsprng::new();
+
+        // Direct `send_control_packet` with mismatched non-mux target or unsupported family must
+        // return false WITHOUT closing the healthy detour stream.
+        assert!(
+            !send_control_packet(
+                "wg-nomux",
+                &mut transport,
+                &mut detour_ctrl,
+                &mut peers,
+                &snap_tx,
+                &obf,
+                b"dummy",
+                mismatched_src,
+            )
+            .await
+        );
+        assert!(
+            !send_control_packet(
+                "wg-nomux",
+                &mut transport,
+                &mut detour_ctrl,
+                &mut peers,
+                &snap_tx,
+                &obf,
+                b"dummy",
+                v6_addr,
+            )
+            .await
+        );
+        assert_eq!(transport.detour_stream_id(), Some(42));
+        assert!(transport.is_ready_for(bound_addr));
+
+        // Handshake response from a different reply address on non-mux detour establishes the
+        // session without poisoning `active_addr` or tearing down the bound detour stream.
+        let handled = process_handshake_udp_packet(
+            "wg-nomux",
+            &mut transport,
+            &mut detour_ctrl,
+            &resp_pkt,
+            mismatched_src,
+            &local_priv,
+            &local_mac1_key,
+            1220,
+            &obf,
+            false,
+            &mut peers,
+            &mut rng,
+            &snap_tx,
+            1,
+        )
+        .await;
+        assert!(handled);
+        assert_eq!(peers[0].current_addr(&transport), Some(bound_addr));
+        assert_eq!(transport.detour_stream_id(), Some(42));
+        assert!(transport.is_ready_for(bound_addr));
+        assert!(peers[0].staged.is_empty());
+
+        let (_, sent_target) = rx_sent
+            .try_recv()
+            .expect("staged packet must be flushed to bound_addr");
+        assert_eq!(sent_target, TargetAddr::Ip(bound_addr));
     }
 }

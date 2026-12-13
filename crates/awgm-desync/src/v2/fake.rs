@@ -39,16 +39,16 @@ fn put16(b: &mut [u8], p: usize, v: usize) {
     b[p..p + 2].copy_from_slice(&(v as u16).to_be_bytes());
 }
 
-struct Ext {
-    id: u16,
-    data: Vec<u8>,
+pub(crate) struct Ext {
+    pub(crate) id: u16,
+    pub(crate) data: Vec<u8>,
 }
 
-struct Hello {
-    handshake: Vec<u8>,
-    session_end: usize,
-    ext_start: usize,
-    exts: Vec<Ext>,
+pub(crate) struct Hello {
+    pub(crate) handshake: Vec<u8>,
+    pub(crate) session_end: usize,
+    pub(crate) ext_start: usize,
+    pub(crate) exts: Vec<Ext>,
 }
 
 fn valid_ext(id: u16, b: &[u8]) -> bool {
@@ -148,7 +148,7 @@ fn valid_ext(id: u16, b: &[u8]) -> bool {
     }
 }
 
-fn parse_hello(handshake: &[u8]) -> Result<Hello, String> {
+pub(crate) fn parse_hello(handshake: &[u8]) -> Result<Hello, String> {
     let fail = |d: &str| Err(format!("desync: malformed fake TLS ClientHello: {d}"));
     let b = handshake;
     if b.len() < 39 || b[4] != 3 || b[38] > 32 {

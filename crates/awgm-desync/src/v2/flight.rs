@@ -130,7 +130,7 @@ pub fn tls_positions(v: &HelloView) -> Option<HostPositions> {
     None
 }
 
-fn http_positions(b: &[u8]) -> Option<HostPositions> {
+pub(crate) fn http_positions(b: &[u8]) -> Option<HostPositions> {
     let mut offset = 0;
     let mut rest = b;
     loop {

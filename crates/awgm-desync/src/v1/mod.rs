@@ -1,4 +1,5 @@
 pub mod catalogue;
+pub mod engine;
 pub mod options;
 
 use crate::v2::gojson::{self, J};

@@ -17,6 +17,8 @@ pub enum Step {
     Prepare(bool),
     Queue(Vec<u8>, Option<usize>),
     Raw(RawPacket),
+    Covered(Vec<u8>),
+    Rest(Vec<u8>),
 }
 
 pub fn plan(
@@ -273,7 +275,7 @@ fn chain_host(n: usize, template: &str, rng: Rng) -> Vec<u8> {
     value
 }
 
-fn chain_host_part(
+pub(crate) fn chain_host_part(
     data: &[u8],
     hp: HostPositions,
     template: &str,
@@ -306,7 +308,7 @@ fn chain_host_part(
     Ok(part)
 }
 
-fn chain_flags(spec: &str) -> u8 {
+pub(crate) fn chain_flags(spec: &str) -> u8 {
     spec.split(',').fold(0, |f, x| {
         f | match x {
             "FIN" => 1,

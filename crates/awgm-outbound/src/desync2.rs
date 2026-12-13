@@ -299,6 +299,7 @@ async fn dial_once(dial: &DialOptions, target: &TargetAddr, opts: Arc<Options>) 
             timer: None,
         },
         sent: false,
+        queued: 0,
     })))
 }
 
@@ -423,6 +424,7 @@ struct FlightStream {
     port: u16,
     state: State,
     sent: bool,
+    queued: usize,
 }
 
 impl FlightStream {
@@ -545,6 +547,36 @@ impl FlightStream {
                             if let Err(e) = r {
                                 session.close();
                                 return Poll::Ready(Err(self.fail(io::Error::other(e))));
+                            }
+                        }
+                        Step::Rest(_) => {
+                            let Some(Step::Rest(b)) = steps.pop_front() else {
+                                continue;
+                            };
+                            if self.queued > 0 {
+                                steps.clear();
+                                if self.queued < b.len() {
+                                    steps.push_back(Step::Write(b[self.queued..].to_vec()));
+                                }
+                            }
+                        }
+                        Step::Covered(_) => {
+                            let Some(Step::Covered(b)) = steps.pop_front() else {
+                                continue;
+                            };
+                            if self.queued == 0 {
+                                let Some(session) = &mut self.session else {
+                                    return Poll::Ready(Err(self.fail(io::Error::other(
+                                        "desync: raw TCP session is unavailable",
+                                    ))));
+                                };
+                                match session.queue_prefix(&b) {
+                                    Ok(n) => self.queued = n,
+                                    Err(e) => {
+                                        session.close();
+                                        return Poll::Ready(Err(self.fail(io::Error::other(e))));
+                                    }
+                                }
                             }
                         }
                         Step::Pause(d) => {

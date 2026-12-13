@@ -1285,6 +1285,7 @@ impl PeerState {
         );
         self.pending_hs = None;
         self.rehandshake_on_transport = false;
+        self.rehandshake_on_dns = false;
         self.staged.clear();
         self.hs_attempts = 0;
         if let Some(kp) = self.current.as_ref() {
@@ -4228,38 +4229,68 @@ fn select_non_mux_switch_target(
         })
 }
 
-/// Validate that a newly completed detour UDP stream is still wanted before installing it into
-/// `transport`, preventing a stale in-flight non-mux switch dial from tearing down a healthy live
-/// stream (e.g. after a delayed handshake response established the session on the old target or
-/// DNS refreshed the waiting peer to a newer IP).
+fn peer_addr_for_families(peer: &PeerState, allow_v4: bool, allow_v6: bool) -> Option<SocketAddr> {
+    if peer.resolved_addrs.is_empty() {
+        return None;
+    }
+    for offset in 0..peer.resolved_addrs.len() {
+        let idx = (peer.addr_idx + offset) % peer.resolved_addrs.len();
+        let sa = peer.resolved_addrs[idx];
+        if if sa.is_ipv6() { allow_v6 } else { allow_v4 } {
+            return Some(sa);
+        }
+    }
+    None
+}
+
+/// Validate that a newly completed detour UDP stream is still wanted and address-family compatible
+/// before installing it into `transport`, preventing both stale non-mux switch dials from tearing
+/// down a healthy live stream and family-incompatible mux streams from latching permanently.
 fn should_install_detour_stream(
     transport: &WgTransport,
     peers: &[PeerState],
     multiplexes: bool,
+    allow_v4: bool,
+    allow_v6: bool,
     new_bound_target: Option<SocketAddr>,
     now: Instant,
 ) -> bool {
     let WgTransport::Detour(det) = transport else {
         return false;
     };
+    let addr_fits = |sa: SocketAddr| if sa.is_ipv6() { allow_v6 } else { allow_v4 };
     if det.stream.is_none() {
-        if !multiplexes
-            && new_bound_target.is_some()
-            && !peers.iter().any(|p| {
-                p.is_active_or_waiting(now) && p.current_addr(transport) == new_bound_target
-            })
-        {
-            return false;
+        if multiplexes {
+            // Never latch a multiplexing detour stream onto an address family usable by zero peers
+            // (otherwise a Selector/URLTest switch later cannot be picked up while `stream.is_some()`).
+            return peers
+                .iter()
+                .any(|p| peer_addr_for_families(p, allow_v4, allow_v6).is_some());
         }
-        return true;
+        let Some(target) = new_bound_target else {
+            return false;
+        };
+        return addr_fits(target)
+            && peers.iter().any(|p| {
+                p.is_active_or_waiting(now)
+                    && peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
+            });
     }
     if det.multiplexes {
         return false;
     }
     if multiplexes {
-        return true;
+        if det.bound_target.is_some_and(|b| !addr_fits(b)) {
+            return false;
+        }
+        return peers
+            .iter()
+            .any(|p| peer_addr_for_families(p, allow_v4, allow_v6).is_some());
     }
-    if det.bound_target == new_bound_target || new_bound_target.is_none() {
+    let Some(target) = new_bound_target else {
+        return false;
+    };
+    if det.bound_target == Some(target) || !addr_fits(target) {
         return false;
     }
     if det.bound_target.is_some()
@@ -4270,7 +4301,7 @@ fn should_install_detour_stream(
         return false;
     }
     peers.iter().any(|p| {
-        p.current_addr(transport) == new_bound_target
+        peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
             && (!p.staged.is_empty() || p.rehandshake_on_transport || p.rekey_requested())
     })
 }
@@ -4290,11 +4321,10 @@ fn schedule_detour_dial(
     if !force_now && detour_ctrl.next_retry.is_some_and(|t| now < t) {
         return;
     }
-    let Some(detour) = dial_opts.detour.as_ref() else {
+    if dial_opts.detour.is_none() {
         return;
-    };
+    }
     transport.refresh_disconnected_detour_caps(dial_opts);
-    let multiplexes_hint = detour.udp_multiplexes_targets();
     let resolved_addr = match transport {
         WgTransport::Detour(det) if det.stream.is_some() => {
             if det.multiplexes {
@@ -4307,7 +4337,7 @@ fn schedule_detour_dial(
         }
         _ => select_detour_dial_target(transport, peers, now),
     };
-    if !multiplexes_hint && resolved_addr.is_none() {
+    let Some(dial_addr) = resolved_addr else {
         for (peer_idx, peer) in peers.iter_mut().enumerate() {
             if peer.is_active_or_waiting(now)
                 && matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _))
@@ -4316,11 +4346,8 @@ fn schedule_detour_dial(
             }
         }
         return;
-    }
-    let dial_target = resolved_addr
-        .map(TargetAddr::Ip)
-        .or_else(|| peers.first().map(|p| p.cfg.endpoint_target.clone()))
-        .unwrap_or_else(|| TargetAddr::Ip(SocketAddr::from(([0, 0, 0, 0], 0))));
+    };
+    let dial_target = TargetAddr::Ip(dial_addr);
     detour_ctrl.in_flight = true;
     detour_ctrl.next_retry = None;
     let dial_epoch = detour_ctrl.dial_epoch;
@@ -4334,26 +4361,53 @@ fn schedule_detour_dial(
             if !ob.supports_udp() {
                 bail!("detour '{}' ({}) does not support UDP", ob.tag(), ob.kind());
             }
-            let multiplexes = ob.udp_multiplexes_targets();
-            let (allow_v4, allow_v6) = if ob.supports_l3() {
+            let mux_before = ob.udp_multiplexes_targets();
+            let (v4_before, v6_before) = if ob.supports_l3() {
                 ob.l3_families()
             } else {
                 (true, true)
             };
-            if !multiplexes && resolved_addr.is_none() {
+            let fits_before = if dial_addr.is_ipv6() {
+                v6_before
+            } else {
+                v4_before
+            };
+            if !fits_before {
                 bail!(
-                    "non-multiplexing detour '{}' requires a resolved peer IP address",
+                    "detour '{}' does not support address family of {dial_addr}",
                     ob.tag()
                 );
             }
             let stream = dial_udp_via_detour(&dial_target, &opts).await?;
+            // Re-check dynamic group capabilities after dialing so a concurrent Selector/AutoGroup
+            // switch mid-dial cannot misclassify a non-mux or family-incompatible stream.
+            let ob_after = det.resolve()?;
+            let multiplexes = mux_before && ob_after.udp_multiplexes_targets();
+            let (v4_after, v6_after) = if ob_after.supports_l3() {
+                ob_after.l3_families()
+            } else {
+                (true, true)
+            };
+            let allow_v4 = v4_before && v4_after;
+            let allow_v6 = v6_before && v6_after;
+            let fits_after = if dial_addr.is_ipv6() {
+                allow_v6
+            } else {
+                allow_v4
+            };
+            if !fits_after {
+                bail!(
+                    "detour '{}' address family changed mid-dial for {dial_addr}",
+                    ob_after.tag()
+                );
+            }
             Ok((stream, multiplexes, allow_v4, allow_v6))
         }
         .await;
         DetourDialResult {
             dial_epoch,
             outcome,
-            bound_target: resolved_addr,
+            bound_target: Some(dial_addr),
         }
     });
 }
@@ -4826,6 +4880,8 @@ async fn run_wg_control(
                                     &transport,
                                     &peers,
                                     multiplexes,
+                                    allow_v4,
+                                    allow_v6,
                                     res.bound_target,
                                     now,
                                 ) {
@@ -9665,6 +9721,8 @@ mod tests {
             &transport_live_a1,
             std::slice::from_ref(&peer0),
             false,
+            true,
+            false,
             Some(a2),
             now,
         ));
@@ -9678,6 +9736,8 @@ mod tests {
             &transport_live_a1,
             &peers,
             false,
+            true,
+            false,
             Some(b1),
             now,
         ));
@@ -9689,6 +9749,8 @@ mod tests {
         assert!(should_install_detour_stream(
             &transport_live_a1,
             &peers,
+            false,
+            true,
             false,
             Some(b2),
             now,
@@ -9703,6 +9765,8 @@ mod tests {
         assert!(!should_install_detour_stream(
             &transport_live_a1,
             &peers_hs,
+            false,
+            true,
             false,
             Some(b2),
             now,
@@ -9721,12 +9785,16 @@ mod tests {
             &disconnected,
             &peers_hs,
             false,
+            true,
+            false,
             Some(b1),
             now,
         ));
         assert!(should_install_detour_stream(
             &disconnected,
             &peers_hs,
+            false,
+            true,
             false,
             Some(b2),
             now,
@@ -9781,6 +9849,8 @@ mod tests {
         assert!(!should_install_detour_stream(
             &disconnected_non_mux,
             &peers,
+            false,
+            true,
             false,
             Some(idle_ip),
             now,
@@ -10009,5 +10079,156 @@ mod tests {
         let sent_pkts = sent.lock().unwrap();
         assert_eq!(sent_pkts.len(), 1);
         assert_eq!(sent_pkts[0].len(), MSG_INITIATION_SIZE);
+    }
+
+    #[tokio::test]
+    async fn mux_detour_refuses_incompatible_address_family_dial_and_install() {
+        let local_priv = [45u8; 32];
+        let obf = AwgObfConfig::default();
+        let ip_v6: SocketAddr = "[2001:db8::99]:51820".parse().unwrap();
+        let ip_v4: SocketAddr = "198.51.100.130:51820".parse().unwrap();
+        let pub_v6 = PublicKey::from(&StaticSecret::from([46u8; 32])).to_bytes();
+
+        let (mux_ob, _srv_rx) = MockUdpDetourOutbound::new("warp-v4", true);
+        let mut reg_map = std::collections::HashMap::new();
+        reg_map.insert(
+            "warp-v4".to_string(),
+            Arc::clone(&mux_ob) as awgm_proto::OutboundRef,
+        );
+        // Simulate an IPv4-only L3 detour (note: MockUdpDetourOutbound is non-L3, so set transport
+        // explicitly for `should_install_detour_stream` and check `schedule_detour_dial` with
+        // no resolved compatible address).
+        let mut peer_v6 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v6),
+                public_key: pub_v6,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer_v6.staged.push_back(vec![0x60; 48]);
+        let mut peers = vec![peer_v6];
+        let now = Instant::now();
+
+        let mut transport_v4_only = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+
+        // 1. Disconnected mux stream that only supports IPv4 MUST NOT install when only IPv6 peers exist.
+        assert!(!should_install_detour_stream(
+            &transport_v4_only,
+            &peers,
+            true,
+            true,
+            false,
+            None,
+            now,
+        ));
+        // Once the detour provides IPv6 (`allow_v6 = true`), installation succeeds.
+        assert!(should_install_detour_stream(
+            &transport_v4_only,
+            &peers,
+            true,
+            true,
+            true,
+            None,
+            now,
+        ));
+
+        // 2. `schedule_detour_dial` with `resolved_addr == None` on mux MUST NOT dial an
+        // incompatible detour (no `detour` in dial_opts keeps transport caps untouched; check
+        // also with a real L3 IPv4-only wrapper!).
+        struct V4OnlyL3Detour(Arc<MockUdpDetourOutbound>);
+        impl awgm_proto::Outbound for V4OnlyL3Detour {
+            fn tag(&self) -> &str {
+                self.0.tag()
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (true, false)
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                true
+            }
+            fn dial_tcp<'a>(&'a self, t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                self.0.dial_tcp(t)
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                self.0.dial_udp(t)
+            }
+        }
+        let mut reg_v4 = std::collections::HashMap::new();
+        reg_v4.insert(
+            "warp-v4".to_string(),
+            Arc::new(V4OnlyL3Detour(mux_ob)) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "warp-v4".to_string(),
+                registry: Arc::new(StdRwLock::new(reg_v4)),
+            }),
+            ..Default::default()
+        };
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        schedule_detour_dial(
+            &mut transport_v4_only,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            false,
+        );
+        assert!(
+            !detour_ctrl.in_flight,
+            "mux IPv4-only detour must not dial when only IPv6 peers exist"
+        );
+
+        // 3. Upgrading a live IPv4 non-mux stream to an IPv6-only mux stream is rejected.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_v4_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let live_non_mux_v4 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_v4_stream),
+            stream_id: 2,
+            multiplexes: false,
+            bound_target: Some(ip_v4),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        assert!(!should_install_detour_stream(
+            &live_non_mux_v4,
+            &peers,
+            true,
+            false,
+            true,
+            Some(ip_v6),
+            now,
+        ));
     }
 }

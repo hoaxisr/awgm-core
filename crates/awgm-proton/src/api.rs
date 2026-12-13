@@ -118,7 +118,7 @@ impl ProtonSession {
 }
 
 /// Filter parameters for `/vpn/v2/logicals` server listing.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ProtonServerFilter {
     #[serde(default)]
     pub country: Option<String>,
@@ -128,6 +128,17 @@ pub struct ProtonServerFilter {
     pub max_load: Option<u8>,
     #[serde(default = "default_online_only")]
     pub online_only: bool,
+}
+
+impl Default for ProtonServerFilter {
+    fn default() -> Self {
+        Self {
+            country: None,
+            max_tier: None,
+            max_load: None,
+            online_only: default_online_only(),
+        }
+    }
 }
 
 const fn default_online_only() -> bool {

@@ -3,6 +3,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::random_bytes;
 
@@ -31,14 +32,14 @@ pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [
     let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key size");
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
-    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
-    let mut out = u;
+    let mut u = Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()));
+    let mut out = *u;
 
     for _ in 1..iterations {
         let mut m =
             <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key size");
-        m.update(&u);
-        u = m.finalize().into_bytes().into();
+        m.update(&*u);
+        *u = m.finalize().into_bytes().into();
         for (o, b) in out.iter_mut().zip(u.iter()) {
             *o ^= *b;
         }
@@ -48,7 +49,8 @@ pub fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [
 
 /// Matches Go's `time.Unix(secs, 0).Round(2 * time.Minute).Unix()` (half-away-from-zero rounding).
 pub fn round_time_2min(unix_secs: u64) -> u64 {
-    ((unix_secs + (MIERU_KEY_REFRESH_SECS / 2)) / MIERU_KEY_REFRESH_SECS) * MIERU_KEY_REFRESH_SECS
+    (unix_secs.saturating_add(MIERU_KEY_REFRESH_SECS / 2) / MIERU_KEY_REFRESH_SECS)
+        * MIERU_KEY_REFRESH_SECS
 }
 
 /// Derives the 3 rolling Mieru v3 XChaCha20-Poly1305 keys for `[rounded - 120s, rounded, rounded + 120s]`.
@@ -95,7 +97,7 @@ pub fn increase_nonce_be(nonce: &mut [u8; MIERU_NONCE_LEN]) {
 /// and UDP stateless (`implicit_nonce = false`) modes.
 #[derive(Clone)]
 pub struct MieruCipher {
-    key: [u8; MIERU_KEY_LEN],
+    key: Zeroizing<[u8; MIERU_KEY_LEN]>,
     aead: XChaCha20Poly1305,
     username: String,
     implicit_nonce_mode: bool,
@@ -104,7 +106,8 @@ pub struct MieruCipher {
 
 impl MieruCipher {
     pub fn new(key: [u8; MIERU_KEY_LEN], username: String, implicit_nonce_mode: bool) -> Self {
-        let aead = XChaCha20Poly1305::new(Key::from_slice(&key));
+        let key = Zeroizing::new(key);
+        let aead = XChaCha20Poly1305::new(Key::from_slice(&*key));
         Self {
             key,
             aead,

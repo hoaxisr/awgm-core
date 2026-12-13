@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
 use crate::random_bytes;
@@ -240,19 +241,19 @@ struct ClientHelloOut {
     ephemeral_secret: StaticSecret,
     pq_x25519_secret: StaticSecret,
     pq_mlkem_dk: Box<DecapsulationKey<MlKem768Params>>,
-    authkey: [u8; 32],
+    authkey: Zeroizing<[u8; 32]>,
     offered_suites: &'static [u16],
 }
 
 fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOut> {
-    let mut priv_bytes = [0u8; 32];
-    random_bytes(&mut priv_bytes)?;
-    let ephemeral_secret = StaticSecret::from(priv_bytes);
+    let mut priv_bytes = Zeroizing::new([0u8; 32]);
+    random_bytes(&mut *priv_bytes)?;
+    let ephemeral_secret = StaticSecret::from(*priv_bytes);
     let ephemeral_pub = PublicKey::from(&ephemeral_secret);
 
-    let mut pq_x_bytes = [0u8; 32];
-    random_bytes(&mut pq_x_bytes)?;
-    let pq_x25519_secret = StaticSecret::from(pq_x_bytes);
+    let mut pq_x_bytes = Zeroizing::new([0u8; 32]);
+    random_bytes(&mut *pq_x_bytes)?;
+    let pq_x25519_secret = StaticSecret::from(*pq_x_bytes);
     let pq_x25519_pub = PublicKey::from(&pq_x25519_secret);
     let (pq_mlkem_dk, pq_mlkem_ek) = MlKem768::generate(&mut OsRng);
     let pq_mlkem_ek_bytes = pq_mlkem_ek.as_bytes();
@@ -448,8 +449,8 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     // AES-256-GCM, and `reality_cipher_suites` keeps 0x1301 first so legacy `aesgcmPreferred`
     // servers also select AES-256-GCM).
     let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), static_shared.as_bytes());
-    let mut authkey = [0u8; 32];
-    hk.expand(b"REALITY", &mut authkey)
+    let mut authkey = Zeroizing::new([0u8; 32]);
+    hk.expand(b"REALITY", &mut *authkey)
         .map_err(|_| anyhow::anyhow!("REALITY HKDF expand failed"))?;
 
     let mut aad = rec[5..].to_vec();
@@ -766,8 +767,14 @@ async fn read_tls_record_raw<S: AsyncRead + Unpin>(
         .context("read TLS record header")?;
     let rtype = hdr[0];
     let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if rlen > MAX_TLS_RECORD_LEN + AEAD_TAG_LEN {
-        bail!("TLS record exceeds maximum length: {rlen}");
+    let max_len = if rtype == 0x17 {
+        MAX_TLS_RECORD_LEN
+    } else {
+        // RFC 8446 §5.1: plaintext handshake/alert/CCS records MUST NOT exceed 2^14 bytes.
+        MAX_TLS_PLAINTEXT
+    };
+    if rlen > max_len {
+        bail!("TLS record exceeds maximum length: {rlen} > {max_len}");
     }
     let mut payload = vec![0u8; rlen];
     stream
@@ -784,9 +791,20 @@ fn decrypt_tls13_record_slice<'a>(
     hdr: &[u8; 5],
     buf: &'a mut [u8],
 ) -> Result<(u8, &'a [u8])> {
+    if hdr[0] != 0x17 || hdr[1..3] != [0x03, 0x03] {
+        bail!(
+            "invalid TLS 1.3 ciphertext record header {:02x} {:02x}{:02x}",
+            hdr[0],
+            hdr[1],
+            hdr[2]
+        );
+    }
     if buf.len() < AEAD_TAG_LEN + 1 {
         bail!("TLS 1.3 ciphertext too short");
     }
+    let next_seq = seq
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("TLS seq overflow"))?;
     let tag_start = buf.len() - AEAD_TAG_LEN;
     let mut tag = [0u8; AEAD_TAG_LEN];
     tag.copy_from_slice(&buf[tag_start..]);
@@ -794,9 +812,7 @@ fn decrypt_tls13_record_slice<'a>(
     let nonce = tls13_record_nonce(iv, *seq);
     let ct = &mut buf[..tag_start];
     cipher.open_in_place_detached(&nonce, hdr, ct, &tag)?;
-    *seq = seq
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("TLS seq overflow"))?;
+    *seq = next_seq;
 
     let mut end = ct.len();
     while end > 0 && ct[end - 1] == 0 {
@@ -806,7 +822,15 @@ fn decrypt_tls13_record_slice<'a>(
         bail!("TLS 1.3 record missing inner content type");
     }
     let inner_type = ct[end - 1];
-    Ok((inner_type, &ct[..end - 1]))
+    let plain = &ct[..end - 1];
+    // RFC 8446 §5.4: unpadded inner plaintext MUST NOT exceed 2^14 bytes.
+    if plain.len() > MAX_TLS_PLAINTEXT {
+        bail!(
+            "TLS 1.3 inner plaintext exceeds maximum length ({})",
+            plain.len()
+        );
+    }
+    Ok((inner_type, plain))
 }
 
 fn decrypt_tls13_record(
@@ -832,6 +856,15 @@ fn encrypt_tls13_record_into(
     plaintext: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    if plaintext.len() > MAX_TLS_PLAINTEXT {
+        bail!(
+            "TLS 1.3 plaintext record exceeds maximum length ({} > {MAX_TLS_PLAINTEXT})",
+            plaintext.len()
+        );
+    }
+    let next_seq = seq
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("TLS seq overflow"))?;
     let total_cipher_len = plaintext.len() + 1 + AEAD_TAG_LEN;
     let hdr = [
         0x17u8,
@@ -841,21 +874,30 @@ fn encrypt_tls13_record_into(
         (total_cipher_len & 0xff) as u8,
     ];
     let start = out.len();
+    out.reserve(5 + total_cipher_len);
     out.extend_from_slice(&hdr);
     out.extend_from_slice(plaintext);
     out.push(inner_type);
 
     let nonce = tls13_record_nonce(iv, *seq);
-    let tag = cipher.seal_in_place_detached(&nonce, &hdr, &mut out[start + 5..])?;
-    out.extend_from_slice(&tag);
-    *seq = seq
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("TLS seq overflow"))?;
-    Ok(())
+    match cipher.seal_in_place_detached(&nonce, &hdr, &mut out[start + 5..]) {
+        Ok(tag) => {
+            out.extend_from_slice(&tag);
+            *seq = next_seq;
+            Ok(())
+        }
+        Err(e) => {
+            out[start..].fill(0);
+            out.truncate(start);
+            Err(e)
+        }
+    }
 }
 
 const MAX_POST_HS_BUF: usize = 65_536;
 const MAX_PENDING_KEY_UPDATES: usize = 8;
+/// RFC 8446 §5.5: rotate AES-GCM write key proactively well before the 2^24.5-record confidentiality limit.
+const AES_GCM_KEY_UPDATE_SEQ: u64 = 1 << 23;
 
 /// Pure-Rust TLS 1.3 stream supporting seamless zero-copy switch to direct raw underlying I/O
 /// in either direction for `xtls-rprx-vision` (`VISION_CMD_DIRECT`).
@@ -865,11 +907,11 @@ pub struct Tls13Stream<S = TcpStream> {
     read_cipher: AeadCipher,
     read_iv: [u8; AEAD_NONCE_LEN],
     read_seq: u64,
-    server_app_secret: Vec<u8>,
+    server_app_secret: Zeroizing<Vec<u8>>,
     write_cipher: AeadCipher,
     write_iv: [u8; AEAD_NONCE_LEN],
     write_seq: u64,
-    client_app_secret: Vec<u8>,
+    client_app_secret: Zeroizing<Vec<u8>>,
 
     // Read state
     raw_in: Vec<u8>,
@@ -922,6 +964,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                 }
                 0x15 => bail!("TLS alert during ServerHello: {:02x?}", payload),
                 0x16 => {
+                    if payload.is_empty() {
+                        bail!("empty plaintext TLS 1.3 handshake record");
+                    }
                     if hs_buf.len().saturating_add(payload.len()) > MAX_HANDSHAKE_BUF {
                         bail!("ServerHello handshake buffer exceeded limit");
                     }
@@ -939,6 +984,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                                 bail!("expected ServerHello (0x02), got {mtype:#04x}");
                             }
                             let msg: Vec<u8> = hs_buf.drain(..4 + mlen).collect();
+                            if !hs_buf.is_empty() {
+                                bail!(
+                                    "trailing bytes after ServerHello in plaintext handshake record"
+                                );
+                            }
                             transcript.update(&msg);
                             break parse_server_hello(&msg[4..], ch.offered_suites)?;
                         }
@@ -949,32 +999,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
         };
 
         let suite = sh.suite;
-        let ephem_shared = compute_reality_shared_secret(&ch, &sh.key_share)?;
+        let ephem_shared = Zeroizing::new(compute_reality_shared_secret(&ch, &sh.key_share)?);
 
         let zeros = vec![0u8; suite.hash_len()];
-        let early_secret = hkdf_extract(suite, &zeros, &zeros);
-        let derived_early = derive_secret(suite, &early_secret, b"derived", &empty_hash(suite))?;
-        let handshake_secret = hkdf_extract(suite, &derived_early, &ephem_shared);
+        let early_secret = Zeroizing::new(hkdf_extract(suite, &zeros, &zeros));
+        let derived_early = Zeroizing::new(derive_secret(
+            suite,
+            &early_secret,
+            b"derived",
+            &empty_hash(suite),
+        )?);
+        let handshake_secret = Zeroizing::new(hkdf_extract(suite, &derived_early, &ephem_shared));
 
         let ch_sh_hash = transcript.hash(suite);
-        let client_hs_secret =
-            derive_secret(suite, &handshake_secret, b"c hs traffic", &ch_sh_hash)?;
-        let server_hs_secret =
-            derive_secret(suite, &handshake_secret, b"s hs traffic", &ch_sh_hash)?;
+        let client_hs_secret = Zeroizing::new(derive_secret(
+            suite,
+            &handshake_secret,
+            b"c hs traffic",
+            &ch_sh_hash,
+        )?);
+        let server_hs_secret = Zeroizing::new(derive_secret(
+            suite,
+            &handshake_secret,
+            b"s hs traffic",
+            &ch_sh_hash,
+        )?);
 
         let (client_hs_cipher, client_hs_iv) = derive_traffic_keys(suite, &client_hs_secret)?;
         let (server_hs_cipher, server_hs_iv) = derive_traffic_keys(suite, &server_hs_secret)?;
         let mut server_hs_seq = 0u64;
         let mut client_hs_seq = 0u64;
 
-        // Read encrypted server handshake flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
+        // Read encrypted server handshake flight: EncryptedExtensions -> Certificate -> CertificateVerify -> Finished
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum EncHsPhase {
+            WaitEe,
+            WaitCert,
+            WaitCertVerify,
+            WaitFinished,
+            Done,
+        }
         let mut enc_hs_buf = Vec::with_capacity(4096);
-        let mut got_ee = false;
+        let mut enc_phase = EncHsPhase::WaitEe;
         let mut ed_pub: Option<[u8; 32]> = None;
-        let mut cert_verified = false;
-        let mut server_finished_ok = false;
 
-        while !server_finished_ok {
+        while enc_phase != EncHsPhase::Done {
             let (rtype, hdr, mut payload) = read_tls_record_raw(&mut stream).await?;
             match rtype {
                 0x14 => {
@@ -996,6 +1065,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                     match inner_type {
                         0x15 => bail!("encrypted TLS alert during handshake: {:02x?}", payload),
                         0x16 => {
+                            if payload.is_empty() {
+                                bail!("empty encrypted TLS 1.3 handshake record");
+                            }
                             if enc_hs_buf.len().saturating_add(payload.len()) > MAX_HANDSHAKE_BUF {
                                 bail!("encrypted TLS handshake flight exceeds size limit");
                             }
@@ -1023,53 +1095,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                 let msg: Vec<u8> = enc_hs_buf.drain(..4 + mlen).collect();
                 let body = &msg[4..];
 
-                match mtype {
-                    0x08 => {
+                match (enc_phase, mtype) {
+                    (EncHsPhase::WaitEe, 0x08) => {
                         // EncryptedExtensions
-                        got_ee = true;
                         transcript.update(&msg);
+                        enc_phase = EncHsPhase::WaitCert;
                     }
-                    0x0b => {
+                    (EncHsPhase::WaitCert, 0x0b) => {
                         // Certificate
                         let pubkey = verify_reality_certificate(body, &ch.authkey)?;
                         ed_pub = Some(pubkey);
                         transcript.update(&msg);
+                        enc_phase = EncHsPhase::WaitCertVerify;
                     }
-                    0x0f => {
+                    (EncHsPhase::WaitCertVerify, 0x0f) => {
                         // CertificateVerify
                         let pk = ed_pub.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("CertificateVerify before Certificate")
                         })?;
                         let th = transcript.hash(suite);
                         verify_cert_verify_ed25519(body, pk, &th)?;
-                        cert_verified = true;
                         transcript.update(&msg);
+                        enc_phase = EncHsPhase::WaitFinished;
                     }
-                    0x14 => {
+                    (EncHsPhase::WaitFinished, 0x14) => {
                         // Server Finished
-                        if !got_ee || !cert_verified {
-                            bail!(
-                                "Server Finished arrived before REALITY certificate verification"
-                            );
+                        if !enc_hs_buf.is_empty() {
+                            bail!("trailing bytes after Server Finished in handshake record");
                         }
                         let th = transcript.hash(suite);
-                        let fin_key = hkdf_expand_label(
+                        let fin_key = Zeroizing::new(hkdf_expand_label(
                             suite,
                             &server_hs_secret,
                             b"finished",
                             &[],
                             suite.hash_len(),
-                        )?;
+                        )?);
                         let expected = tls_hmac(suite, &fin_key, &th)?;
                         if body.len() != expected.len() || !bool::from(body.ct_eq(&expected)) {
                             bail!("TLS 1.3 Server Finished MAC mismatch");
                         }
                         transcript.update(&msg);
-                        server_finished_ok = true;
+                        enc_phase = EncHsPhase::Done;
                         break;
                     }
-                    _ => {
-                        transcript.update(&msg);
+                    (_, other) => {
+                        bail!("unexpected REALITY handshake message {other:#04x}");
                     }
                 }
             }
@@ -1077,17 +1148,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
 
         // Derive application traffic keys
         let sf_hash = transcript.hash(suite);
-        let derived_hs = derive_secret(suite, &handshake_secret, b"derived", &empty_hash(suite))?;
-        let master_secret = hkdf_extract(suite, &derived_hs, &zeros);
-        let client_app_secret = derive_secret(suite, &master_secret, b"c ap traffic", &sf_hash)?;
-        let server_app_secret = derive_secret(suite, &master_secret, b"s ap traffic", &sf_hash)?;
+        let derived_hs = Zeroizing::new(derive_secret(
+            suite,
+            &handshake_secret,
+            b"derived",
+            &empty_hash(suite),
+        )?);
+        let master_secret = Zeroizing::new(hkdf_extract(suite, &derived_hs, &zeros));
+        let client_app_secret = Zeroizing::new(derive_secret(
+            suite,
+            &master_secret,
+            b"c ap traffic",
+            &sf_hash,
+        )?);
+        let server_app_secret = Zeroizing::new(derive_secret(
+            suite,
+            &master_secret,
+            b"s ap traffic",
+            &sf_hash,
+        )?);
 
         let (write_cipher, write_iv) = derive_traffic_keys(suite, &client_app_secret)?;
         let (read_cipher, read_iv) = derive_traffic_keys(suite, &server_app_secret)?;
 
         // Send middlebox ChangeCipherSpec + encrypted Client Finished in one write
-        let c_fin_key =
-            hkdf_expand_label(suite, &client_hs_secret, b"finished", &[], suite.hash_len())?;
+        let c_fin_key = Zeroizing::new(hkdf_expand_label(
+            suite,
+            &client_hs_secret,
+            b"finished",
+            &[],
+            suite.hash_len(),
+        )?);
         let c_verify = tls_hmac(suite, &c_fin_key, &sf_hash)?;
         let mut c_fin_msg = Vec::with_capacity(4 + c_verify.len());
         c_fin_msg.push(0x14);
@@ -1123,9 +1214,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             write_iv,
             write_seq: 0,
             client_app_secret,
-            raw_in: Vec::with_capacity(32 * 1024),
+            raw_in: Vec::with_capacity(MAX_TLS_RECORD_LEN + 5),
             raw_in_pos: 0,
-            plain_in: Vec::with_capacity(32 * 1024),
+            plain_in: Vec::new(),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
@@ -1133,7 +1224,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             read_direct: false,
             batch_read: true,
             pending_err: None,
-            enc_out: Vec::with_capacity(32 * 1024),
+            enc_out: Vec::new(),
             enc_out_pos: 0,
             write_direct: false,
             writer_parked: false,
@@ -1191,14 +1282,16 @@ impl<S> Tls13Stream<S> {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let next_c = hkdf_expand_label(
-            self.suite,
-            &self.client_app_secret,
-            b"traffic upd",
-            &[],
-            self.suite.hash_len(),
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let next_c = Zeroizing::new(
+            hkdf_expand_label(
+                self.suite,
+                &self.client_app_secret,
+                b"traffic upd",
+                &[],
+                self.suite.hash_len(),
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?,
+        );
         let (new_wcip, new_wiv) = derive_traffic_keys(self.suite, &next_c)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.write_cipher = new_wcip;
@@ -1251,14 +1344,16 @@ impl<S> Tls13Stream<S> {
                             "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
                         ));
                     }
-                    let next_s = hkdf_expand_label(
-                        self.suite,
-                        &self.server_app_secret,
-                        b"traffic upd",
-                        &[],
-                        self.suite.hash_len(),
-                    )
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let next_s = Zeroizing::new(
+                        hkdf_expand_label(
+                            self.suite,
+                            &self.server_app_secret,
+                            b"traffic upd",
+                            &[],
+                            self.suite.hash_len(),
+                        )
+                        .map_err(|e| io::Error::other(e.to_string()))?,
+                    );
                     let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     self.read_cipher = new_cip;
@@ -1378,7 +1473,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                 let slice = &this.raw_in[this.raw_in_pos..];
                 let rtype = slice[0];
                 let rlen = u16::from_be_bytes([slice[3], slice[4]]) as usize;
-                if rlen > MAX_TLS_RECORD_LEN + AEAD_TAG_LEN {
+                if rlen > MAX_TLS_RECORD_LEN {
                     fail_or_defer!(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("TLS record too large: {rlen}"),
@@ -1393,11 +1488,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
 
                     match rtype {
                         0x14 => {
-                            if reset_raw {
-                                this.raw_in.clear();
-                                this.raw_in_pos = 0;
-                            }
-                            continue;
+                            // RFC 8446 §5: unencrypted ChangeCipherSpec records after handshake are invalid.
+                            fail_or_defer!(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected ChangeCipherSpec record after handshake",
+                            ));
                         }
                         0x15 => {
                             // RFC 8446 §5: unencrypted outer alerts after handshake are invalid.
@@ -1426,6 +1521,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                             };
                             match inner_type {
                                 0x17 => {
+                                    if !this.post_hs_buf.is_empty() {
+                                        fail_or_defer!(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "TLS application_data interleaved with fragmented post-handshake message",
+                                        ));
+                                    }
                                     if plain.is_empty() {
                                         if reset_raw {
                                             this.raw_in.clear();
@@ -1461,6 +1562,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                     return Poll::Ready(Ok(()));
                                 }
                                 0x16 => {
+                                    if plain.is_empty() {
+                                        fail_or_defer!(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "empty post-handshake TLS record",
+                                        ));
+                                    }
                                     let hs_copy = plain.to_vec();
                                     if reset_raw {
                                         this.raw_in.clear();
@@ -1476,7 +1583,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                     continue;
                                 }
                                 0x15 => {
-                                    if plain.len() >= 2 && plain[1] == 0 {
+                                    if plain.len() != 2 {
+                                        fail_or_defer!(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!("invalid TLS alert length {}", plain.len()),
+                                        ));
+                                    }
+                                    if plain[1] == 0 {
+                                        if !this.post_hs_buf.is_empty() {
+                                            fail_or_defer!(io::Error::new(
+                                                io::ErrorKind::UnexpectedEof,
+                                                "TLS close_notify with truncated post-handshake message",
+                                            ));
+                                        }
                                         this.read_eof = true;
                                         return Poll::Ready(Ok(()));
                                     }
@@ -1515,9 +1634,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
             {
                 this.compact_raw_in();
             }
-            if this.raw_in.capacity() - this.raw_in.len() < 32_768 {
+            if this.raw_in.capacity() - this.raw_in.len() < 16_384 {
                 this.compact_raw_in();
-                this.raw_in.reserve(32_768);
+                this.raw_in.reserve(16_384);
             }
             let old_len = this.raw_in.len();
             let spare = this.raw_in.spare_capacity_mut();
@@ -1532,7 +1651,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                     let n = filled.len();
                     if n == 0 {
                         this.read_eof = true;
-                        if this.raw_in_pos < this.raw_in.len() {
+                        if this.raw_in_pos < this.raw_in.len() || !this.post_hs_buf.is_empty() {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "truncated TLS 1.3 record at EOF",
@@ -1594,6 +1713,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+
+        // RFC 8446 §5.5: proactively rotate AES-GCM traffic key well before 2^24.5 records.
+        if matches!(
+            this.suite,
+            Tls13Suite::Aes128GcmSha256 | Tls13Suite::Aes256GcmSha384
+        ) && this.write_seq >= AES_GCM_KEY_UPDATE_SEQ
+            && let Err(e) = this.enqueue_client_key_update()
+        {
+            return Poll::Ready(Err(e));
         }
 
         // Encrypt up to 16 KiB per TLS 1.3 record
@@ -1739,7 +1868,7 @@ mod tests {
         let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), shared.as_bytes());
         let mut authkey = [0u8; 32];
         hk.expand(b"REALITY", &mut authkey).unwrap();
-        assert_eq!(authkey, out.authkey);
+        assert_eq!(authkey, *out.authkey);
 
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&client_random[20..32]);
@@ -1937,11 +2066,11 @@ mod tests {
             read_cipher: AeadCipher::new_aes128_gcm(&key),
             read_iv: iv,
             read_seq: 0,
-            server_app_secret: vec![0x11u8; 32],
+            server_app_secret: Zeroizing::new(vec![0x11u8; 32]),
             write_cipher: AeadCipher::new_aes128_gcm(&key),
             write_iv: iv,
             write_seq: 0,
-            client_app_secret: vec![0x22u8; 32],
+            client_app_secret: Zeroizing::new(vec![0x22u8; 32]),
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
             plain_in: Vec::with_capacity(32 * 1024),
@@ -2134,11 +2263,11 @@ mod tests {
             read_cipher: derive_traffic_keys(suite, &s_secret).unwrap().0,
             read_iv: s_iv0,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: derive_traffic_keys(suite, &c_secret).unwrap().0,
             write_iv: c_iv0,
             write_seq: 0,
-            client_app_secret: c_secret.clone(),
+            client_app_secret: Zeroizing::new(c_secret.clone()),
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
             plain_in: Vec::with_capacity(32 * 1024),
@@ -2212,5 +2341,115 @@ mod tests {
         srv.write_all(&bad_wire).await.unwrap();
         let err = tls.read(&mut got).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn reality_encrypt_tls13_record_into_guards_seq_overflow_and_oversize() {
+        let key = [0x55u8; 16];
+        let iv = [0x66u8; 12];
+        let cip = AeadCipher::new_aes128_gcm(&key);
+        let mut out = b"prefix".to_vec();
+
+        let mut seq = u64::MAX;
+        assert!(encrypt_tls13_record_into(&cip, &iv, &mut seq, 0x17, b"secret", &mut out).is_err());
+        assert_eq!(out, b"prefix");
+        assert_eq!(seq, u64::MAX);
+
+        let mut seq2 = 0u64;
+        let huge = vec![0x42u8; MAX_TLS_PLAINTEXT + 1];
+        assert!(encrypt_tls13_record_into(&cip, &iv, &mut seq2, 0x17, &huge, &mut out).is_err());
+        assert_eq!(out, b"prefix");
+        assert_eq!(seq2, 0);
+    }
+
+    #[tokio::test]
+    async fn reality_proactive_aes_gcm_key_update_and_post_hs_framing_guards() {
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let s_secret = vec![0x31u8; 32];
+        let c_secret = vec![0x42u8; 32];
+        let (c_cip0, c_iv0) = derive_traffic_keys(suite, &c_secret).unwrap();
+
+        // 1. Proactive AES-GCM KeyUpdate when write_seq reaches AES_GCM_KEY_UPDATE_SEQ
+        let (mut srv, cli) = tokio::io::duplex(8192);
+        let mut tls = Tls13Stream {
+            io: cli,
+            suite,
+            read_cipher: derive_traffic_keys(suite, &s_secret).unwrap().0,
+            read_iv: derive_traffic_keys(suite, &s_secret).unwrap().1,
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(s_secret.clone()),
+            write_cipher: derive_traffic_keys(suite, &c_secret).unwrap().0,
+            write_iv: c_iv0,
+            write_seq: AES_GCM_KEY_UPDATE_SEQ,
+            client_app_secret: Zeroizing::new(c_secret.clone()),
+            raw_in: Vec::new(),
+            raw_in_pos: 0,
+            plain_in: Vec::new(),
+            plain_in_pos: 0,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
+            read_eof: false,
+            read_direct: false,
+            batch_read: true,
+            pending_err: None,
+            enc_out: Vec::new(),
+            enc_out_pos: 0,
+            write_direct: false,
+            writer_parked: false,
+        };
+        tls.write_all(b"rotated").await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut c_seq0 = AES_GCM_KEY_UPDATE_SEQ;
+        let (_, hdr0, mut pay0) = read_tls_record_raw(&mut srv).await.unwrap();
+        let t0 = decrypt_tls13_record(&c_cip0, &c_iv0, &mut c_seq0, &hdr0, &mut pay0).unwrap();
+        assert_eq!(t0, 0x16);
+        assert_eq!(pay0, vec![0x18, 0x00, 0x00, 0x01, 0x00]);
+
+        let next_c = hkdf_expand_label(suite, &c_secret, b"traffic upd", &[], 32).unwrap();
+        let (c_cip1, c_iv1) = derive_traffic_keys(suite, &next_c).unwrap();
+        let mut c_seq1 = 0u64;
+        let (_, hdr1, mut pay1) = read_tls_record_raw(&mut srv).await.unwrap();
+        let t1 = decrypt_tls13_record(&c_cip1, &c_iv1, &mut c_seq1, &hdr1, &mut pay1).unwrap();
+        assert_eq!(t1, 0x17);
+        assert_eq!(&pay1, b"rotated");
+
+        // 2. Post-handshake plaintext ChangeCipherSpec (0x14) must be rejected
+        let (mut srv2, cli2) = tokio::io::duplex(256);
+        srv2.write_all(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+            .await
+            .unwrap();
+        let mut tls2 = make_test_tls13_stream(cli2, [0x42u8; 16], [0x24u8; 12]);
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            tls2.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Post-handshake empty 0x16 record and 1-byte 0x15 alert must be rejected
+        let key = [0x42u8; 16];
+        let iv = [0x24u8; 12];
+        let cip = AeadCipher::new_aes128_gcm(&key);
+        let (mut srv3, cli3) = tokio::io::duplex(256);
+        let mut seq = 0u64;
+        let mut w = Vec::new();
+        encrypt_tls13_record_into(&cip, &iv, &mut seq, 0x16, &[], &mut w).unwrap();
+        srv3.write_all(&w).await.unwrap();
+        let mut tls3 = make_test_tls13_stream(cli3, key, iv);
+        assert_eq!(
+            tls3.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let (mut srv4, cli4) = tokio::io::duplex(256);
+        let mut seq4 = 0u64;
+        let mut w4 = Vec::new();
+        encrypt_tls13_record_into(&cip, &iv, &mut seq4, 0x15, &[0x01], &mut w4).unwrap();
+        srv4.write_all(&w4).await.unwrap();
+        let mut tls4 = make_test_tls13_stream(cli4, key, iv);
+        assert_eq!(
+            tls4.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

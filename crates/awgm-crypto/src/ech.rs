@@ -4,6 +4,7 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha384};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher};
 use crate::random_bytes;
@@ -118,8 +119,8 @@ impl HpkeSenderContext {
         aead_id: u16,
         info: &[u8],
     ) -> Result<([u8; 32], Self)> {
-        let mut eph_priv = [0u8; 32];
-        random_bytes(&mut eph_priv)?;
+        let mut eph_priv = Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *eph_priv)?;
         Self::setup_base_with_ephemeral(&eph_priv, recipient_pub, aead_id, info)
     }
 
@@ -144,9 +145,19 @@ impl HpkeSenderContext {
         kem_context[..32].copy_from_slice(&enc);
         kem_context[32..].copy_from_slice(recipient_pub);
 
-        let eae_prk = labeled_extract(&KEM_SUITE_ID, &[], b"eae_prk", dh.as_bytes());
-        let shared_secret_vec =
-            labeled_expand(&KEM_SUITE_ID, &eae_prk, b"shared_secret", &kem_context, 32)?;
+        let eae_prk = Zeroizing::new(labeled_extract(
+            &KEM_SUITE_ID,
+            &[],
+            b"eae_prk",
+            dh.as_bytes(),
+        ));
+        let shared_secret_vec = Zeroizing::new(labeled_expand(
+            &KEM_SUITE_ID,
+            &eae_prk,
+            b"shared_secret",
+            &kem_context,
+            32,
+        )?);
 
         let ctx = Self::key_schedule_base(&shared_secret_vec, aead_id, info)?;
         Ok((enc, ctx))
@@ -164,15 +175,15 @@ impl HpkeSenderContext {
         ks_context[1..33].copy_from_slice(&psk_id_hash);
         ks_context[33..65].copy_from_slice(&info_hash);
 
-        let secret = labeled_extract(&suite_id, shared_secret, b"secret", &[]);
-        let key = labeled_expand(&suite_id, &secret, b"key", &ks_context, nk)?;
-        let nonce_vec = labeled_expand(
+        let secret = Zeroizing::new(labeled_extract(&suite_id, shared_secret, b"secret", &[]));
+        let key = Zeroizing::new(labeled_expand(&suite_id, &secret, b"key", &ks_context, nk)?);
+        let nonce_vec = Zeroizing::new(labeled_expand(
             &suite_id,
             &secret,
             b"base_nonce",
             &ks_context,
             AEAD_NONCE_LEN,
-        )?;
+        )?);
         let mut base_nonce = [0u8; AEAD_NONCE_LEN];
         base_nonce.copy_from_slice(&nonce_vec);
 
@@ -518,14 +529,16 @@ pub fn encode_ech_outer_extension(
     enc: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
+    let enc_len = u16::try_from(enc.len()).expect("ECH outer enc exceeds u16::MAX");
+    let payload_len = u16::try_from(payload.len()).expect("ECH outer payload exceeds u16::MAX");
     let mut out = Vec::with_capacity(1 + 2 + 2 + 1 + 2 + enc.len() + 2 + payload.len());
     out.push(0x00); // ClientHelloType::outer
     out.extend_from_slice(&kdf_id.to_be_bytes());
     out.extend_from_slice(&aead_id.to_be_bytes());
     out.push(config_id);
-    out.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+    out.extend_from_slice(&enc_len.to_be_bytes());
     out.extend_from_slice(enc);
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -648,12 +661,15 @@ pub fn verify_hrr_ech_confirmation(
     hrr_hs_msg: &[u8],
     ech_ext_value_offset_in_hs: usize,
 ) -> Result<bool> {
-    if ech_ext_value_offset_in_hs + 8 > hrr_hs_msg.len() {
+    let Some(end) = ech_ext_value_offset_in_hs.checked_add(8) else {
+        bail!("HRR ECH extension offset overflow");
+    };
+    if end > hrr_hs_msg.len() {
         bail!("HRR ECH extension offset out of bounds");
     }
-    let received_conf = &hrr_hs_msg[ech_ext_value_offset_in_hs..ech_ext_value_offset_in_hs + 8];
+    let received_conf = &hrr_hs_msg[ech_ext_value_offset_in_hs..end];
     let mut hrr_zeroed = hrr_hs_msg.to_vec();
-    hrr_zeroed[ech_ext_value_offset_in_hs..ech_ext_value_offset_in_hs + 8].fill(0);
+    hrr_zeroed[ech_ext_value_offset_in_hs..end].fill(0);
 
     // RFC 8446 §4.4.1 synthetic message_hash(CH1_inner) || HRR_zeroed
     let th: Vec<u8> = if is_sha384 {

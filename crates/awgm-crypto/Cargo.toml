@@ -44,3 +44,4 @@ flate2.workspace = true
 brotli-decompressor.workspace = true
 quinn-proto.workspace = true
 log.workspace = true
+zeroize.workspace = true

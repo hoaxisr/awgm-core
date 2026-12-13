@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256, Sha384};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
 use crate::ech::{
@@ -409,9 +410,9 @@ struct EphemeralKeyShares {
 
 impl EphemeralKeyShares {
     fn generate(enable_pq: bool) -> Result<Self> {
-        let mut x_priv = [0u8; 32];
-        random_bytes(&mut x_priv)?;
-        let x25519_priv = X25519StaticSecret::from(x_priv);
+        let mut x_priv = Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *x_priv)?;
+        let x25519_priv = X25519StaticSecret::from(*x_priv);
         let x25519_pub = X25519PublicKey::from(&x25519_priv).to_bytes();
 
         let p256_priv = p256::SecretKey::random(&mut OsRng);
@@ -420,9 +421,9 @@ impl EphemeralKeyShares {
         p256_pub.copy_from_slice(p256_ep.as_bytes());
 
         let (pq_x25519_priv, pq_x25519_pub, pq_mlkem_dk, pq_mlkem_ek) = if enable_pq {
-            let mut pq_x = [0u8; 32];
-            random_bytes(&mut pq_x)?;
-            let sk = X25519StaticSecret::from(pq_x);
+            let mut pq_x = Zeroizing::new([0u8; 32]);
+            random_bytes(&mut *pq_x)?;
+            let sk = X25519StaticSecret::from(*pq_x);
             let pk = X25519PublicKey::from(&sk).to_bytes();
             let (dk, ek) = MlKem768::generate(&mut OsRng);
             let ek_bytes = ek.as_bytes().as_slice().to_vec();
@@ -894,6 +895,17 @@ pub struct UtlsTls13Engine {
     pending_hs_keys: Option<HandshakeKeyUpdate>,
     /// Newly derived 1-RTT application traffic secrets ready to install (after client Finished).
     pending_app_keys: Option<HandshakeKeyUpdate>,
+}
+
+impl Drop for UtlsTls13Engine {
+    fn drop(&mut self) {
+        self.handshake_secret.zeroize();
+        self.client_hs_secret.zeroize();
+        self.server_hs_secret.zeroize();
+        self.client_app_secret.zeroize();
+        self.server_app_secret.zeroize();
+        self.exporter_master_secret.zeroize();
+    }
 }
 
 impl UtlsTls13Engine {
@@ -1504,7 +1516,7 @@ impl UtlsTls13Engine {
                 0x19 => {
                     // RFC 8879 CompressedCertificate: transcript hashes the compressed wire message!
                     self.transcript.update(msg);
-                    let decompressed = decompress_certificate_body(body)?;
+                    let decompressed = decompress_certificate_body(body, self.effective_fp)?;
                     self.parse_certificate_body(&decompressed)?;
                     self.phase = HandshakePhase::WaitCertVerify;
                 }
@@ -1965,10 +1977,14 @@ impl UtlsTls13Engine {
         if pos + list_len != body.len() {
             bail!("Certificate list length mismatch");
         }
+        const MAX_CERT_CHAIN_LEN: usize = 32;
         let end = pos + list_len;
         self.peer_certs.clear();
         self.peer_ocsp.clear();
         while pos < end {
+            if self.peer_certs.len() >= MAX_CERT_CHAIN_LEN {
+                bail!("server Certificate chain exceeds limit ({MAX_CERT_CHAIN_LEN})");
+            }
             if pos + 3 > end {
                 bail!("truncated CertificateEntry");
             }
@@ -1976,6 +1992,9 @@ impl UtlsTls13Engine {
                 | ((body[pos + 1] as usize) << 8)
                 | (body[pos + 2] as usize);
             pos += 3;
+            if cert_len == 0 {
+                bail!("empty CertificateEntry in server Certificate");
+            }
             if pos + cert_len + 2 > end {
                 bail!("truncated Certificate DER bytes");
             }
@@ -2261,11 +2280,19 @@ fn maybe_add_padding_ext(
     Ok(())
 }
 
-fn decompress_certificate_body(body: &[u8]) -> Result<Vec<u8>> {
+fn decompress_certificate_body(body: &[u8], effective_fp: UtlsFingerprint) -> Result<Vec<u8>> {
     if body.len() < 8 {
         bail!("CompressedCertificate message too short");
     }
     let alg = u16::from_be_bytes([body[0], body[1]]);
+    let offered = match effective_fp {
+        UtlsFingerprint::Firefox => matches!(alg, 1 | 2),
+        UtlsFingerprint::Safari | UtlsFingerprint::Ios => alg == 1,
+        _ => alg == 2,
+    };
+    if !offered {
+        bail!("server used unoffered CompressedCertificate algorithm {alg}");
+    }
     let uncomp_len = ((body[2] as usize) << 16) | ((body[3] as usize) << 8) | (body[4] as usize);
     let comp_len = ((body[5] as usize) << 16) | ((body[6] as usize) << 8) | (body[7] as usize);
     if 8 + comp_len != body.len() {
@@ -2275,7 +2302,7 @@ fn decompress_certificate_body(body: &[u8]) -> Result<Vec<u8>> {
         bail!("CompressedCertificate uncompressed_length {uncomp_len} out of bounds");
     }
     let comp_data = &body[8..8 + comp_len];
-    let mut out = Vec::with_capacity(uncomp_len);
+    let mut out = Vec::with_capacity(uncomp_len.min(16 * 1024));
     match alg {
         1 => {
             // zlib (RFC 1950)
@@ -2497,10 +2524,12 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         stream.flush().await?;
     }
 
+    const MAX_CCS_RECORDS: usize = 4;
     let mut read_cipher: Option<(AeadCipher, [u8; AEAD_NONCE_LEN], u64)> = None;
     let mut write_cipher: Option<(AeadCipher, [u8; AEAD_NONCE_LEN], u64)> = None;
     let mut hs_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut sent_ccs = false;
+    let mut ccs_seen = 0usize;
 
     while !engine.is_connected() {
         let (hdr, mut body) = read_tls_record(&mut stream).await?;
@@ -2509,7 +2538,8 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
             0x14 => {
                 // ChangeCipherSpec compatibility middlebox record (RFC 8446 §D.4):
                 // must have exact body [0x01] and must not split a fragmented handshake message.
-                if !hs_buf.is_empty() || body != [0x01] {
+                ccs_seen += 1;
+                if ccs_seen > MAX_CCS_RECORDS || !hs_buf.is_empty() || body != [0x01] {
                     bail!("invalid TLS 1.3 ChangeCipherSpec record during handshake");
                 }
                 continue;
@@ -2633,11 +2663,11 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         read_cipher: r_cip,
         read_iv: r_iv,
         read_seq: 0,
-        server_app_secret: app_keys.server_secret,
+        server_app_secret: Zeroizing::new(app_keys.server_secret),
         write_cipher: w_cip,
         write_iv: w_iv,
         write_seq: 0,
-        client_app_secret: app_keys.client_secret,
+        client_app_secret: Zeroizing::new(app_keys.client_secret),
         raw_read_buf: Vec::with_capacity(MAX_TLS_RECORD_LEN + 5 + 16_384),
         raw_read_pos: 0,
         post_hs_buf: Vec::new(),
@@ -2667,11 +2697,11 @@ pub struct UtlsStream<S> {
     read_cipher: AeadCipher,
     read_iv: [u8; AEAD_NONCE_LEN],
     read_seq: u64,
-    server_app_secret: Vec<u8>,
+    server_app_secret: Zeroizing<Vec<u8>>,
     write_cipher: AeadCipher,
     write_iv: [u8; AEAD_NONCE_LEN],
     write_seq: u64,
-    client_app_secret: Vec<u8>,
+    client_app_secret: Zeroizing<Vec<u8>>,
     raw_read_buf: Vec<u8>,
     raw_read_pos: usize,
     post_hs_buf: Vec<u8>,
@@ -2719,14 +2749,16 @@ impl<S> UtlsStream<S> {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let next_c = tls13_hkdf_expand_label(
-            self.suite,
-            &self.client_app_secret,
-            b"traffic upd",
-            &[],
-            self.suite.hash_len(),
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let next_c = Zeroizing::new(
+            tls13_hkdf_expand_label(
+                self.suite,
+                &self.client_app_secret,
+                b"traffic upd",
+                &[],
+                self.suite.hash_len(),
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?,
+        );
         let (new_wcip, new_wiv) = derive_traffic_keys(self.suite, &next_c)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.write_cipher = new_wcip;
@@ -2779,14 +2811,16 @@ impl<S> UtlsStream<S> {
                             "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
                         ));
                     }
-                    let next_s = tls13_hkdf_expand_label(
-                        self.suite,
-                        &self.server_app_secret,
-                        b"traffic upd",
-                        &[],
-                        self.suite.hash_len(),
-                    )
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let next_s = Zeroizing::new(
+                        tls13_hkdf_expand_label(
+                            self.suite,
+                            &self.server_app_secret,
+                            b"traffic upd",
+                            &[],
+                            self.suite.hash_len(),
+                        )
+                        .map_err(|e| io::Error::other(e.to_string()))?,
+                    );
                     let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     self.read_cipher = new_cip;
@@ -3516,11 +3550,11 @@ mod tests {
             read_cipher: r_cip,
             read_iv: r_iv,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w_cip,
             write_iv: w_iv,
             write_seq: 0,
-            client_app_secret: c_secret,
+            client_app_secret: Zeroizing::new(c_secret),
             raw_read_buf: Vec::new(),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
@@ -3591,11 +3625,11 @@ mod tests {
             read_cipher: r2,
             read_iv: riv2,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w2,
             write_iv: wiv2,
             write_seq: 0,
-            client_app_secret: s_secret,
+            client_app_secret: Zeroizing::new(s_secret),
             raw_read_buf: Vec::new(),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
@@ -3668,11 +3702,11 @@ mod tests {
             read_cipher: r_cip,
             read_iv: r_iv,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w_cip,
             write_iv: w_iv,
             write_seq: 0,
-            client_app_secret: s_secret,
+            client_app_secret: Zeroizing::new(s_secret),
             raw_read_buf: Vec::with_capacity(32 * 1024),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
@@ -3744,5 +3778,65 @@ mod tests {
         assert!(encrypt_tls13_record_into(&cip, &iv, &mut seq2, 0x17, &huge, &mut out).is_err());
         assert_eq!(out, b"existing-prefix");
         assert_eq!(seq2, 0);
+    }
+
+    #[tokio::test]
+    async fn utls_rejects_empty_cert_entry_chain_limit_unoffered_comp_and_ccs_flood() {
+        let cfg = UtlsClientConfig {
+            server_name: "example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h2".to_string()],
+            fingerprint: UtlsFingerprint::Chrome,
+            pq_enabled: false,
+            ech_config_list: None,
+            record_fragment: false,
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+        };
+        let mut eng = UtlsTls13Engine::new(cfg.clone(), false, None).unwrap();
+
+        // 1. Empty CertificateEntry (cert_len == 0) must be rejected (RFC 8446 §4.4.2)
+        let empty_entry_cert = [0x00u8, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(eng.parse_certificate_body(&empty_entry_cert).is_err());
+
+        // 2. Certificate chain > 32 entries must be rejected
+        let mut entries = Vec::new();
+        for _ in 0..33 {
+            entries.extend_from_slice(&[0x00, 0x00, 0x01, 0x30, 0x00, 0x00]);
+        }
+        let mut huge_chain = vec![0x00];
+        let ll = entries.len();
+        huge_chain.extend_from_slice(&[
+            ((ll >> 16) & 0xff) as u8,
+            ((ll >> 8) & 0xff) as u8,
+            (ll & 0xff) as u8,
+        ]);
+        huge_chain.extend_from_slice(&entries);
+        assert!(eng.parse_certificate_body(&huge_chain).is_err());
+
+        // 3. Unoffered CompressedCertificate algorithm must be rejected (RFC 8879 §4)
+        let fake_zlib_hdr = [0x00u8, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02, 0x78, 0x9c];
+        assert!(decompress_certificate_body(&fake_zlib_hdr, UtlsFingerprint::Chrome).is_err());
+        let fake_br_hdr = [0x00u8, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00];
+        assert!(decompress_certificate_body(&fake_br_hdr, UtlsFingerprint::Safari).is_err());
+
+        // 4. Flooding > 4 ChangeCipherSpec records during connect_utls must fail promptly
+        let (cli, mut srv) = tokio::io::duplex(4096);
+        let srv_task = tokio::spawn(async move {
+            let mut ch = [0u8; 2048];
+            let _ = srv.read(&mut ch).await;
+            for _ in 0..6 {
+                let _ = srv.write_all(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]).await;
+            }
+        });
+        let err = connect_utls(cli, cfg)
+            .await
+            .err()
+            .expect("CCS flood must fail");
+        assert!(
+            err.to_string().contains("ChangeCipherSpec"),
+            "unexpected error: {err:#}"
+        );
+        srv_task.await.unwrap();
     }
 }

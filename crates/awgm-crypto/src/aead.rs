@@ -11,6 +11,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use sha1::Sha1;
+use zeroize::Zeroizing;
 
 pub const AEAD_TAG_LEN: usize = 16;
 pub const AEAD_NONCE_LEN: usize = 12;
@@ -84,11 +85,11 @@ impl SsCipherKind {
     }
 
     pub fn derive_session_cipher(self, master_key: &[u8], salt: &[u8]) -> Result<AeadCipher> {
-        let subkey = if self.is_2022() {
+        let subkey = Zeroizing::new(if self.is_2022() {
             ss2022_session_subkey(master_key, salt, self.key_len())
         } else {
             ss_aead_subkey(master_key, salt, self.key_len())?
-        };
+        });
         AeadCipher::new(self, &subkey)
     }
 }

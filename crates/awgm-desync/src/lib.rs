@@ -21,6 +21,7 @@ pub mod profiles;
 pub mod quic;
 pub mod sock;
 pub mod tcp;
+pub mod v2;
 pub mod wire;
 
 pub use cache::{

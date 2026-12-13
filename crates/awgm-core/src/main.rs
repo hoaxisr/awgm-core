@@ -1189,6 +1189,21 @@ fn real_main(args: &[String]) -> Result<()> {
         bail!("scout is disabled in this 'lite' build of awgm-core");
     }
 
+    if args.first().is_some_and(|a| a == "desync2") {
+        #[cfg(feature = "desync")]
+        {
+            let code = desync_cmd::cmd_desync2_sync(&args[1..]);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "desync"))]
+        {
+            bail!("'desync2' subcommand is disabled in this 'lite' build of awgm-core");
+        }
+    }
+
     if args.first().is_some_and(|a| a == "desync") {
         #[cfg(feature = "desync")]
         {

@@ -8,14 +8,15 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use awgm_desync::v2::adaptive::Learner;
+use awgm_desync::v2::adaptive::{Learner, strategy_id};
 use awgm_desync::v2::fake::os_rng;
 use awgm_desync::v2::flight::{
     MAX_FLIGHT, flight_complete, initial_tls_record, matching_stages, select_profile,
 };
-use awgm_desync::v2::gojson::J;
+use awgm_desync::v2::gojson::{J, to_compact};
 use awgm_desync::v2::options::{self, Options};
 use awgm_desync::v2::raw::{self, Session};
+use awgm_desync::v2::snapshot::{self, Snapshot};
 use awgm_desync::v2::tcp::{self, Step};
 use awgm_desync::v2::udp;
 use awgm_desync::v2::udp_learn::UdpLearning;
@@ -83,6 +84,36 @@ impl Desync2Outbound {
     }
 }
 
+impl Desync2Outbound {
+    fn control(
+        &self,
+        action: &str,
+        host: &str,
+        strategy: &str,
+        network: &str,
+    ) -> std::result::Result<(), String> {
+        let generation = self
+            .learner
+            .as_ref()
+            .map_or(0, |l| learn::partition(l.learner.route_generation()));
+        let keys = snapshot::control_keys(host, generation)?;
+        let l = match network {
+            "" | "tcp" => &self.learner,
+            "udp" => &self.udp,
+            _ => return Err("network must be tcp or udp".into()),
+        };
+        let l = l
+            .as_ref()
+            .ok_or("adaptive learning is disabled for this network")?;
+        let now = std::time::SystemTime::now();
+        match (action, network) {
+            ("relearn", "udp") => l.learner.control(&keys[0], "unban", "", now),
+            ("relearn", _) => relearn::schedule(l, &keys, true),
+            _ => l.learner.control(&keys[0], action, strategy, now),
+        }
+    }
+}
+
 impl Outbound for Desync2Outbound {
     fn tag(&self) -> &str {
         &self.tag
@@ -105,6 +136,43 @@ impl Outbound for Desync2Outbound {
                     .into_stream()),
             }
         })
+    }
+
+    fn is_desync2(&self) -> bool {
+        true
+    }
+
+    fn desync2_stats(&self, budget: usize) -> Option<(String, usize)> {
+        let snap = match &self.learner {
+            None => Snapshot::manual(strategy_id(&self.opts)),
+            Some(l) => {
+                let now = std::time::SystemTime::now();
+                let p = snapshot::partition(&self.tag, &self.opts);
+                let mut s = l.learner.stats(p.clone(), now);
+                if let Some(u) = &self.udp {
+                    s.udp = Some(Box::new(u.learner.stats(format!("udp:{p}"), now)));
+                }
+                s
+            }
+        };
+        let (b, used) = snap.bounded(budget);
+        Some((to_compact(&b.to_json()), used))
+    }
+
+    fn desync2_clear(&self) {
+        for l in [&self.learner, &self.udp].into_iter().flatten() {
+            l.learner.clear();
+        }
+    }
+
+    fn desync2_control(
+        &self,
+        action: &str,
+        host: &str,
+        strategy: &str,
+        network: &str,
+    ) -> Option<std::result::Result<(), String>> {
+        Some(self.control(action, host, strategy, network))
     }
 
     fn on_network_change(&self) {
@@ -1405,5 +1473,156 @@ mod tests {
         assert!(adaptive(json!({"udp": false})).udp.is_none());
         let plain = outbound(json!({"preset": "split", "auto_tune": false})).unwrap();
         assert!(plain.udp.is_none());
+    }
+
+    fn stats(ob: &Desync2Outbound) -> serde_json::Value {
+        serde_json::from_str(&ob.desync2_stats(1 << 20).unwrap().0).unwrap()
+    }
+
+    #[test]
+    fn a_manual_strategy_reports_its_id() {
+        let ob = outbound(tcp_profile(json!({"kind": "split", "pos": "1"}))).unwrap();
+        let (json, used) = ob.desync2_stats(1 << 20).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"entry_count":0,"entries_truncated":false,"version":1,"partition":"","entries":{{}},"active":0,"current":"{}","reason":"manual strategy"}}"#,
+                strategy_id(&ob.opts)
+            )
+        );
+        assert_eq!(used, json.len());
+        assert_eq!(
+            ob.desync2_control("pin", "example.com", "", ""),
+            Some(Err("adaptive learning is disabled for this network".into()))
+        );
+    }
+
+    #[test]
+    fn control_validates_before_acting() {
+        let ob = adaptive(json!({"udp": false}));
+        let c = |a: &str, h: &str, s: &str, n: &str| ob.desync2_control(a, h, s, n).unwrap();
+        assert_eq!(c("pin", "a b", "", ""), Err("invalid desync host".into()));
+        assert_eq!(
+            c("pin", "example.com", "", "sctp"),
+            Err("network must be tcp or udp".into())
+        );
+        assert_eq!(
+            c("pin", "example.com", "", "udp"),
+            Err("adaptive learning is disabled for this network".into())
+        );
+        assert_eq!(
+            c("relearn", "1.2.3.4", "", ""),
+            Err("background verification requires a hostname".into())
+        );
+        assert_eq!(
+            c("pin", "example.com", "", "tcp"),
+            Err("pin requires strategy".into())
+        );
+        assert_eq!(
+            c("jump", "example.com", "", ""),
+            Err("unknown desync control action \"jump\"".into())
+        );
+    }
+
+    #[test]
+    fn a_pin_shows_in_the_stats_and_clear_drops_it() {
+        let ob = adaptive(json!({}));
+        let id = ob.learner.as_ref().unwrap().learner.ids[1].clone();
+        assert_eq!(
+            ob.desync2_control("pin", "Example.COM:443", &id, "tcp"),
+            Some(Ok(()))
+        );
+        let s = stats(&ob);
+        assert_eq!(
+            s["entries"]["host:example.com:443|route:0"]["pinned"],
+            id.as_str()
+        );
+        assert_eq!(s["entry_count"], 1);
+        assert_eq!(s["partition"].as_str().unwrap().len(), 32);
+        assert_eq!(
+            s["udp"]["partition"],
+            format!("udp:{}", s["partition"].as_str().unwrap())
+        );
+        assert!(s["candidates"][&id].is_object());
+        let udp = ob.udp.as_ref().unwrap().learner.ids[0].clone();
+        assert_eq!(
+            ob.desync2_control("pin", "1.2.3.4", &udp, "udp"),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            stats(&ob)["udp"]["entries"]["host:1.2.3.4:443|route:0"]["pinned"],
+            udp.as_str()
+        );
+        ob.desync2_clear();
+        let s = stats(&ob);
+        assert_eq!(s["entry_count"], 0);
+        assert_eq!(s["reason"], "cleared");
+        assert_eq!(s["udp"]["entry_count"], 0);
+    }
+
+    #[test]
+    fn the_registry_composes_the_desync2_answer() {
+        use crate::registry::OutboundRegistry;
+        let manual = outbound(tcp_profile(json!({"kind": "split", "pos": "1"}))).unwrap();
+        let learn = adaptive(json!({}));
+        let id = learn.learner.as_ref().unwrap().learner.ids[0].clone();
+        learn
+            .desync2_control("pin", "example.com", &id, "")
+            .unwrap()
+            .unwrap();
+        let reg = OutboundRegistry::from_entries(vec![
+            ("zz".into(), Arc::new(learn) as awgm_proto::OutboundRef),
+            ("aa".into(), Arc::new(manual) as awgm_proto::OutboundRef),
+            (
+                "direct".into(),
+                Arc::new(crate::direct::DirectOutbound::new(
+                    "direct".into(),
+                    DialOptions::default(),
+                )) as awgm_proto::OutboundRef,
+            ),
+        ]);
+        let raw = reg.desync2_stats(None, false).unwrap();
+        assert!(raw.find("\"aa\":").unwrap() < raw.find("\"zz\":").unwrap());
+        let all: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(all["capability"], "desync2");
+        assert_eq!(all["outbound_count"], 2);
+        assert_eq!(all["outbounds_truncated"], false);
+        let tags: Vec<&String> = all["outbounds"].as_object().unwrap().keys().collect();
+        assert_eq!(tags, ["aa", "zz"]);
+        assert_eq!(all["outbounds"]["zz"]["entry_count"], 1);
+        assert!(reg.desync2_stats(Some("direct"), false).is_none());
+        assert!(reg.desync2_stats(Some("nope"), false).is_none());
+        let one: serde_json::Value =
+            serde_json::from_str(&reg.desync2_stats(Some("zz"), true).unwrap()).unwrap();
+        assert_eq!(one["outbound_count"], 1);
+        assert_eq!(one["outbounds"]["zz"]["entry_count"], 0);
+        assert_eq!(one["outbounds"]["zz"]["reason"], "cleared");
+    }
+
+    #[test]
+    fn a_udp_relearn_lifts_the_ban() {
+        let ob = adaptive(json!({}));
+        let u = &ob.udp.as_ref().unwrap().learner;
+        let k = awgm_desync::v2::snapshot::control_keys("1.2.3.4", 0).unwrap();
+        let now = std::time::SystemTime::now();
+        for _ in 0..2 {
+            u.record_for(
+                &k,
+                &u.ids[0],
+                "UDP response timeout",
+                awgm_desync::v2::adaptive::Outcome::Failure,
+                Duration::ZERO,
+                now,
+                "quic",
+            );
+        }
+        let cf =
+            || u.state.lock().unwrap().entries[&k[0]].strategies[&u.ids[0]].consecutive_failures;
+        assert_eq!(cf(), 2);
+        assert_eq!(
+            ob.desync2_control("relearn", "1.2.3.4", "", "udp"),
+            Some(Ok(()))
+        );
+        assert_eq!(cf(), 0);
     }
 }

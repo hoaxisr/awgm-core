@@ -243,6 +243,26 @@ pub trait Outbound: Send + Sync {
         None
     }
 
+    fn is_desync2(&self) -> bool {
+        false
+    }
+
+    fn desync2_stats(&self, _budget: usize) -> Option<(String, usize)> {
+        None
+    }
+
+    fn desync2_clear(&self) {}
+
+    fn desync2_control(
+        &self,
+        _action: &str,
+        _host: &str,
+        _strategy: &str,
+        _network: &str,
+    ) -> Option<std::result::Result<(), String>> {
+        None
+    }
+
     /// Clears adaptive strategy caches and learner backoff state for `type: "desync"` outbounds.
     fn clear_desync_cache(&self) -> Result<()> {
         Err(anyhow::anyhow!(

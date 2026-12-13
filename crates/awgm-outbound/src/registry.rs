@@ -410,6 +410,48 @@ impl OutboundRegistry {
         out
     }
 
+    pub fn desync2_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
+        let mut parts: Vec<(String, String)> = Vec::new();
+        let mut found = false;
+        let mut count = 0usize;
+        let mut remaining = 60 * 1024usize;
+        for name in &self.order {
+            if tag.is_some_and(|t| t != name) {
+                continue;
+            }
+            let Some(ob) = self.get(name) else { continue };
+            if !ob.is_desync2() {
+                continue;
+            }
+            found = true;
+            count += 1;
+            if clear {
+                ob.desync2_clear();
+            }
+            if count > 32 {
+                continue;
+            }
+            let key = serde_json::to_string(name).unwrap_or_default();
+            let budget = remaining.saturating_sub(key.len() + 2);
+            if let Some((json, size)) = ob.desync2_stats(budget)
+                && size + key.len() + 2 <= remaining
+            {
+                remaining -= size + key.len() + 2;
+                parts.push((key, json));
+            }
+        }
+        if tag.is_some() && !found {
+            return None;
+        }
+        parts.sort();
+        let body: Vec<String> = parts.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+        Some(format!(
+            "{{\"capability\":\"desync2\",\"outbound_count\":{count},\"outbounds\":{{{}}},\"outbounds_truncated\":{}}}",
+            body.join(","),
+            parts.len() < count
+        ))
+    }
+
     /// Returns a live diagnostics snapshot for a specific `type: "desync"` outbound.
     pub fn desync_status(&self, tag: &str) -> Option<serde_json::Value> {
         self.get(tag).and_then(|ob| ob.desync_status())

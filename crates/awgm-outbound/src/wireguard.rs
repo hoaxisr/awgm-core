@@ -1249,6 +1249,19 @@ impl PeerState {
             .is_some_and(|kp| kp.should_rekey() && kp.rekey_needed.load(Ordering::Relaxed))
     }
 
+    /// Prepare peer state for starting or re-issuing a handshake when a transport becomes ready.
+    /// Resets `hs_attempts` only when no handshake was already pending, so detour reconnects or
+    /// non-mux endpoint rotations mid-handshake do not reset the retry budget and multi-IP peers
+    /// still exhaust cleanly and trigger DNS refresh.
+    fn prepare_transport_handshake(&mut self, obf: &AwgObfConfig, rng: &mut FastCsprng) {
+        let starting_fresh = self.pending_hs.is_none();
+        self.pending_hs = None;
+        if starting_fresh {
+            self.hs_attempts = 0;
+            self.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
+        }
+    }
+
     fn build_handshake_initiation(
         &mut self,
         local_pub: &[u8; 32],
@@ -4481,10 +4494,8 @@ async fn run_wg_control(
                                     }
                                     if want_rehs || (has_work && needs_hs) {
                                         if want_rehs || peers[peer_idx].pending_hs.is_none() {
-                                            peers[peer_idx].pending_hs = None;
-                                            peers[peer_idx].hs_attempts = 0;
-                                            peers[peer_idx].max_hs_attempts =
-                                                rng.pick_range(obf.max_handshake_attempts).max(1);
+                                            peers[peer_idx]
+                                                .prepare_transport_handshake(&obf, &mut rng);
                                             let _ = initiate_peer_handshake(
                                                 &tag,
                                                 &mut transport,
@@ -7775,5 +7786,46 @@ mod tests {
 
         drop(snap_tx);
         let _ = worker.await;
+    }
+
+    #[test]
+    fn reconnect_rehandshake_preserves_hs_attempts_while_handshake_pending() {
+        let local_priv = [5u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let peer_pub = PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes();
+        let peer_addr: SocketAddr = "198.51.100.88:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+        let mut peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(peer_addr),
+                public_key: peer_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+
+        // Simulate an in-flight handshake at attempt 2 that rotates onto a new non-mux detour stream.
+        let mut clock = Tai64nClock::new();
+        let mut rng = FastCsprng::new();
+        let _ = peer
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        peer.hs_attempts = 2;
+        peer.max_hs_attempts = 4;
+
+        peer.prepare_transport_handshake(&obf, &mut rng);
+        assert!(peer.pending_hs.is_none());
+        assert_eq!(peer.hs_attempts, 2);
+        assert_eq!(peer.max_hs_attempts, 4);
+
+        // Once no handshake is pending, starting a fresh sequence resets `hs_attempts` to 0.
+        peer.prepare_transport_handshake(&obf, &mut rng);
+        assert_eq!(peer.hs_attempts, 0);
+        assert!(peer.max_hs_attempts >= 1);
     }
 }

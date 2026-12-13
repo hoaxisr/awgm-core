@@ -2,7 +2,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -68,6 +68,8 @@ impl Drop for H3L4Session {
                 h.abort();
             }
         }
+        // Wake any GOAWAY reaper holding a Weak reference so it exits immediately on pool drop.
+        self.drain_notify.notify_waiters();
     }
 }
 
@@ -135,6 +137,72 @@ impl Drop for L4StreamLease {
             self.session.drain_notify.notify_waiters();
         }
     }
+}
+
+/// Waits until `draining` becomes true (returns `true`) or the session is dropped (`false`).
+async fn wait_for_draining_or_drop(
+    draining: &AtomicBool,
+    drain_notify: &Notify,
+    mut still_alive: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if draining.load(Ordering::Acquire) {
+            return true;
+        }
+        if !still_alive() {
+            return false;
+        }
+        let notified = drain_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if draining.load(Ordering::Acquire) {
+            return true;
+        }
+        if !still_alive() {
+            return false;
+        }
+        notified.await;
+    }
+}
+
+/// Proactively evicts and drains a pooled session as soon as an unsolicited server `GOAWAY` or
+/// control-stream EOF marks it draining, without waiting for a future `dial_tcp` on that slot.
+/// Holds only `Weak` references to avoid `Arc` cycles and exits immediately if the session drops.
+fn spawn_goaway_reaper(
+    weak_slot: Weak<Mutex<L4Slot>>,
+    weak_session: Weak<H3L4Session>,
+    draining: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+    drain_timeout: Duration,
+) {
+    tokio::spawn(async move {
+        let should_evict = wait_for_draining_or_drop(&draining, &drain_notify, || {
+            weak_session.strong_count() > 0 && weak_slot.strong_count() > 0
+        })
+        .await;
+        if !should_evict {
+            return;
+        }
+        let (Some(slot), Some(session)) = (weak_slot.upgrade(), weak_session.upgrade()) else {
+            return;
+        };
+        let evicted = {
+            let mut guard = slot.lock().await;
+            if guard
+                .session
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+            {
+                guard.session.take()
+            } else {
+                None
+            }
+        };
+        drop(session);
+        if let Some(old) = evicted {
+            spawn_graceful_drain(old, drain_timeout);
+        }
+    });
 }
 
 /// Gracefully drains an evicted/GOAWAY L4 QUIC session for up to `drain_timeout`, keeping
@@ -218,6 +286,13 @@ impl MasqueL4Pool {
             let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
             if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
                 let lease = L4StreamLease::acquire(Arc::clone(&fresh));
+                spawn_goaway_reaper(
+                    Arc::downgrade(slot),
+                    Arc::downgrade(&fresh),
+                    Arc::clone(&fresh.draining),
+                    Arc::clone(&fresh.drain_notify),
+                    self.drain_timeout,
+                );
                 guard.session = Some(fresh);
                 return Ok((lease, false));
             }
@@ -1305,5 +1380,45 @@ mod tests {
         assert!(!drain_task.is_finished());
         drop(lease);
         assert!(drain_task.await.unwrap());
+
+        // Case 4: Unsolicited GOAWAY wakes wait_for_draining_or_drop immediately (no dial_tcp needed),
+        // and dropping a non-draining session also wakes it cleanly without leaking the task.
+        let draining_flag = Arc::new(AtomicBool::new(false));
+        let goaway_notify = Arc::new(Notify::new());
+        let df_c = Arc::clone(&draining_flag);
+        let gn_c = Arc::clone(&goaway_notify);
+        let reaper =
+            tokio::spawn(async move { wait_for_draining_or_drop(&df_c, &gn_c, || true).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reaper.is_finished());
+        draining_flag.store(true, Ordering::Release);
+        goaway_notify.notify_waiters();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), reaper)
+                .await
+                .unwrap()
+                .unwrap(),
+            "GOAWAY must wake reaper immediately"
+        );
+
+        let alive_flag = Arc::new(AtomicBool::new(true));
+        let drop_notify = Arc::new(Notify::new());
+        let df2 = Arc::new(AtomicBool::new(false));
+        let af_c = Arc::clone(&alive_flag);
+        let dn_c = Arc::clone(&drop_notify);
+        let reaper2 = tokio::spawn(async move {
+            wait_for_draining_or_drop(&df2, &dn_c, || af_c.load(Ordering::Acquire)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reaper2.is_finished());
+        alive_flag.store(false, Ordering::Release);
+        drop_notify.notify_waiters();
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), reaper2)
+                .await
+                .unwrap()
+                .unwrap(),
+            "session drop without GOAWAY must cleanly terminate reaper"
+        );
     }
 }

@@ -24,4 +24,6 @@ x25519-dalek.workspace = true
 zeroize.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
+
+[dev-dependencies]
 awgm-outbound.workspace = true

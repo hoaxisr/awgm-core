@@ -1204,7 +1204,7 @@ fn check_proton_envelope(
         return Err(ProtonError::SessionExpired);
     }
 
-    if http_status >= 400 || (code != 0 && code != 1000) {
+    if http_status >= 400 || !matches!(code, 1000 | 1001) {
         let message = error_msg.unwrap_or("unknown Proton API error").to_string();
         return Err(ProtonError::Api {
             http_status,

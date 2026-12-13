@@ -346,6 +346,19 @@ impl ProtonController {
             );
         }
 
+        let max_tier = match parse_optional_query_u8(query, "max_tier") {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let max_load = match parse_optional_query_u8(query, "max_load") {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+        let timeout_ms = match parse_optional_query_u64(query, "timeout_ms") {
+            Ok(v) => v,
+            Err(reply) => return reply,
+        };
+
         let refresh = query
             .get("refresh")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -354,8 +367,8 @@ impl ProtonController {
                 .get("country")
                 .cloned()
                 .filter(|s| !s.trim().is_empty()),
-            max_tier: query.get("max_tier").and_then(|s| s.parse::<u8>().ok()),
-            max_load: query.get("max_load").and_then(|s| s.parse::<u8>().ok()),
+            max_tier,
+            max_load,
             online_only: query
                 .get("online_only")
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
@@ -374,8 +387,7 @@ impl ProtonController {
                     Ok(ob) => ob,
                     Err(reply) => return reply,
                 };
-            let timeout =
-                clamp_timeout(query.get("timeout_ms").and_then(|s| s.parse::<u64>().ok()));
+            let timeout = clamp_timeout(timeout_ms);
             let client = match ProtonApiClient::new(outbound, None, timeout) {
                 Ok(c) => c,
                 Err(e) => return ProtonApiReply::from_proton_err(e),
@@ -618,6 +630,38 @@ impl ProtonController {
             Err(e) => ProtonApiReply::err(502, "Bad Gateway", format!("{e:#}")),
         }
     }
+}
+
+fn parse_optional_query_u8(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<u8>, ProtonApiReply> {
+    let Some(raw) = query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u8>().map(Some).map_err(|_| {
+        ProtonApiReply::err(
+            400,
+            "Bad Request",
+            format!("invalid '{key}' query parameter '{raw}' (expected integer 0..=255)"),
+        )
+    })
+}
+
+fn parse_optional_query_u64(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<u64>, ProtonApiReply> {
+    let Some(raw) = query.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<u64>().map(Some).map_err(|_| {
+        ProtonApiReply::err(
+            400,
+            "Bad Request",
+            format!("invalid '{key}' query parameter '{raw}' (expected unsigned integer)"),
+        )
+    })
 }
 
 fn clamp_timeout(timeout_ms: Option<u64>) -> Duration {
@@ -872,5 +916,43 @@ mod tests {
         sc_de.exit_country = "DE".into();
         let sc_res = filter_cached_nodes(&[sc_us, sc_de], &ProtonServerFilter::default());
         assert_eq!(sc_res.len(), 2);
+    }
+
+    #[test]
+    fn parse_optional_query_rejects_malformed_numeric_params() {
+        let mut q = HashMap::new();
+        q.insert("max_tier".to_string(), "free".to_string());
+        assert!(matches!(
+            parse_optional_query_u8(&q, "max_tier"),
+            Err(r) if r.status == 400
+        ));
+
+        q.insert("max_tier".to_string(), "-1".to_string());
+        assert!(matches!(
+            parse_optional_query_u8(&q, "max_tier"),
+            Err(r) if r.status == 400
+        ));
+
+        q.insert("max_load".to_string(), "300".to_string());
+        assert!(matches!(
+            parse_optional_query_u8(&q, "max_load"),
+            Err(r) if r.status == 400
+        ));
+
+        q.insert("timeout_ms".to_string(), "abc".to_string());
+        assert!(matches!(
+            parse_optional_query_u64(&q, "timeout_ms"),
+            Err(r) if r.status == 400
+        ));
+
+        q.insert("max_tier".to_string(), "0".to_string());
+        q.insert("max_load".to_string(), "80".to_string());
+        q.insert("timeout_ms".to_string(), "5000".to_string());
+        assert_eq!(parse_optional_query_u8(&q, "max_tier").ok(), Some(Some(0)));
+        assert_eq!(parse_optional_query_u8(&q, "max_load").ok(), Some(Some(80)));
+        assert_eq!(
+            parse_optional_query_u64(&q, "timeout_ms").ok(),
+            Some(Some(5000))
+        );
     }
 }

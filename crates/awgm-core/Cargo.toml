@@ -14,7 +14,7 @@ full = ["servers", "scout", "desync"]
 lite = []
 servers = ["dep:awgm-servers"]
 scout = ["dep:awgm-scout", "awgm-api/scout"]
-desync = ["dep:awgm-desync", "awgm-outbound/desync", "awgm-api/desync"]
+desync = ["dep:awgm-desync", "dep:tokio-rustls", "awgm-outbound/desync", "awgm-api/desync"]
 aws-lc = ["awgm-crypto/aws-lc"]
 
 [dependencies]
@@ -30,6 +30,7 @@ ipnet.workspace = true
 portable-atomic.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 awgm-router.workspace = true
 awgm-outbound = { workspace = true, default-features = false }
 awgm-inbound.workspace = true

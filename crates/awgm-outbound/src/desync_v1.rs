@@ -39,14 +39,18 @@ impl DesyncV1Outbound {
         let o = options::decode_options(&J::from(&raw)).map_err(|e| anyhow!("{e}"))?;
         let o = awgm_desync::v1::normalize(o).map_err(|e| anyhow!(e))?;
         options::validate_engine(&o).map_err(|e| anyhow!(e))?;
+        Ok(Self::new(&ob.tag, o, dial))
+    }
+
+    pub fn new(tag: &str, o: Rec, dial: DialOptions) -> Self {
         let learning = (o.ob("auto_tune") == Some(true))
-            .then(|| learn::Learning::new(Learner::new(&ob.tag, &o), dial.clone()));
-        Ok(Self {
-            tag: ob.tag.clone(),
+            .then(|| learn::Learning::new(Learner::new(tag, &o), dial.clone()));
+        Self {
+            tag: tag.to_string(),
             opts: Arc::new(o),
             dial,
             learning,
-        })
+        }
     }
 }
 

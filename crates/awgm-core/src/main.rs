@@ -1,5 +1,7 @@
 #[cfg(feature = "desync")]
 mod desync_cmd;
+#[cfg(feature = "desync")]
+mod desync_probe;
 mod netlink;
 #[cfg(feature = "scout")]
 mod scout_cmd;

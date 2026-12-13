@@ -237,12 +237,6 @@ pub trait Outbound: Send + Sync {
         ))
     }
 
-    /// Returns a live JSON diagnostics snapshot for `type: "desync"` outbounds (learner card,
-    /// adaptive cache metrics, fallback health), or `None` for non-desync outbounds.
-    fn desync_status(&self) -> Option<serde_json::Value> {
-        None
-    }
-
     fn is_desync(&self) -> bool {
         false
     }
@@ -271,15 +265,6 @@ pub trait Outbound: Send + Sync {
         _network: &str,
     ) -> Option<std::result::Result<(), String>> {
         None
-    }
-
-    /// Clears adaptive strategy caches and learner backoff state for `type: "desync"` outbounds.
-    fn clear_desync_cache(&self) -> Result<()> {
-        Err(anyhow::anyhow!(
-            "outbound '{}' ({}) is not a desync outbound",
-            self.tag(),
-            self.kind()
-        ))
     }
 }
 

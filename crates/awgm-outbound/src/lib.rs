@@ -1,7 +1,6 @@
 pub mod anytls;
 pub mod block;
 #[cfg(feature = "desync")]
-pub mod desync;
 #[cfg(all(feature = "desync", target_os = "linux"))]
 pub mod desync2;
 #[cfg(all(feature = "desync", target_os = "linux"))]

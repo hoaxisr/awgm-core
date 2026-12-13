@@ -229,24 +229,6 @@ fn extract_autolist_target(path: &str) -> Option<String> {
     Some(percent_decode_path(inner))
 }
 
-#[cfg(feature = "desync")]
-fn extract_desync_tag(path: &str) -> Option<String> {
-    let inner = path.strip_prefix("/v1/desync/")?;
-    if inner.is_empty() || inner.contains('/') || inner == "status" || inner == "cache" {
-        return None;
-    }
-    Some(percent_decode_path(inner))
-}
-
-#[cfg(feature = "desync")]
-fn extract_desync_cache_tag(path: &str) -> Option<String> {
-    let inner = path.strip_prefix("/v1/desync/")?.strip_suffix("/cache")?;
-    if inner.is_empty() || inner.contains('/') {
-        return None;
-    }
-    Some(percent_decode_path(inner))
-}
-
 /// Reallocation-safe zeroizing byte buffer: wipes old heap allocations before growing
 /// and wipes vacated tail bytes whenever prefix bytes are consumed.
 struct ZeroizingBuf(Vec<u8>);
@@ -956,74 +938,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             if ["pin", "unpin", "forget", "unban", "relearn"].contains(&action) {
                 let (code, reason, payload) = desync2_control(&state, body.as_slice(), action);
                 write_json(&mut stream, code, reason, &payload).await?;
-                return Ok(());
-            }
-        }
-        _ => {}
-    }
-
-    #[cfg(feature = "desync")]
-    match (method, path) {
-        ("GET", "/v1/desync/status") => {
-            let items = state.outbounds.desync_status_all();
-            let payload = serde_json::to_string(&serde_json::json!({ "outbounds": items }))?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
-            return Ok(());
-        }
-        ("GET", p) if p.starts_with("/v1/desync/") => {
-            if let Some(tag) = extract_desync_tag(p) {
-                match state.outbounds.desync_status(&tag) {
-                    Some(snap) => {
-                        let payload = serde_json::to_string(&snap)?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
-                    }
-                    None => {
-                        let payload = serde_json::to_string(
-                            &serde_json::json!({ "message": format!("desync outbound '{tag}' not found") }),
-                        )?;
-                        write_json(&mut stream, 404, "Not Found", &payload).await?;
-                    }
-                }
-                return Ok(());
-            }
-        }
-        ("DELETE", "/v1/desync/cache") => match state.outbounds.clear_desync_cache(None) {
-            Ok(cleared) => {
-                let payload =
-                    serde_json::to_string(&serde_json::json!({ "ok": true, "cleared": cleared }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
-                return Ok(());
-            }
-            Err(e) => {
-                let payload =
-                    serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                return Ok(());
-            }
-        },
-        ("DELETE", p) if p.starts_with("/v1/desync/") && p.ends_with("/cache") => {
-            if let Some(tag) = extract_desync_cache_tag(p) {
-                if state.outbounds.get(&tag).is_none() {
-                    let payload = serde_json::to_string(
-                        &serde_json::json!({ "message": format!("outbound '{tag}' not found") }),
-                    )?;
-                    write_json(&mut stream, 404, "Not Found", &payload).await?;
-                    return Ok(());
-                }
-                match state.outbounds.clear_desync_cache(Some(&tag)) {
-                    Ok(cleared) => {
-                        let payload = serde_json::to_string(
-                            &serde_json::json!({ "ok": true, "tag": tag, "cleared": cleared }),
-                        )?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
-                    }
-                    Err(e) => {
-                        let payload = serde_json::to_string(
-                            &serde_json::json!({ "message": e.to_string() }),
-                        )?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                    }
-                }
                 return Ok(());
             }
         }

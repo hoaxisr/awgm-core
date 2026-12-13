@@ -371,19 +371,6 @@ impl OutboundRegistry {
         out
     }
 
-    /// Returns live diagnostics snapshots for all registered `type: "desync"` outbounds.
-    pub fn desync_status_all(&self) -> Vec<serde_json::Value> {
-        let mut out = Vec::new();
-        for tag in &self.order {
-            if let Some(ob) = self.get(tag)
-                && let Some(st) = ob.desync_status()
-            {
-                out.push(st);
-            }
-        }
-        out
-    }
-
     pub fn desync2_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
         self.desync_family(
             "desync2",
@@ -454,32 +441,6 @@ impl OutboundRegistry {
             body.join(","),
             parts.len() < count
         ))
-    }
-
-    /// Returns a live diagnostics snapshot for a specific `type: "desync"` outbound.
-    pub fn desync_status(&self, tag: &str) -> Option<serde_json::Value> {
-        self.get(tag).and_then(|ob| ob.desync_status())
-    }
-
-    /// Clears adaptive desync strategy caches & learner backoff for one outbound (or all when `tag` is `None`).
-    pub fn clear_desync_cache(&self, tag: Option<&str>) -> Result<usize> {
-        if let Some(t) = tag {
-            let ob = self
-                .get(t)
-                .ok_or_else(|| anyhow::anyhow!("outbound '{t}' not found"))?;
-            ob.clear_desync_cache()?;
-            return Ok(1);
-        }
-        let mut cleared = 0usize;
-        for name in &self.order {
-            if let Some(ob) = self.get(name)
-                && ob.desync_status().is_some()
-                && ob.clear_desync_cache().is_ok()
-            {
-                cleared += 1;
-            }
-        }
-        Ok(cleared)
     }
 
     /// Performs an HTTP GET latency probe through outbound `tag` (for Clash API `/proxies/:name/delay`).

@@ -606,6 +606,18 @@ impl ProtonController {
                 "server_sni is required when stored server domain is empty",
             );
         }
+        let sni_bare = sni.trim_start_matches('[').trim_end_matches(']');
+        if sni_bare.parse::<std::net::IpAddr>().is_ok()
+            || sni
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
+        {
+            return ProtonApiReply::err(
+                400,
+                "Bad Request",
+                "server_sni must be a valid server DNS hostname, not an IP literal",
+            );
+        }
 
         let timeout = clamp_timeout(req.timeout_ms);
         let mut client = match LocalAgentClient::connect(

@@ -261,6 +261,93 @@ pub enum AutoGroupMode {
     Fallback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Failed,
+    Unknown,
+    Passed,
+}
+
+pub struct BandwidthTest {
+    url: String,
+    min_kbps: i64,
+    max_bytes: u64,
+    timeout: Duration,
+    interval: Duration,
+    samples: RwLock<HashMap<String, (String, Priority)>>,
+    cursor: std::sync::Mutex<usize>,
+    ready: Notify,
+}
+
+impl BandwidthTest {
+    pub fn from_config(c: &awgm_proto::config::BandwidthTestConfig) -> Result<Self> {
+        let dur = |v: &Option<String>, f: &str| -> Result<Duration> {
+            v.as_deref().map_or(Ok(Duration::ZERO), |r| {
+                awgm_proto::duration::parse_go_duration_strict(r, f)
+            })
+        };
+        let timeout = dur(&c.timeout, "bandwidth_test.timeout")?;
+        let interval = dur(&c.interval, "bandwidth_test.interval")?;
+        if !bandwidth_url_ok(&c.url) {
+            bail!("bandwidth_test.url must be an HTTP(S) file URL without credentials");
+        }
+        if c.min_kbps < 1 {
+            bail!("bandwidth_test.min_kbps must be positive");
+        }
+        if !(16384..=4194304).contains(&c.max_bytes) {
+            bail!("bandwidth_test.max_bytes must be between 16384 and 4194304");
+        }
+        if !(Duration::from_secs(1)..=Duration::from_secs(60)).contains(&timeout) {
+            bail!("bandwidth_test.timeout must be between 1s and 1m");
+        }
+        if !(Duration::from_secs(30)..=Duration::from_secs(86400)).contains(&interval) {
+            bail!("bandwidth_test.interval must be between 30s and 24h");
+        }
+        Ok(Self {
+            url: c.url.clone(),
+            min_kbps: c.min_kbps,
+            max_bytes: c.max_bytes as u64,
+            timeout,
+            interval,
+            samples: RwLock::new(HashMap::new()),
+            cursor: std::sync::Mutex::new(0),
+            ready: Notify::new(),
+        })
+    }
+}
+
+fn bandwidth_url_ok(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b > 0x20 && b != 0x7f && !b"<>\"{}|\\^`".contains(&b))
+}
+
+#[derive(Default)]
+struct Priorities {
+    of: HashMap<String, Priority>,
+}
+
+impl Priorities {
+    fn get(&self, member: &str) -> Priority {
+        self.of.get(member).copied().unwrap_or(Priority::Unknown)
+    }
+}
+
 struct AutoGroupState {
     selected: String,
     manual_override: Option<String>,
@@ -281,6 +368,7 @@ pub struct AutoGroupOutbound {
     history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>>,
     state: RwLock<AutoGroupState>,
     reprobe_notify: Arc<Notify>,
+    bandwidth: Option<BandwidthTest>,
 }
 
 impl AutoGroupOutbound {
@@ -319,7 +407,39 @@ impl AutoGroupOutbound {
                 consecutive_failures: HashMap::new(),
             }),
             reprobe_notify: Arc::new(Notify::new()),
+            bandwidth: None,
         })
+    }
+
+    pub fn with_bandwidth(mut self, b: Option<BandwidthTest>) -> Self {
+        self.bandwidth = b;
+        self
+    }
+
+    fn real_leaf(&self, member: &str) -> Option<(String, OutboundRef)> {
+        let mut tag = member.to_string();
+        for _ in 0..MAX_GROUP_DEPTH {
+            let ob = lookup_member_sync(&tag, &self.resolver)?;
+            match ob.selected() {
+                Some(next) => tag = next,
+                None => return Some((tag, ob)),
+            }
+        }
+        None
+    }
+
+    fn priorities(&self) -> Priorities {
+        let Some(b) = &self.bandwidth else {
+            return Priorities::default();
+        };
+        let samples = b.samples.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut p = Priorities::default();
+        for (member, (leaf, prio)) in samples {
+            if self.real_leaf(&member).is_some_and(|(t, _)| t == leaf) {
+                p.of.insert(member, prio);
+            }
+        }
+        p
     }
 
     fn is_member_healthy(st: &AutoGroupState, member: &str) -> bool {
@@ -327,7 +447,7 @@ impl AutoGroupOutbound {
             && st.consecutive_failures.get(member).copied().unwrap_or(0) < FAILOVER_THRESHOLD
     }
 
-    fn recompute_selected(&self, st: &mut AutoGroupState) {
+    fn recompute_selected(&self, st: &mut AutoGroupState, prio: &Priorities) {
         if let Some(pinned) = st.manual_override.as_deref()
             && st.consecutive_failures.get(pinned).copied().unwrap_or(0) < FAILOVER_THRESHOLD
         {
@@ -338,9 +458,22 @@ impl AutoGroupOutbound {
 
         match self.mode {
             AutoGroupMode::Fallback => {
-                if let Some(first_alive) =
-                    self.members.iter().find(|m| Self::is_member_healthy(st, m))
+                let mut pick: Option<&String> = None;
+                for m in self
+                    .members
+                    .iter()
+                    .filter(|m| Self::is_member_healthy(st, m))
                 {
+                    let p = prio.get(m);
+                    if p == Priority::Passed {
+                        pick = Some(m);
+                        break;
+                    }
+                    if pick.is_none_or(|b| p > prio.get(b)) {
+                        pick = Some(m);
+                    }
+                }
+                if let Some(first_alive) = pick {
                     st.selected = first_alive.clone();
                 } else if let Some(least_failed) = self.members.iter().min_by_key(|m| {
                     st.consecutive_failures
@@ -352,14 +485,21 @@ impl AutoGroupOutbound {
                 }
             }
             AutoGroupMode::UrlTest { tolerance_ms } => {
-                let best = self
+                let top = self
                     .members
                     .iter()
                     .filter(|m| Self::is_member_healthy(st, m))
+                    .map(|m| prio.get(m))
+                    .max();
+                let best = self
+                    .members
+                    .iter()
+                    .filter(|m| Self::is_member_healthy(st, m) && Some(prio.get(m)) == top)
                     .filter_map(|m| st.delays.get(m.as_str()).map(|&d| (m, d)))
                     .min_by_key(|&(_, d)| d);
                 if let Some((best_tag, best_delay)) = best {
                     let keep_current = Self::is_member_healthy(st, &st.selected)
+                        && Some(prio.get(&st.selected)) == top
                         && st
                             .delays
                             .get(&st.selected)
@@ -453,6 +593,7 @@ impl AutoGroupOutbound {
 
     fn record_failure(&self, member: &str) {
         let mut should_reprobe = false;
+        let prio = self.priorities();
         {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let fail_count = {
@@ -469,7 +610,7 @@ impl AutoGroupOutbound {
                     st.manual_override = None;
                 }
                 let prev = st.selected.clone();
-                self.recompute_selected(&mut st);
+                self.recompute_selected(&mut st, &prio);
                 if st.selected != prev {
                     log::info!(
                         "group '{}' failed over from '{}' to '{}' after {} errors",
@@ -524,6 +665,7 @@ impl AutoGroupOutbound {
             }
         }
 
+        let prio = self.priorities();
         let (prev_selected, next_selected) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let prev = st.selected.clone();
@@ -545,7 +687,7 @@ impl AutoGroupOutbound {
                     }
                 }
             }
-            self.recompute_selected(&mut st);
+            self.recompute_selected(&mut st, &prio);
             (prev, st.selected.clone())
         };
         if prev_selected != next_selected {
@@ -559,13 +701,124 @@ impl AutoGroupOutbound {
         }
     }
 
+    async fn bandwidth_probe(&self, b: &BandwidthTest, member: &str) -> (bool, bool) {
+        let healthy = Self::is_member_healthy(
+            &self.state.read().unwrap_or_else(|e| e.into_inner()),
+            member,
+        );
+        let Some((leaf, ob)) = self.real_leaf(member).filter(|_| healthy) else {
+            let removed = b
+                .samples
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(member)
+                .is_some();
+            return (false, removed);
+        };
+        let prio =
+            match crate::download::download(ob.as_ref(), &b.url, b.max_bytes, b.timeout).await {
+                Ok(kbps) => {
+                    log::debug!("outbound {leaf} download: {kbps} kbit/s");
+                    if kbps >= b.min_kbps {
+                        Priority::Passed
+                    } else {
+                        Priority::Failed
+                    }
+                }
+                Err(e) => {
+                    log::debug!("outbound {leaf} download test failed: {e:#}");
+                    Priority::Failed
+                }
+            };
+        let sample = (leaf, prio);
+        let prev = b
+            .samples
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(member.to_string(), sample.clone());
+        (true, prev != Some(sample))
+    }
+
+    pub async fn bandwidth_round(&self) {
+        let Some(b) = &self.bandwidth else {
+            return;
+        };
+        let current = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .selected
+            .clone();
+        let (_, mut changed) = self.bandwidth_probe(b, &current).await;
+        let mut tested = 0;
+        for _ in 0..self.members.len() {
+            if tested >= 2 {
+                break;
+            }
+            let member = {
+                let mut c = b.cursor.lock().unwrap_or_else(|e| e.into_inner());
+                let m = self.members[*c].clone();
+                *c = (*c + 1) % self.members.len();
+                m
+            };
+            if member == current {
+                continue;
+            }
+            let (probed, ch) = self.bandwidth_probe(b, &member).await;
+            tested += usize::from(probed);
+            changed |= ch;
+        }
+        if changed {
+            let prio = self.priorities();
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let prev = st.selected.clone();
+            self.recompute_selected(&mut st, &prio);
+            if st.selected != prev {
+                log::info!(
+                    "group '{}' ({}) selected '{}' (was '{}')",
+                    self.tag,
+                    self.kind(),
+                    st.selected,
+                    prev
+                );
+            }
+        }
+    }
+
     /// Spawns the periodic background health-check task for this `urltest`/`fallback` group.
     pub fn spawn_background(self: &Arc<Self>) -> JoinHandle<()> {
+        struct AbortOnDrop(Option<JoinHandle<()>>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = &self.0 {
+                    h.abort();
+                }
+            }
+        }
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let _bandwidth = AbortOnDrop(this.bandwidth.as_ref().map(|_| {
+                let bw = Arc::clone(&this);
+                tokio::spawn(async move {
+                    let Some(b) = &bw.bandwidth else {
+                        return;
+                    };
+                    b.ready.notified().await;
+                    loop {
+                        bw.bandwidth_round().await;
+                        tokio::time::sleep(b.interval).await;
+                    }
+                })
+            }));
             tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut first = true;
             loop {
                 this.probe_once().await;
+                if std::mem::take(&mut first)
+                    && let Some(b) = &this.bandwidth
+                {
+                    b.ready.notify_one();
+                }
                 let last_probe = Instant::now();
                 tokio::select! {
                     _ = tokio::time::sleep(this.interval) => {}
@@ -1255,5 +1508,303 @@ mod tests {
         assert_eq!(grp2.selected().as_deref(), Some("tcp-fast"));
 
         srv.abort();
+    }
+
+    fn bt(extra: serde_json::Value) -> Result<BandwidthTest> {
+        let mut v = serde_json::json!({
+            "url": "https://example.com/f", "min_kbps": 1, "max_bytes": 16384,
+            "timeout": "1s", "interval": "30s"
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        BandwidthTest::from_config(&serde_json::from_value(v).unwrap())
+    }
+
+    fn bt_err(extra: serde_json::Value) -> String {
+        bt(extra).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn bandwidth_test_limits_match_the_reference() {
+        let url = "bandwidth_test.url must be an HTTP(S) file URL without credentials";
+        for ok in [
+            serde_json::json!({}),
+            serde_json::json!({"url": "HTTP://x:99999/f?a@b"}),
+            serde_json::json!({"url": "https://[::1]/f"}),
+            serde_json::json!({"max_bytes": 4194304, "timeout": "1m", "interval": "24h"}),
+            serde_json::json!({"interval": "1d"}),
+        ] {
+            assert!(bt(ok.clone()).is_ok(), "{ok}");
+        }
+        for (bad, msg) in [
+            (serde_json::json!({"url": "ftp://x/f"}), url),
+            (serde_json::json!({"url": "https://u@x/f"}), url),
+            (serde_json::json!({"url": "//x/f"}), url),
+            (serde_json::json!({"url": "https://x y/f"}), url),
+            (serde_json::json!({"url": "https://:80/f"}), url),
+            (serde_json::json!({"url": ""}), url),
+            (
+                serde_json::json!({"min_kbps": 0}),
+                "bandwidth_test.min_kbps must be positive",
+            ),
+            (
+                serde_json::json!({"max_bytes": 16383}),
+                "bandwidth_test.max_bytes must be between 16384 and 4194304",
+            ),
+            (
+                serde_json::json!({"max_bytes": 4194305}),
+                "bandwidth_test.max_bytes must be between 16384 and 4194304",
+            ),
+            (
+                serde_json::json!({"timeout": "999ms"}),
+                "bandwidth_test.timeout must be between 1s and 1m",
+            ),
+            (
+                serde_json::json!({"timeout": "1m1ms"}),
+                "bandwidth_test.timeout must be between 1s and 1m",
+            ),
+            (
+                serde_json::json!({"interval": "29s"}),
+                "bandwidth_test.interval must be between 30s and 24h",
+            ),
+            (
+                serde_json::json!({"interval": "24h1s"}),
+                "bandwidth_test.interval must be between 30s and 24h",
+            ),
+        ] {
+            assert_eq!(bt_err(bad.clone()), msg, "{bad}");
+        }
+        let parse = |bt: &str| {
+            serde_json::from_str::<awgm_proto::config::OutboundConfig>(&format!(
+                r#"{{"type":"urltest","tag":"g","outbounds":["a"],"bandwidth_test":{bt}}}"#
+            ))
+            .map(|o| o.bandwidth_test.is_some())
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(parse("{}"), Ok(false));
+        assert_eq!(parse("null"), Ok(false));
+        assert_eq!(parse(r#"{"url":""}"#), Ok(true));
+        assert!(
+            parse(r#"{"x":1}"#)
+                .unwrap_err()
+                .contains("unknown field `x`")
+        );
+    }
+
+    fn mock_group(mode: AutoGroupMode, members: &[(&str, bool)]) -> AutoGroupOutbound {
+        let map: Arc<RwLock<HashMap<String, OutboundRef>>> = Arc::new(RwLock::new(HashMap::new()));
+        for (tag, alive) in members {
+            map.write().unwrap().insert(
+                tag.to_string(),
+                Arc::new(MockOutbound {
+                    tag: tag.to_string(),
+                    delay_ms: 0,
+                    alive: Arc::new(AtomicBool::new(*alive)),
+                    udp: false,
+                    udp_mux: false,
+                }),
+            );
+        }
+        AutoGroupOutbound::new(
+            "g".into(),
+            mode,
+            members.iter().map(|(t, _)| t.to_string()).collect(),
+            None,
+            Duration::from_secs(60),
+            2000,
+            map,
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+        .unwrap()
+    }
+
+    fn pick(
+        g: &AutoGroupOutbound,
+        delays: &[(&str, u32)],
+        samples: &[(&str, &str, Priority)],
+    ) -> String {
+        *g.bandwidth.as_ref().unwrap().samples.write().unwrap() = samples
+            .iter()
+            .map(|(m, l, p)| (m.to_string(), (l.to_string(), *p)))
+            .collect();
+        let prio = g.priorities();
+        let mut st = g.state.write().unwrap();
+        st.delays = delays.iter().map(|(m, d)| (m.to_string(), *d)).collect();
+        g.recompute_selected(&mut st, &prio);
+        st.selected.clone()
+    }
+
+    #[test]
+    fn urltest_prefers_the_best_bandwidth_tier_then_latency() {
+        use Priority::*;
+        let g = mock_group(
+            AutoGroupMode::UrlTest { tolerance_ms: 50 },
+            &[("a", true), ("b", true), ("c", true)],
+        )
+        .with_bandwidth(Some(bt(serde_json::json!({})).unwrap()));
+        let d = [("a", 10), ("b", 50), ("c", 200)];
+        assert_eq!(pick(&g, &d, &[]), "a");
+        assert_eq!(pick(&g, &d, &[("a", "a", Failed)]), "b");
+        assert_eq!(pick(&g, &d, &[("a", "a", Failed), ("b", "b", Failed)]), "c");
+        assert_eq!(pick(&g, &d, &[("a", "a", Failed), ("c", "c", Passed)]), "c");
+        assert_eq!(pick(&g, &d, &[("b", "b", Passed), ("c", "c", Passed)]), "b");
+        assert_eq!(pick(&g, &d, &[("c", "c", Passed), ("b", "x", Passed)]), "c");
+        assert_eq!(
+            pick(&g, &[("a", 10), ("b", 50)], &[("c", "c", Passed)]),
+            "a"
+        );
+    }
+
+    #[test]
+    fn fallback_takes_the_first_passed_member_or_the_best_tier() {
+        use Priority::*;
+        let g = mock_group(
+            AutoGroupMode::Fallback,
+            &[("a", true), ("b", true), ("c", true)],
+        )
+        .with_bandwidth(Some(bt(serde_json::json!({})).unwrap()));
+        let d = [("a", 300), ("b", 200), ("c", 100)];
+        assert_eq!(pick(&g, &d, &[]), "a");
+        assert_eq!(pick(&g, &d, &[("c", "c", Passed)]), "c");
+        assert_eq!(pick(&g, &d, &[("b", "b", Passed), ("c", "c", Passed)]), "b");
+        assert_eq!(pick(&g, &d, &[("a", "a", Failed)]), "b");
+        assert_eq!(pick(&g, &d, &[("a", "a", Failed), ("b", "b", Failed)]), "c");
+        assert_eq!(
+            pick(
+                &g,
+                &d,
+                &[("a", "a", Failed), ("b", "b", Failed), ("c", "c", Failed)]
+            ),
+            "a"
+        );
+        assert_eq!(pick(&g, &d, &[("a", "x", Failed)]), "a");
+        assert_eq!(pick(&g, &[("b", 1)], &[("c", "c", Passed)]), "b");
+    }
+
+    async fn file_server(
+        len: usize,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let mut r =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes();
+                    r.resize(r.len() + len, b'x');
+                    let _ = s.write_all(&r).await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn sampled(g: &AutoGroupOutbound) -> Vec<(String, Priority)> {
+        let mut v: Vec<_> = g
+            .bandwidth
+            .as_ref()
+            .unwrap()
+            .samples
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(m, (_, p))| (m.clone(), *p))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn bandwidth_rounds_test_the_current_member_and_two_more_in_turn() {
+        use Priority::*;
+        let _serial = crate::download::SERIAL.lock().await;
+        let (addr, hits) = file_server(16384).await;
+        let g = mock_group(
+            AutoGroupMode::UrlTest { tolerance_ms: 10 },
+            &[("m1", true), ("m2", false), ("m3", true), ("m4", true)],
+        )
+        .with_bandwidth(Some(
+            bt(serde_json::json!({"url": format!("http://{addr}/f")})).unwrap(),
+        ));
+        {
+            let mut st = g.state.write().unwrap();
+            st.delays = [("m1", 100), ("m2", 5), ("m3", 100), ("m4", 100)]
+                .iter()
+                .map(|(m, d)| (m.to_string(), *d))
+                .collect();
+            st.selected = "m2".into();
+        }
+        g.bandwidth_round().await;
+        assert_eq!(
+            sampled(&g),
+            vec![
+                ("m1".into(), Passed),
+                ("m2".into(), Failed),
+                ("m3".into(), Passed)
+            ]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(g.selected().as_deref(), Some("m1"));
+        g.bandwidth_round().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert_eq!(sampled(&g).len(), 4);
+        g.state.write().unwrap().delays.remove("m4");
+        g.bandwidth
+            .as_ref()
+            .unwrap()
+            .samples
+            .write()
+            .unwrap()
+            .remove("m2");
+        g.bandwidth_round().await;
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            sampled(&g),
+            vec![
+                ("m1".into(), Passed),
+                ("m2".into(), Failed),
+                ("m3".into(), Passed)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_member_fails_the_bandwidth_floor() {
+        let _serial = crate::download::SERIAL.lock().await;
+        let (addr, _) = file_server(16384).await;
+        let g = mock_group(AutoGroupMode::Fallback, &[("m1", true)]).with_bandwidth(Some(
+            bt(serde_json::json!({"url": format!("http://{addr}/f"), "min_kbps": i64::MAX}))
+                .unwrap(),
+        ));
+        g.state.write().unwrap().delays.insert("m1".into(), 1);
+        g.bandwidth_round().await;
+        assert_eq!(sampled(&g), vec![("m1".into(), Priority::Failed)]);
+    }
+
+    #[tokio::test]
+    async fn background_bandwidth_starts_after_the_first_latency_round() {
+        let _serial = crate::download::SERIAL.lock().await;
+        let (addr, _) = file_server(16384).await;
+        let mut g = mock_group(AutoGroupMode::Fallback, &[("m1", true)]).with_bandwidth(Some(
+            bt(serde_json::json!({"url": format!("http://{addr}/f")})).unwrap(),
+        ));
+        g.probe_url = format!("http://{addr}/generate_204");
+        let g = Arc::new(g);
+        let task = g.spawn_background();
+        let filled = tokio::time::timeout(Duration::from_secs(5), async {
+            while sampled(&g).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        task.abort();
+        assert!(filled.is_ok());
+        assert_eq!(sampled(&g), vec![("m1".into(), Priority::Passed)]);
     }
 }

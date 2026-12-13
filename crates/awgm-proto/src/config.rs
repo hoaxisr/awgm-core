@@ -800,6 +800,8 @@ pub struct OutboundConfig {
     pub tolerance: Option<u16>,
     #[serde(default)]
     pub idle_timeout: Option<String>,
+    #[serde(default, deserialize_with = "bandwidth_test_or_empty")]
+    pub bandwidth_test: Option<BandwidthTestConfig>,
     #[serde(default)]
     pub keep_alive_period: Option<String>,
     #[serde(default)]
@@ -3359,5 +3361,32 @@ mod tests {
             ),
             "{err}"
         );
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BandwidthTestConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub min_kbps: i64,
+    #[serde(default)]
+    pub max_bytes: i64,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub interval: Option<String>,
+}
+
+fn bandwidth_test_or_empty<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BandwidthTestConfig>, D::Error> {
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(serde_json::Value::Object(m)) if m.is_empty() => Ok(None),
+        Some(v) => serde_json::from_value(v)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
 }

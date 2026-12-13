@@ -254,16 +254,24 @@ impl OutboundRegistry {
                     };
                     let interval =
                         parse_duration_opt(ob.interval.as_deref(), DEFAULT_PROBE_INTERVAL);
-                    let grp = Arc::new(AutoGroupOutbound::new(
-                        ob.tag.clone(),
-                        mode,
-                        ob.outbounds.clone(),
-                        ob.url.clone(),
-                        interval,
-                        DEFAULT_PROBE_TIMEOUT_MS,
-                        Arc::clone(&map),
-                        Arc::clone(&history),
-                    )?);
+                    let grp = Arc::new(
+                        AutoGroupOutbound::new(
+                            ob.tag.clone(),
+                            mode,
+                            ob.outbounds.clone(),
+                            ob.url.clone(),
+                            interval,
+                            DEFAULT_PROBE_TIMEOUT_MS,
+                            Arc::clone(&map),
+                            Arc::clone(&history),
+                        )?
+                        .with_bandwidth(
+                            ob.bandwidth_test
+                                .as_ref()
+                                .map(crate::group::BandwidthTest::from_config)
+                                .transpose()?,
+                        ),
+                    );
                     auto_groups.push(Arc::clone(&grp));
                     map.write()
                         .unwrap()

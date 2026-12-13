@@ -479,6 +479,22 @@ impl OutboundRegistry {
     }
 
     /// Performs an HTTP GET latency probe through outbound `tag` (for Clash API `/proxies/:name/delay`).
+    pub async fn test_bandwidth(
+        &self,
+        tag: &str,
+    ) -> Option<std::result::Result<i64, crate::download::DownloadError>> {
+        let ob = self.get(tag)?;
+        Some(
+            crate::download::try_download(
+                ob.as_ref(),
+                crate::download::MANUAL_URL,
+                crate::download::MANUAL_BYTES,
+                crate::download::MANUAL_TIMEOUT,
+            )
+            .await,
+        )
+    }
+
     pub async fn test_delay(&self, tag: &str, url: &str, timeout_ms: u64) -> Result<u32> {
         let ob = self
             .get(tag)
@@ -733,7 +749,7 @@ pub(crate) fn format_rfc3339_utc(secs_since_epoch: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
+pub(crate) fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
     if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         bail!("invalid control or whitespace character in probe URL");
     }

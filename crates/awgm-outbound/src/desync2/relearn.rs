@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use awgm_desync::v2::adaptive::Outcome;
 use awgm_proto::TargetAddr;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
 use super::dial_once;
@@ -96,7 +96,7 @@ async fn attempt(l: &Learning, key: &str, idx: usize, target: &TargetAddr) -> bo
 }
 
 pub(super) async fn get<S: AsyncRead + AsyncWrite + Unpin>(
-    mut s: S,
+    s: S,
     host: &str,
     port: u16,
     verify: u64,
@@ -104,98 +104,10 @@ pub(super) async fn get<S: AsyncRead + AsyncWrite + Unpin>(
     let req = format!(
         "GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
-    if s.write_all(req.as_bytes()).await.is_err() || s.flush().await.is_err() {
-        return false;
-    }
-    let mut r = BufReader::new(s);
-    let mut status = 0u16;
-    let mut chunked = false;
-    let mut length: Option<u64> = None;
-    let mut head = 0usize;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match r.read_line(&mut line).await {
-            Ok(0) | Err(_) => return false,
-            Ok(n) => head += n,
-        }
-        if head > 32768 {
-            return false;
-        }
-        let l = line.trim_end();
-        if status == 0 {
-            let Some(code) = l
-                .strip_prefix("HTTP/1.")
-                .and_then(|v| v.get(2..5))
-                .and_then(|c| c.parse().ok())
-            else {
-                return false;
-            };
-            status = code;
-            continue;
-        }
-        if l.is_empty() {
-            if (100..200).contains(&status) {
-                status = 0;
-                continue;
-            }
-            break;
-        }
-        if let Some((k, v)) = l.split_once(':') {
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = v.eq_ignore_ascii_case("chunked");
-            } else if k.eq_ignore_ascii_case("content-length") {
-                length = v.parse().ok();
-            }
-        }
-    }
-    if !(200..300).contains(&status) {
-        return false;
-    }
-    let mut got = 0u64;
-    let mut buf = [0u8; 8192];
-    if !chunked {
-        let limit = length.map_or(verify, |n| n.min(verify));
-        while got < limit {
-            let want = usize::try_from((limit - got).min(buf.len() as u64)).unwrap_or(buf.len());
-            match r.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got += n as u64,
-            }
-        }
-        return got >= verify;
-    }
-    while got < verify {
-        line.clear();
-        if r.read_line(&mut line).await.is_err() {
-            return false;
-        }
-        let size = line.trim_end().split(';').next().unwrap_or_default();
-        let Ok(mut left) = u64::from_str_radix(size.trim(), 16) else {
-            return false;
-        };
-        if left == 0 {
-            break;
-        }
-        while left > 0 && got < verify {
-            let want = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
-            match r.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => {
-                    got += n as u64;
-                    left -= n as u64;
-                }
-            }
-        }
-        if left == 0 {
-            line.clear();
-            if r.read_line(&mut line).await.is_err() {
-                return false;
-            }
-        }
-    }
-    got >= verify
+    matches!(
+        crate::download::read_body(s, &req, |c| (200..300).contains(&c), verify).await,
+        Ok(n) if n >= verify
+    )
 }
 
 #[cfg(test)]

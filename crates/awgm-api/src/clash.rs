@@ -202,7 +202,11 @@ fn log_level_rank(level: &str) -> u8 {
 }
 
 fn extract_proxy_delay_name(path: &str) -> Option<String> {
-    let inner = path.strip_prefix("/proxies/")?.strip_suffix("/delay")?;
+    extract_proxy_action(path, "/delay")
+}
+
+fn extract_proxy_action(path: &str, action: &str) -> Option<String> {
+    let inner = path.strip_prefix("/proxies/")?.strip_suffix(action)?;
     if inner.is_empty() {
         return None;
     }
@@ -797,6 +801,32 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 write_json(&mut stream, 504, "Gateway Timeout", &payload).await?;
             }
         }
+        return Ok(());
+    }
+
+    if method == "POST"
+        && let Some(name) = extract_proxy_action(path, "/bandwidth")
+    {
+        use awgm_outbound::download::DownloadError;
+        let (code, reason, body) = match state.outbounds.test_bandwidth(&name).await {
+            None => (
+                404,
+                "Not Found",
+                r#"{"message":"Resource not found"}"#.to_string(),
+            ),
+            Some(Ok(kbps)) => (200, "OK", serde_json::json!({ "kbps": kbps }).to_string()),
+            Some(Err(DownloadError::Busy)) => (
+                429,
+                "Too Many Requests",
+                r#"{"message":"Another download check is running"}"#.to_string(),
+            ),
+            Some(Err(DownloadError::Failed(_))) => (
+                503,
+                "Service Unavailable",
+                r#"{"message":"Download check failed"}"#.to_string(),
+            ),
+        };
+        write_json(&mut stream, code, reason, &body).await?;
         return Ok(());
     }
 
@@ -2725,6 +2755,44 @@ mod tests {
         assert_eq!(v_final["stats"]["active_cooldowns"], 0);
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bandwidth_check_reports_unknown_and_failing_proxies() {
+        let cfg: awgm_proto::Config =
+            serde_json::from_str(r#"{ "outbounds": [ { "type": "block", "tag": "dead" } ] }"#)
+                .unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let state = Arc::new(ClashApiState::new(
+            "0.1.0".to_string(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(stream, st).await;
+                });
+            }
+        });
+        let post = |tag: &str| {
+            format!(
+                "POST /proxies/{tag}/bandwidth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            )
+        };
+        let r = http_roundtrip(addr, &post("nope")).await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        assert!(r.ends_with(r#"{"message":"Resource not found"}"#), "{r}");
+        let r = http_roundtrip(addr, &post("dead")).await;
+        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+        assert!(r.ends_with(r#"{"message":"Download check failed"}"#), "{r}");
     }
 
     #[tokio::test]

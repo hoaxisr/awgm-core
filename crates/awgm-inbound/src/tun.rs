@@ -20,6 +20,8 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address,
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, OwnedPermit};
+#[cfg(target_os = "linux")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use awgm_proto::config::{InboundConfig, TunChannelConfig, TunMuxConfig};
 use awgm_proto::{FircEvent, L3Channel, Network, OutboundRef, TargetAddr};
@@ -34,7 +36,14 @@ const MAX_TUN_TCP_FLOWS: usize = 1024;
 const MAX_TUN_TCP_FLOWS: usize = 512;
 #[cfg(target_os = "linux")]
 const MAX_TUN_SYN_HALF_OPEN: usize = 64;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const MAX_TUN_UDP_FLOWS: usize = 1024;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const MAX_TUN_UDP_FLOWS: usize = 256;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const TUN_UDP_CHAN_CAP: usize = 32;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const TUN_UDP_CHAN_CAP: usize = 16;
 const MAX_L3_PINNED_FLOWS: usize = 4096;
 const MAX_L3_STAGED_PACKETS: usize = 32;
 const MAX_RX_POOL: usize = 128;
@@ -311,6 +320,7 @@ async fn run_tun_loop(
     let mut l3_mgr = L3BypassManager::new();
 
     let wake_notify = Arc::new(Notify::new());
+    let tcp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_TCP_FLOWS));
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
 
     let tx_bytes = Arc::new(AtomicU64::new(0));
@@ -357,15 +367,22 @@ async fn run_tun_loop(
             } else if !matches!(sock.state(), TcpState::SynReceived | TcpState::Listen)
                 && let Some(stream) = flow.pending_relay.take()
             {
-                spawn_tun_tcp_relay(
-                    Arc::clone(&rt),
-                    tag.clone(),
-                    forced_outbound.clone(),
-                    sniff,
-                    sniff_override,
-                    *key,
-                    stream,
-                );
+                if let Ok(permit) = Arc::clone(&tcp_relay_sem).try_acquire_owned() {
+                    spawn_tun_tcp_relay(
+                        Arc::clone(&rt),
+                        tag.clone(),
+                        forced_outbound.clone(),
+                        sniff,
+                        sniff_override,
+                        *key,
+                        stream,
+                        permit,
+                    );
+                } else {
+                    sock.abort();
+                    aborted_now = true;
+                    any_tcp_activity = true;
+                }
             }
 
             // C4 + M2: Drain all immediately available slices while channel has capacity
@@ -534,7 +551,7 @@ async fn run_tun_loop(
             }
         }
 
-        if any_tcp_activity || !device.rx_queue.is_empty() {
+        if any_tcp_activity || !aborted_flows.is_empty() || !device.rx_queue.is_empty() {
             poll_smoltcp_burst(
                 &mut iface,
                 smol_now(start_instant),
@@ -656,6 +673,7 @@ async fn run_tun_loop(
                                 &mut udp_flows,
                                 &mut l3_mgr,
                                 &wake_notify,
+                                &tcp_relay_sem,
                                 &udp_tx_pkt,
                                 &tx_bytes,
                             );
@@ -749,6 +767,7 @@ fn check_stalled_download_drain(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn spawn_tun_tcp_relay(
     rt_c: Arc<InboundRuntime>,
     tag_s: String,
@@ -757,8 +776,10 @@ fn spawn_tun_tcp_relay(
     sniff_override: bool,
     key: FlowKey,
     stream: ChannelStream,
+    permit: OwnedSemaphorePermit,
 ) {
     tokio::spawn(async move {
+        let _permit = permit;
         let res = if let Some(ob_tag) = forced {
             relay_tcp_forced(
                 rt_c,
@@ -789,9 +810,11 @@ fn spawn_tun_tcp_relay(
     });
 }
 
+#[cfg(target_os = "linux")]
 struct UdpFlowEntry {
     tx: mpsc::Sender<Vec<u8>>,
     last_active: Instant,
+    _task: PumpAbortGuard,
 }
 
 #[cfg(target_os = "linux")]
@@ -1471,6 +1494,7 @@ fn handle_incoming_ip_packet(
     udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>,
     l3_mgr: &mut L3BypassManager,
     wake_notify: &Arc<Notify>,
+    tcp_relay_sem: &Arc<Semaphore>,
     udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
     tx_bytes: &Arc<AtomicU64>,
 ) {
@@ -1553,9 +1577,10 @@ fn handle_incoming_ip_packet(
                 }
             }
 
-            // 3. New TCP SYN -> prefer direct L3-bypass when targeting WG/AWG/MASQUE
+            // 3. New TCP SYN -> prefer direct L3-bypass when targeting WG/AWG/MASQUE,
+            //    and drop immediately on RouteAction::Reject without completing TCP handshake.
             if is_syn {
-                if let L3Probe::UseL3(leaf_ob) = probe_l3_bypass(
+                match probe_l3_bypass(
                     rt,
                     tag,
                     forced_outbound,
@@ -1564,45 +1589,55 @@ fn handle_incoming_ip_packet(
                     Network::Tcp,
                     src_ip,
                     key.dst,
-                ) && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
-                {
-                    if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                        l3_mgr.prune_expired_if_due(now);
-                    }
-                    if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
-                        record_committed_l3_route(
-                            rt,
-                            tag,
-                            forced_outbound,
-                            Network::Tcp,
-                            src_ip,
-                            key.dst,
-                        );
-                        let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                        if let Some(prev) = prev_l3_tag.as_deref()
-                            && prev != leaf_tag.as_ref()
-                        {
+                ) {
+                    L3Probe::Reject => {
+                        if let Some(prev) = prev_l3_tag.as_deref() {
                             l3_mgr.remove_nat_flow(prev, 6, key);
                         }
-                        l3_mgr.pinned_flows.insert(
-                            (6, key),
-                            L3PinnedFlow {
-                                leaf_tag: Arc::clone(&leaf_tag),
-                                last_active: now,
-                                is_tcp: true,
-                                closing: false,
-                            },
-                        );
-                        l3_mgr.send_outbound(
-                            &leaf_tag,
-                            leaf_ob,
-                            ip_pkt.to_vec(),
-                            now,
-                            tun_fd,
-                            tx_bytes,
-                        );
                         return;
                     }
+                    L3Probe::UseL3(leaf_ob)
+                        if l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now) =>
+                    {
+                        if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
+                            l3_mgr.prune_expired_if_due(now);
+                        }
+                        if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
+                            record_committed_l3_route(
+                                rt,
+                                tag,
+                                forced_outbound,
+                                Network::Tcp,
+                                src_ip,
+                                key.dst,
+                            );
+                            let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                            if let Some(prev) = prev_l3_tag.as_deref()
+                                && prev != leaf_tag.as_ref()
+                            {
+                                l3_mgr.remove_nat_flow(prev, 6, key);
+                            }
+                            l3_mgr.pinned_flows.insert(
+                                (6, key),
+                                L3PinnedFlow {
+                                    leaf_tag: Arc::clone(&leaf_tag),
+                                    last_active: now,
+                                    is_tcp: true,
+                                    closing: false,
+                                },
+                            );
+                            l3_mgr.send_outbound(
+                                &leaf_tag,
+                                leaf_ob,
+                                ip_pkt.to_vec(),
+                                now,
+                                tun_fd,
+                                tx_bytes,
+                            );
+                            return;
+                        }
+                    }
+                    L3Probe::UseL3(_) | L3Probe::FallbackL4 => {}
                 }
                 if let Some(prev) = prev_l3_tag.as_deref() {
                     l3_mgr.remove_nat_flow(prev, 6, key);
@@ -1673,7 +1708,7 @@ fn handle_incoming_ip_packet(
                 };
                 let pending_relay = if sock_state == TcpState::SynReceived {
                     Some(stream)
-                } else {
+                } else if let Ok(permit) = Arc::clone(tcp_relay_sem).try_acquire_owned() {
                     spawn_tun_tcp_relay(
                         Arc::clone(rt),
                         tag.to_string(),
@@ -1682,8 +1717,14 @@ fn handle_incoming_ip_packet(
                         sniff_override,
                         key,
                         stream,
+                        permit,
                     );
                     None
+                } else {
+                    sockets.get_mut::<tcp::Socket>(handle).abort();
+                    iface.poll(smol_now(start_instant), device, sockets);
+                    sockets.remove(handle);
+                    return;
                 };
                 tcp_flows.insert(
                     key,
@@ -1828,15 +1869,8 @@ fn handle_incoming_ip_packet(
                 }
             }
 
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TUN_UDP_CHAN_CAP);
             let _ = tx.try_send(payload.to_vec());
-            udp_flows.insert(
-                key,
-                UdpFlowEntry {
-                    tx,
-                    last_active: now,
-                },
-            );
 
             let rt_c = Arc::clone(rt);
             let tag_s = tag.to_string();
@@ -1844,7 +1878,7 @@ fn handle_incoming_ip_packet(
             let reply_tx = udp_tx_pkt.clone();
             let ip_hdr_overhead = if parsed.is_v6 { 48 } else { 28 };
             let max_udp_payload = mtu.min(65_535).saturating_sub(ip_hdr_overhead);
-            tokio::spawn(async move {
+            let udp_task = PumpAbortGuard(tokio::spawn(async move {
                 let target = TargetAddr::Ip(key.dst);
                 let (ob_tag, dial_target) = if let Some(f) = forced {
                     let dt = rt_c
@@ -1914,7 +1948,7 @@ fn handle_incoming_ip_packet(
                 let pkt_rx = Arc::clone(&pkt_arc);
                 let expected_target = dial_target.clone();
                 let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
-                let mut rx_task = tokio::spawn(async move {
+                let mut rx_task = PumpAbortGuard(tokio::spawn(async move {
                     // One byte above the deliverable limit: oversized datagrams are detected
                     // (rn > max_udp_payload) and dropped instead of costing 64 KiB per flow.
                     let mut rbuf = vec![0u8; max_udp_payload + 1];
@@ -1946,7 +1980,7 @@ fn handle_incoming_ip_packet(
                             break;
                         }
                     }
-                });
+                }));
                 // M3: Tear down immediately when either upstream RX terminates or TX fails so
                 // the TUN loop drops the dead flow and recreates it cleanly on next packet.
                 // The idle deadline is refreshed by traffic in EITHER direction.
@@ -1955,7 +1989,7 @@ fn handle_incoming_ip_packet(
                 tokio::pin!(deadline);
                 loop {
                     tokio::select! {
-                        _ = &mut rx_task => break,
+                        _ = &mut rx_task.0 => break,
                         _ = &mut deadline => break,
                         act = down_act_rx.recv() => {
                             if act.is_none() {
@@ -1985,8 +2019,15 @@ fn handle_incoming_ip_packet(
                         }
                     }
                 }
-                rx_task.abort();
-            });
+            }));
+            udp_flows.insert(
+                key,
+                UdpFlowEntry {
+                    tx,
+                    last_active: now,
+                    _task: udp_task,
+                },
+            );
         }
         // Native ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128) via L3-bypass
         1 if !parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 8 => {

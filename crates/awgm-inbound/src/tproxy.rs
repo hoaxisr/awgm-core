@@ -693,8 +693,7 @@ async fn serve_tproxy_udp(
     bail!("TPROXY UDP is only supported on Linux")
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
+pub(crate) fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
     match expected {
         TargetAddr::Ip(exp) => match from {
             TargetAddr::Ip(got) => normalize_sockaddr(*got) == normalize_sockaddr(*exp),

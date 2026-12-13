@@ -10,6 +10,7 @@ use base64::Engine;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use awgm_proto::config::{InboundConfig, InboundUser};
 use awgm_proto::{Network, TargetAddr};
@@ -21,6 +22,10 @@ use crate::relay::{
 use crate::socks::handle_socks5_stream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_pointer_width = "32")]
+const MAX_HTTP_TCP_CONNS: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_HTTP_TCP_CONNS: usize = 2048;
 
 pub async fn run_http_or_mixed_inbound(
     cfg: InboundConfig,
@@ -50,6 +55,7 @@ pub async fn serve_http_or_mixed_listener(
     log::info!("{} inbound '{}' listening on {}", kind, cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
+    let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_TCP_CONNS));
     loop {
         let (mut stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -64,11 +70,16 @@ pub async fn serve_http_or_mixed_listener(
                 }
             },
         };
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
+            let _permit = permit;
             let res = if mixed {
                 let mut first = [0u8; 1];
                 match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await {

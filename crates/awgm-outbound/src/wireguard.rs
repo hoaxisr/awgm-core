@@ -4170,14 +4170,6 @@ fn select_waiting_detour_dial_target(
         })
 }
 
-fn has_unresolved_waiting_domain_peer(peers: &[PeerState], now: Instant) -> bool {
-    peers.iter().any(|p| {
-        p.is_active_or_waiting(now)
-            && p.resolved_addrs.is_empty()
-            && matches!(p.cfg.endpoint_target, TargetAddr::Domain(_, _))
-    })
-}
-
 /// Record that a peer whose `current_addr(transport)` is currently `None` (either an unresolved
 /// domain or an endpoint whose address family is unsupported by the current transport) needs a
 /// rehandshake once resolvable or once the transport supports its address family.
@@ -4207,28 +4199,19 @@ fn queue_rehandshake_for_unavailable_addr(
 
 /// Select the detour dial target when disconnected (`det.stream.is_none()`):
 /// urgent waiting peers -> due keepalive peers -> established/handshaking active peers.
-/// Only falls back to an arbitrary resolved idle peer when multiplexing (`multiplexes == true`)
-/// AND an active/waiting unresolved domain peer exists (so an idle IPv4 peer never latches an
-/// IPv4-only multiplexing detour while only an incompatible IPv6 peer is active).
+/// Never falls back to idle peers (even on multiplexing detours), so an idle IPv4 peer cannot
+/// eagerly dial or latch an IPv4-only detour while only an unresolved or IPv6-only peer is active.
 fn select_detour_dial_target(
     transport: &WgTransport,
     peers: &[PeerState],
     now: Instant,
 ) -> Option<SocketAddr> {
-    let allow_idle_fallback = matches!(transport, WgTransport::Detour(det) if det.multiplexes)
-        && has_unresolved_waiting_domain_peer(peers, now);
-    select_waiting_detour_dial_target(transport, peers, true, now)
-        .or_else(|| {
-            peers
-                .iter()
-                .filter(|p| p.current.is_some() || p.pending_hs.is_some())
-                .find_map(|p| p.current_addr(transport))
-        })
-        .or_else(|| {
-            allow_idle_fallback
-                .then(|| peers.iter().find_map(|p| p.current_addr(transport)))
-                .flatten()
-        })
+    select_waiting_detour_dial_target(transport, peers, true, now).or_else(|| {
+        peers
+            .iter()
+            .filter(|p| p.current.is_some() || p.pending_hs.is_some())
+            .find_map(|p| p.current_addr(transport))
+    })
 }
 
 /// When a non-multiplexing detour stream is live (`det.stream.is_some() && !det.multiplexes`),
@@ -4295,15 +4278,14 @@ fn should_install_detour_stream(
         return false;
     };
     let addr_fits = |sa: SocketAddr| if sa.is_ipv6() { allow_v6 } else { allow_v4 };
-    let has_unresolved_waiting_domain = has_unresolved_waiting_domain_peer(peers, now);
     if det.stream.is_none() {
         if multiplexes {
             // Never latch a multiplexing detour stream onto an address family usable by zero
             // active/waiting peers (otherwise an idle IPv4 peer could latch an IPv4-only mux
-            // stream while only an IPv6 peer is active, blocking subsequent Selector failover).
+            // stream while only an unresolved/IPv6-only peer is active, blocking Selector failover).
             return peers.iter().any(|p| {
-                peer_addr_for_families(p, allow_v4, allow_v6).is_some()
-                    && (p.is_active_or_waiting(now) || has_unresolved_waiting_domain)
+                p.is_active_or_waiting(now)
+                    && peer_addr_for_families(p, allow_v4, allow_v6).is_some()
             });
         }
         let Some(target) = new_bound_target else {
@@ -4323,8 +4305,7 @@ fn should_install_detour_stream(
             return false;
         }
         return peers.iter().any(|p| {
-            peer_addr_for_families(p, allow_v4, allow_v6).is_some()
-                && (p.is_active_or_waiting(now) || has_unresolved_waiting_domain)
+            p.is_active_or_waiting(now) && peer_addr_for_families(p, allow_v4, allow_v6).is_some()
         });
     }
     let Some(target) = new_bound_target else {
@@ -4475,13 +4456,12 @@ fn record_detour_dial_failure(
         }
         // On non-multiplexing detours with a known `failed_target`, strictly charge only peers
         // currently targeting `failed_target` (never fall back to penalizing unrelated peers).
-        // On multiplexing detours, never charge peers whose resolved endpoints are address-family
-        // incompatible with the current detour.
+        // On multiplexing detours, never charge peers without a compatible resolved address
+        // (either unresolved DNS or address-family incompatible with the current detour).
         if is_non_mux && failed_target.is_some() && peer.current_addr(transport) != failed_target {
             continue;
         }
-        if !is_non_mux && !peer.resolved_addrs.is_empty() && peer.current_addr(transport).is_none()
-        {
+        if !is_non_mux && peer.current_addr(transport).is_none() {
             continue;
         }
         if peer.hs_attempts >= peer.max_hs_attempts {
@@ -9920,7 +9900,9 @@ mod tests {
             now,
         ));
 
-        // Multiplexing detour MAY still use any resolved peer IP to open its shared socket.
+        // Multiplexing detour also MUST NOT fall back to an idle IPv4 peer while only an
+        // unresolved (or IPv6-only) domain peer is waiting, otherwise it would eagerly dial and
+        // latch an IPv4-only mux stream before DNS resolves or before Selector switches to IPv6.
         let disconnected_mux = WgTransport::Detour(DetourUdpState {
             stream: None,
             stream_id: 1,
@@ -9931,8 +9913,17 @@ mod tests {
         });
         assert_eq!(
             select_detour_dial_target(&disconnected_mux, &peers, now),
-            Some(idle_ip)
+            None
         );
+        assert!(!should_install_detour_stream(
+            &disconnected_mux,
+            &peers,
+            true,
+            true,
+            false,
+            Some(idle_ip),
+            now,
+        ));
     }
 
     #[test]
@@ -10703,5 +10694,118 @@ mod tests {
         assert!(mock_ob.dial_count.load(Ordering::Acquire) > dials_after_swap);
 
         ctrl_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn active_v6_domain_peer_and_idle_v4_peer_never_latch_v4_only_mux_detour() {
+        let local_priv = [53u8; 32];
+        let obf = AwgObfConfig::default();
+        let ip_v4: SocketAddr = "198.51.100.142:51820".parse().unwrap();
+        let ip_v6: SocketAddr = "[2001:db8::142]:51820".parse().unwrap();
+        let pub_v4 = PublicKey::from(&StaticSecret::from([54u8; 32])).to_bytes();
+        let pub_v6 = PublicKey::from(&StaticSecret::from([55u8; 32])).to_bytes();
+
+        // Peer 0: idle IPv4 literal; Peer 1: active IPv6-only domain peer (unresolved because
+        // IPv4-only detour filters out AAAA records, leaving `resolved_addrs` empty).
+        let peer0_idle_v4 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v4),
+                public_key: pub_v4,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut peer1_v6_domain = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Domain("v6only.example.test".into(), 51820),
+                public_key: pub_v6,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer1_v6_domain.staged.push_back(vec![0x60; 48]);
+        peer1_v6_domain.max_hs_attempts = 1;
+        let mut peers = vec![peer0_idle_v4, peer1_v6_domain];
+        let now = Instant::now();
+
+        let mut transport_v4_mux = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+
+        // Must NOT dial or install via idle IPv4 Peer 0 while Peer 1 is an unresolved domain.
+        assert_eq!(
+            select_detour_dial_target(&transport_v4_mux, &peers, now),
+            None
+        );
+        assert!(!should_install_detour_stream(
+            &transport_v4_mux,
+            &peers,
+            true,
+            true,
+            false,
+            Some(ip_v4),
+            now,
+        ));
+
+        // Mux dial failures while Peer 1 has no compatible resolved address must not charge it.
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let dial_opts = DialOptions::default();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport_v4_mux.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+        for _ in 0..3 {
+            record_detour_dial_failure(
+                "wg-dom-v6",
+                &mut transport_v4_mux,
+                &mut detour_ctrl,
+                &mut peers,
+                &dial_opts,
+                &mut dns_tasks,
+                &snap_tx,
+                &obf,
+                Some(ip_v4),
+            );
+        }
+        assert_eq!(peers[1].hs_attempts, 0);
+        assert_eq!(peers[1].staged.len(), 1);
+
+        // Once Selector exposes IPv6 (`allow_v6 = true`) and DNS populates AAAA, Peer 1 is
+        // immediately selected and installable.
+        if let WgTransport::Detour(det) = &mut transport_v4_mux {
+            det.allow_v6 = true;
+        }
+        peers[1].resolved_addrs = vec![ip_v6];
+        assert_eq!(
+            select_detour_dial_target(&transport_v4_mux, &peers, now),
+            Some(ip_v6)
+        );
+        assert!(should_install_detour_stream(
+            &transport_v4_mux,
+            &peers,
+            true,
+            true,
+            true,
+            Some(ip_v6),
+            now,
+        ));
     }
 }

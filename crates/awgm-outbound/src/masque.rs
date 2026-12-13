@@ -815,7 +815,7 @@ enum MasqueSessionOutcome {
     NetworkChanged,
 }
 
-async fn wait_for_network_change(cfg: &MasqueInnerConfig, seen_epoch: u32) -> u32 {
+pub(crate) async fn wait_for_network_change(cfg: &MasqueInnerConfig, seen_epoch: u32) -> u32 {
     loop {
         let notified = cfg.net_change.notified();
         tokio::pin!(notified);

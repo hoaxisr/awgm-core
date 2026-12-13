@@ -24,6 +24,7 @@ use crate::masque::{
     H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_STREAM_TYPE_CONTROL, MasqueInnerConfig,
     MasqueTargetState, decode_quic_varint, h3_connection_memory_budget, parse_h3_server_settings,
     push_quic_varint, qpack_push_literal_header, read_h3_response_status, read_quic_varint_async,
+    wait_for_network_change,
 };
 use crate::transport::{connect_quic_with_ech_retry, resolve_dynamic_quic_crypto};
 
@@ -291,22 +292,49 @@ impl MasqueL4Pool {
         }
     }
 
-    async fn acquire_session(&self, slot_idx: usize) -> Result<(L4StreamLease, bool)> {
+    async fn acquire_session(&self, slot_idx: usize) -> Result<(L4StreamLease, bool, u32)> {
         let slot = &self.slots[slot_idx];
         let mut guard = slot.lock().await;
         for attempt in 0..2 {
             let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
             if let Some(existing) = guard.session.as_ref() {
                 if existing.is_usable(cur_epoch) {
-                    return Ok((L4StreamLease::acquire(Arc::clone(existing)), true));
+                    return Ok((
+                        L4StreamLease::acquire(Arc::clone(existing)),
+                        true,
+                        cur_epoch,
+                    ));
                 }
                 if let Some(old) = guard.session.take() {
                     spawn_graceful_drain(old, self.drain_timeout);
                 }
             }
             let target = self.cfg.current_target();
-            let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
-            if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
+            let connect_res = tokio::select! {
+                biased;
+                _ = wait_for_network_change(&self.cfg, cur_epoch) => None,
+                res = connect_masque_h3_l4(&self.cfg, &target, cur_epoch) => Some(res),
+            };
+            let fresh = match connect_res {
+                None => {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    bail!(
+                        "masque '{}' (L4) handshake interrupted by repeated endpoint/network change",
+                        self.cfg.tag
+                    );
+                }
+                Some(Ok(sess)) => Arc::new(sess),
+                Some(Err(err)) => {
+                    if attempt == 0 && self.cfg.net_epoch.load(Ordering::Acquire) != cur_epoch {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            let post_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+            if post_epoch == cur_epoch {
                 let lease = L4StreamLease::acquire(Arc::clone(&fresh));
                 spawn_goaway_reaper(
                     Arc::downgrade(slot),
@@ -318,7 +346,7 @@ impl MasqueL4Pool {
                     self.drain_timeout,
                 );
                 guard.session = Some(fresh);
-                return Ok((lease, false));
+                return Ok((lease, false, cur_epoch));
             }
             // Network/endpoint epoch changed mid-handshake: drop the zero-stream stale session
             // immediately and re-dial once on the updated epoch/target.
@@ -328,7 +356,7 @@ impl MasqueL4Pool {
             }
             let lease = L4StreamLease::acquire(Arc::clone(&fresh));
             spawn_graceful_drain(fresh, self.drain_timeout);
-            return Ok((lease, false));
+            return Ok((lease, false, post_epoch));
         }
         unreachable!()
     }
@@ -351,16 +379,18 @@ impl MasqueL4Pool {
         let slot_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
 
         for attempt in 0..2 {
-            let (lease, reused) = self.acquire_session(slot_idx).await?;
+            let (lease, reused, seen_epoch) = self.acquire_session(slot_idx).await?;
             let session_ref = Arc::clone(lease.session());
-            match open_l4_connect_stream(&self.cfg, lease, &hdr_frame).await {
+            match open_l4_connect_stream(&self.cfg, lease, &hdr_frame, seen_epoch).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
                     let is_http_rejected = matches!(err, L4ConnectErr::HttpRejected(_));
-                    let conn_unhealthy =
-                        !session_ref.is_usable(self.cfg.net_epoch.load(Ordering::Acquire));
+                    let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+                    let conn_unhealthy = !session_ref.is_usable(cur_epoch);
                     let (evict, retry) =
                         should_evict_and_retry(is_http_rejected, conn_unhealthy, reused, attempt);
+                    let retry =
+                        retry || (!is_http_rejected && cur_epoch != seen_epoch && attempt == 0);
                     if evict {
                         self.evict_session_if_same(slot_idx, &session_ref).await;
                     }
@@ -410,32 +440,52 @@ async fn open_l4_connect_stream(
     cfg: &MasqueInnerConfig,
     lease: L4StreamLease,
     hdr_frame: &[u8],
+    seen_epoch: u32,
 ) -> std::result::Result<ProxyStream, L4ConnectErr> {
-    let (mut send, mut recv) = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
-        let (mut send, recv) = lease
-            .session()
-            .conn
-            .open_bi()
-            .await
-            .context("masque L4 open H3 CONNECT bidi stream")?;
-        send.write_all(hdr_frame)
-            .await
-            .context("masque L4 write H3 CONNECT headers")?;
-        Ok::<(QuicSendStream, QuicRecvStream), anyhow::Error>((send, recv))
-    })
-    .await
-    .context("masque L4 H3 CONNECT send timeout")
-    .and_then(|r| r)
-    .map_err(L4ConnectErr::Transport)?;
+    let (mut send, mut recv) = tokio::select! {
+        biased;
+        _ = wait_for_network_change(cfg, seen_epoch) => {
+            return Err(L4ConnectErr::Transport(anyhow::anyhow!(
+                "masque '{}' (L4) H3 CONNECT interrupted by endpoint/network change",
+                cfg.tag
+            )));
+        }
+        res = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
+            let (mut send, recv) = lease
+                .session()
+                .conn
+                .open_bi()
+                .await
+                .context("masque L4 open H3 CONNECT bidi stream")?;
+            send.write_all(hdr_frame)
+                .await
+                .context("masque L4 write H3 CONNECT headers")?;
+            Ok::<(QuicSendStream, QuicRecvStream), anyhow::Error>((send, recv))
+        }) => {
+            res.context("masque L4 H3 CONNECT send timeout")
+                .and_then(|r| r)
+                .map_err(L4ConnectErr::Transport)?
+        }
+    };
 
-    let status = tokio::time::timeout(
-        cfg.dial_opts.connect_timeout,
-        read_h3_response_status(&mut recv),
-    )
-    .await
-    .context("masque L4 H3 CONNECT response timeout")
-    .and_then(|r| r)
-    .map_err(L4ConnectErr::Transport)?;
+    let status = tokio::select! {
+        biased;
+        _ = wait_for_network_change(cfg, seen_epoch) => {
+            let _ = send.reset(H3_REQUEST_CANCELLED.into());
+            return Err(L4ConnectErr::Transport(anyhow::anyhow!(
+                "masque '{}' (L4) H3 CONNECT response interrupted by endpoint/network change",
+                cfg.tag
+            )));
+        }
+        res = tokio::time::timeout(
+            cfg.dial_opts.connect_timeout,
+            read_h3_response_status(&mut recv),
+        ) => {
+            res.context("masque L4 H3 CONNECT response timeout")
+                .and_then(|r| r)
+                .map_err(L4ConnectErr::Transport)?
+        }
+    };
 
     if !(200..=299).contains(&status) {
         let _ = send.reset(H3_REQUEST_CANCELLED.into());
@@ -1477,6 +1527,82 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             "session drop without GOAWAY must cleanly terminate reaper"
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_session_cancels_stalled_handshake_on_swap_and_redials_new_endpoint() {
+        // Two silent UDP sockets that never answer QUIC Initial packets (would stall for the full
+        // 10s connect_timeout unless `acquire_session` cancels on `swap_endpoint`/`on_network_change`).
+        let blackhole1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = blackhole1.local_addr().unwrap();
+        let blackhole2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = blackhole2.local_addr().unwrap();
+
+        let ep = awgm_proto::config::EndpointConfig {
+            tag: "warp-l4-cancel".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some(addr1.ip().to_string()),
+            server_port: Some(addr1.port()),
+            masque_mode: Some("l4".to_string()),
+            masque_connections: Some(1),
+            ..Default::default()
+        };
+        let opts = DialOptions {
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let ob = Arc::new(MasqueOutbound::from_endpoint(&ep, opts).unwrap());
+        let ob_dial = Arc::clone(&ob);
+        let started = tokio::time::Instant::now();
+        let dial_task = tokio::spawn(async move {
+            ob_dial
+                .dial_tcp(&TargetAddr::Domain("example.com".into(), 443))
+                .await
+        });
+
+        // Wait for the first QUIC Initial packet on blackhole1 (confirming handshake is stalled).
+        let mut pkt1 = [0u8; 2048];
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(2), blackhole1.recv_from(&mut pkt1))
+            .await
+            .expect("expected initial QUIC handshake packet on blackhole1")
+            .unwrap();
+        assert!(n1 >= 1200, "QUIC Initial must be padded to >= 1200 bytes");
+
+        // Swap to blackhole2 -> must immediately cancel stalled attempt 0 and dial blackhole2.
+        ob.swap_endpoint(&EndpointSwapSpec {
+            endpoint: addr2.to_string(),
+            transport: Some("h3-l4".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut pkt2 = [0u8; 2048];
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), blackhole2.recv_from(&mut pkt2))
+            .await
+            .expect("expected immediate redial QUIC Initial on swapped blackhole2")
+            .unwrap();
+        assert!(
+            n2 >= 1200,
+            "redial QUIC Initial must be padded to >= 1200 bytes"
+        );
+
+        // Second epoch advance during attempt 1 -> must cancel promptly without waiting 10s.
+        ob.on_network_change();
+        let err = tokio::time::timeout(Duration::from_secs(2), dial_task)
+            .await
+            .expect("dial_tcp must return promptly after network change")
+            .unwrap()
+            .err()
+            .expect("dial_tcp against blackholes must return Err");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "handshake cancellation took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("interrupted"),
+            "expected interruption error on repeated epoch change, got: {err:#}"
         );
     }
 }

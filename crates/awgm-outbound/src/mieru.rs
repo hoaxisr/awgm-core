@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -12,7 +13,8 @@ use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
+use zeroize::Zeroizing;
 
 use awgm_crypto::mieru_crypto::{
     MIERU_NONCE_LEN, MIERU_TAG_LEN, MieruCipher, derive_time_keys, hash_password, round_time_2min,
@@ -30,9 +32,67 @@ const METADATA_LEN: usize = 32;
 const MAX_SESSION_OPEN_PAYLOAD: usize = 1024;
 const MAX_TCP_PDU: usize = 32_768;
 const PACKET_OVERHEAD: usize = MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN + MIERU_TAG_LEN; // 88
-const MAX_UDP_WINDOW: u16 = 512;
-const MAX_UDP_RECV_BUF: usize = 1024;
 const UNDERLAY_IDLE_TTL_SECS: u64 = 60;
+
+/// Cap incoming UDP `payload_len` generously above max MTU (~1500B, up to ~3000B with
+/// low-entropy mode 1 expansion) so a peer cannot inject 64 KiB segments into UDP buffers.
+const MAX_UDP_INCOMING_PAYLOAD: usize = 4096;
+const UDP_RECV_SCRATCH_LEN: usize = 8192;
+
+#[cfg(target_pointer_width = "64")]
+const TCP_WRITER_QUEUE_CAP: usize = 128;
+#[cfg(not(target_pointer_width = "64"))]
+const TCP_WRITER_QUEUE_CAP: usize = 32;
+
+#[cfg(target_pointer_width = "64")]
+const TCP_SESSION_RX_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const TCP_SESSION_RX_CAP: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const TCP_SESSION_RX_BYTE_BUDGET: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TCP_SESSION_RX_BYTE_BUDGET: usize = 128 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const UDP_NET_RX_CAP: usize = 256;
+#[cfg(not(target_pointer_width = "64"))]
+const UDP_NET_RX_CAP: usize = 64;
+
+#[cfg(target_pointer_width = "64")]
+const UDP_APP_TX_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const UDP_APP_TX_CAP: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const UDP_APP_RX_CAP: usize = 128;
+#[cfg(not(target_pointer_width = "64"))]
+const UDP_APP_RX_CAP: usize = 32;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_UDP_WINDOW: u16 = 256;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_UDP_WINDOW: u16 = 64;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_UDP_RECV_BUF: usize = 512;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_UDP_RECV_BUF: usize = 128;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_UDP_SESSION_RX_BYTES: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_UDP_SESSION_RX_BYTES: usize = 128 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const UDP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const UDP_SOCK_BUF_BYTES: usize = 256 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_UNDERLAY_POOL_LEN: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_UNDERLAY_POOL_LEN: usize = 4;
 
 #[inline]
 fn seq_lt(a: u32, b: u32) -> bool {
@@ -123,12 +183,12 @@ pub struct MieruOutbound {
     ports: PortSpec,
     transport: MieruTransport,
     username: String,
-    hashed_password: [u8; 32],
+    hashed_password: Zeroizing<[u8; 32]>,
     max_sessions_per_underlay: usize,
     mtu: usize,
     dial_opts: DialOptions,
-    tcp_underlays: Mutex<Vec<Arc<TcpUnderlay>>>,
-    udp_underlays: Mutex<Vec<Arc<UdpUnderlay>>>,
+    tcp_underlays: std::sync::Mutex<Vec<Arc<TcpUnderlay>>>,
+    udp_underlays: std::sync::Mutex<Vec<Arc<UdpUnderlay>>>,
     next_session_id: AtomicU32,
     port_rr: AtomicUsize,
     net_epoch: AtomicU32,
@@ -236,7 +296,8 @@ impl MieruOutbound {
         if username.len() > 64 {
             bail!("mieru '{}' username exceeds 64 bytes", cfg.tag);
         }
-        let hashed_password = hash_password(password.as_bytes(), username.as_bytes());
+        let hashed_password =
+            Zeroizing::new(hash_password(password.as_bytes(), username.as_bytes()));
 
         let max_sessions_per_underlay = match cfg
             .multiplexing
@@ -266,8 +327,8 @@ impl MieruOutbound {
             max_sessions_per_underlay,
             mtu,
             dial_opts,
-            tcp_underlays: Mutex::new(Vec::new()),
-            udp_underlays: Mutex::new(Vec::new()),
+            tcp_underlays: std::sync::Mutex::new(Vec::new()),
+            udp_underlays: std::sync::Mutex::new(Vec::new()),
             next_session_id: AtomicU32::new(seed_sid),
             port_rr: AtomicUsize::new(0),
             net_epoch: AtomicU32::new(0),
@@ -300,164 +361,385 @@ impl MieruOutbound {
         }
     }
 
+    async fn pick_or_dial_tcp(&self) -> Result<(Arc<TcpUnderlay>, bool)> {
+        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
+        if self.max_sessions_per_underlay <= 1 {
+            // MULTIPLEXING_OFF: dial directly without touching the pool.
+            let target = self.next_server_target();
+            let u = TcpUnderlay::connect(
+                &target,
+                &self.dial_opts,
+                self.username.clone(),
+                self.hashed_password.clone(),
+                dial_epoch,
+            )
+            .await?;
+            return Ok((u, false));
+        }
+
+        let (candidate, to_drop) = {
+            let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            let now = unix_now_secs();
+            let mut idle_kept = 0usize;
+            let mut pruned = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                let keep = {
+                    let u = &pool[i];
+                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
+                        false
+                    } else if u.session_count() == 0 {
+                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
+                            || idle_kept >= 1
+                        {
+                            false
+                        } else {
+                            idle_kept += 1;
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if keep {
+                    i += 1;
+                } else {
+                    pruned.push(pool.swap_remove(i));
+                }
+            }
+            // Prefer packing onto existing non-full underlays so excess ones drain and get pruned.
+            let best = pool
+                .iter()
+                .filter(|u| u.session_count() < self.max_sessions_per_underlay)
+                .max_by_key(|u| u.session_count())
+                .cloned();
+            (best, pruned)
+        };
+        drop(to_drop);
+        if let Some(u) = candidate {
+            return Ok((u, true));
+        }
+
+        // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
+        // self-deadlock `tcp_underlays`.
+        let target = self.next_server_target();
+        let u = TcpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password.clone(),
+            dial_epoch,
+        )
+        .await?;
+
+        let (chosen, reused, redundant, to_drop) = {
+            let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            let mut pruned = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                    i += 1;
+                } else {
+                    pruned.push(pool.swap_remove(i));
+                }
+            }
+            if cur_epoch == dial_epoch {
+                // Coalesce concurrent dial stampedes: if another dial already populated an
+                // underlay with free capacity while we were connecting, reuse it and drop ours.
+                if let Some(existing) = pool
+                    .iter()
+                    .filter(|x| x.session_count() < self.max_sessions_per_underlay)
+                    .max_by_key(|x| x.session_count())
+                    .cloned()
+                {
+                    (existing, true, Some(u), pruned)
+                } else if pool.len() < MAX_UNDERLAY_POOL_LEN {
+                    pool.push(Arc::clone(&u));
+                    // Return `reused = true` once published into the shared pool so a concurrent
+                    // `on_network_change()` idle teardown before `create_session()` triggers the
+                    // single fresh retry cleanly instead of failing the dial.
+                    (u, true, None, pruned)
+                } else {
+                    (u, false, None, pruned)
+                }
+            } else {
+                (u, false, None, pruned)
+            }
+        };
+        drop(to_drop);
+        if let Some(extra) = redundant {
+            extra.shutdown();
+        }
+        Ok((chosen, reused))
+    }
+
     async fn open_tcp_session(
         &self,
         initial_payload: Vec<u8>,
     ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        let underlay = if self.max_sessions_per_underlay <= 1 {
-            // MULTIPLEXING_OFF: dial directly without holding the pool lock across connect.
-            let target = self.next_server_target();
-            TcpUnderlay::connect(
-                &target,
-                &self.dial_opts,
-                self.username.clone(),
-                self.hashed_password,
-                dial_epoch,
-            )
-            .await?
+        let (underlay, reused) = self.pick_or_dial_tcp().await?;
+        let rx_before = underlay.rx_count();
+        let sid = self.alloc_session_id();
+        let (first_payload, retry_payload) = if reused {
+            (initial_payload.clone(), Some(initial_payload))
         } else {
-            let candidate = {
-                let mut pool = self.tcp_underlays.lock().await;
-                let now = unix_now_secs();
-                let mut idle_kept = 0usize;
-                pool.retain(|u| {
-                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
-                        return false;
-                    }
-                    if u.session_count() == 0 {
-                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
-                            || idle_kept >= 1
-                        {
-                            return false;
-                        }
-                        idle_kept += 1;
-                    }
-                    true
-                });
-                // Prefer packing onto existing non-full underlays so excess ones drain and get pruned.
-                pool.iter()
-                    .filter(|u| u.session_count() < self.max_sessions_per_underlay)
-                    .max_by_key(|u| u.session_count())
-                    .cloned()
-            };
-            if let Some(u) = candidate {
-                u
-            } else {
-                // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
-                // self-deadlock `tcp_underlays`.
+            (initial_payload, None)
+        };
+        match underlay
+            .create_session(sid, first_payload, self.dial_opts.connect_timeout)
+            .await
+        {
+            Ok(s) => Ok((
+                Box::new(s) as ProxyStream,
+                UnderlayHandle::Tcp(underlay),
+                rx_before,
+            )),
+            Err(e) => {
+                // Evict wedged/blackholed/dead underlay from pool without tearing down live siblings.
+                underlay.evict_from_pool();
+                let Some(retry_payload) = retry_payload else {
+                    return Err(e);
+                };
+                // Retry once on a fresh underlay when a pooled underlay died concurrently.
+                let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
                 let target = self.next_server_target();
-                let u = TcpUnderlay::connect(
+                let fresh = TcpUnderlay::connect(
                     &target,
                     &self.dial_opts,
                     self.username.clone(),
-                    self.hashed_password,
-                    dial_epoch,
+                    self.hashed_password.clone(),
+                    fresh_epoch,
                 )
                 .await?;
-                let mut pool = self.tcp_underlays.lock().await;
-                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                pool.retain(|x| x.is_pool_eligible() && x.epoch == cur_epoch);
-                if cur_epoch == dial_epoch {
-                    pool.push(Arc::clone(&u));
+                let fresh_rx_before = fresh.rx_count();
+                let fresh_sid = self.alloc_session_id();
+                let sess = match fresh
+                    .create_session(fresh_sid, retry_payload, self.dial_opts.connect_timeout)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        fresh.evict_from_pool();
+                        return Err(e2);
+                    }
+                };
+                if self.max_sessions_per_underlay > 1 {
+                    let pruned: Vec<Arc<TcpUnderlay>> = {
+                        let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+                        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                        let mut p = Vec::new();
+                        let mut i = 0;
+                        while i < pool.len() {
+                            if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                                i += 1;
+                            } else {
+                                p.push(pool.swap_remove(i));
+                            }
+                        }
+                        if cur_epoch == fresh_epoch
+                            && fresh.is_pool_eligible()
+                            && pool.len() < MAX_UNDERLAY_POOL_LEN
+                        {
+                            pool.push(Arc::clone(&fresh));
+                        }
+                        p
+                    };
+                    drop(pruned);
                 }
-                u
+                Ok((
+                    Box::new(sess) as ProxyStream,
+                    UnderlayHandle::Tcp(fresh),
+                    fresh_rx_before,
+                ))
             }
-        };
+        }
+    }
 
-        let rx_before = underlay.rx_count();
-        let sid = self.alloc_session_id();
-        let sess = match underlay
-            .create_session(sid, initial_payload, self.dial_opts.connect_timeout)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                // Evict wedged/blackholed underlay from pool without tearing down live siblings.
-                underlay.evict_from_pool();
-                return Err(e);
+    async fn pick_or_dial_udp(&self) -> Result<(Arc<UdpUnderlay>, bool)> {
+        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
+        if self.max_sessions_per_underlay <= 1 {
+            let target = self.next_server_target();
+            let u = UdpUnderlay::connect(
+                &target,
+                &self.dial_opts,
+                self.username.clone(),
+                self.hashed_password.clone(),
+                self.mtu,
+                dial_epoch,
+            )
+            .await?;
+            return Ok((u, false));
+        }
+
+        let (candidate, to_drop) = {
+            let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            let now = unix_now_secs();
+            let mut idle_kept = 0usize;
+            let mut pruned = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                let keep = {
+                    let u = &pool[i];
+                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
+                        false
+                    } else if u.session_count() == 0 {
+                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
+                            || idle_kept >= 1
+                        {
+                            false
+                        } else {
+                            idle_kept += 1;
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                };
+                if keep {
+                    i += 1;
+                } else {
+                    pruned.push(pool.swap_remove(i));
+                }
+            }
+            let best = pool
+                .iter()
+                .filter(|u| u.session_count() < self.max_sessions_per_underlay)
+                .max_by_key(|u| u.session_count())
+                .cloned();
+            (best, pruned)
+        };
+        drop(to_drop);
+        if let Some(u) = candidate {
+            return Ok((u, true));
+        }
+
+        // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
+        // self-deadlock `udp_underlays`.
+        let target = self.next_server_target();
+        let u = UdpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password.clone(),
+            self.mtu,
+            dial_epoch,
+        )
+        .await?;
+
+        let (chosen, reused, redundant, to_drop) = {
+            let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            let mut pruned = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                    i += 1;
+                } else {
+                    pruned.push(pool.swap_remove(i));
+                }
+            }
+            if cur_epoch == dial_epoch {
+                if let Some(existing) = pool
+                    .iter()
+                    .filter(|x| x.session_count() < self.max_sessions_per_underlay)
+                    .max_by_key(|x| x.session_count())
+                    .cloned()
+                {
+                    (existing, true, Some(u), pruned)
+                } else if pool.len() < MAX_UNDERLAY_POOL_LEN {
+                    pool.push(Arc::clone(&u));
+                    // Return `reused = true` once published into the shared pool so a concurrent
+                    // `on_network_change()` idle teardown before `create_session()` triggers the
+                    // single fresh retry cleanly instead of failing the dial.
+                    (u, true, None, pruned)
+                } else {
+                    (u, false, None, pruned)
+                }
+            } else {
+                (u, false, None, pruned)
             }
         };
-        Ok((
-            Box::new(sess) as ProxyStream,
-            UnderlayHandle::Tcp(underlay),
-            rx_before,
-        ))
+        drop(to_drop);
+        if let Some(extra) = redundant {
+            extra.mark_dead();
+        }
+        Ok((chosen, reused))
     }
 
     async fn open_udp_session(
         &self,
         initial_payload: Vec<u8>,
     ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        let underlay = if self.max_sessions_per_underlay <= 1 {
-            let target = self.next_server_target();
-            UdpUnderlay::connect(
-                &target,
-                &self.dial_opts,
-                self.username.clone(),
-                self.hashed_password,
-                self.mtu,
-                dial_epoch,
-            )
-            .await?
+        let (underlay, reused) = self.pick_or_dial_udp().await?;
+        let rx_before = underlay.rx_count();
+        let sid = self.alloc_session_id();
+        let (first_payload, retry_payload) = if reused {
+            (initial_payload.clone(), Some(initial_payload))
         } else {
-            let candidate = {
-                let mut pool = self.udp_underlays.lock().await;
-                let now = unix_now_secs();
-                let mut idle_kept = 0usize;
-                pool.retain(|u| {
-                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
-                        return false;
-                    }
-                    if u.session_count() == 0 {
-                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
-                            || idle_kept >= 1
-                        {
-                            return false;
-                        }
-                        idle_kept += 1;
-                    }
-                    true
-                });
-                pool.iter()
-                    .filter(|u| u.session_count() < self.max_sessions_per_underlay)
-                    .max_by_key(|u| u.session_count())
-                    .cloned()
-            };
-            if let Some(u) = candidate {
-                u
-            } else {
-                // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
-                // self-deadlock `udp_underlays`.
+            (initial_payload, None)
+        };
+        match underlay.create_session(sid, first_payload) {
+            Ok(sess) => Ok((
+                Box::new(sess) as ProxyStream,
+                UnderlayHandle::Udp(underlay),
+                rx_before,
+            )),
+            Err(e) => {
+                underlay.evict_from_pool();
+                let Some(retry_payload) = retry_payload else {
+                    return Err(e);
+                };
+                let fresh_epoch = self.net_epoch.load(Ordering::Acquire);
                 let target = self.next_server_target();
-                let u = UdpUnderlay::connect(
+                let fresh = UdpUnderlay::connect(
                     &target,
                     &self.dial_opts,
                     self.username.clone(),
-                    self.hashed_password,
+                    self.hashed_password.clone(),
                     self.mtu,
-                    dial_epoch,
+                    fresh_epoch,
                 )
                 .await?;
-                let mut pool = self.udp_underlays.lock().await;
-                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                pool.retain(|x| x.is_pool_eligible() && x.epoch == cur_epoch);
-                if cur_epoch == dial_epoch {
-                    pool.push(Arc::clone(&u));
+                let fresh_rx_before = fresh.rx_count();
+                let fresh_sid = self.alloc_session_id();
+                let sess = match fresh.create_session(fresh_sid, retry_payload) {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        fresh.evict_from_pool();
+                        return Err(e2);
+                    }
+                };
+                if self.max_sessions_per_underlay > 1 {
+                    let pruned: Vec<Arc<UdpUnderlay>> = {
+                        let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+                        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                        let mut p = Vec::new();
+                        let mut i = 0;
+                        while i < pool.len() {
+                            if pool[i].is_pool_eligible() && pool[i].epoch == cur_epoch {
+                                i += 1;
+                            } else {
+                                p.push(pool.swap_remove(i));
+                            }
+                        }
+                        if cur_epoch == fresh_epoch
+                            && fresh.is_pool_eligible()
+                            && pool.len() < MAX_UNDERLAY_POOL_LEN
+                        {
+                            pool.push(Arc::clone(&fresh));
+                        }
+                        p
+                    };
+                    drop(pruned);
                 }
-                u
+                Ok((
+                    Box::new(sess) as ProxyStream,
+                    UnderlayHandle::Udp(fresh),
+                    fresh_rx_before,
+                ))
             }
-        };
-
-        let rx_before = underlay.rx_count();
-        let sid = self.alloc_session_id();
-        let sess = underlay.create_session(sid, initial_payload)?;
-        Ok((
-            Box::new(sess) as ProxyStream,
-            UnderlayHandle::Udp(underlay),
-            rx_before,
-        ))
+        }
     }
 }
 
@@ -483,6 +765,20 @@ impl Outbound for MieruOutbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        let drained_tcp: Vec<Arc<TcpUnderlay>> = {
+            let mut pool = self.tcp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pool)
+        };
+        for u in drained_tcp {
+            u.shutdown_if_idle();
+        }
+        let drained_udp: Vec<Arc<UdpUnderlay>> = {
+            let mut pool = self.udp_underlays.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pool)
+        };
+        for u in drained_udp {
+            u.mark_dead_if_idle();
+        }
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
@@ -653,6 +949,15 @@ where
 enum SegmentMeta {
     Session(SessionMeta),
     DataAck(DataAckMeta),
+}
+
+impl SegmentMeta {
+    fn protocol(&self) -> u8 {
+        match self {
+            SegmentMeta::Session(ss) => ss.protocol,
+            SegmentMeta::DataAck(das) => das.protocol,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -841,6 +1146,22 @@ fn is_data_proto(p: u8) -> bool {
     p == PROTO_DATA_C2S || p == PROTO_DATA_S2C || is_low_entropy_proto(p)
 }
 
+fn is_s2c_data_proto(p: u8) -> bool {
+    p == PROTO_DATA_S2C || p == PROTO_DATA_S2C_LOW_ENTROPY
+}
+
+fn is_valid_s2c_proto(p: u8) -> bool {
+    matches!(
+        p,
+        PROTO_OPEN_SESSION_RESP
+            | PROTO_CLOSE_SESSION_REQ
+            | PROTO_CLOSE_SESSION_RESP
+            | PROTO_DATA_S2C
+            | PROTO_ACK_S2C
+            | PROTO_DATA_S2C_LOW_ENTROPY
+    )
+}
+
 fn is_data_ack_proto(p: u8) -> bool {
     is_data_proto(p) || p == PROTO_ACK_C2S || p == PROTO_ACK_S2C
 }
@@ -991,6 +1312,131 @@ fn gen_ascii_padding(max_len: usize) -> Vec<u8> {
 
 // ---- TCP Stream Underlay & Multiplexed Sessions ----
 
+struct SessionRxBudget {
+    queued: AtomicUsize,
+    limit: usize,
+    notify: Notify,
+}
+
+enum ReserveOutcome {
+    Acquired(RxBudgetLease),
+    Closed,
+    TimedOut,
+}
+
+struct RxBudgetLease {
+    budget: Arc<SessionRxBudget>,
+    bytes: usize,
+}
+
+impl Drop for RxBudgetLease {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl SessionRxBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            queued: AtomicUsize::new(0),
+            limit,
+            notify: Notify::new(),
+        })
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut cur = self.queued.load(Ordering::Acquire);
+        loop {
+            // Allow one segment when completely empty so a large segment never deadlocks.
+            if cur > 0 && cur.saturating_add(bytes) > self.limit {
+                return false;
+            }
+            match self.queued.compare_exchange_weak(
+                cur,
+                cur.saturating_add(bytes),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.queued.fetch_sub(bytes, Ordering::AcqRel);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn reserve_until(
+        self: &Arc<Self>,
+        bytes: usize,
+        tx: &mpsc::Sender<TrackedTcpSeg>,
+        deadline: tokio::time::Instant,
+    ) -> ReserveOutcome {
+        if bytes == 0 {
+            return ReserveOutcome::Acquired(RxBudgetLease {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        if self.try_reserve(bytes) {
+            return ReserveOutcome::Acquired(RxBudgetLease {
+                budget: Arc::clone(self),
+                bytes,
+            });
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_reserve(bytes) {
+                return ReserveOutcome::Acquired(RxBudgetLease {
+                    budget: Arc::clone(self),
+                    bytes,
+                });
+            }
+            if tx.is_closed() {
+                return ReserveOutcome::Closed;
+            }
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return ReserveOutcome::Closed,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.try_reserve(bytes) {
+                        return ReserveOutcome::Acquired(RxBudgetLease {
+                            budget: Arc::clone(self),
+                            bytes,
+                        });
+                    }
+                    return ReserveOutcome::TimedOut;
+                }
+            }
+        }
+    }
+}
+
+struct TrackedTcpSeg {
+    meta: SegmentMeta,
+    payload: Vec<u8>,
+    lease: Option<RxBudgetLease>,
+}
+
+#[derive(Clone)]
+struct TcpSessionEntry {
+    tx: mpsc::Sender<TrackedTcpSeg>,
+    budget: Arc<SessionRxBudget>,
+}
+
 enum TcpOutFrame {
     Session(SessionMeta, Vec<u8>),
     Data(DataAckMeta, Vec<u8>),
@@ -1062,7 +1508,7 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
 async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
     mut writer: TcpUnderlayWriter<W>,
     mut rx: mpsc::Receiver<TcpOutFrame>,
-    sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
+    sessions: Arc<RwLock<HashMap<u32, TcpSessionEntry>>>,
     alive: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
@@ -1076,7 +1522,7 @@ async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
         }
         let frame = tokio::select! {
             biased;
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.wait_for(|&v| v) => break,
             f = rx.recv() => match f {
                 Some(frame) => frame,
                 None => break,
@@ -1097,7 +1543,7 @@ async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
         };
         let ok = tokio::select! {
             biased;
-            _ = stop_rx.changed() => false,
+            _ = stop_rx.wait_for(|&v| v) => false,
             timed = tokio::time::timeout(MIERU_TCP_WRITE_TIMEOUT, write_op) => {
                 matches!(timed, Ok(Ok(())))
             }
@@ -1120,7 +1566,7 @@ async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
 }
 
 struct SessionRegGuard {
-    sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
+    sessions: Arc<RwLock<HashMap<u32, TcpSessionEntry>>>,
     session_id: u32,
     armed: bool,
 }
@@ -1137,7 +1583,7 @@ impl Drop for SessionRegGuard {
 struct TcpUnderlay {
     epoch: u32,
     writer_tx: mpsc::Sender<TcpOutFrame>,
-    sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
+    sessions: Arc<RwLock<HashMap<u32, TcpSessionEntry>>>,
     alive: Arc<AtomicBool>,
     evicted: Arc<AtomicBool>,
     last_rx: Arc<AtomicU64>,
@@ -1149,6 +1595,7 @@ struct TcpUnderlay {
 
 impl Drop for TcpUnderlay {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         let _ = self.stop_tx.send(true);
         self.reader_task.abort();
         self.writer_task.abort();
@@ -1160,7 +1607,7 @@ impl TcpUnderlay {
         server: &TargetAddr,
         dial_opts: &DialOptions,
         username: String,
-        hashed_password: [u8; 32],
+        hashed_password: Zeroizing<[u8; 32]>,
         epoch: u32,
     ) -> Result<Arc<Self>> {
         let tcp = dial_tcp_stream(server, dial_opts).await?;
@@ -1180,14 +1627,14 @@ impl TcpUnderlay {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_io_with_epoch(rx, tx, username, hashed_password, 0)
+        Self::from_io_with_epoch(rx, tx, username, Zeroizing::new(hashed_password), 0)
     }
 
     fn from_io_with_epoch<R, W>(
         rx: R,
         tx: W,
         username: String,
-        hashed_password: [u8; 32],
+        hashed_password: Zeroizing<[u8; 32]>,
         epoch: u32,
     ) -> Arc<Self>
     where
@@ -1195,10 +1642,10 @@ impl TcpUnderlay {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let now = unix_now_secs();
-        let keys = derive_time_keys(&hashed_password, now);
+        let keys = Zeroizing::new(derive_time_keys(&hashed_password, now));
         let tx_cipher = MieruCipher::new(keys[1], username.clone(), true);
-        let (writer_tx, writer_rx) = mpsc::channel::<TcpOutFrame>(512);
-        let sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>> =
+        let (writer_tx, writer_rx) = mpsc::channel::<TcpOutFrame>(TCP_WRITER_QUEUE_CAP);
+        let sessions: Arc<RwLock<HashMap<u32, TcpSessionEntry>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let evicted = Arc::new(AtomicBool::new(false));
@@ -1228,7 +1675,7 @@ impl TcpUnderlay {
         let reader_task = tokio::spawn(async move {
             tokio::select! {
                 biased;
-                _ = stop_rx_r.changed() => {}
+                _ = stop_rx_r.wait_for(|&v| v) => {}
                 _ = run_tcp_reader(
                     rx,
                     writer_tx_bg,
@@ -1281,6 +1728,25 @@ impl TcpUnderlay {
         self.evicted.store(true, Ordering::Release);
     }
 
+    fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.evicted.store(true, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        map.clear();
+    }
+
+    fn shutdown_if_idle(&self) -> bool {
+        self.evicted.store(true, Ordering::Release);
+        let map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if !map.is_empty() {
+            return false;
+        }
+        self.alive.store(false, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        true
+    }
+
     fn session_count(&self) -> usize {
         self.sessions.read().map(|m| m.len()).unwrap_or(0)
     }
@@ -1291,13 +1757,20 @@ impl TcpUnderlay {
         initial_payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<MieruTcpSession> {
-        let (rx_tx, rx_rx) = mpsc::channel::<IncomingSeg>(256);
+        let (rx_tx, rx_rx) = mpsc::channel::<TrackedTcpSeg>(TCP_SESSION_RX_CAP);
+        let entry = TcpSessionEntry {
+            tx: rx_tx,
+            budget: SessionRxBudget::new(TCP_SESSION_RX_BYTE_BUDGET),
+        };
         {
             let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            if !self.alive.load(Ordering::Acquire) {
+            if !self.alive.load(Ordering::Acquire)
+                || self.reader_task.is_finished()
+                || self.writer_task.is_finished()
+            {
                 bail!("mieru TCP underlay closed");
             }
-            map.insert(session_id, rx_tx);
+            map.insert(session_id, entry);
         }
         // RAII guard ensures `session_id` is removed on enqueue timeout, error, or future cancellation.
         let mut reg_guard = SessionRegGuard {
@@ -1371,6 +1844,7 @@ impl TcpUnderlay {
             rx: rx_rx,
             rx_buf: Vec::new(),
             rx_pos: 0,
+            rx_lease: None,
             rx_eof: false,
             next_seq,
             write_closed: false,
@@ -1384,11 +1858,11 @@ impl TcpUnderlay {
 async fn run_tcp_reader<R: AsyncRead + Unpin>(
     mut rx: R,
     writer_tx: mpsc::Sender<TcpOutFrame>,
-    sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
+    sessions: Arc<RwLock<HashMap<u32, TcpSessionEntry>>>,
     last_rx: Arc<AtomicU64>,
     rx_count: Arc<AtomicU64>,
     username: String,
-    hashed_password: [u8; 32],
+    hashed_password: Zeroizing<[u8; 32]>,
 ) -> Result<()> {
     let mut recv_cipher: Option<MieruCipher> = None;
     loop {
@@ -1399,15 +1873,19 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
         } else {
             let mut enc = [0u8; MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN];
             rx.read_exact(&mut enc).await?;
-            let keys = derive_time_keys(&hashed_password, unix_now_secs());
+            let keys = Zeroizing::new(derive_time_keys(&hashed_password, unix_now_secs()));
             let (c, plain) = try_decrypt_stateful_init(&keys, username.clone(), &enc)?;
             recv_cipher = Some(c);
             plain
         };
-        last_rx.store(unix_now_secs(), Ordering::Relaxed);
-        rx_count.fetch_add(1, Ordering::Relaxed);
         let cipher = recv_cipher.as_mut().unwrap();
         let meta = decode_metadata(&meta_plain)?;
+        if !is_valid_s2c_proto(meta.protocol()) {
+            bail!(
+                "mieru TCP received unexpected C2S protocol {}",
+                meta.protocol()
+            );
+        }
 
         let (sid, payload) = match &meta {
             SegmentMeta::Session(ss) => {
@@ -1449,6 +1927,10 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
             }
         };
 
+        // Update liveness counters only after metadata, direction, and payload AEAD all pass.
+        last_rx.store(unix_now_secs(), Ordering::Relaxed);
+        rx_count.fetch_add(1, Ordering::Relaxed);
+
         if let SegmentMeta::Session(ss) = &meta
             && ss.protocol == PROTO_CLOSE_SESSION_REQ
         {
@@ -1467,8 +1949,8 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
             ));
         }
 
-        let tx_opt = sessions.read().ok().and_then(|m| m.get(&sid).cloned());
-        if let Some(tx) = tx_opt {
+        let entry_opt = sessions.read().ok().and_then(|m| m.get(&sid).cloned());
+        if let Some(entry) = entry_opt {
             let is_close = matches!(
                 meta,
                 SegmentMeta::Session(SessionMeta {
@@ -1476,16 +1958,48 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
                     ..
                 })
             );
-            let seg = IncomingSeg { meta, payload };
-            match tx.try_send(seg) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let lease = match entry
+                .budget
+                .reserve_until(payload.len(), &entry.tx, deadline)
+                .await
+            {
+                ReserveOutcome::Acquired(l) => Some(l),
+                ReserveOutcome::Closed => {
+                    let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&sid);
+                    continue;
+                }
+                ReserveOutcome::TimedOut => {
+                    let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&sid);
+                    let _ = writer_tx.try_send(TcpOutFrame::Session(
+                        SessionMeta {
+                            protocol: PROTO_CLOSE_SESSION_REQ,
+                            timestamp: 0,
+                            session_id: sid,
+                            seq: 0,
+                            status_code: 0,
+                            payload_len: 0,
+                            suffix_len: 0,
+                        },
+                        Vec::new(),
+                    ));
+                    continue;
+                }
+            };
+            let seg = TrackedTcpSeg {
+                meta,
+                payload,
+                lease,
+            };
+            match entry.tx.try_send(seg) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(seg)) => {
                     // Bounded wait so a single stalled session cannot head-of-line block
                     // all other multiplexed sessions sharing this TCP underlay.
-                    if tokio::time::timeout(Duration::from_secs(5), tx.send(seg))
-                        .await
-                        .is_err()
-                    {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if tokio::time::timeout(rem, entry.tx.send(seg)).await.is_err() {
                         let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
                         map.remove(&sid);
                         let _ = writer_tx.try_send(TcpOutFrame::Session(
@@ -1514,7 +2028,7 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
         } else {
             // Unregistered session still receiving data or openSessionResponse (e.g., if Drop's
             // try_send(closeSessionRequest) was dropped under backpressure): tell server to stop.
-            let should_close = matches!(&meta, SegmentMeta::DataAck(das) if is_data_proto(das.protocol))
+            let should_close = matches!(&meta, SegmentMeta::DataAck(das) if is_s2c_data_proto(das.protocol))
                 || matches!(
                     &meta,
                     SegmentMeta::Session(ss) if ss.protocol == PROTO_OPEN_SESSION_RESP
@@ -1551,9 +2065,10 @@ type TcpFrameReserveFut = Pin<
 struct MieruTcpSession {
     session_id: u32,
     underlay: Arc<TcpUnderlay>,
-    rx: mpsc::Receiver<IncomingSeg>,
+    rx: mpsc::Receiver<TrackedTcpSeg>,
     rx_buf: Vec<u8>,
     rx_pos: usize,
+    rx_lease: Option<RxBudgetLease>,
     rx_eof: bool,
     next_seq: u32,
     write_closed: bool,
@@ -1610,8 +2125,9 @@ impl AsyncRead for MieruTcpSession {
             buf.put_slice(&avail[..n]);
             this.rx_pos += n;
             if this.rx_pos == this.rx_buf.len() {
-                this.rx_buf.clear();
+                this.rx_buf = Vec::new();
                 this.rx_pos = 0;
+                this.rx_lease = None;
             }
             return Poll::Ready(Ok(()));
         }
@@ -1657,10 +2173,11 @@ impl AsyncRead for MieruTcpSession {
                         if n < seg.payload.len() {
                             this.rx_buf = seg.payload;
                             this.rx_pos = n;
+                            this.rx_lease = seg.lease;
                         }
                         return Poll::Ready(Ok(()));
                     }
-                    _ => {
+                    SegmentMeta::Session(ss) if ss.protocol == PROTO_OPEN_SESSION_RESP => {
                         if seg.payload.is_empty() {
                             continue;
                         }
@@ -1669,9 +2186,24 @@ impl AsyncRead for MieruTcpSession {
                         if n < seg.payload.len() {
                             this.rx_buf = seg.payload;
                             this.rx_pos = n;
+                            this.rx_lease = seg.lease;
                         }
                         return Poll::Ready(Ok(()));
                     }
+                    SegmentMeta::DataAck(das) if is_s2c_data_proto(das.protocol) => {
+                        if seg.payload.is_empty() {
+                            continue;
+                        }
+                        let n = seg.payload.len().min(buf.remaining());
+                        buf.put_slice(&seg.payload[..n]);
+                        if n < seg.payload.len() {
+                            this.rx_buf = seg.payload;
+                            this.rx_pos = n;
+                            this.rx_lease = seg.lease;
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                    _ => continue,
                 },
             }
         }
@@ -1808,14 +2340,14 @@ impl AsyncWrite for MieruTcpSession {
 
 struct CachedEpochKeys {
     epoch: u64,
-    keys: [[u8; 32]; 3],
+    keys: Zeroizing<[[u8; 32]; 3]>,
 }
 
 struct UdpUnderlay {
     epoch: u32,
     sock: Arc<UdpSocket>,
     username: String,
-    hashed_password: [u8; 32],
+    hashed_password: Zeroizing<[u8; 32]>,
     mtu: usize,
     key_cache: std::sync::Mutex<CachedEpochKeys>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
@@ -1823,11 +2355,14 @@ struct UdpUnderlay {
     evicted: Arc<AtomicBool>,
     last_rx: Arc<AtomicU64>,
     rx_count: Arc<AtomicU64>,
+    stop_tx: watch::Sender<bool>,
     reader_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for UdpUnderlay {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.stop_tx.send(true);
         self.reader_task.abort();
     }
 }
@@ -1837,14 +2372,14 @@ impl UdpUnderlay {
         server: &TargetAddr,
         dial_opts: &DialOptions,
         username: String,
-        hashed_password: [u8; 32],
+        hashed_password: Zeroizing<[u8; 32]>,
         mtu: usize,
         epoch: u32,
     ) -> Result<Arc<Self>> {
         let (sock, _) = connect_udp_with_fallback(server, dial_opts).await?;
         let sock_ref = socket2::SockRef::from(&sock);
-        let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
-        let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(UDP_SOCK_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(UDP_SOCK_BUF_BYTES);
         Ok(Self::from_socket_with_epoch(
             sock,
             username,
@@ -1861,13 +2396,13 @@ impl UdpUnderlay {
         hashed_password: [u8; 32],
         mtu: usize,
     ) -> Arc<Self> {
-        Self::from_socket_with_epoch(sock, username, hashed_password, mtu, 0)
+        Self::from_socket_with_epoch(sock, username, Zeroizing::new(hashed_password), mtu, 0)
     }
 
     fn from_socket_with_epoch(
         sock: UdpSocket,
         username: String,
-        hashed_password: [u8; 32],
+        hashed_password: Zeroizing<[u8; 32]>,
         mtu: usize,
         epoch: u32,
     ) -> Arc<Self> {
@@ -1875,7 +2410,7 @@ impl UdpUnderlay {
         let now = unix_now_secs();
         let key_cache = std::sync::Mutex::new(CachedEpochKeys {
             epoch: round_time_2min(now),
-            keys: derive_time_keys(&hashed_password, now),
+            keys: Zeroizing::new(derive_time_keys(&hashed_password, now)),
         });
         let sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -1883,21 +2418,34 @@ impl UdpUnderlay {
         let evicted = Arc::new(AtomicBool::new(false));
         let last_rx = Arc::new(AtomicU64::new(now));
         let rx_count = Arc::new(AtomicU64::new(0));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
 
         let sock_bg = Arc::clone(&sock);
         let sessions_bg = Arc::clone(&sessions);
         let alive_bg = Arc::clone(&alive);
         let last_rx_bg = Arc::clone(&last_rx);
         let rx_count_bg = Arc::clone(&rx_count);
+        let stop_tx_bg = stop_tx.clone();
         let username_bg = username.clone();
+        let hashed_pw_bg = hashed_password.clone();
         let reader_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_535];
+            let mut buf = vec![0u8; UDP_RECV_SCRATCH_LEN];
             let init_now = unix_now_secs();
             let mut rx_epoch = round_time_2min(init_now);
-            let mut rx_keys = derive_time_keys(&hashed_password, init_now);
+            let mut rx_keys = Zeroizing::new(derive_time_keys(&hashed_pw_bg, init_now));
             loop {
-                let Ok(n) = sock_bg.recv(&mut buf).await else {
+                if *stop_rx.borrow() {
                     break;
+                }
+                let n = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&v| v) => break,
+                    res = sock_bg.recv(&mut buf) => match res {
+                        Ok(n) => n,
+                        #[cfg(windows)]
+                        Err(e) if e.raw_os_error() == Some(10040) => continue,
+                        Err(_) => break,
+                    }
                 };
                 if n < MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN {
                     continue;
@@ -1906,21 +2454,23 @@ impl UdpUnderlay {
                 let cur_epoch = round_time_2min(rx_now);
                 if cur_epoch != rx_epoch {
                     rx_epoch = cur_epoch;
-                    rx_keys = derive_time_keys(&hashed_password, rx_now);
+                    rx_keys = Zeroizing::new(derive_time_keys(&hashed_pw_bg, rx_now));
                 }
                 let meta_end = MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN;
-                let Ok((win_key, nonce, meta_plain)) =
+                let Ok((win_key_raw, nonce, meta_plain)) =
                     try_decrypt_stateless(&rx_keys, &buf[..meta_end])
                 else {
                     continue;
                 };
-                last_rx_bg.store(rx_now, Ordering::Relaxed);
-                rx_count_bg.fetch_add(1, Ordering::Relaxed);
+                let win_key = Zeroizing::new(win_key_raw);
                 let Ok(meta) = decode_metadata(&meta_plain) else {
                     continue;
                 };
+                if !is_valid_s2c_proto(meta.protocol()) {
+                    continue;
+                }
                 let rem = &buf[meta_end..n];
-                let dec_cipher = MieruCipher::new(win_key, String::new(), false);
+                let dec_cipher = MieruCipher::new(*win_key, String::new(), false);
 
                 let parsed = match &meta {
                     SegmentMeta::Session(ss) => {
@@ -1943,6 +2493,9 @@ impl UdpUnderlay {
                         (ss.session_id, payload)
                     }
                     SegmentMeta::DataAck(das) => {
+                        if das.payload_len as usize > MAX_UDP_INCOMING_PAYLOAD {
+                            continue;
+                        }
                         let p1 = das.prefix_len as usize;
                         let need = if das.payload_len > 0 {
                             das.payload_len as usize + MIERU_TAG_LEN
@@ -1976,6 +2529,11 @@ impl UdpUnderlay {
                     }
                 };
 
+                // Update liveness counters only after metadata, S2C direction, size bounds,
+                // and payload AEAD verification all succeed.
+                last_rx_bg.store(rx_now, Ordering::Relaxed);
+                rx_count_bg.fetch_add(1, Ordering::Relaxed);
+
                 let (sid, payload) = parsed;
                 let tx_opt = sessions_bg.read().ok().and_then(|m| m.get(&sid).cloned());
                 if let Some(tx) = tx_opt {
@@ -1990,7 +2548,7 @@ impl UdpUnderlay {
                         SegmentMeta::Session(ss) if ss.protocol == PROTO_OPEN_SESSION_RESP => {
                             Some(PROTO_CLOSE_SESSION_REQ)
                         }
-                        SegmentMeta::DataAck(das) if is_data_proto(das.protocol) => {
+                        SegmentMeta::DataAck(das) if is_s2c_data_proto(das.protocol) => {
                             Some(PROTO_CLOSE_SESSION_REQ)
                         }
                         _ => None,
@@ -2007,7 +2565,7 @@ impl UdpUnderlay {
                         };
                         let plain_reply = reply_meta.marshal();
                         let mut reply_cipher =
-                            MieruCipher::new(win_key, username_bg.clone(), false);
+                            MieruCipher::new(*win_key, username_bg.clone(), false);
                         let mut wire = Vec::with_capacity(PACKET_OVERHEAD);
                         if reply_cipher.encrypt(&plain_reply, &mut wire).is_ok() {
                             let _ = sock_bg.try_send(&wire);
@@ -2016,9 +2574,9 @@ impl UdpUnderlay {
                 }
             }
             alive_bg.store(false, Ordering::Release);
-            if let Ok(mut map) = sessions_bg.write() {
-                map.clear();
-            }
+            let _ = stop_tx_bg.send(true);
+            let mut map = sessions_bg.write().unwrap_or_else(|e| e.into_inner());
+            map.clear();
         });
 
         Arc::new(Self {
@@ -2033,6 +2591,7 @@ impl UdpUnderlay {
             evicted,
             last_rx,
             rx_count,
+            stop_tx,
             reader_task,
         })
     }
@@ -2059,21 +2618,36 @@ impl UdpUnderlay {
 
     fn mark_dead(&self) {
         self.alive.store(false, Ordering::Release);
+        self.evicted.store(true, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        map.clear();
+    }
+
+    fn mark_dead_if_idle(&self) -> bool {
+        self.evicted.store(true, Ordering::Release);
+        let map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if !map.is_empty() {
+            return false;
+        }
+        self.alive.store(false, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        true
     }
 
     fn session_count(&self) -> usize {
         self.sessions.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    fn current_tx_key(&self) -> [u8; 32] {
+    fn current_tx_key(&self) -> Zeroizing<[u8; 32]> {
         let now = unix_now_secs();
         let epoch = round_time_2min(now);
         let mut guard = self.key_cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.epoch != epoch {
             guard.epoch = epoch;
-            guard.keys = derive_time_keys(&self.hashed_password, now);
+            guard.keys = Zeroizing::new(derive_time_keys(&self.hashed_password, now));
         }
-        guard.keys[1]
+        Zeroizing::new(guard.keys[1])
     }
 
     async fn send_session_seg(&self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
@@ -2086,7 +2660,8 @@ impl UdpUnderlay {
         meta.suffix_len = pad.len() as u8;
         let plain_meta = meta.marshal();
 
-        let mut cipher = MieruCipher::new(self.current_tx_key(), self.username.clone(), false);
+        let tx_key = self.current_tx_key();
+        let mut cipher = MieruCipher::new(*tx_key, self.username.clone(), false);
         let mut wire = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad.len());
         let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
         if !payload.is_empty() {
@@ -2107,7 +2682,8 @@ impl UdpUnderlay {
         meta.suffix_len = pad2.len() as u8;
         let plain_meta = meta.marshal();
 
-        let mut cipher = MieruCipher::new(self.current_tx_key(), self.username.clone(), false);
+        let tx_key = self.current_tx_key();
+        let mut cipher = MieruCipher::new(*tx_key, self.username.clone(), false);
         let mut wire =
             Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad1.len() + pad2.len());
         let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
@@ -2125,13 +2701,16 @@ impl UdpUnderlay {
         session_id: u32,
         initial_payload: Vec<u8>,
     ) -> Result<MieruUdpSession> {
-        let (net_tx, net_rx) = mpsc::channel::<IncomingSeg>(1024);
+        let (net_tx, net_rx) = mpsc::channel::<IncomingSeg>(UDP_NET_RX_CAP);
         {
             let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Ordering::Acquire) || self.reader_task.is_finished() {
+                bail!("mieru UDP underlay closed");
+            }
             map.insert(session_id, net_tx);
         }
-        let (app_tx, app_tx_rx) = mpsc::channel::<UdpAppMsg>(128);
-        let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (app_tx, app_tx_rx) = mpsc::channel::<UdpAppMsg>(UDP_APP_TX_CAP);
+        let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(UDP_APP_RX_CAP);
         let (drop_tx, drop_rx) = oneshot::channel::<()>();
         let tx_failed = Arc::new(AtomicBool::new(false));
         let tx_failed_bg = Arc::clone(&tx_failed);
@@ -2228,7 +2807,9 @@ async fn run_udp_session_engine(
     let mut srtt_ms: f64 = 120.0;
     let mut send_buf: BTreeMap<u32, PendingUdpSeg> = BTreeMap::new();
     let mut recv_buf: BTreeMap<u32, (u8, Vec<u8>)> = BTreeMap::new();
+    let mut recv_buf_bytes: usize = 0;
     let mut ready_rx: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut ready_rx_bytes: usize = 0;
     let mut flush_waiters: Vec<(u32, oneshot::Sender<()>)> = Vec::new();
     let mut immediate_ack = false;
     let mut ack_due_at: Option<Instant> = None;
@@ -2288,6 +2869,7 @@ async fn run_udp_session_engine(
         |session_dropped: &mut bool,
          drop_started: &mut Option<Instant>,
          ready_rx: &mut VecDeque<Vec<u8>>,
+         ready_rx_bytes: &mut usize,
          app_tx_rx: &mut mpsc::Receiver<UdpAppMsg>,
          app_tx_closed: &mut bool,
          next_send: &mut u32,
@@ -2298,6 +2880,7 @@ async fn run_udp_session_engine(
             *session_dropped = true;
             drop_started.get_or_insert_with(Instant::now);
             ready_rx.clear();
+            *ready_rx_bytes = 0;
             while let Ok(msg) = app_tx_rx.try_recv() {
                 match msg {
                     UdpAppMsg::Data(data) => {
@@ -2326,6 +2909,7 @@ async fn run_udp_session_engine(
                 match app_rx_tx.try_reserve() {
                     Ok(permit) => {
                         if let Some(pkt) = ready_rx.pop_front() {
+                            ready_rx_bytes = ready_rx_bytes.saturating_sub(pkt.len());
                             permit.send(pkt);
                         }
                     }
@@ -2335,6 +2919,7 @@ async fn run_udp_session_engine(
                             &mut session_dropped,
                             &mut drop_started,
                             &mut ready_rx,
+                            &mut ready_rx_bytes,
                             &mut app_tx_rx,
                             &mut app_tx_closed,
                             &mut next_send,
@@ -2367,10 +2952,19 @@ async fn run_udp_session_engine(
 
         let cur_window = || -> u16 {
             let occ = recv_buf.len().saturating_add(ready_rx.len());
-            let w = MAX_UDP_WINDOW.saturating_sub(occ.min(u16::MAX as usize) as u16);
+            let total_rx_bytes = recv_buf_bytes.saturating_add(ready_rx_bytes);
+            let w = if total_rx_bytes >= MAX_UDP_SESSION_RX_BYTES {
+                0
+            } else {
+                MAX_UDP_WINDOW.saturating_sub(occ.min(u16::MAX as usize) as u16)
+            };
             // If we have an out-of-order hole in recv_buf, advertise at least 1 so
             // the peer can always retransmit the missing unack_seq segment.
-            if w == 0 && !recv_buf.is_empty() && ready_rx.len() < (MAX_UDP_WINDOW as usize) {
+            if w == 0
+                && !recv_buf.is_empty()
+                && ready_rx.len() < MAX_UDP_RECV_BUF
+                && ready_rx_bytes < MAX_UDP_SESSION_RX_BYTES
+            {
                 1
             } else {
                 w
@@ -2585,8 +3179,9 @@ async fn run_udp_session_engine(
             bail!("mieru UDP session {session_id} idle timeout");
         }
 
-        let can_accept_app =
-            !session_dropped && !app_tx_closed && send_buf.len() < remote_window.clamp(1, 256);
+        let can_accept_app = !session_dropped
+            && !app_tx_closed
+            && send_buf.len() < remote_window.clamp(1, MAX_UDP_WINDOW as usize);
 
         // Compute dynamic next wake deadline from active timers (zero idle timer churn on MIPS).
         // Only armed/in-flight timers are included so unsent window-blocked segments or already-expired
@@ -2631,6 +3226,7 @@ async fn run_udp_session_engine(
                     &mut session_dropped,
                     &mut drop_started,
                     &mut ready_rx,
+                    &mut ready_rx_bytes,
                     &mut app_tx_rx,
                     &mut app_tx_closed,
                     &mut next_send,
@@ -2644,6 +3240,7 @@ async fn run_udp_session_engine(
                 match permit_res {
                     Ok(permit) => {
                         if let Some(pkt) = ready_rx.pop_front() {
+                            ready_rx_bytes = ready_rx_bytes.saturating_sub(pkt.len());
                             permit.send(pkt);
                         }
                     }
@@ -2652,6 +3249,7 @@ async fn run_udp_session_engine(
                             &mut session_dropped,
                             &mut drop_started,
                             &mut ready_rx,
+                            &mut ready_rx_bytes,
                             &mut app_tx_rx,
                             &mut app_tx_closed,
                             &mut next_send,
@@ -2702,16 +3300,25 @@ async fn run_udp_session_engine(
                                 }
                                 // Always accept exact next_recv (unless ready_rx itself is full) so a
                                 // full out-of-order recv_buf can never deadlock waiting for next_recv.
+                                let plen = seg.payload.len();
                                 let accept = if ss.seq == next_recv {
                                     ready_rx.len() < MAX_UDP_RECV_BUF
+                                        && (ready_rx.is_empty()
+                                            || ready_rx_bytes.saturating_add(plen)
+                                                <= MAX_UDP_SESSION_RX_BYTES)
                                 } else {
                                     seq_gt(ss.seq, next_recv)
                                         && ss.seq.wrapping_sub(next_recv) < MAX_UDP_RECV_BUF as u32
                                         && recv_buf.len().saturating_add(ready_rx.len())
                                             < MAX_UDP_RECV_BUF
+                                        && recv_buf_bytes
+                                            .saturating_add(ready_rx_bytes)
+                                            .saturating_add(plen)
+                                            <= MAX_UDP_SESSION_RX_BYTES
                                 };
-                                if accept {
-                                    recv_buf.entry(ss.seq).or_insert((ss.protocol, seg.payload));
+                                if accept && let Entry::Vacant(v) = recv_buf.entry(ss.seq) {
+                                    recv_buf_bytes = recv_buf_bytes.saturating_add(plen);
+                                    v.insert((ss.protocol, seg.payload));
                                 }
                                 immediate_ack = true;
                                 saw_data_or_session = true;
@@ -2733,6 +3340,12 @@ async fn run_udp_session_engine(
                             _ => {}
                         },
                         SegmentMeta::DataAck(das) => {
+                            if !matches!(
+                                das.protocol,
+                                PROTO_DATA_S2C | PROTO_ACK_S2C | PROTO_DATA_S2C_LOW_ENTROPY
+                            ) {
+                                continue;
+                            }
                             if !open_acked {
                                 open_acked = true;
                                 send_buf.remove(&0);
@@ -2766,21 +3379,30 @@ async fn run_udp_session_engine(
                                 }
                             }
 
-                            if is_data_proto(das.protocol) {
+                            if is_s2c_data_proto(das.protocol) {
                                 saw_data_or_session = true;
                                 if seq_gt(das.seq, next_recv) {
                                     saw_out_of_order = true;
                                 }
+                                let plen = seg.payload.len();
                                 let accept = if das.seq == next_recv {
                                     ready_rx.len() < MAX_UDP_RECV_BUF
+                                        && (ready_rx.is_empty()
+                                            || ready_rx_bytes.saturating_add(plen)
+                                                <= MAX_UDP_SESSION_RX_BYTES)
                                 } else {
                                     seq_gt(das.seq, next_recv)
                                         && das.seq.wrapping_sub(next_recv) < MAX_UDP_RECV_BUF as u32
                                         && recv_buf.len().saturating_add(ready_rx.len())
                                             < MAX_UDP_RECV_BUF
+                                        && recv_buf_bytes
+                                            .saturating_add(ready_rx_bytes)
+                                            .saturating_add(plen)
+                                            <= MAX_UDP_SESSION_RX_BYTES
                                 };
-                                if accept {
-                                    recv_buf.entry(das.seq).or_insert((das.protocol, seg.payload));
+                                if accept && let Entry::Vacant(v) = recv_buf.entry(das.seq) {
+                                    recv_buf_bytes = recv_buf_bytes.saturating_add(plen);
+                                    v.insert((das.protocol, seg.payload));
                                 }
                             }
                         }
@@ -2788,8 +3410,10 @@ async fn run_udp_session_engine(
 
                     // Drain contiguous received segments in strict sequence order into ready_rx
                     while let Some((_, payload)) = recv_buf.remove(&next_recv) {
+                        recv_buf_bytes = recv_buf_bytes.saturating_sub(payload.len());
                         next_recv = next_recv.wrapping_add(1);
                         if !payload.is_empty() && !session_dropped {
+                            ready_rx_bytes = ready_rx_bytes.saturating_add(payload.len());
                             ready_rx.push_back(payload);
                         }
                     }
@@ -2863,7 +3487,7 @@ fn enqueue_udp_data(
             session_id,
             seq,
             unack_seq: next_recv,
-            window_size: MAX_UDP_WINDOW.saturating_sub(recv_buf_len as u16),
+            window_size: MAX_UDP_WINDOW.saturating_sub(recv_buf_len.min(u16::MAX as usize) as u16),
             fragment: frag_rem,
             prefix_len: 0,
             payload_len: chunk.len() as u16,
@@ -2931,7 +3555,7 @@ impl AsyncRead for MieruUdpSession {
             buf.put_slice(&avail[..n]);
             this.rx_pos += n;
             if this.rx_pos == this.rx_buf.len() {
-                this.rx_buf.clear();
+                this.rx_buf = Vec::new();
                 this.rx_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -3882,5 +4506,388 @@ mod tests {
         assert_eq!(mob.ports.pick(1), 10072);
         assert_eq!(mob.ports.pick(2), 10073);
         assert_eq!(mob.ports.pick(3), 10071);
+    }
+
+    #[tokio::test]
+    async fn mieru_tcp_rejects_reflected_c2s_packet_without_bumping_rx_count() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hpw = hash_password(b"reflect-pass", b"alice");
+        let keys = derive_time_keys(&hpw, unix_now_secs());
+        let underlay = TcpUnderlay::from_io(cr, cw, "alice".to_string(), hpw);
+
+        let mut sess = underlay
+            .create_session(101, b"init".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        // Simulate reflection attack: attacker sends a valid-key C2S data frame back to client.
+        let reflected = DataAckMeta {
+            protocol: PROTO_DATA_C2S,
+            low_entropy_mode: 0,
+            timestamp: 0,
+            session_id: 101,
+            seq: 1,
+            unack_seq: 0,
+            window_size: 64,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 9,
+            suffix_len: 0,
+            low_entropy_mask: 0,
+            extracted_payload_len: 0,
+            low_entropy_mask_rotation: 0,
+        };
+        let mut srv_cipher = MieruCipher::new(keys[1], String::new(), true);
+        let mut wire = Vec::new();
+        srv_cipher.encrypt(&reflected.marshal(), &mut wire).unwrap();
+        srv_cipher.encrypt(b"reflected", &mut wire).unwrap();
+        server_io.write_all(&wire).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut buf = [0u8; 32];
+        let err = tokio::time::timeout(Duration::from_secs(2), sess.read(&mut buf))
+            .await
+            .unwrap()
+            .expect_err(
+                "reflected C2S TCP frame must tear down underlay instead of delivering data",
+            );
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            underlay.rx_count(),
+            0,
+            "reflected C2S TCP frame must not increment rx_count"
+        );
+    }
+
+    #[tokio::test]
+    async fn mieru_udp_drops_reflected_c2s_and_oversized_without_bumping_rx_count() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_sock.connect(srv_addr).await.unwrap();
+
+        let hpw = hash_password(b"udp-reflect", b"bob");
+        let keys = derive_time_keys(&hpw, unix_now_secs());
+        let underlay = UdpUnderlay::from_socket(cli_sock, "bob".to_string(), hpw, 1400);
+        let mut sess = underlay.create_session(202, b"open".to_vec()).unwrap();
+
+        let (peer, _, _) = udp_test_recv_seg(&srv_sock, &keys).await;
+
+        // 1. Reflected C2S openSessionRequest, dataClientToServer, ackClientToServer
+        udp_test_send_session(
+            &srv_sock,
+            peer,
+            keys[1],
+            SessionMeta {
+                protocol: PROTO_OPEN_SESSION_REQ,
+                timestamp: 0,
+                session_id: 202,
+                seq: 0,
+                status_code: 0,
+                payload_len: 0,
+                suffix_len: 0,
+            },
+            b"bad-open",
+        )
+        .await;
+        udp_test_send_data(
+            &srv_sock,
+            peer,
+            keys[1],
+            DataAckMeta {
+                protocol: PROTO_DATA_C2S,
+                low_entropy_mode: 0,
+                timestamp: 0,
+                session_id: 202,
+                seq: 0,
+                unack_seq: 1,
+                window_size: 64,
+                fragment: 0,
+                prefix_len: 0,
+                payload_len: 0,
+                suffix_len: 0,
+                low_entropy_mask: 0,
+                extracted_payload_len: 0,
+                low_entropy_mask_rotation: 0,
+            },
+            b"reflected-c2s",
+        )
+        .await;
+        udp_test_send_data(
+            &srv_sock,
+            peer,
+            keys[1],
+            DataAckMeta {
+                protocol: PROTO_ACK_C2S,
+                low_entropy_mode: 0,
+                timestamp: 0,
+                session_id: 202,
+                seq: 0,
+                unack_seq: 1,
+                window_size: 64,
+                fragment: 0,
+                prefix_len: 0,
+                payload_len: 0,
+                suffix_len: 0,
+                low_entropy_mask: 0,
+                extracted_payload_len: 0,
+                low_entropy_mask_rotation: 0,
+            },
+            &[],
+        )
+        .await;
+        // 2. Oversized S2C UDP segment (> MAX_UDP_INCOMING_PAYLOAD)
+        let big_payload = vec![0x42u8; MAX_UDP_INCOMING_PAYLOAD + 16];
+        udp_test_send_data(
+            &srv_sock,
+            peer,
+            keys[1],
+            DataAckMeta {
+                protocol: PROTO_DATA_S2C,
+                low_entropy_mode: 0,
+                timestamp: 0,
+                session_id: 202,
+                seq: 1,
+                unack_seq: 1,
+                window_size: 64,
+                fragment: 0,
+                prefix_len: 0,
+                payload_len: 0,
+                suffix_len: 0,
+                low_entropy_mask: 0,
+                extracted_payload_len: 0,
+                low_entropy_mask_rotation: 0,
+            },
+            &big_payload,
+        )
+        .await;
+        // 2b. Oversized raw UDP datagram (> UDP_RECV_SCRATCH_LEN) must be discarded without tearing
+        // down the underlay (including Windows WSAEMSGSIZE = 10040).
+        let huge_dgram = vec![0x99u8; UDP_RECV_SCRATCH_LEN + 512];
+        srv_sock.send_to(&huge_dgram, peer).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            underlay.is_alive(),
+            "oversized UDP datagram (> UDP_RECV_SCRATCH_LEN) must not tear down UdpUnderlay"
+        );
+        assert_eq!(
+            underlay.rx_count(),
+            0,
+            "reflected C2S and oversized UDP packets must not bump rx_count"
+        );
+
+        // 3. Valid S2C openSessionResponse + dataServerToClient must still work cleanly.
+        udp_test_send_session(
+            &srv_sock,
+            peer,
+            keys[1],
+            SessionMeta {
+                protocol: PROTO_OPEN_SESSION_RESP,
+                timestamp: 0,
+                session_id: 202,
+                seq: 0,
+                status_code: 0,
+                payload_len: 0,
+                suffix_len: 0,
+            },
+            &[],
+        )
+        .await;
+        udp_test_send_data(
+            &srv_sock,
+            peer,
+            keys[1],
+            DataAckMeta {
+                protocol: PROTO_DATA_S2C,
+                low_entropy_mode: 0,
+                timestamp: 0,
+                session_id: 202,
+                seq: 1,
+                unack_seq: 1,
+                window_size: 64,
+                fragment: 0,
+                prefix_len: 0,
+                payload_len: 0,
+                suffix_len: 0,
+                low_entropy_mask: 0,
+                extracted_payload_len: 0,
+                low_entropy_mask_rotation: 0,
+            },
+            b"valid-s2c",
+        )
+        .await;
+
+        let mut got = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(2), sess.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"valid-s2c");
+        assert!(underlay.rx_count() >= 2);
+    }
+
+    #[tokio::test]
+    async fn mieru_udp_mark_dead_stops_reader_clears_sessions_and_blocks_create() {
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_sock.connect(srv_addr).await.unwrap();
+
+        let hpw = hash_password(b"udp-dead", b"bob");
+        let underlay = UdpUnderlay::from_socket(cli_sock, "bob".to_string(), hpw, 1400);
+        let mut sess = underlay.create_session(303, b"open".to_vec()).unwrap();
+        assert_eq!(underlay.session_count(), 1);
+
+        underlay.mark_dead();
+        assert!(!underlay.is_alive());
+        assert_eq!(underlay.session_count(), 0);
+        assert!(
+            underlay.create_session(304, b"new".to_vec()).is_err(),
+            "dead UdpUnderlay must reject new session registration"
+        );
+
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), sess.read(&mut buf))
+            .await
+            .unwrap()
+            .expect_err("mark_dead must immediately fail active UDP session");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+        // Reader task should exit promptly via watch stop signal.
+        for _ in 0..40 {
+            if underlay.reader_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            underlay.reader_task.is_finished(),
+            "mark_dead must stop UdpUnderlay reader_task"
+        );
+    }
+
+    #[tokio::test]
+    async fn mieru_rx_buf_deallocates_when_drained_and_network_change_drains_pool() {
+        // 1. TCP session rx_buf deallocates capacity and releases byte budget when drained.
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hpw = hash_password(b"buf-pass", b"alice");
+        let keys = derive_time_keys(&hpw, unix_now_secs());
+        let underlay = TcpUnderlay::from_io(cr, cw, "alice".to_string(), hpw);
+        let mut sess = underlay
+            .create_session(404, b"hi".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let budget = {
+            let map = underlay.sessions.read().unwrap();
+            Arc::clone(&map.get(&404).unwrap().budget)
+        };
+
+        let payload = vec![0x5Au8; 4096];
+        let meta = DataAckMeta {
+            protocol: PROTO_DATA_S2C,
+            low_entropy_mode: 0,
+            timestamp: 0,
+            session_id: 404,
+            seq: 1,
+            unack_seq: 0,
+            window_size: 64,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: payload.len() as u16,
+            suffix_len: 0,
+            low_entropy_mask: 0,
+            extracted_payload_len: 0,
+            low_entropy_mask_rotation: 0,
+        };
+        let mut srv_cipher = MieruCipher::new(keys[1], String::new(), true);
+        let mut wire = Vec::new();
+        srv_cipher.encrypt(&meta.marshal(), &mut wire).unwrap();
+        srv_cipher.encrypt(&payload, &mut wire).unwrap();
+        server_io.write_all(&wire).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut head = [0u8; 16];
+        sess.read_exact(&mut head).await.unwrap();
+        assert!(sess.rx_buf.capacity() >= 4096);
+        assert_eq!(budget.queued.load(Ordering::Acquire), 4096);
+
+        let mut tail = vec![0u8; 4096 - 16];
+        sess.read_exact(&mut tail).await.unwrap();
+        assert_eq!(
+            sess.rx_buf.capacity(),
+            0,
+            "TCP rx_buf must deallocate when drained"
+        );
+        assert_eq!(
+            budget.queued.load(Ordering::Acquire),
+            0,
+            "TCP SessionRxBudget must return to 0 after draining rx_buf"
+        );
+        drop(sess);
+
+        // 2. on_network_change drains and shuts down idle pooled TCP & UDP underlays.
+        let cfg_json = r#"{
+            "outbounds": [{
+                "type": "mieru",
+                "tag": "m-netchg",
+                "server": "127.0.0.1",
+                "server_port": 10080,
+                "transport": "TCP",
+                "username": "alice",
+                "password": "secret"
+            }]
+        }"#;
+        let cfg = awgm_proto::Config::from_json_str(cfg_json).unwrap();
+        let ob = MieruOutbound::from_config(&cfg.outbounds[0], DialOptions::default()).unwrap();
+
+        let (a, _b) = tokio::io::duplex(4096);
+        let (ar, aw) = tokio::io::split(a);
+        let idle_tcp = TcpUnderlay::from_io(ar, aw, "alice".to_string(), hpw);
+        let (a2, _b2) = tokio::io::duplex(4096);
+        let (ar2, aw2) = tokio::io::split(a2);
+        let active_tcp = TcpUnderlay::from_io(ar2, aw2, "alice".to_string(), hpw);
+        let _active_tcp_sess = active_tcp
+            .create_session(505, b"hi".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let us1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let us2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        us1.connect(us2.local_addr().unwrap()).await.unwrap();
+        let idle_udp = UdpUnderlay::from_socket(us1, "alice".to_string(), hpw, 1400);
+
+        let us3 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let us4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        us3.connect(us4.local_addr().unwrap()).await.unwrap();
+        let active_udp = UdpUnderlay::from_socket(us3, "alice".to_string(), hpw, 1400);
+        let _active_udp_sess = active_udp.create_session(506, b"hi".to_vec()).unwrap();
+
+        {
+            let mut tp = ob.tcp_underlays.lock().unwrap();
+            tp.push(Arc::clone(&idle_tcp));
+            tp.push(Arc::clone(&active_tcp));
+        }
+        {
+            let mut up = ob.udp_underlays.lock().unwrap();
+            up.push(Arc::clone(&idle_udp));
+            up.push(Arc::clone(&active_udp));
+        }
+
+        ob.on_network_change();
+        assert!(ob.tcp_underlays.lock().unwrap().is_empty());
+        assert!(ob.udp_underlays.lock().unwrap().is_empty());
+        assert!(!idle_tcp.is_alive());
+        assert!(!idle_udp.is_alive());
+        assert!(
+            active_tcp.is_alive() && !active_tcp.is_pool_eligible(),
+            "active TCP underlay must be evicted from pool without killing its live session"
+        );
+        assert!(
+            active_udp.is_alive() && !active_udp.is_pool_eligible(),
+            "active UDP underlay must be evicted from pool without killing its live session"
+        );
     }
 }

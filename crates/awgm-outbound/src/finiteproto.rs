@@ -24,7 +24,8 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
+use zeroize::Zeroizing;
 
 use awgm_crypto::random_bytes;
 use awgm_proto::config::{OutboundConfig, TlsConfig, validate_finiteproto_v2_fields};
@@ -58,6 +59,7 @@ const FP_DOWN_CHUNK_HEAD: u32 = 2048;
 const FP_UP_CHUNK_BODY: usize = 65_536;
 const FP_UP_CHUNK_HEADER: usize = 2048;
 const MAX_POOL_CONNS: usize = 24;
+const MAX_CONCURRENT_CLOSE_RPCS: usize = 8;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(35);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_LINE_LEN: usize = 8192;
@@ -67,24 +69,12 @@ const BACKPRESSURE_RETRIES: usize = 16;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Secret key wrapper that wipes key material on drop without adding crate dependencies.
-struct FpSecret([u8; 32]);
+/// Secret key wrapper that wipes key material on drop via `zeroize::Zeroizing`.
+struct FpSecret(Zeroizing<[u8; 32]>);
 
 impl FpSecret {
     fn as_bytes(&self) -> &[u8; 32] {
         &self.0
-    }
-}
-
-impl Drop for FpSecret {
-    fn drop(&mut self) {
-        for b in &mut self.0 {
-            // SAFETY: `b` points to valid, exclusively-owned memory inside `self.0`.
-            unsafe {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -261,7 +251,6 @@ struct FpParsedResp {
     status: u8,
     flags: u8,
     sid: [u8; 16],
-    #[allow(dead_code)]
     acked_up_offset: u64,
     down_offset_start: u64,
     down_offset_end: u64,
@@ -408,6 +397,7 @@ struct FpClientShared {
     /// never exposes a torn `(Post, locked=true)` state.
     method_state: AtomicU8,
     pool: AsyncMutex<VecDeque<BufferedConn>>,
+    close_sem: Arc<Semaphore>,
 }
 
 impl FpClientShared {
@@ -437,6 +427,12 @@ impl FpClientShared {
         let now = Instant::now();
         {
             let mut pool = self.pool.lock().await;
+            while pool
+                .front()
+                .is_some_and(|c| now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL)
+            {
+                pool.pop_front();
+            }
             while let Some(conn) = pool.pop_back() {
                 if now.saturating_duration_since(conn.last_used) <= POOL_IDLE_TTL {
                     return Ok((conn, true));
@@ -452,11 +448,19 @@ impl FpClientShared {
         if conn.pos < conn.buf.len() {
             return;
         }
-        conn.last_used = Instant::now();
+        let now = Instant::now();
+        conn.last_used = now;
         let mut pool = self.pool.lock().await;
-        if pool.len() < MAX_POOL_CONNS {
-            pool.push_back(conn);
+        while pool
+            .front()
+            .is_some_and(|c| now.saturating_duration_since(c.last_used) > POOL_IDLE_TTL)
+        {
+            pool.pop_front();
         }
+        if pool.len() >= MAX_POOL_CONNS {
+            pool.pop_front();
+        }
+        pool.push_back(conn);
     }
 
     async fn clear_pool(&self) {
@@ -892,6 +896,7 @@ impl FiniteProtoStream {
         let d_shared = Arc::clone(&shared);
         let d_stop = Arc::clone(&stop_flag);
         let d_dropped = Arc::clone(&dropped);
+        let d_close_sent = Arc::clone(&close_sent);
         let down_handle = tokio::spawn(async move {
             let mut down_cursor: u64 = 0;
             while !d_stop.load(Ordering::Acquire) {
@@ -917,6 +922,21 @@ impl FiniteProtoStream {
                         break;
                     }
                 };
+                if resp.sid != sid {
+                    d_stop.store(true, Ordering::Release);
+                    if !d_dropped.load(Ordering::Acquire) {
+                        let _ = down_tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "FiniteProto DOWN response sid mismatch",
+                            )))
+                            .await;
+                    }
+                    break;
+                }
+                if (resp.flags & FP_RESP_FLAG_SESSION_CLOSED) != 0 {
+                    d_close_sent.store(true, Ordering::Release);
+                }
                 if resp.status == FP_STATUS_BACKPRESSURE {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
@@ -1008,6 +1028,7 @@ impl FiniteProtoStream {
         let u_shared = Arc::clone(&shared);
         let u_stop = Arc::clone(&stop_flag);
         let u_dropped = Arc::clone(&dropped);
+        let u_close_sent = Arc::clone(&close_sent);
         let mut up_err_tx = Some(up_err_tx);
         let up_handle = tokio::spawn(async move {
             let mut up_offset: u64 = 0;
@@ -1029,6 +1050,14 @@ impl FiniteProtoStream {
                             let limit = u_shared.effective_up_chunk_limit().max(256);
                             let end = (pos + limit).min(data.len());
                             let chunk = &data[pos..end];
+                            let Some(expected_end) = up_offset.checked_add(chunk.len() as u64)
+                            else {
+                                fail_err = Some(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "FiniteProto UP offset overflow",
+                                ));
+                                break;
+                            };
                             let mut ok = false;
                             let mut chunk_err: Option<io::Error> = None;
                             for _ in 0..BACKPRESSURE_RETRIES {
@@ -1036,37 +1065,50 @@ impl FiniteProtoStream {
                                     .rpc(FP_OP_UP, 0, &sid, up_offset, 0, 0, 0, chunk)
                                     .await
                                 {
-                                    Ok(r)
-                                        if r.status == FP_STATUS_OK
-                                            && (r.flags
-                                                & (FP_RESP_FLAG_TARGET_RESET
-                                                    | FP_RESP_FLAG_SESSION_CLOSED))
-                                                == 0 =>
-                                    {
-                                        ok = true;
-                                        break;
-                                    }
-                                    Ok(r) if r.status == FP_STATUS_BACKPRESSURE => {
-                                        tokio::time::sleep(Duration::from_millis(20)).await;
-                                        continue;
-                                    }
-                                    Ok(r)
-                                        if (r.flags
-                                            & (FP_RESP_FLAG_TARGET_RESET
-                                                | FP_RESP_FLAG_SESSION_CLOSED))
-                                            != 0 =>
-                                    {
+                                    Ok(r) if r.sid != sid => {
                                         chunk_err = Some(io::Error::new(
-                                            io::ErrorKind::ConnectionReset,
-                                            "FiniteProto session reset during UP",
+                                            io::ErrorKind::InvalidData,
+                                            "FiniteProto UP response sid mismatch",
                                         ));
                                         break;
                                     }
                                     Ok(r) => {
-                                        chunk_err = Some(io::Error::other(format!(
-                                            "FiniteProto UP status {}",
-                                            r.status
-                                        )));
+                                        if (r.flags & FP_RESP_FLAG_SESSION_CLOSED) != 0 {
+                                            u_close_sent.store(true, Ordering::Release);
+                                        }
+                                        if (r.flags
+                                            & (FP_RESP_FLAG_TARGET_RESET
+                                                | FP_RESP_FLAG_SESSION_CLOSED))
+                                            != 0
+                                        {
+                                            chunk_err = Some(io::Error::new(
+                                                io::ErrorKind::ConnectionReset,
+                                                "FiniteProto session reset during UP",
+                                            ));
+                                            break;
+                                        }
+                                        if r.status == FP_STATUS_BACKPRESSURE {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            continue;
+                                        }
+                                        if r.status != FP_STATUS_OK {
+                                            chunk_err = Some(io::Error::other(format!(
+                                                "FiniteProto UP status {}",
+                                                r.status
+                                            )));
+                                            break;
+                                        }
+                                        if r.acked_up_offset < expected_end {
+                                            chunk_err = Some(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                format!(
+                                                    "FiniteProto UP short ack {} < expected {}",
+                                                    r.acked_up_offset, expected_end
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        ok = true;
                                         break;
                                     }
                                     Err(e) => {
@@ -1084,7 +1126,7 @@ impl FiniteProtoStream {
                                 }));
                                 break;
                             }
-                            up_offset = up_offset.saturating_add(chunk.len() as u64);
+                            up_offset = expected_end;
                             pos = end;
                         }
                         if let Some(err) = fail_err {
@@ -1103,6 +1145,15 @@ impl FiniteProtoStream {
                             .await
                             .map_err(|e| io::Error::other(e.to_string()))
                             .and_then(|r| {
+                                if r.sid != sid {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "FiniteProto UP EOF response sid mismatch",
+                                    ));
+                                }
+                                if (r.flags & FP_RESP_FLAG_SESSION_CLOSED) != 0 {
+                                    u_close_sent.store(true, Ordering::Release);
+                                }
                                 if (r.flags
                                     & (FP_RESP_FLAG_TARGET_RESET | FP_RESP_FLAG_SESSION_CLOSED))
                                     != 0
@@ -1111,13 +1162,21 @@ impl FiniteProtoStream {
                                         io::ErrorKind::ConnectionReset,
                                         "FiniteProto session reset during UP EOF",
                                     ))
-                                } else if r.status == FP_STATUS_OK {
-                                    Ok(())
-                                } else {
+                                } else if r.status != FP_STATUS_OK {
                                     Err(io::Error::other(format!(
                                         "FiniteProto UP EOF status {}",
                                         r.status
                                     )))
+                                } else if r.acked_up_offset < up_offset {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "FiniteProto UP EOF short ack {} < expected {}",
+                                            r.acked_up_offset, up_offset
+                                        ),
+                                    ))
+                                } else {
+                                    Ok(())
                                 }
                             });
                         if let Err(ref e) = res {
@@ -1161,18 +1220,20 @@ impl Drop for FiniteProtoStream {
         self.up_tx.take();
         self.down_handle.abort();
         self.up_handle.abort();
-        if !self.close_sent.swap(true, Ordering::AcqRel) {
+        if !self.close_sent.swap(true, Ordering::AcqRel)
+            && let Ok(permit) = Arc::clone(&self.shared.close_sem).try_acquire_owned()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let shared = Arc::clone(&self.shared);
             let sid = self.sid;
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        shared.rpc(FP_OP_CLOSE, 0, &sid, 0, 0, 0, 0, &[]),
-                    )
-                    .await;
-                });
-            }
+            handle.spawn(async move {
+                let _permit = permit;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    shared.rpc(FP_OP_CLOSE, 0, &sid, 0, 0, 0, 0, &[]),
+                )
+                .await;
+            });
         }
     }
 }
@@ -1376,17 +1437,22 @@ impl FiniteProtoOutbound {
             .unwrap_or("");
         validate_finiteproto_v2_fields(&cfg.tag, &client_id, secret_hex, cfg.method.as_deref())?;
 
-        let sec_vec = hex::decode(secret_hex)
-            .with_context(|| format!("finiteproto '{}' invalid secret hex", cfg.tag))?;
-        let secret_arr: [u8; 32] = sec_vec
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("finiteproto '{}' secret must be 32 bytes", cfg.tag))?;
+        let sec_vec = Zeroizing::new(
+            hex::decode(secret_hex)
+                .with_context(|| format!("finiteproto '{}' invalid secret hex", cfg.tag))?,
+        );
+        if sec_vec.len() != 32 {
+            bail!("finiteproto '{}' secret must be 32 bytes", cfg.tag);
+        }
+        let mut secret_arr = Zeroizing::new([0u8; 32]);
+        secret_arr.copy_from_slice(&sec_vec);
+        let fp_secret = FpSecret(secret_arr);
 
-        if is_uuid_derived_secret(&secret_arr, &client_id)
+        if is_uuid_derived_secret(fp_secret.as_bytes(), &client_id)
             || cfg
                 .uuid
                 .as_deref()
-                .is_some_and(|u| is_uuid_derived_secret(&secret_arr, u))
+                .is_some_and(|u| is_uuid_derived_secret(fp_secret.as_bytes(), u))
         {
             bail!(
                 "finiteproto '{}' legacy UUID-derived secret rejected; v2 random secret required",
@@ -1470,12 +1536,13 @@ impl FiniteProtoOutbound {
                 http_path,
                 sign_path,
                 client_id,
-                secret: FpSecret(secret_arr),
+                secret: fp_secret,
                 security,
                 dial_opts,
                 configured_method,
                 method_state: AtomicU8::new(initial_method_state),
                 pool: AsyncMutex::new(VecDeque::new()),
+                close_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CLOSE_RPCS)),
             }),
         })
     }
@@ -1531,6 +1598,13 @@ impl Outbound for FiniteProtoOutbound {
                     self.shared.tag,
                     target_spec,
                     open_resp.status
+                );
+            }
+            if open_resp.sid == [0u8; 16] {
+                bail!(
+                    "finiteproto '{}' OPEN {} returned all-zero session id",
+                    self.shared.tag,
+                    target_spec
                 );
             }
             Ok(Box::new(FiniteProtoStream::new(
@@ -1676,6 +1750,7 @@ mod tests {
                         let payload = &wire_req[FP_REQ_HEADER_SIZE..];
 
                         let mut resp_flags = 0u8;
+                        let mut acked_up = 0u64;
                         let mut down_start = want_down;
                         let mut down_end = want_down;
                         let mut eof_off = 0u64;
@@ -1692,6 +1767,7 @@ mod tests {
                                     if (flags & FP_REQ_FLAG_EOF) != 0 {
                                         *eof = true;
                                     }
+                                    acked_up = buf.len() as u64;
                                 }
                             }
                             FP_OP_DOWN => {
@@ -1699,6 +1775,7 @@ mod tests {
                                 for _ in 0..30 {
                                     let map = sessions.lock().await;
                                     if let Some((buf, eof)) = map.get(&sid) {
+                                        acked_up = buf.len() as u64;
                                         let avail = buf.len().saturating_sub(want_down as usize);
                                         if avail > 0 || *eof {
                                             let take = avail.min(max_down);
@@ -1734,7 +1811,7 @@ mod tests {
                         rhdr.push(FP_STATUS_OK);
                         rhdr.push(resp_flags);
                         rhdr.extend_from_slice(&sid);
-                        rhdr.extend_from_slice(&0u64.to_be_bytes());
+                        rhdr.extend_from_slice(&acked_up.to_be_bytes());
                         rhdr.extend_from_slice(&down_start.to_be_bytes());
                         rhdr.extend_from_slice(&down_end.to_be_bytes());
                         rhdr.extend_from_slice(&eof_off.to_be_bytes());
@@ -2242,5 +2319,269 @@ mod tests {
             .unwrap();
         assert_eq!(got_eof, b"server-closes-first");
         eof_srv.abort();
+    }
+
+    async fn spawn_custom_fp_server<F>(
+        handler: F,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u8, u8, [u8; 16], u64, usize) -> ([u8; 16], u8, u8, u64) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let h = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut conn = BufferedConn::new(Box::new(stream));
+                    while let Ok(req_line) = conn.read_line(MAX_HTTP_LINE_LEN).await {
+                        if req_line.is_empty() {
+                            break;
+                        }
+                        let mut cl = 0usize;
+                        loop {
+                            let Ok(hl) = conn.read_line(MAX_HTTP_LINE_LEN).await else {
+                                return;
+                            };
+                            if hl.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = hl.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let Ok(body) = conn.read_exact_bytes(cl).await else {
+                            break;
+                        };
+                        if body.len() < FP_REQ_HEADER_SIZE {
+                            break;
+                        }
+                        let op = body[4];
+                        let req_flags = body[5];
+                        let mut sid = [0u8; 16];
+                        sid.copy_from_slice(&body[6..22]);
+                        let up_off = u64::from_be_bytes(body[22..30].try_into().unwrap());
+                        let plen = body.len() - FP_REQ_HEADER_SIZE;
+                        let (resp_sid, status, resp_flags, acked_up) =
+                            handler(op, req_flags, sid, up_off, plen);
+
+                        let mut fp_resp = Vec::with_capacity(FP_RESP_HEADER_SIZE);
+                        fp_resp.extend_from_slice(FP_PROTO_MAGIC);
+                        fp_resp.push(status);
+                        fp_resp.push(resp_flags);
+                        fp_resp.extend_from_slice(&resp_sid);
+                        fp_resp.extend_from_slice(&acked_up.to_be_bytes());
+                        fp_resp.extend_from_slice(&0u64.to_be_bytes());
+                        fp_resp.extend_from_slice(&0u64.to_be_bytes());
+                        fp_resp.extend_from_slice(&0u64.to_be_bytes());
+                        fp_resp.extend_from_slice(&0u32.to_be_bytes());
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nX-FP-Version: {FP_PROTO_VERSION}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            fp_resp.len()
+                        );
+                        if conn.stream.write_all(hdr.as_bytes()).await.is_err()
+                            || conn.stream.write_all(&fp_resp).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h)
+    }
+
+    #[tokio::test]
+    async fn wave5_sid_validation_acked_up_offset_pool_pruning_and_close_dedup() {
+        // 1. OPEN returning all-zero sid must be rejected.
+        let (zero_addr, zero_srv) = spawn_custom_fp_server(|op, _, sid, _, _| {
+            if op == FP_OP_OPEN {
+                ([0u8; 16], FP_STATUS_OK, 0, 0)
+            } else {
+                (sid, FP_STATUS_OK, 0, 0)
+            }
+        })
+        .await;
+        let ob_zero = FiniteProtoOutbound::from_config(
+            &make_test_cfg(zero_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            ob_zero
+                .dial_tcp(&TargetAddr::from_host_port("zero.example.com", 443))
+                .await
+                .is_err(),
+            "OPEN with all-zero sid must fail"
+        );
+        zero_srv.abort();
+
+        // 2. DOWN returning mismatched sid must surface InvalidData.
+        let (bad_down_addr, bad_down_srv) = spawn_custom_fp_server(|op, _, sid, _, _| {
+            if op == FP_OP_DOWN {
+                let mut wrong = sid;
+                wrong[0] ^= 0xff;
+                (wrong, FP_STATUS_OK, 0, 0)
+            } else {
+                (sid, FP_STATUS_OK, 0, 0)
+            }
+        })
+        .await;
+        let ob_bd = FiniteProtoOutbound::from_config(
+            &make_test_cfg(bad_down_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let mut s_bd = ob_bd
+            .dial_tcp(&TargetAddr::from_host_port("baddown.example.com", 443))
+            .await
+            .unwrap();
+        let mut rbuf = [0u8; 16];
+        let err = tokio::time::timeout(Duration::from_secs(2), s_bd.read(&mut rbuf))
+            .await
+            .unwrap()
+            .expect_err("DOWN with mismatched sid must error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(s_bd);
+        bad_down_srv.abort();
+
+        // 3. UP returning short acked_up_offset (< up_offset + chunk.len()) must fail uplink.
+        let (short_up_addr, short_up_srv) = spawn_custom_fp_server(|op, _, sid, up_off, plen| {
+            if op == FP_OP_UP && plen > 0 {
+                // Deliberately acknowledge 1 byte fewer than sent.
+                (
+                    sid,
+                    FP_STATUS_OK,
+                    0,
+                    up_off + (plen as u64).saturating_sub(1),
+                )
+            } else {
+                (sid, FP_STATUS_OK, 0, up_off + plen as u64)
+            }
+        })
+        .await;
+        let ob_su = FiniteProtoOutbound::from_config(
+            &make_test_cfg(short_up_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let mut s_su = ob_su
+            .dial_tcp(&TargetAddr::from_host_port("shortup.example.com", 443))
+            .await
+            .unwrap();
+        let _ = s_su.write_all(b"short-ack-payload").await;
+        let err = tokio::time::timeout(Duration::from_secs(2), s_su.shutdown())
+            .await
+            .unwrap()
+            .expect_err("UP short acked_up_offset must fail shutdown");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::BrokenPipe
+            ),
+            "unexpected error kind: {err:?}"
+        );
+        drop(s_su);
+        short_up_srv.abort();
+
+        // 4. UP EOF returning short acked_up_offset (< up_offset) must fail shutdown.
+        let (short_eof_addr, short_eof_srv) =
+            spawn_custom_fp_server(|op, flags, sid, up_off, plen| {
+                if op == FP_OP_UP && (flags & FP_REQ_FLAG_EOF) != 0 {
+                    (sid, FP_STATUS_OK, 0, up_off.saturating_sub(1))
+                } else {
+                    (sid, FP_STATUS_OK, 0, up_off + plen as u64)
+                }
+            })
+            .await;
+        let ob_se = FiniteProtoOutbound::from_config(
+            &make_test_cfg(short_eof_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let mut s_se = ob_se
+            .dial_tcp(&TargetAddr::from_host_port("shorteof.example.com", 443))
+            .await
+            .unwrap();
+        s_se.write_all(b"full-data-then-short-eof").await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), s_se.shutdown())
+            .await
+            .unwrap()
+            .expect_err("UP EOF short acked_up_offset must fail shutdown");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(s_se);
+        short_eof_srv.abort();
+
+        // 5. Pool drains expired front entries on release_conn & acquire_conn instead of pinning dead sockets.
+        let (pool_addr, pool_srv) = spawn_mock_fp_server(vec![], false).await;
+        let ob_pool = FiniteProtoOutbound::from_config(
+            &make_test_cfg(pool_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let expired_ts = Instant::now()
+            .checked_sub(POOL_IDLE_TTL + Duration::from_secs(5))
+            .unwrap();
+        {
+            let mut pool = ob_pool.shared.pool.lock().await;
+            for _ in 0..MAX_POOL_CONNS {
+                let (s, _p) = tokio::io::duplex(16);
+                let mut bc = BufferedConn::new(Box::new(s));
+                bc.last_used = expired_ts;
+                pool.push_back(bc);
+            }
+            assert_eq!(pool.len(), MAX_POOL_CONNS);
+        }
+        let (fresh_s, _fresh_p) = tokio::io::duplex(16);
+        ob_pool
+            .shared
+            .release_conn(BufferedConn::new(Box::new(fresh_s)))
+            .await;
+        assert_eq!(
+            ob_pool.shared.pool.lock().await.len(),
+            1,
+            "release_conn must prune expired front entries and retain the fresh conn"
+        );
+        let (_got_conn, reused) = ob_pool.shared.acquire_conn().await.unwrap();
+        assert!(reused, "fresh conn must be acquired from pool");
+        assert!(ob_pool.shared.pool.lock().await.is_empty());
+        pool_srv.abort();
+
+        // 6. Observing FP_RESP_FLAG_SESSION_CLOSED in down_handle sets close_sent so Drop does not send FP_OP_CLOSE.
+        let close_rpcs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let close_rpcs_srv = Arc::clone(&close_rpcs);
+        let (closed_addr, closed_srv) = spawn_custom_fp_server(move |op, _, sid, _, _| match op {
+            FP_OP_DOWN => (sid, FP_STATUS_OK, FP_RESP_FLAG_SESSION_CLOSED, 0),
+            FP_OP_CLOSE => {
+                close_rpcs_srv.fetch_add(1, Ordering::Relaxed);
+                (sid, FP_STATUS_OK, FP_RESP_FLAG_SESSION_CLOSED, 0)
+            }
+            _ => (sid, FP_STATUS_OK, 0, 0),
+        })
+        .await;
+        let ob_cl = FiniteProtoOutbound::from_config(
+            &make_test_cfg(closed_addr, "post"),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let mut s_cl = ob_cl
+            .dial_tcp(&TargetAddr::from_host_port("closed.example.com", 443))
+            .await
+            .unwrap();
+        let mut b = [0u8; 8];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s_cl.read(&mut b))
+            .await
+            .unwrap();
+        drop(s_cl);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            close_rpcs.load(Ordering::Relaxed),
+            0,
+            "Drop must skip FP_OP_CLOSE when SESSION_CLOSED was already observed"
+        );
+        closed_srv.abort();
     }
 }

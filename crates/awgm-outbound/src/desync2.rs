@@ -287,29 +287,23 @@ async fn dial_once(dial: &DialOptions, target: &TargetAddr, opts: Arc<Options>) 
             "tls_spoof: no established TCP connection of its own under this one (it does not work with tcp_fast_open, nor over a multiplexed transport)"
         );
     }
-    Ok(Dialed::Flight(Box::new(FlightStream {
-        inner,
-        session,
-        ipv6,
-        incoming_ttl,
-        opts,
-        port: target.port(),
-        state: State::Buffering {
-            buf: Vec::new(),
-            timer: None,
-        },
-        sent: false,
-        queued: 0,
-    })))
+    let port = target.port();
+    let planner: Planner = Box::new(move |b, transform| {
+        let profiles = opts.profiles.as_deref().unwrap_or(&[]);
+        tcp::plan(profiles, port, ipv6, incoming_ttl, b, transform)
+    });
+    Ok(Dialed::Flight(Box::new(FlightStream::new(
+        inner, session, planner,
+    ))))
 }
 
-enum Inner {
+pub(crate) enum Inner {
     Tcp(TcpStream),
     Other(ProxyStream),
 }
 
 impl Inner {
-    fn into_stream(self) -> ProxyStream {
+    pub(crate) fn into_stream(self) -> ProxyStream {
         match self {
             Inner::Tcp(t) => Box::new(t),
             Inner::Other(s) => s,
@@ -403,7 +397,7 @@ fn pre_syn(opts: &Options, fd: std::os::fd::RawFd, dst: SocketAddr) -> Result<()
     Ok(())
 }
 
-async fn observed_ttl(remote: SocketAddr, local: SocketAddr) -> i32 {
+pub(crate) async fn observed_ttl(remote: SocketAddr, local: SocketAddr) -> i32 {
     for attempt in 0..5 {
         if let Some(ttl) = raw::observed_ttl(remote, local) {
             return i32::from(ttl);
@@ -415,19 +409,32 @@ async fn observed_ttl(remote: SocketAddr, local: SocketAddr) -> i32 {
     0
 }
 
-struct FlightStream {
+pub(crate) type Planner = Box<dyn Fn(Vec<u8>, bool) -> Result<Vec<Step>, String> + Send + Sync>;
+
+pub(crate) struct FlightStream {
     inner: Inner,
     session: Option<Session>,
-    ipv6: bool,
-    incoming_ttl: i32,
-    opts: Arc<Options>,
-    port: u16,
+    planner: Planner,
     state: State,
     sent: bool,
     queued: usize,
 }
 
 impl FlightStream {
+    pub(crate) fn new(inner: Inner, session: Option<Session>, planner: Planner) -> Self {
+        Self {
+            inner,
+            session,
+            planner,
+            state: State::Buffering {
+                buf: Vec::new(),
+                timer: None,
+            },
+            sent: false,
+            queued: 0,
+        }
+    }
+
     fn pass(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
         let r = ready!(self.inner.io().poll_write(cx, b));
         if matches!(r, Ok(n) if n > 0) {
@@ -446,15 +453,7 @@ impl FlightStream {
             return Ok(());
         };
         let buf = std::mem::take(buf);
-        let profiles = self.opts.profiles.as_deref().unwrap_or(&[]);
-        match tcp::plan(
-            profiles,
-            self.port,
-            self.ipv6,
-            self.incoming_ttl,
-            buf,
-            transform,
-        ) {
+        match (self.planner)(buf, transform) {
             Ok(steps) => {
                 self.state = State::Flushing {
                     steps: steps.into(),

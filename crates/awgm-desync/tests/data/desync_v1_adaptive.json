@@ -1,0 +1,2322 @@
+{
+ "acquire": [
+  true,
+  true,
+  false,
+  false,
+  false,
+  false,
+  true,
+  true
+ ],
+ "catalog": [
+  {
+   "input": "{\"mode\":\"split\"}",
+   "id": "split:793dcfe048e1c5e13dc1c473994fc54c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "split:49af425411e7a44f73a96aa13edf93bb",
+    "split:9c3cbb8c997e35640858ac2990fe9193",
+    "split:0d7a1946a4a77da313aabf64865ed4c0",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:be806d8e71fb171e5510bf912b62882c",
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:f9bddb48a18b482d76bd1f2c27746030",
+    "split:74d6c42868b7cd26301c6ecd4871132c",
+    "split:623e7a75c1af2a7067ace548ceeaf80c"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"preset\":\"auto\"}",
+   "id": "split:793dcfe048e1c5e13dc1c473994fc54c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "tlsrec:98f6e7693ce76f2c01becb7af1ed1850",
+    "multi_split:235d64b6318cbc9603714eab28390e61",
+    "disorder:df88e34e5dacb64d04ff9850266628cc",
+    "fake_split:644c8a2104a9ec7faad4cb9d57ffedfc",
+    "tlsrec:b9ef88a05055ec0ed12fa6a89a04c69c",
+    "tlsrec:d3055c527af4cf85b0bb6e9db3050c1d",
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "split:49af425411e7a44f73a96aa13edf93bb",
+    "split:9c3cbb8c997e35640858ac2990fe9193",
+    "split:0d7a1946a4a77da313aabf64865ed4c0",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:be806d8e71fb171e5510bf912b62882c",
+    "fake_split:53a717b7816ac5431a248dc236f446a0",
+    "fake_split:01867b19d63f0b19199c4930e2f13071",
+    "fake_split:f2d3ca2ac978fa9ad2c2312e7a520741",
+    "fake_split:e3eeca5af886b03596fb0be6973cee52",
+    "fake_split:26ca18be6b916f67f1b96db2fe13bbac",
+    "fake_split:59a09d8d54155483deeb16e666c6febd",
+    "fake_split:be8d9f9cfbdbaa8f079eee0018f76b73",
+    "hostfakesplit:bdcb4aabfaf8e36bd3dd63fea3742a82",
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:f9bddb48a18b482d76bd1f2c27746030",
+    "split:74d6c42868b7cd26301c6ecd4871132c",
+    "split:623e7a75c1af2a7067ace548ceeaf80c"
+   ],
+   "modes": [
+    "split",
+    "tlsrec",
+    "multi_split",
+    "disorder",
+    "fake_split",
+    "tlsrec",
+    "tlsrec",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "hostfakesplit",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"disorder\",\"segment_order\":\"reverse\"}",
+   "id": "disorder:df88e34e5dacb64d04ff9850266628cc",
+   "params": {
+    "mode": "disorder",
+    "segment_order": "reverse",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "disorder:df88e34e5dacb64d04ff9850266628cc",
+    "disorder:bfa671235004ab89d05c15d6226030de",
+    "disorder:c5df75fa5b0fef529f6a8850c2975bc5",
+    "disorder:cc4f2ec763fc6c1e349d631c8d91a66e",
+    "disorder:5cebf4e3f21e2d3a1c670ec2123a34ce",
+    "disorder:982d1473a4b852292840f9c06086c13f",
+    "disorder:fbf8ce92ba0e91b7a13c6d3a3f6a2eed",
+    "disorder:f7ccd945094b26d83c2344a5192c06b8",
+    "disorder:3398ca0b99513593f8a578b5893fc84d",
+    "disorder:015276988c651fefed5f349694c6d815",
+    "disorder:0f1813c998f3e393e4239db3fa2d4779",
+    "disorder:051b6820d262bddb231dc35b061a029a",
+    "disorder:9ec8a222e82bf0019da9b932c57debad"
+   ],
+   "modes": [
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder"
+   ],
+   "first": {
+    "mode": "disorder",
+    "segment_order": "reverse",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"tlsrec\",\"split_pos\":\"5\"}",
+   "err": "TLS record split \"5\" is inside the first record header or at its payload boundary"
+  },
+  {
+   "input": "{\"mode\":\"split\",\"tlsrec_first\":true}",
+   "id": "split:5c8fc3059ce2817799f7ff9476214e3c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "tlsrec_first": true,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:5c8fc3059ce2817799f7ff9476214e3c",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:59e584a9766951f62e1c4e9ce6a32034",
+    "split:45c088604b7ed9ca1df996bb72f38955",
+    "split:eb5f851409c5e49fdfb24770a483ae05",
+    "split:989fdde76786ef5b4921a0930b004926",
+    "split:ef5c072a529defe6f5ea89ba3712dec1",
+    "split:59ca384a761b269bc7b830c1549ebe97",
+    "split:09eb5be62400e573bf861e69001aa587",
+    "split:0d05360bc1cea2823b34849c52cda901",
+    "split:756baf89c96ced4fbf138501a6bfbbc9"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "tlsrec_first": true,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"fake\",\"fake_placement\":\"before\",\"fake_tls_template\":\"original\"}",
+   "id": "fake:d00657c85235543c63ce5430de5e8222",
+   "params": {
+    "fake_placement": "before",
+    "fake_tls_template": "original",
+    "fooling": "badseq",
+    "mode": "fake",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "fake:d00657c85235543c63ce5430de5e8222",
+    "fake:d0915d9997f8b43cbd877a1e263be670",
+    "fake:f2bc2c19b2ee2f34f13c43d71054ad7b",
+    "fake:d84f5665ecc6c9896bd2c2afa8592298",
+    "fake:d534f9a14ed85f421df73e04d0ee4619",
+    "fake:3bec4ef14abef472a6d33652b6c45436",
+    "fake:1c629cf7c9258c9ed1997c83382b0c43"
+   ],
+   "modes": [
+    "fake",
+    "fake",
+    "fake",
+    "fake",
+    "fake",
+    "fake",
+    "fake"
+   ],
+   "first": {
+    "fake_placement": "before",
+    "fake_tls_template": "original",
+    "fooling": "badseq",
+    "mode": "fake",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"hostfakesplit\",\"hostfake_mode\":\"legacy\"}",
+   "id": "hostfakesplit:fd3b87f57575467945268a206bef7d80",
+   "params": {
+    "fooling": "badseq",
+    "hostfake_mode": "legacy",
+    "mode": "hostfakesplit",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "hostfakesplit:fd3b87f57575467945268a206bef7d80",
+    "hostfakesplit:38f382d5a13122240640a561ee11daf7",
+    "hostfakesplit:10c0c6b7a27bec79d2549aa4cff53dea",
+    "hostfakesplit:da666b8189ab7691c5cfd3a7d0267139",
+    "hostfakesplit:e9c4aeb73b4183c8f5845b0708a23c2a",
+    "hostfakesplit:836022a905a67b4114aa78f6be5ef748",
+    "hostfakesplit:84bbd4c45f128e8240069cb950cabf46",
+    "hostfakesplit:712f2957f3c20fd20011289afacd7a79",
+    "hostfakesplit:9fc1364b3d59439c5c648560cbe25a42",
+    "hostfakesplit:d57a5e5dbbe02a24df8548f88bc1ea57",
+    "hostfakesplit:3420cdd68e130338f3d4b57c81df6f03",
+    "hostfakesplit:19dcb5b6008bdce5b09df92448920e0c",
+    "hostfakesplit:423215004e658c9c7bde3e226d4022ca",
+    "hostfakesplit:357e67489c1a76743b1fecd2df7709f1",
+    "hostfakesplit:3d9a85360fd46bc45877cc453b2330df",
+    "hostfakesplit:17f6a5606c89e092b029a24130d89fb8",
+    "hostfakesplit:5adc0da4bf67ec36d3993ad956890400",
+    "hostfakesplit:2dcf43f6a0af90f9bacbec461b98dacf",
+    "hostfakesplit:a5e5e25e8425dad123ff33c029e9b179",
+    "hostfakesplit:9fa9f3d120a019509b3a9a0adadafc4a",
+    "hostfakesplit:e7d3bf550cf48bb7c15ab62f743f412d"
+   ],
+   "modes": [
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit",
+    "hostfakesplit"
+   ],
+   "first": {
+    "fooling": "badseq",
+    "hostfake_mode": "legacy",
+    "mode": "hostfakesplit",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"http_mod\":\"rmspace,hcsmix\"}",
+   "id": "split:d22b9a0871f60735177df605bd6cb8bb",
+   "params": {
+    "http_mod": "rmspace,hcsmix",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:d22b9a0871f60735177df605bd6cb8bb",
+    "split:d75958b6d02cba0f451e462656494ede",
+    "split:9dcb7571535e642a2ba5c3ee082d4893",
+    "split:01d4012ef65bf3c9b98f6acbd023c5ae",
+    "split:bf63d3f7c1e57534a1fa5f5dcb62135a",
+    "split:df7938006aa7818a8606ba56c2f45b25",
+    "split:257cb0cddd7ab1c48f858c52b611a800",
+    "split:e257d2cce05d926315fc03630d269c2d",
+    "split:53cd239ac22ab174767d9d28a2026cbe",
+    "split:6e483c325863495a9c60099bdd9da689"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "http_mod": "rmspace,hcsmix",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"http_mod\":\"hcsmix,rmspace\"}",
+   "id": "split:d22b9a0871f60735177df605bd6cb8bb",
+   "params": {
+    "http_mod": "hcsmix,rmspace",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:d22b9a0871f60735177df605bd6cb8bb",
+    "split:d75958b6d02cba0f451e462656494ede",
+    "split:9dcb7571535e642a2ba5c3ee082d4893",
+    "split:01d4012ef65bf3c9b98f6acbd023c5ae",
+    "split:bf63d3f7c1e57534a1fa5f5dcb62135a",
+    "split:df7938006aa7818a8606ba56c2f45b25",
+    "split:257cb0cddd7ab1c48f858c52b611a800",
+    "split:e257d2cce05d926315fc03630d269c2d",
+    "split:53cd239ac22ab174767d9d28a2026cbe",
+    "split:6e483c325863495a9c60099bdd9da689"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "http_mod": "hcsmix,rmspace",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"wscale\":0}",
+   "id": "split:d3f154b11bcaeaf8262fb8b1df4951ac",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 0
+   },
+   "catalog": [
+    "split:d3f154b11bcaeaf8262fb8b1df4951ac",
+    "split:61adc932fa65912a492d5e84e65ff7c3",
+    "split:ce059a46bb8246095ab0bec3373c1317",
+    "split:1ca3411c9f21e0387f6953f1011779b4",
+    "split:74a55a5a59b0b9424f2d60aae0417424",
+    "split:18235cffd2f4acae5e47332cbe85c8f1",
+    "split:692831e80408916e7fadfd4f7fbb2eac",
+    "split:152f2d5d3c222b3e2026f6a75fcb1ec9",
+    "split:66c4ecb43ad45162767bdee990b986ee",
+    "split:fe67f9a09654273548f7a376045a991c",
+    "split:007134e6d92e4e4f4f0c741d791bd8a6",
+    "split:36c18c9f761053c8d1359e08e2982940",
+    "split:65b3b14b3229b8804263d1438f5ff72a",
+    "split:49c33ef27ddb83a6a16ae518f765e3c9"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 0
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"wscale\":3}",
+   "id": "split:cfb04042518fdb20aac38542b16bb49f",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 3
+   },
+   "catalog": [
+    "split:cfb04042518fdb20aac38542b16bb49f",
+    "split:94ebadcf97e303274edb4ad989867e6a",
+    "split:5b25ffdb8d3f4c5fff5761117f8d74d5",
+    "split:d4265c8e79e0a4237b667d48c7637b60",
+    "split:4def3691910e4c05bd5f5f410902ea87",
+    "split:0b7bdc6b32b433a47153e88baee7a83b",
+    "split:ab6e12a7d5dd58b13ba165c6b8add6a0",
+    "split:07511306882d770ae85bed12fc1427ab",
+    "split:e7eb70e89794f80be2c3d13bff89bd59",
+    "split:eb6dee7006ec1c5c48b9e4c93de6b347",
+    "split:e7ae1508b1a26b3a774d19b12f8e93ab",
+    "split:cc5a5a5f4a6e06d938ecf10dc6abb172",
+    "split:4d4e76ad9a522e70bd3072a1eab45f8b",
+    "split:cc4905b4ac4c8f1a0bf2716d0da977b7"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 3
+   }
+  },
+  {
+   "input": "{\"mode\":\"none\",\"udp_mode\":\"quic\",\"quic_order\":\"forward\",\"quic_split_pos\":\"10\"}",
+   "id": "none:7cf6adf4e10730d11f832bc393f3cd05",
+   "params": {
+    "mode": "none",
+    "quic_desync": true,
+    "quic_order": "forward",
+    "quic_split_pos": "10",
+    "udp_keep_socket": true,
+    "udp_mode": "quic",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   },
+   "catalog": [
+    "none:7cf6adf4e10730d11f832bc393f3cd05"
+   ],
+   "modes": [
+    "none"
+   ],
+   "first": {
+    "mode": "none",
+    "quic_desync": true,
+    "quic_order": "forward",
+    "quic_split_pos": "10",
+    "udp_keep_socket": true,
+    "udp_mode": "quic",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   }
+  },
+  {
+   "input": "{\"mode\":\"none\",\"udp_mode\":\"auto\",\"udp_keep_socket\":false}",
+   "id": "none:53b3b989f2d66e05ddabc2821cde7e3d",
+   "params": {
+    "mode": "none",
+    "quic_desync": true,
+    "udp_mode": "auto",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   },
+   "catalog": [
+    "none:53b3b989f2d66e05ddabc2821cde7e3d"
+   ],
+   "modes": [
+    "none"
+   ],
+   "first": {
+    "mode": "none",
+    "quic_desync": true,
+    "udp_keep_socket": false,
+    "udp_mode": "auto",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   }
+  },
+  {
+   "input": "{\"mode\":\"fake_split\",\"delay\":\"5ms\",\"fake_sni\":\"a\u003cb\u003e\u0026c.com\"}",
+   "id": "fake_split:43744b46306a06f26053d374193cbd4d",
+   "params": {
+    "delay": "5ms",
+    "fake_delay": "5ms",
+    "fake_sni": "a\u003cb\u003e\u0026c.com",
+    "fooling": "badseq",
+    "mode": "fake_split",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "fake_split:43744b46306a06f26053d374193cbd4d",
+    "fake_split:09cac4b89b9a4e5299510ac47afcc694",
+    "fake_split:7541c6792279dd7b4f41fc39a9475655",
+    "fake_split:de33c0b9a362a9ad25b1bf779c9d2a26",
+    "fake_split:2c745fc54b213d420d4d030a09c1f3d1",
+    "fake_split:8d4c083ef51cf9957b037619a213d77a",
+    "fake_split:9b16a4025ae692b9560ce96b4a6db88d",
+    "fake_split:d816c0619b71a514f0bc9621f9d28d8e",
+    "fake_split:98a0bfcb998de544659984a3aa8eb906",
+    "fake_split:e6108ef1128fb2abd9999daea4eec271",
+    "fake_split:ce9e3692eabb8aae243c89e574916f9f",
+    "fake_split:a073ef8ae536f500970811b8c9009bfd",
+    "fake_split:ea4cee5c17c4d5a1d04cb02fec84f44b",
+    "fake_split:d6fe470044fea14c5f58a1051540de87",
+    "fake_split:8b387a85a2d48c79c02f25b0591483e6",
+    "fake_split:cac804a7c7eb70704a42ce59e5d3ec2c",
+    "fake_split:ea7f6691bb6802183273c27fd53529f6",
+    "fake_split:56485ff4b5387452b69675baa37b8f03"
+   ],
+   "modes": [
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split"
+   ],
+   "first": {
+    "delay": "5ms",
+    "fake_delay": "5ms",
+    "fake_sni": "a\u003cb\u003e\u0026c.com",
+    "fooling": "badseq",
+    "mode": "fake_split",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"chain\",\"chain\":[{\"kind\":\"multisplit\",\"pos\":\"1\"}]}",
+   "id": "chain:ebb2bea1b6fe4dc8ebc90ee0c22b9b13",
+   "params": {
+    "chain": [
+     {
+      "kind": "multisplit",
+      "pos": "1"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "chain:ebb2bea1b6fe4dc8ebc90ee0c22b9b13",
+    "chain:6050a7e763caccfae8f6fca137e6d600",
+    "chain:acbdb96ee04d1b20e997a03237a4a369"
+   ],
+   "modes": [
+    "chain",
+    "chain",
+    "chain"
+   ],
+   "first": {
+    "chain": [
+     {
+      "kind": "multisplit",
+      "pos": "1"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"chain\",\"chain\":[{\"kind\":\"fake\",\"blob\":\"fake_default_tls\",\"ip_ttl\":4},{\"kind\":\"multisplit\",\"pos\":\"midsld\"}]}",
+   "id": "chain:7045fe9761a9c64c0db93e3cdd125497",
+   "params": {
+    "chain": [
+     {
+      "kind": "fake",
+      "blob": "fake_default_tls",
+      "ip_ttl": 4
+     },
+     {
+      "kind": "multisplit",
+      "pos": "midsld"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "chain:7045fe9761a9c64c0db93e3cdd125497",
+    "chain:efbbad3ffa358eb5623b350af42de15e",
+    "chain:9702f36b364c2b243085f6880a9a20fa"
+   ],
+   "modes": [
+    "chain",
+    "chain",
+    "chain"
+   ],
+   "first": {
+    "chain": [
+     {
+      "blob": "fake_default_tls",
+      "ip_ttl": 4,
+      "kind": "fake"
+     },
+     {
+      "kind": "multisplit",
+      "pos": "midsld"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"auto_tune\":true}",
+   "id": "split:793dcfe048e1c5e13dc1c473994fc54c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "split:49af425411e7a44f73a96aa13edf93bb",
+    "split:9c3cbb8c997e35640858ac2990fe9193",
+    "split:0d7a1946a4a77da313aabf64865ed4c0",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:be806d8e71fb171e5510bf912b62882c",
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:f9bddb48a18b482d76bd1f2c27746030",
+    "split:74d6c42868b7cd26301c6ecd4871132c",
+    "split:623e7a75c1af2a7067ace548ceeaf80c"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"auto_tune\":true,\"adaptive\":{\"max_attempts\":4}}",
+   "id": "split:793dcfe048e1c5e13dc1c473994fc54c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "tlsrec:98f6e7693ce76f2c01becb7af1ed1850",
+    "multi_split:235d64b6318cbc9603714eab28390e61",
+    "disorder:df88e34e5dacb64d04ff9850266628cc",
+    "fake_split:644c8a2104a9ec7faad4cb9d57ffedfc",
+    "tlsrec:b9ef88a05055ec0ed12fa6a89a04c69c",
+    "tlsrec:d3055c527af4cf85b0bb6e9db3050c1d",
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "split:49af425411e7a44f73a96aa13edf93bb",
+    "split:9c3cbb8c997e35640858ac2990fe9193",
+    "split:0d7a1946a4a77da313aabf64865ed4c0",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:be806d8e71fb171e5510bf912b62882c",
+    "fake_split:53a717b7816ac5431a248dc236f446a0",
+    "fake_split:01867b19d63f0b19199c4930e2f13071",
+    "fake_split:f2d3ca2ac978fa9ad2c2312e7a520741",
+    "fake_split:e3eeca5af886b03596fb0be6973cee52",
+    "fake_split:26ca18be6b916f67f1b96db2fe13bbac",
+    "fake_split:59a09d8d54155483deeb16e666c6febd",
+    "fake_split:be8d9f9cfbdbaa8f079eee0018f76b73",
+    "hostfakesplit:bdcb4aabfaf8e36bd3dd63fea3742a82",
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:f9bddb48a18b482d76bd1f2c27746030",
+    "split:74d6c42868b7cd26301c6ecd4871132c",
+    "split:623e7a75c1af2a7067ace548ceeaf80c"
+   ],
+   "modes": [
+    "split",
+    "tlsrec",
+    "multi_split",
+    "disorder",
+    "fake_split",
+    "tlsrec",
+    "tlsrec",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "hostfakesplit",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"split_pos\":\"1\",\"auto_tune\":true}",
+   "id": "split:8d9cebd6f819376e0175f2e3204ef438",
+   "params": {
+    "mode": "split",
+    "split_pos": "1",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:ae566f4e81f61f165a35addebb69d71d",
+    "split:3eaf3e20bd9b739a5aa9cbbf15e4fc40",
+    "split:153962eb03214c3a638436876378510c",
+    "split:7aeca7be3ba54175b6da8c73efb6fe46",
+    "split:383e23253f0f8fb27dd6dc8eaa7412c7",
+    "split:7b002c692243b5505e3b992a9dc8964f",
+    "split:153ac1caaea5f6636352cd1edd00a467",
+    "split:c7714eef5a74aed0f9ca53a4bee158f3",
+    "split:761247e9339b179f0e9a110d53cf97a3"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "1",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"fake\",\"fake_payload\":\"AAAA\",\"auto_tune\":true}",
+   "id": "fake:8b7a310f83a8f4d01a3cb640786e21aa",
+   "params": {
+    "fake_payload": "AAAA",
+    "fooling": "badseq",
+    "mode": "fake",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "fake:8b7a310f83a8f4d01a3cb640786e21aa",
+    "fake:35a2362ae0043729a3eebfad2e0ac767",
+    "fake:239f498ff1793bbb1ecf4156a3a59ba7",
+    "fake:edfee593f9affa4a154db2383fef144a"
+   ],
+   "modes": [
+    "fake",
+    "fake",
+    "fake",
+    "fake"
+   ],
+   "first": {
+    "fake_payload": "AAAA",
+    "fooling": "badseq",
+    "mode": "fake",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"tlsrec\",\"tlsrec_pos\":\"6\",\"auto_tune\":true}",
+   "id": "tlsrec:b9ef88a05055ec0ed12fa6a89a04c69c",
+   "params": {
+    "mode": "tlsrec",
+    "split_pos": "midsld",
+    "tlsrec_pos": "6",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "tlsrec:b9ef88a05055ec0ed12fa6a89a04c69c",
+    "tlsrec:d2608b7a28867d0494d7c3ced9c43bcb",
+    "tlsrec:e98c8b4160071a41f550349955ef4b4d"
+   ],
+   "modes": [
+    "tlsrec",
+    "tlsrec",
+    "tlsrec"
+   ],
+   "first": {
+    "mode": "tlsrec",
+    "split_pos": "midsld",
+    "tlsrec_pos": "6",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"oob\",\"auto_tune\":true,\"ttl\":0}",
+   "err": "ttl and udp_ttl must be 1..255"
+  },
+  {
+   "input": "{\"mode\":\"disorder\",\"auto_tune\":true,\"delay\":\"20ms\"}",
+   "id": "disorder:fbf8ce92ba0e91b7a13c6d3a3f6a2eed",
+   "params": {
+    "delay": "20ms",
+    "mode": "disorder",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "disorder:fbf8ce92ba0e91b7a13c6d3a3f6a2eed",
+    "disorder:ec324a199f6f2df6cdef3a1911bfad33",
+    "disorder:a4033cb61cf9caac3bca22e15461d01b",
+    "disorder:9960ea8a90aabb244abdd192ff864998",
+    "disorder:de9f9f9ee8e18cc832d0e82b5a3e3ba5",
+    "disorder:94ae6dd3e17d4290bc3b3f2db6e63e93",
+    "disorder:6aacefabf4e8925957d4ab7ef6665530",
+    "disorder:ab9bd1a12bc5f65ea29b6e9f4cf5bc01",
+    "disorder:91a1fd079e04414eecff332ef18c30ed",
+    "disorder:b9504df7c62b9e71ba2965b20cfc02a5",
+    "disorder:2c6b53be7457afe9d4e15280b5cf4d93"
+   ],
+   "modes": [
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder",
+    "disorder"
+   ],
+   "first": {
+    "delay": "20ms",
+    "mode": "disorder",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"auto_tune\":true,\"http_mod\":\"hcsmix\"}",
+   "id": "split:393092a362a5da8bfa6a532e68e22e4f",
+   "params": {
+    "http_mod": "hcsmix",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:7b002c692243b5505e3b992a9dc8964f",
+    "split:14ae10388727b63d08d0ede3722120fa",
+    "split:49af465d6d513922e7298e202f1ddaef",
+    "split:7297a843842a4577da6287dcd6cae26c",
+    "split:833b29fb93920411a053608aa263e8b9",
+    "split:499339ec619e16488803cc2b9d016966",
+    "split:62d3fd95b499076cb03f1649a56f3fd2",
+    "split:375207223d8720d4051ab991c17ecac6",
+    "split:c7e11b28a0705831c8ebfb0b89b8ea5f"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "http_mod": "hcsmix",
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"fake_split\",\"auto_tune\":true,\"fake_placement\":\"between\"}",
+   "id": "fake_split:53a717b7816ac5431a248dc236f446a0",
+   "params": {
+    "fake_placement": "between",
+    "fooling": "badseq",
+    "mode": "fake_split",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "fake_split:53a717b7816ac5431a248dc236f446a0",
+    "fake_split:6c935d2b4fd5cb1a550ad5524a88b30e",
+    "fake_split:0ed8962cfcb891720da3cf040968a802",
+    "fake_split:469d2fbe0f7ce3fb5afb6091539a788c",
+    "fake_split:3d0c74abfdc15dfb07db35a9f4b74742",
+    "fake_split:66d3aa2889ab67a203a666cb4fe7788b",
+    "fake_split:07f2f123898047fb18d35a38b5365f87",
+    "fake_split:8cde998b83d1e77e2233a3210c2ac38b",
+    "fake_split:9ccebe512de263883429ec175d458b45",
+    "fake_split:7a00bebe4a7b564450aae45e568cc8a9",
+    "fake_split:739e12a2a088fd855e927d439ec0b226",
+    "fake_split:64b3ee463ebf07779448310982957043",
+    "fake_split:6144c84a52780281c3896923edff6779",
+    "fake_split:3b0193e8e3464e716e0b96199f51f3cc",
+    "fake_split:386ba502111e4055b2eeb25c614b28da",
+    "fake_split:cd353bfa498050c6ef1bf07ffb3be9c8",
+    "fake_split:66c4f4fcd4ace841be7e5ba02632170a",
+    "fake_split:bfd9fdd74adc941890287a86e32dc9cc",
+    "fake_split:d705e8c113bca331c36fb6e444c60888"
+   ],
+   "modes": [
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split",
+    "fake_split"
+   ],
+   "first": {
+    "fake_placement": "between",
+    "fooling": "badseq",
+    "mode": "fake_split",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"none\",\"udp_mode\":\"auto\",\"auto_tune\":true}",
+   "id": "none:f0e9f485223123ab3785229c5e717152",
+   "params": {
+    "mode": "none",
+    "quic_desync": true,
+    "udp_keep_socket": true,
+    "udp_mode": "auto",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   },
+   "catalog": [
+    "none:f0e9f485223123ab3785229c5e717152"
+   ],
+   "modes": [
+    "none"
+   ],
+   "first": {
+    "mode": "none",
+    "quic_desync": true,
+    "udp_keep_socket": true,
+    "udp_mode": "auto",
+    "udp_out_range": "1:1",
+    "udp_repeats": 1,
+    "udp_ttl": 3
+   }
+  },
+  {
+   "input": "{\"mode\":\"chain\",\"chain\":[{\"kind\":\"multisplit\",\"pos\":\"1\"}],\"auto_tune\":true}",
+   "id": "chain:ebb2bea1b6fe4dc8ebc90ee0c22b9b13",
+   "params": {
+    "chain": [
+     {
+      "kind": "multisplit",
+      "pos": "1"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "chain:ebb2bea1b6fe4dc8ebc90ee0c22b9b13",
+    "chain:6050a7e763caccfae8f6fca137e6d600",
+    "chain:acbdb96ee04d1b20e997a03237a4a369"
+   ],
+   "modes": [
+    "chain",
+    "chain",
+    "chain"
+   ],
+   "first": {
+    "chain": [
+     {
+      "kind": "multisplit",
+      "pos": "1"
+     }
+    ],
+    "mode": "chain",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"tlsrec_first\":true,\"auto_tune\":true}",
+   "id": "split:5c8fc3059ce2817799f7ff9476214e3c",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "tlsrec_first": true,
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:5c8fc3059ce2817799f7ff9476214e3c",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:59e584a9766951f62e1c4e9ce6a32034",
+    "split:45c088604b7ed9ca1df996bb72f38955",
+    "split:eb5f851409c5e49fdfb24770a483ae05",
+    "split:989fdde76786ef5b4921a0930b004926",
+    "split:ef5c072a529defe6f5ea89ba3712dec1",
+    "split:59ca384a761b269bc7b830c1549ebe97",
+    "split:09eb5be62400e573bf861e69001aa587",
+    "split:0d05360bc1cea2823b34849c52cda901",
+    "split:756baf89c96ced4fbf138501a6bfbbc9"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "tlsrec_first": true,
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"segment_order\":\"forward\",\"auto_tune\":true}",
+   "id": "split:793dcfe048e1c5e13dc1c473994fc54c",
+   "params": {
+    "mode": "split",
+    "segment_order": "forward",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   },
+   "catalog": [
+    "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "split:8d9cebd6f819376e0175f2e3204ef438",
+    "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "split:49af425411e7a44f73a96aa13edf93bb",
+    "split:9c3cbb8c997e35640858ac2990fe9193",
+    "split:0d7a1946a4a77da313aabf64865ed4c0",
+    "split:6c949415341128794b4cc01f050c0f3e",
+    "split:bf6e129c027cc5467ce52581111e6ee6",
+    "split:393092a362a5da8bfa6a532e68e22e4f",
+    "split:f9bddb48a18b482d76bd1f2c27746030",
+    "split:74d6c42868b7cd26301c6ecd4871132c",
+    "split:623e7a75c1af2a7067ace548ceeaf80c"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "segment_order": "forward",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  {
+   "input": "{\"mode\":\"split\",\"wscale\":0,\"auto_tune\":true}",
+   "id": "split:d3f154b11bcaeaf8262fb8b1df4951ac",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 0
+   },
+   "catalog": [
+    "split:d3f154b11bcaeaf8262fb8b1df4951ac",
+    "split:61adc932fa65912a492d5e84e65ff7c3",
+    "split:ce059a46bb8246095ab0bec3373c1317",
+    "split:1ca3411c9f21e0387f6953f1011779b4",
+    "split:74a55a5a59b0b9424f2d60aae0417424",
+    "split:18235cffd2f4acae5e47332cbe85c8f1",
+    "split:692831e80408916e7fadfd4f7fbb2eac",
+    "split:152f2d5d3c222b3e2026f6a75fcb1ec9",
+    "split:66c4ecb43ad45162767bdee990b986ee",
+    "split:fe67f9a09654273548f7a376045a991c",
+    "split:007134e6d92e4e4f4f0c741d791bd8a6",
+    "split:36c18c9f761053c8d1359e08e2982940",
+    "split:65b3b14b3229b8804263d1438f5ff72a",
+    "split:49c33ef27ddb83a6a16ae518f765e3c9"
+   ],
+   "modes": [
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split",
+    "split"
+   ],
+   "first": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none",
+    "wscale": 0
+   }
+  }
+ ],
+ "defaults": {
+  "chain": {
+   "err": "chain must contain 1..8 stages",
+   "params": {
+    "mode": "chain",
+    "udp_mode": "none"
+   }
+  },
+  "disoob": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "disoob",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "disorder": {
+   "err": "",
+   "params": {
+    "mode": "disorder",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  "fake": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "fake",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "fake_disorder": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "fake_disorder",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "fake_split": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "fake_split",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "hostfakesplit": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "hostfakesplit",
+    "repeats": 1,
+    "split_pos": "midsld",
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "multi_disorder": {
+   "err": "",
+   "params": {
+    "mode": "multi_disorder",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  "multi_split": {
+   "err": "",
+   "params": {
+    "mode": "multi_split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  "none": {
+   "err": "",
+   "params": {
+    "mode": "none",
+    "udp_mode": "none"
+   }
+  },
+  "oob": {
+   "err": "",
+   "params": {
+    "fooling": "badseq",
+    "mode": "oob",
+    "repeats": 1,
+    "ttl": 3,
+    "udp_mode": "none"
+   }
+  },
+  "split": {
+   "err": "",
+   "params": {
+    "mode": "split",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  },
+  "tlsrec": {
+   "err": "",
+   "params": {
+    "mode": "tlsrec",
+    "split_pos": "midsld",
+    "udp_mode": "none"
+   }
+  }
+ },
+ "ids": [
+  "split:793dcfe048e1c5e13dc1c473994fc54c",
+  "split:8d9cebd6f819376e0175f2e3204ef438",
+  "split:c07753c3c761b54fd0268b49bd0a90f2",
+  "split:cdff4087669dc663eeb1c6c6072e33f0",
+  "split:49af425411e7a44f73a96aa13edf93bb",
+  "split:9c3cbb8c997e35640858ac2990fe9193",
+  "split:0d7a1946a4a77da313aabf64865ed4c0",
+  "split:6c949415341128794b4cc01f050c0f3e",
+  "split:bf6e129c027cc5467ce52581111e6ee6",
+  "split:be806d8e71fb171e5510bf912b62882c",
+  "split:393092a362a5da8bfa6a532e68e22e4f",
+  "split:f9bddb48a18b482d76bd1f2c27746030",
+  "split:74d6c42868b7cd26301c6ecd4871132c",
+  "split:623e7a75c1af2a7067ace548ceeaf80c"
+ ],
+ "keys": {
+  "1.2.3.4:443": [
+   "host:1.2.3.4:443|route:7",
+   "subnet:1.2.3.0/24:443|route:7",
+   "global|route:7"
+  ],
+  "[2001:db8:1:2:3:4:5:6]:443": [
+   "host:[2001:db8:1:2:3:4:5:6]:443|route:7",
+   "subnet:2001:db8:1::/56:443|route:7",
+   "global|route:7"
+  ],
+  "[::ffff:1.2.3.4]:443": [
+   "host:[::ffff:1.2.3.4]:443|route:7",
+   "subnet:::/56:443|route:7",
+   "global|route:7"
+  ],
+  "example.com:443": [
+   "host:example.com:443|route:7",
+   "global|route:7"
+  ],
+  "localhost:80": [
+   "host:localhost:80|route:7",
+   "global|route:7"
+  ],
+  "www.Example.co.uk.:443": [
+   "host:www.example.co.uk.:443|route:7",
+   "parent:example.co.uk:443|route:7",
+   "global|route:7"
+  ]
+ },
+ "max_concurrent": 2,
+ "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+ "steps": [
+  {
+   "fresh": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "name": "empty",
+   "other": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "snapshot": {
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {},
+    "active": 0
+   }
+  },
+  {
+   "fresh": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "host": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "name": "fail0",
+   "other": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "snapshot": {
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {
+     "global|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "host:www.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "parent:example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     }
+    },
+    "active": 0,
+    "current": "split:793dcfe048e1c5e13dc1c473994fc54c",
+    "reason": "connect: refused"
+   }
+  },
+  {
+   "fresh": [
+    2,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "host": [
+    2,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "name": "ok2",
+   "other": [
+    2,
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "snapshot": {
+    "last_switch": "split:793dcfe048e1c5e13dc1c473994fc54c -\u003e split:c07753c3c761b54fd0268b49bd0a90f2: server response",
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {
+     "global|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "host:www.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "parent:example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     }
+    },
+    "active": 0,
+    "current": "split:c07753c3c761b54fd0268b49bd0a90f2",
+    "reason": "server response"
+   }
+  },
+  {
+   "fresh": [
+    3,
+    2,
+    1,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "host": [
+    3,
+    2,
+    1,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "name": "parent",
+   "other": [
+    3,
+    2,
+    1,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    0
+   ],
+   "snapshot": {
+    "last_switch": "split:c07753c3c761b54fd0268b49bd0a90f2 -\u003e split:cdff4087669dc663eeb1c6c6072e33f0: server response",
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {
+     "global|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:cdn.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:cdn.example.com:443|route:0"
+      ]
+     },
+     "host:img.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:www.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "parent:example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     }
+    },
+    "active": 0,
+    "current": "split:cdff4087669dc663eeb1c6c6072e33f0",
+    "reason": "server response"
+   }
+  },
+  {
+   "fresh": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "host": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "name": "switch",
+   "other": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "snapshot": {
+    "last_switch": "split:cdff4087669dc663eeb1c6c6072e33f0 -\u003e split:8d9cebd6f819376e0175f2e3204ef438: TLS alert",
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {
+     "global|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:cdn.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:cdn.example.com:443|route:0"
+      ]
+     },
+     "host:img.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:www.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "parent:example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     }
+    },
+    "active": 0,
+    "current": "split:8d9cebd6f819376e0175f2e3204ef438",
+    "reason": "TLS alert"
+   }
+  },
+  {
+   "fresh": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "host": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "name": "generation",
+   "other": [
+    3,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    1,
+    0
+   ],
+   "snapshot": {
+    "route_generation": 1,
+    "last_switch": "split:cdff4087669dc663eeb1c6c6072e33f0 -\u003e split:8d9cebd6f819376e0175f2e3204ef438: TLS alert",
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {
+     "global|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:cdn.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:cdn.example.com:443|route:0"
+      ]
+     },
+     "host:img.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 8,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:img.example.com:443|route:0"
+      ]
+     },
+     "host:www.example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0"
+      ]
+     },
+     "parent:example.com:443|route:0": {
+      "updated": "0001-01-01T00:00:00Z",
+      "strategies": {
+       "split:793dcfe048e1c5e13dc1c473994fc54c": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 30,
+        "last_reason": "connect: refused"
+       },
+       "split:8d9cebd6f819376e0175f2e3204ef438": {
+        "success": 0,
+        "failure": 1,
+        "latency_ms": 0,
+        "last_reason": "TLS alert"
+       },
+       "split:c07753c3c761b54fd0268b49bd0a90f2": {
+        "success": 2,
+        "failure": 0,
+        "latency_ms": 13.876000000000001,
+        "last_reason": "server response"
+       },
+       "split:cdff4087669dc663eeb1c6c6072e33f0": {
+        "success": 16,
+        "failure": 0,
+        "latency_ms": 0,
+        "last_reason": "server response"
+       }
+      },
+      "hosts": [
+       "host:www.example.com:443|route:0",
+       "host:cdn.example.com:443|route:0",
+       "host:img.example.com:443|route:0"
+      ]
+     }
+    },
+    "active": 0,
+    "current": "split:8d9cebd6f819376e0175f2e3204ef438",
+    "reason": "TLS alert"
+   }
+  },
+  {
+   "fresh": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "name": "clear",
+   "other": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13
+   ],
+   "snapshot": {
+    "route_generation": 1,
+    "version": 1,
+    "partition": "0f92941e8ca062a6fe685959ae9f9c6a",
+    "entries": {},
+    "active": 0,
+    "reason": "cleared"
+   }
+  }
+ ]
+}

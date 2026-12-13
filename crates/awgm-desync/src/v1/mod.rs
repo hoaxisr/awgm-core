@@ -1,3 +1,4 @@
+pub mod adaptive;
 pub mod catalogue;
 pub mod engine;
 pub mod options;

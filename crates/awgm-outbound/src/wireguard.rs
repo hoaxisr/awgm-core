@@ -1232,6 +1232,15 @@ impl PeerState {
             .and_then(|(c, ts)| (ts.elapsed() < COOKIE_LIFETIME).then_some(c))
     }
 
+    fn is_active_or_waiting(&self, now: Instant) -> bool {
+        self.current.is_some()
+            || self.pending_hs.is_some()
+            || self.rehandshake_on_transport
+            || self.rehandshake_on_dns
+            || !self.staged.is_empty()
+            || self.next_persistent_keepalive.is_some_and(|t| now >= t)
+    }
+
     fn needs_handshake(&self) -> bool {
         match &self.current {
             None => true,
@@ -4096,14 +4105,7 @@ impl DetourCtrlState {
 }
 
 fn has_active_or_waiting_peer(peers: &[PeerState], now: Instant) -> bool {
-    peers.iter().any(|p| {
-        p.current.is_some()
-            || p.pending_hs.is_some()
-            || p.rehandshake_on_transport
-            || p.rehandshake_on_dns
-            || !p.staged.is_empty()
-            || p.next_persistent_keepalive.is_some_and(|t| now >= t)
-    })
+    peers.iter().any(|p| p.is_active_or_waiting(now))
 }
 
 /// Select the endpoint address of a peer that urgently needs the detour transport
@@ -4132,13 +4134,16 @@ fn select_waiting_detour_dial_target(
 }
 
 /// Select the detour dial target when disconnected (`det.stream.is_none()`):
-/// urgent waiting peers -> due keepalive peers -> established/handshaking active peers ->
-/// first resolved peer fallback.
+/// urgent waiting peers -> due keepalive peers -> established/handshaking active peers.
+/// Only falls back to an arbitrary resolved idle peer when multiplexing (`multiplexes == true`),
+/// since a non-mux stream is bound to a single `SocketAddr` and dialing an idle peer cannot serve
+/// unresolved waiting peers and would poison backoff.
 fn select_detour_dial_target(
     transport: &WgTransport,
     peers: &[PeerState],
     now: Instant,
 ) -> Option<SocketAddr> {
+    let allow_idle_fallback = matches!(transport, WgTransport::Detour(det) if det.multiplexes);
     select_waiting_detour_dial_target(transport, peers, true, now)
         .or_else(|| {
             peers
@@ -4146,7 +4151,11 @@ fn select_detour_dial_target(
                 .filter(|p| p.current.is_some() || p.pending_hs.is_some())
                 .find_map(|p| p.current_addr(transport))
         })
-        .or_else(|| peers.iter().find_map(|p| p.current_addr(transport)))
+        .or_else(|| {
+            allow_idle_fallback
+                .then(|| peers.iter().find_map(|p| p.current_addr(transport)))
+                .flatten()
+        })
 }
 
 /// When a non-multiplexing detour stream is live (`det.stream.is_some() && !det.multiplexes`),
@@ -4192,10 +4201,9 @@ fn should_install_detour_stream(
     if det.stream.is_none() {
         if !multiplexes
             && new_bound_target.is_some()
-            && !peers
-                .iter()
-                .any(|p| p.current_addr(transport) == new_bound_target)
-            && select_detour_dial_target(transport, peers, now).is_some()
+            && !peers.iter().any(|p| {
+                p.is_active_or_waiting(now) && p.current_addr(transport) == new_bound_target
+            })
         {
             return false;
         }
@@ -4256,7 +4264,9 @@ fn schedule_detour_dial(
     };
     if !multiplexes_hint && resolved_addr.is_none() {
         for (peer_idx, peer) in peers.iter_mut().enumerate() {
-            if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
+            if peer.is_active_or_waiting(now)
+                && matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _))
+            {
                 schedule_peer_dns(peer_idx, peer, dial_opts, dns_tasks);
             }
         }
@@ -4511,6 +4521,7 @@ async fn run_wg_control(
             hs_emit_tasks.abort_all();
             dns_tasks = tokio::task::JoinSet::new();
             let mut peer0_was_active_before_swap = false;
+            let mut old_peer0_addr: Option<SocketAddr> = None;
 
             if swapped {
                 let (updated, fresh_swap_epoch) = {
@@ -4519,6 +4530,7 @@ async fn run_wg_control(
                 };
                 seen_swap_epoch = fresh_swap_epoch;
                 if let (Some(new_cfg), Some(peer)) = (updated.first(), peers.first_mut()) {
+                    old_peer0_addr = peer.current_addr(&transport);
                     let was_active = peer.current.is_some()
                         || peer.pending_hs.is_some()
                         || peer.rehandshake_on_dns
@@ -4563,14 +4575,34 @@ async fn run_wg_control(
 
                 if !net_changed {
                     let peer0_addr = peers.first().and_then(|p| p.current_addr(&transport));
+                    let mut torn_down_bound_target: Option<SocketAddr> = None;
                     if let WgTransport::Detour(det) = &mut transport
                         && !det.multiplexes
-                        && (det.bound_target != peer0_addr || detour_ctrl.in_flight)
                     {
-                        det.stream = None;
-                        det.bound_target = None;
-                        det.stream_id = det.stream_id.wrapping_add(1);
-                        detour_ctrl.reset_for_redial();
+                        let stream_belonged_to_peer0 = det.stream.is_some()
+                            && old_peer0_addr.is_some()
+                            && det.bound_target == old_peer0_addr;
+                        let need_stream_teardown = det.stream.is_some()
+                            && det.bound_target != peer0_addr
+                            && (peer0_was_active_before_swap || stream_belonged_to_peer0);
+                        if need_stream_teardown {
+                            torn_down_bound_target = det.bound_target;
+                            det.stream = None;
+                            det.bound_target = None;
+                            det.stream_id = det.stream_id.wrapping_add(1);
+                            detour_ctrl.reset_for_redial();
+                        } else if detour_ctrl.in_flight && peer0_was_active_before_swap {
+                            detour_ctrl.reset_for_redial();
+                        }
+                    }
+                    if torn_down_bound_target.is_some() {
+                        for peer in peers.iter_mut().skip(1) {
+                            if peer.pending_hs.is_some()
+                                && peer.current_addr(&transport) == torn_down_bound_target
+                            {
+                                peer.rehandshake_on_transport = true;
+                            }
+                        }
                     }
                     publish_snapshot(&snap_tx, &transport, &peers, &obf);
 
@@ -9610,5 +9642,73 @@ mod tests {
             Some(b2),
             now,
         ));
+    }
+
+    #[test]
+    fn non_mux_disconnected_target_selection_never_falls_back_to_idle_peer() {
+        let local_priv = [39u8; 32];
+        let obf = AwgObfConfig::default();
+        let idle_ip: SocketAddr = "198.51.100.99:51820".parse().unwrap();
+
+        let make_peer = |seed: u8, target: TargetAddr| {
+            let pub_k = PublicKey::from(&StaticSecret::from([seed; 32])).to_bytes();
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: target,
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(0),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        // Peer 0 is waiting on an unresolved domain; Peer 1 is completely idle with a resolved IPv4.
+        let mut peer0_waiting_unresolved = make_peer(
+            81,
+            TargetAddr::Domain("unresolved.example.test".into(), 51820),
+        );
+        peer0_waiting_unresolved.staged.push_back(vec![0x45; 40]);
+        let peer1_idle_v4 = make_peer(82, TargetAddr::Ip(idle_ip));
+        let peers = vec![peer0_waiting_unresolved, peer1_idle_v4];
+        let now = Instant::now();
+
+        let disconnected_non_mux = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        assert_eq!(
+            select_detour_dial_target(&disconnected_non_mux, &peers, now),
+            None
+        );
+        assert!(!should_install_detour_stream(
+            &disconnected_non_mux,
+            &peers,
+            false,
+            Some(idle_ip),
+            now,
+        ));
+
+        // Multiplexing detour MAY still use any resolved peer IP to open its shared socket.
+        let disconnected_mux = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        assert_eq!(
+            select_detour_dial_target(&disconnected_mux, &peers, now),
+            Some(idle_ip)
+        );
     }
 }

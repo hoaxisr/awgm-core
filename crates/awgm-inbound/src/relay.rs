@@ -73,6 +73,7 @@ pub(crate) struct TcpDial {
     pub ob: OutboundRef,
     pub target: TargetAddr,
     pub dial_target: TargetAddr,
+    pub identity: Option<String>,
     pub outbound_tag: String,
     pub rule_name: String,
     pub rule_payload: String,
@@ -239,10 +240,15 @@ pub(crate) fn plan_tcp(
                 Some(real_domain) => TargetAddr::Domain(real_domain, target.port()),
                 None => target.clone(),
             };
+            let identity = match dial_target {
+                TargetAddr::Ip(_) => ctx.sniffed_domain.take(),
+                TargetAddr::Domain(..) => None,
+            };
             Ok(Planned::Ready(TcpPlan::Dial(TcpDial {
                 ob: outbound(rt, &decision.outbound)?,
                 target,
                 dial_target,
+                identity,
                 outbound_tag: decision.outbound,
                 rule_name: decision.rule_name,
                 rule_payload: decision.rule_payload,
@@ -367,7 +373,11 @@ async fn relay_tcp_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut upstream: ProxyStream = dial.ob.dial_tcp(&dial.dial_target).await?;
+    let mut upstream: ProxyStream = awgm_proto::with_learning_identity(
+        dial.identity.clone(),
+        dial.ob.dial_tcp(&dial.dial_target),
+    )
+    .await?;
     let (conn, _guard) = track(&rt, inbound_tag, inbound_type, peer_addr, &dial);
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
@@ -789,6 +799,31 @@ mod tests {
         let padded = seal(&crate::sniff::tests::crypto(0, &hello), 1200);
         assert_eq!(route(&firefox), awgm_router::RouteAction::Reject);
         assert_eq!(route(&padded), awgm_router::RouteAction::Route);
+    }
+
+    #[test]
+    fn a_sniffed_name_rides_along_with_an_ip_dial() {
+        let rt = sniff_rt(r#"[{"action":"sniff"}]"#);
+        let hello = crate::sniff::client_hello(Some("Video.Example.com"));
+        let plan = |target: TargetAddr| match plan_tcp(
+            &rt,
+            "in",
+            "10.0.0.2:5000".parse().unwrap(),
+            target,
+            &hello,
+            false,
+            None,
+        )
+        .unwrap()
+        {
+            Planned::Ready(TcpPlan::Dial(d)) => d.identity,
+            _ => panic!("expected a dial"),
+        };
+        assert_eq!(
+            plan(TargetAddr::Ip("192.0.2.9:443".parse().unwrap())).as_deref(),
+            Some("video.example.com")
+        );
+        assert_eq!(plan(TargetAddr::Domain("a.example".into(), 443)), None);
     }
 
     #[test]

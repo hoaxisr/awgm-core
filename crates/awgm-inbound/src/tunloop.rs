@@ -712,7 +712,11 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
         Ok(Planned::Ready(TcpPlan::Dial(d))) => {
             f.stat = Some(track(rt, &o.tag, "tun", peer, &d));
             Dial::Go(Conn::Dialing(Box::pin(async move {
-                d.ob.dial_tcp(&d.dial_target).await
+                awgm_proto::with_learning_identity(
+                    d.identity.clone(),
+                    d.ob.dial_tcp(&d.dial_target),
+                )
+                .await
             })))
         }
     }

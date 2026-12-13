@@ -17,4 +17,5 @@ pub use stats::{
 pub use traits::{
     AsyncReadWrite, BoxFuture, DomainResolver, EndpointSwapResult, EndpointSwapSpec, L3Channel,
     L3TunnelInfo, Outbound, OutboundLookup, OutboundRef, PacketStream, ProxyStream, SecretString,
+    learning_identity, with_learning_identity,
 };

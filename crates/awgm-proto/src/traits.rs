@@ -275,6 +275,24 @@ pub trait Outbound: Send + Sync {
 
 pub type OutboundRef = Arc<dyn Outbound>;
 
+tokio::task_local! {
+    static LEARNING_IDENTITY: String;
+}
+
+pub fn learning_identity() -> Option<String> {
+    LEARNING_IDENTITY.try_with(String::clone).ok()
+}
+
+pub async fn with_learning_identity<F: std::future::Future>(
+    identity: Option<String>,
+    f: F,
+) -> F::Output {
+    match identity {
+        Some(id) => LEARNING_IDENTITY.scope(id, f).await,
+        None => f.await,
+    }
+}
+
 /// Read-only outbound registry lookup trait shared across crates (e.g., `awgm-router` DNS detour)
 /// without introducing circular dependencies between `awgm-router` and `awgm-outbound`.
 pub trait OutboundLookup: Send + Sync {

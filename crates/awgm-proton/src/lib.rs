@@ -1,0 +1,206 @@
+//! Pure-Rust ProtonVPN native provider crate for `awgm-core`.
+//!
+//! Zero C/C++ build dependencies (100% pure Rust across Keenetic `mips`/`mipsel`/`aarch64`).
+//! All API requests and LocalAgent (`10.2.0.1:65432`) sessions run over arbitrary
+//! `awgm_proto::OutboundRef` transports (`direct`, `masque`, `wireguard`, `vless`, etc.).
+
+pub mod api;
+pub mod bcrypt;
+pub mod http_client;
+pub mod keys;
+pub mod local_agent;
+pub mod srp;
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tokio::sync::RwLock;
+
+pub use api::{
+    DEFAULT_PROTON_API_BASE_URL, DEFAULT_PROTON_LOCAL_IPV4, DEFAULT_PROTON_WG_PORT,
+    HumanVerificationChallenge, HumanVerificationHeaders, ProtonApiClient,
+    ProtonCertificateResponse, ProtonError, ProtonServerFilter, ProtonServerNode, ProtonSession,
+    ProtonTunnelBundle,
+};
+pub use keys::ProtonKeyPair;
+pub use local_agent::{
+    LOCAL_AGENT_IP, LOCAL_AGENT_PORT, LocalAgentClient, LocalAgentFeatures, LocalAgentStatus,
+    PROTON_VPN_CA_PEM,
+};
+
+const MAX_STORED_TUNNELS: usize = 64;
+
+/// Redacted summary of a stored Proton tunnel (no private keys or auth tokens).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtonTunnelSummary {
+    pub tunnel_id: String,
+    pub server_name: String,
+    pub server_domain: String,
+    pub exit_country: String,
+    pub entry_ip: String,
+    pub port: u16,
+    pub wg_public_key: String,
+    pub serial_number: String,
+    pub refresh_time: u64,
+    pub expiration_time: u64,
+    pub created_at: u64,
+}
+
+/// Redacted snapshot of `ProtonManager` state safe for HTTP API exposure.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtonStatusSnapshot {
+    pub authenticated: bool,
+    pub is_guest: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    pub two_factor_required: bool,
+    pub cached_servers_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_servers_fetched_at: Option<u64>,
+    pub tunnels: Vec<ProtonTunnelSummary>,
+}
+
+#[derive(Clone)]
+pub struct StoredProtonTunnel {
+    pub tunnel_id: String,
+    pub bundle: ProtonTunnelBundle,
+    pub created_at: u64,
+}
+
+impl StoredProtonTunnel {
+    pub fn summary(&self) -> ProtonTunnelSummary {
+        ProtonTunnelSummary {
+            tunnel_id: self.tunnel_id.clone(),
+            server_name: self.bundle.server.name.clone(),
+            server_domain: self.bundle.server.domain.clone(),
+            exit_country: self.bundle.server.exit_country.clone(),
+            entry_ip: self.bundle.server.entry_ip.clone(),
+            port: self.bundle.server.port,
+            wg_public_key: self.bundle.keypair.wg_public_key_b64(),
+            serial_number: self.bundle.certificate.serial_number.clone(),
+            refresh_time: self.bundle.certificate.refresh_time,
+            expiration_time: self.bundle.certificate.expiration_time,
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProtonState {
+    session: Option<ProtonSession>,
+    cached_servers: Vec<ProtonServerNode>,
+    cached_servers_fetched_at: Option<u64>,
+    tunnels: HashMap<String, StoredProtonTunnel>,
+}
+
+/// Thread-safe in-memory ProtonVPN session, server catalog, and per-tunnel credential store.
+#[derive(Default)]
+pub struct ProtonManager {
+    state: RwLock<ProtonState>,
+}
+
+impl ProtonManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn status(&self) -> ProtonStatusSnapshot {
+        let st = self.state.read().await;
+        let mut tunnels: Vec<ProtonTunnelSummary> = st
+            .tunnels
+            .values()
+            .map(StoredProtonTunnel::summary)
+            .collect();
+        tunnels.sort_by(|a, b| a.tunnel_id.cmp(&b.tunnel_id));
+        match st.session.as_ref() {
+            Some(sess) => ProtonStatusSnapshot {
+                authenticated: !sess.two_factor_required,
+                is_guest: sess.is_guest,
+                uid: Some(sess.uid.clone()),
+                two_factor_required: sess.two_factor_required,
+                cached_servers_count: st.cached_servers.len(),
+                cached_servers_fetched_at: st.cached_servers_fetched_at,
+                tunnels,
+            },
+            None => ProtonStatusSnapshot {
+                authenticated: false,
+                is_guest: false,
+                uid: None,
+                two_factor_required: false,
+                cached_servers_count: st.cached_servers.len(),
+                cached_servers_fetched_at: st.cached_servers_fetched_at,
+                tunnels,
+            },
+        }
+    }
+
+    pub async fn set_session(&self, session: ProtonSession) {
+        let mut st = self.state.write().await;
+        st.session = Some(session);
+    }
+
+    pub async fn session(&self) -> Option<ProtonSession> {
+        self.state.read().await.session.clone()
+    }
+
+    /// Clears the active session, cached server list, and stored per-tunnel keys (zeroized on drop).
+    pub async fn clear_all(&self) {
+        let mut st = self.state.write().await;
+        st.session = None;
+        st.cached_servers.clear();
+        st.cached_servers_fetched_at = None;
+        st.tunnels.clear();
+    }
+
+    pub async fn set_cached_servers(&self, servers: Vec<ProtonServerNode>) {
+        let mut st = self.state.write().await;
+        st.cached_servers = servers;
+        st.cached_servers_fetched_at = Some(now_unix_secs());
+    }
+
+    pub async fn cached_servers(&self) -> Vec<ProtonServerNode> {
+        self.state.read().await.cached_servers.clone()
+    }
+
+    pub async fn store_tunnel(
+        &self,
+        tunnel_id: String,
+        bundle: ProtonTunnelBundle,
+    ) -> StoredProtonTunnel {
+        let mut st = self.state.write().await;
+        if !st.tunnels.contains_key(&tunnel_id) && st.tunnels.len() >= MAX_STORED_TUNNELS {
+            // Evict oldest stored tunnel to enforce bounded memory on Keenetic routers.
+            if let Some(oldest_key) = st
+                .tunnels
+                .values()
+                .min_by_key(|t| t.created_at)
+                .map(|t| t.tunnel_id.clone())
+            {
+                st.tunnels.remove(&oldest_key);
+            }
+        }
+        let stored = StoredProtonTunnel {
+            tunnel_id: tunnel_id.clone(),
+            bundle,
+            created_at: now_unix_secs(),
+        };
+        st.tunnels.insert(tunnel_id, stored.clone());
+        stored
+    }
+
+    pub async fn get_tunnel(&self, tunnel_id: &str) -> Option<StoredProtonTunnel> {
+        self.state.read().await.tunnels.get(tunnel_id).cloned()
+    }
+
+    pub async fn remove_tunnel(&self, tunnel_id: &str) -> bool {
+        self.state.write().await.tunnels.remove(tunnel_id).is_some()
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

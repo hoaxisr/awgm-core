@@ -10,6 +10,7 @@ members = [
     "crates/awgm-servers",
     "crates/awgm-scout",
     "crates/awgm-desync",
+    "crates/awgm-proton",
     "crates/awgm-core",
 ]
 
@@ -89,6 +90,7 @@ awgm-api = { path = "crates/awgm-api", default-features = false }
 awgm-servers = { path = "crates/awgm-servers" }
 awgm-scout = { path = "crates/awgm-scout" }
 awgm-desync = { path = "crates/awgm-desync" }
+awgm-proton = { path = "crates/awgm-proton" }
 
 [profile.release]
 opt-level = 3

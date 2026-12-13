@@ -1,0 +1,27 @@
+[package]
+name = "awgm-proton"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hex.workspace = true
+log.workspace = true
+rand_core.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+awgm-proto.workspace = true
+awgm-crypto.workspace = true
+awgm-outbound.workspace = true

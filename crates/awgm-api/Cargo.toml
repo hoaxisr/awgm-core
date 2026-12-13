@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["scout", "desync"]
+default = ["scout", "desync", "proton"]
 scout = ["dep:awgm-scout", "dep:tokio-util"]
 desync = ["awgm-outbound/desync"]
+proton = ["dep:awgm-proton"]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,3 +27,4 @@ awgm-proto.workspace = true
 awgm-router.workspace = true
 awgm-outbound.workspace = true
 awgm-scout = { workspace = true, optional = true }
+awgm-proton = { workspace = true, optional = true }

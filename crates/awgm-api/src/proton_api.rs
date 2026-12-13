@@ -1,0 +1,712 @@
+//! HTTP API controller for `/v1/proton/*` backed by `awgm-proton`.
+//!
+//! All API routes are authenticated by `clash.rs` (`verify_api_secret`), enforce bounded
+//! request bodies with `ZeroizingBuf`, hardcode the official `https://vpn-api.proton.me`
+//! origin (preventing SSRF), never leak session tokens in status snapshots, and surface
+//! Proton Human Verification (`Code == 9001`) cleanly for manual user completion.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zeroize::{Zeroize, Zeroizing};
+
+use awgm_outbound::OutboundRegistry;
+use awgm_proto::OutboundRef;
+use awgm_proton::{
+    HumanVerificationHeaders, LocalAgentClient, LocalAgentFeatures, ProtonApiClient, ProtonError,
+    ProtonManager, ProtonServerFilter, ProtonServerNode,
+};
+
+const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
+const MIN_API_TIMEOUT_MS: u64 = 1_000;
+const MAX_API_TIMEOUT_MS: u64 = 60_000;
+
+/// HTTP status + serialized JSON payload returned to `clash.rs`.
+pub(crate) struct ProtonApiReply {
+    pub status: u16,
+    pub reason: &'static str,
+    pub body: String,
+}
+
+impl ProtonApiReply {
+    fn json(status: u16, reason: &'static str, val: &Value) -> Self {
+        Self {
+            status,
+            reason,
+            body: serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()),
+        }
+    }
+
+    fn err(status: u16, reason: &'static str, message: impl Into<String>) -> Self {
+        Self::json(status, reason, &json!({ "message": message.into() }))
+    }
+
+    fn from_proton_err(err: ProtonError) -> Self {
+        match err {
+            ProtonError::HumanVerification(ch) => Self::json(
+                428,
+                "Precondition Required",
+                &json!({
+                    "message": "Proton Human Verification required",
+                    "human_verification": ch,
+                }),
+            ),
+            ProtonError::SessionExpired => Self::err(401, "Unauthorized", "Proton session expired"),
+            ProtonError::Api {
+                http_status,
+                code,
+                message,
+            } => Self::json(
+                if (400..500).contains(&http_status) {
+                    400
+                } else {
+                    502
+                },
+                if (400..500).contains(&http_status) {
+                    "Bad Request"
+                } else {
+                    "Bad Gateway"
+                },
+                &json!({
+                    "message": message,
+                    "proton_code": code,
+                    "upstream_status": http_status,
+                }),
+            ),
+            ProtonError::InvalidResponse(msg) => Self::err(502, "Bad Gateway", msg),
+            ProtonError::Transport(e) => Self::err(502, "Bad Gateway", format!("{e:#}")),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct GuestReq {
+    #[serde(default)]
+    detour: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    human_verification: Option<HumanVerificationHeaders>,
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    detour: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    human_verification: Option<HumanVerificationHeaders>,
+}
+
+impl Drop for LoginReq {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.username.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+struct TwoFactorReq {
+    code: String,
+    #[serde(default)]
+    detour: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+impl Drop for TwoFactorReq {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CertificateReq {
+    #[serde(default)]
+    tunnel_id: Option<String>,
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    max_tier: Option<u8>,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    detour: Option<String>,
+    #[serde(default)]
+    wg_detour: Option<String>,
+    #[serde(default)]
+    mtu: Option<u32>,
+    #[serde(default)]
+    include_private_key: bool,
+    #[serde(default)]
+    features: Option<Value>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct LocalAgentReq {
+    outbound: String,
+    tunnel_id: String,
+    #[serde(default)]
+    server_sni: Option<String>,
+    #[serde(default)]
+    features: Option<LocalAgentFeatures>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+/// Thin controller wrapping `ProtonManager` inside `ClashApiState`.
+#[derive(Default)]
+pub struct ProtonController {
+    manager: ProtonManager,
+}
+
+impl ProtonController {
+    pub fn new() -> Self {
+        Self {
+            manager: ProtonManager::new(),
+        }
+    }
+
+    pub async fn status_json(&self) -> Value {
+        serde_json::to_value(self.manager.status().await).unwrap_or_else(|_| json!({}))
+    }
+
+    pub(crate) async fn handle_status(&self) -> ProtonApiReply {
+        let snap = self.manager.status().await;
+        match serde_json::to_string(&snap) {
+            Ok(body) => ProtonApiReply {
+                status: 200,
+                reason: "OK",
+                body,
+            },
+            Err(e) => ProtonApiReply::err(500, "Internal Server Error", e.to_string()),
+        }
+    }
+
+    pub(crate) async fn handle_logout(&self) -> ProtonApiReply {
+        self.manager.clear_all().await;
+        ProtonApiReply::json(200, "OK", &json!({ "ok": true }))
+    }
+
+    pub(crate) async fn handle_guest(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let req: GuestReq = if body.iter().all(u8::is_ascii_whitespace) {
+            GuestReq::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
+            }
+        };
+        drop(body);
+        let outbound = match resolve_detour_outbound(outbounds, req.detour.as_deref()) {
+            Ok(ob) => ob,
+            Err(reply) => return reply,
+        };
+        let timeout = clamp_timeout(req.timeout_ms);
+        let client = match ProtonApiClient::new(outbound, None, timeout) {
+            Ok(c) => c,
+            Err(e) => return ProtonApiReply::from_proton_err(e),
+        };
+        match client
+            .create_guest_session(req.human_verification.as_ref())
+            .await
+        {
+            Ok(sess) => {
+                self.manager.set_session(sess).await;
+                self.handle_status().await
+            }
+            Err(e) => ProtonApiReply::from_proton_err(e),
+        }
+    }
+
+    pub(crate) async fn handle_login(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let req: LoginReq = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
+        };
+        drop(body);
+        if req.username.trim().is_empty() || req.password.is_empty() {
+            return ProtonApiReply::err(400, "Bad Request", "username and password are required");
+        }
+        let outbound = match resolve_detour_outbound(outbounds, req.detour.as_deref()) {
+            Ok(ob) => ob,
+            Err(reply) => return reply,
+        };
+        let timeout = clamp_timeout(req.timeout_ms);
+        let client = match ProtonApiClient::new(outbound, None, timeout) {
+            Ok(c) => c,
+            Err(e) => return ProtonApiReply::from_proton_err(e),
+        };
+        let res = client
+            .login_srp(
+                &req.username,
+                req.password.as_bytes(),
+                req.human_verification.as_ref(),
+            )
+            .await;
+        drop(req);
+        match res {
+            Ok(sess) => {
+                self.manager.set_session(sess).await;
+                self.handle_status().await
+            }
+            Err(e) => ProtonApiReply::from_proton_err(e),
+        }
+    }
+
+    pub(crate) async fn handle_2fa(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let req: TwoFactorReq = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
+        };
+        drop(body);
+        let Some(sess) = self.manager.session().await else {
+            return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
+        };
+        let outbound = match resolve_detour_outbound(outbounds, req.detour.as_deref()) {
+            Ok(ob) => ob,
+            Err(reply) => return reply,
+        };
+        let timeout = clamp_timeout(req.timeout_ms);
+        let client = match ProtonApiClient::new(outbound, None, timeout) {
+            Ok(c) => c,
+            Err(e) => return ProtonApiReply::from_proton_err(e),
+        };
+        let res = client.submit_2fa(&sess, &req.code).await;
+        drop(req);
+        match res {
+            Ok(updated) => {
+                self.manager.set_session(updated).await;
+                self.handle_status().await
+            }
+            Err(e) => ProtonApiReply::from_proton_err(e),
+        }
+    }
+
+    pub(crate) async fn handle_servers(
+        &self,
+        query: &HashMap<String, String>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let Some(sess) = self.manager.session().await else {
+            return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
+        };
+        if sess.two_factor_required {
+            return ProtonApiReply::err(
+                401,
+                "Unauthorized",
+                "Proton 2FA verification required before fetching servers",
+            );
+        }
+
+        let refresh = query
+            .get("refresh")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let filter = ProtonServerFilter {
+            country: query
+                .get("country")
+                .cloned()
+                .filter(|s| !s.trim().is_empty()),
+            max_tier: query.get("max_tier").and_then(|s| s.parse::<u8>().ok()),
+            max_load: query.get("max_load").and_then(|s| s.parse::<u8>().ok()),
+            online_only: query
+                .get("online_only")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
+        };
+
+        let mut all_nodes = if refresh {
+            Vec::new()
+        } else {
+            self.manager.cached_servers().await
+        };
+
+        if all_nodes.is_empty() {
+            let outbound =
+                match resolve_detour_outbound(outbounds, query.get("detour").map(String::as_str)) {
+                    Ok(ob) => ob,
+                    Err(reply) => return reply,
+                };
+            let timeout =
+                clamp_timeout(query.get("timeout_ms").and_then(|s| s.parse::<u64>().ok()));
+            let client = match ProtonApiClient::new(outbound, None, timeout) {
+                Ok(c) => c,
+                Err(e) => return ProtonApiReply::from_proton_err(e),
+            };
+            let fetch_all = ProtonServerFilter {
+                country: None,
+                max_tier: None,
+                max_load: None,
+                online_only: false,
+            };
+            match client.fetch_logicals(&sess, &fetch_all).await {
+                Ok(nodes) => {
+                    self.manager.set_cached_servers(nodes.clone()).await;
+                    all_nodes = nodes;
+                }
+                Err(e) => return ProtonApiReply::from_proton_err(e),
+            }
+        }
+
+        let filtered = filter_cached_nodes(&all_nodes, &filter);
+        ProtonApiReply::json(
+            200,
+            "OK",
+            &json!({
+                "count": filtered.len(),
+                "servers": filtered,
+            }),
+        )
+    }
+
+    pub(crate) async fn handle_certificate(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let req: CertificateReq = if body.iter().all(u8::is_ascii_whitespace) {
+            CertificateReq::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
+            }
+        };
+        drop(body);
+        let Some(sess) = self.manager.session().await else {
+            return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
+        };
+        if sess.two_factor_required {
+            return ProtonApiReply::err(
+                401,
+                "Unauthorized",
+                "Proton 2FA verification required before issuing certificates",
+            );
+        }
+
+        let outbound = match resolve_detour_outbound(outbounds, req.detour.as_deref()) {
+            Ok(ob) => ob,
+            Err(reply) => return reply,
+        };
+        let timeout = clamp_timeout(req.timeout_ms);
+        let client = match ProtonApiClient::new(outbound, None, timeout) {
+            Ok(c) => c,
+            Err(e) => return ProtonApiReply::from_proton_err(e),
+        };
+
+        let mut servers = self.manager.cached_servers().await;
+        if servers.is_empty() {
+            let fetch_all = ProtonServerFilter {
+                country: None,
+                max_tier: None,
+                max_load: None,
+                online_only: false,
+            };
+            match client.fetch_logicals(&sess, &fetch_all).await {
+                Ok(nodes) => {
+                    self.manager.set_cached_servers(nodes.clone()).await;
+                    servers = nodes;
+                }
+                Err(e) => return ProtonApiReply::from_proton_err(e),
+            }
+        }
+
+        let selected = select_server_node(&servers, &req);
+        let Some(node) = selected else {
+            return ProtonApiReply::err(404, "Not Found", "no matching online Proton server found");
+        };
+
+        let bundle = match client
+            .provision_tunnel(&sess, &node, req.device_name.as_deref(), req.features)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => return ProtonApiReply::from_proton_err(e),
+        };
+
+        let tunnel_id = req
+            .tunnel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "proton-{}-{}",
+                    node.exit_country.to_ascii_lowercase(),
+                    bundle.certificate.serial_number
+                )
+            });
+
+        let stored = self
+            .manager
+            .store_tunnel(tunnel_id.clone(), bundle.clone())
+            .await;
+
+        let mut endpoint_cfg = bundle.to_wireguard_endpoint_config(
+            tunnel_id,
+            req.wg_detour.filter(|s| !s.trim().is_empty()),
+            req.mtu,
+        );
+        if !req.include_private_key {
+            endpoint_cfg.private_key = None;
+        }
+
+        ProtonApiReply::json(
+            200,
+            "OK",
+            &json!({
+                "tunnel": stored.summary(),
+                "certificate": bundle.certificate,
+                "endpoint_config": endpoint_cfg,
+            }),
+        )
+    }
+
+    pub(crate) async fn handle_local_agent(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        outbounds: &OutboundRegistry,
+    ) -> ProtonApiReply {
+        let req: LocalAgentReq = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
+        };
+        drop(body);
+        let ob_tag = req.outbound.trim();
+        let tun_id = req.tunnel_id.trim();
+        if ob_tag.is_empty() || tun_id.is_empty() {
+            return ProtonApiReply::err(400, "Bad Request", "outbound and tunnel_id are required");
+        }
+        let Some(outbound) = outbounds.get(ob_tag) else {
+            return ProtonApiReply::err(404, "Not Found", format!("outbound '{ob_tag}' not found"));
+        };
+        let Some(stored) = self.manager.get_tunnel(tun_id).await else {
+            return ProtonApiReply::err(
+                404,
+                "Not Found",
+                format!("Proton tunnel '{tun_id}' not found"),
+            );
+        };
+
+        let sni = req
+            .server_sni
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&stored.bundle.server.domain);
+        if sni.is_empty() {
+            return ProtonApiReply::err(
+                400,
+                "Bad Request",
+                "server_sni is required when stored server domain is empty",
+            );
+        }
+
+        let timeout = clamp_timeout(req.timeout_ms);
+        let mut client = match LocalAgentClient::connect(
+            outbound,
+            sni,
+            &stored.bundle.certificate.certificate_pem,
+            &stored.bundle.keypair,
+            timeout,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return ProtonApiReply::err(502, "Bad Gateway", format!("{e:#}")),
+        };
+
+        let res = match req.features.as_ref() {
+            Some(feat) if !feat.is_empty() => client.set_features(feat, timeout).await,
+            _ => client.get_status(timeout).await,
+        };
+        match res {
+            Ok(status) => ProtonApiReply::json(200, "OK", &json!(status)),
+            Err(e) => ProtonApiReply::err(502, "Bad Gateway", format!("{e:#}")),
+        }
+    }
+}
+
+fn clamp_timeout(timeout_ms: Option<u64>) -> Duration {
+    let ms = timeout_ms
+        .unwrap_or(DEFAULT_API_TIMEOUT_MS)
+        .clamp(MIN_API_TIMEOUT_MS, MAX_API_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn resolve_detour_outbound(
+    outbounds: &OutboundRegistry,
+    detour: Option<&str>,
+) -> Result<OutboundRef, ProtonApiReply> {
+    if let Some(tag) = detour.map(str::trim).filter(|s| !s.is_empty()) {
+        outbounds.get(tag).ok_or_else(|| {
+            ProtonApiReply::err(
+                404,
+                "Not Found",
+                format!("detour outbound '{tag}' not found"),
+            )
+        })
+    } else if let Some(direct) = outbounds.get("direct") {
+        Ok(direct)
+    } else {
+        Ok(Arc::new(awgm_outbound::direct::DirectOutbound::new(
+            "direct".to_string(),
+            awgm_outbound::direct::DialOptions::default(),
+        )))
+    }
+}
+
+fn filter_cached_nodes(
+    nodes: &[ProtonServerNode],
+    filter: &ProtonServerFilter,
+) -> Vec<ProtonServerNode> {
+    let want_cc = filter
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+    nodes
+        .iter()
+        .filter(|n| {
+            if filter.online_only && n.status == 0 {
+                return false;
+            }
+            if let Some(max_tier) = filter.max_tier
+                && n.tier > max_tier
+            {
+                return false;
+            }
+            if let Some(max_load) = filter.max_load
+                && n.load > max_load
+            {
+                return false;
+            }
+            if let Some(ref cc) = want_cc
+                && !n.exit_country.eq_ignore_ascii_case(cc)
+                && !n.entry_country.eq_ignore_ascii_case(cc)
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
+fn select_server_node(
+    servers: &[ProtonServerNode],
+    req: &CertificateReq,
+) -> Option<ProtonServerNode> {
+    if let Some(name) = req
+        .server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return servers
+            .iter()
+            .find(|n| n.status > 0 && n.name.eq_ignore_ascii_case(name))
+            .cloned();
+    }
+    let filter = ProtonServerFilter {
+        country: req.country.clone(),
+        max_tier: req.max_tier,
+        max_load: None,
+        online_only: true,
+    };
+    filter_cached_nodes(servers, &filter).into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awgm_proto::Config;
+
+    fn test_registry() -> Arc<OutboundRegistry> {
+        let cfg: Config =
+            serde_json::from_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}]}"#)
+                .unwrap();
+        OutboundRegistry::from_config(&cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_logout_and_error_guards() {
+        let ctrl = ProtonController::new();
+        let reg = test_registry();
+
+        let st = ctrl.handle_status().await;
+        assert_eq!(st.status, 200);
+        let v: Value = serde_json::from_str(&st.body).unwrap();
+        assert_eq!(v["authenticated"], false);
+        assert!(v.get("access_token").is_none());
+        assert!(v.get("refresh_token").is_none());
+
+        // Missing session -> 401 on servers, 2fa, certificate
+        let srv_rep = ctrl.handle_servers(&HashMap::new(), &reg).await;
+        assert_eq!(srv_rep.status, 401);
+
+        let twofa_rep = ctrl
+            .handle_2fa(Zeroizing::new(br#"{"code":"123456"}"#.to_vec()), &reg)
+            .await;
+        assert_eq!(twofa_rep.status, 401);
+
+        let cert_rep = ctrl
+            .handle_certificate(Zeroizing::new(b"{}".to_vec()), &reg)
+            .await;
+        assert_eq!(cert_rep.status, 401);
+
+        // Unknown detour -> 404 (never silently falls back to direct)
+        let guest_rep = ctrl
+            .handle_guest(
+                Zeroizing::new(br#"{"detour":"missing-masque"}"#.to_vec()),
+                &reg,
+            )
+            .await;
+        assert_eq!(guest_rep.status, 404);
+
+        // Empty login credentials -> 400
+        let bad_login = ctrl
+            .handle_login(
+                Zeroizing::new(br#"{"username":"","password":""}"#.to_vec()),
+                &reg,
+            )
+            .await;
+        assert_eq!(bad_login.status, 400);
+
+        // Unknown outbound / tunnel on local-agent -> 404
+        let la_rep = ctrl
+            .handle_local_agent(
+                Zeroizing::new(br#"{"outbound":"no-such-wg","tunnel_id":"t1"}"#.to_vec()),
+                &reg,
+            )
+            .await;
+        assert_eq!(la_rep.status, 404);
+
+        let logout_rep = ctrl.handle_logout().await;
+        assert_eq!(logout_rep.status, 200);
+    }
+}

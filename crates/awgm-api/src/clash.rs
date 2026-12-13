@@ -23,6 +23,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::autolist_api::{
     handle_add_autolist, handle_clear_autolist, handle_delete_autolist, handle_get_autolist,
 };
+#[cfg(feature = "proton")]
+use crate::proton_api::ProtonController;
 #[cfg(feature = "scout")]
 use crate::scout_api::ScoutController;
 
@@ -59,11 +61,13 @@ pub struct ClashApiState {
     pub logs: LogBroadcaster,
     #[cfg(feature = "scout")]
     pub(crate) scout: Arc<ScoutController>,
+    #[cfg(feature = "proton")]
+    pub(crate) proton: Arc<ProtonController>,
 }
 
 impl ClashApiState {
     /// Constructs a `ClashApiState` with all feature-gated internal controllers initialized,
-    /// keeping `awgm-api`'s `scout` Cargo feature strictly additive under feature unification.
+    /// keeping `awgm-api`'s `scout` and `proton` Cargo features strictly additive under feature unification.
     pub fn new(
         version: String,
         secret: Option<String>,
@@ -81,6 +85,8 @@ impl ClashApiState {
             logs,
             #[cfg(feature = "scout")]
             scout: Arc::new(ScoutController::new()),
+            #[cfg(feature = "proton")]
+            proton: Arc::new(ProtonController::new()),
         }
     }
 }
@@ -309,6 +315,11 @@ impl ZeroizingBuf {
 
     fn zeroize_all(&mut self) {
         self.0.zeroize();
+    }
+
+    #[cfg(feature = "proton")]
+    fn take_zeroizing(&mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(&mut self.0))
     }
 }
 
@@ -1378,6 +1389,65 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     }
     #[cfg(not(feature = "scout"))]
     let _ = last_event_id;
+
+    #[cfg(feature = "proton")]
+    match (method, path) {
+        ("GET", "/v1/proton/status") => {
+            drop(body);
+            let reply = state.proton.handle_status().await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/logout") => {
+            body.zeroize_all();
+            let reply = state.proton.handle_logout().await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/guest") => {
+            let payload = body.take_zeroizing();
+            let reply = state.proton.handle_guest(payload, &state.outbounds).await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/login") => {
+            let payload = body.take_zeroizing();
+            let reply = state.proton.handle_login(payload, &state.outbounds).await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/2fa") => {
+            let payload = body.take_zeroizing();
+            let reply = state.proton.handle_2fa(payload, &state.outbounds).await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("GET", "/v1/proton/servers") => {
+            drop(body);
+            let reply = state.proton.handle_servers(&query, &state.outbounds).await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/certificate") => {
+            let payload = body.take_zeroizing();
+            let reply = state
+                .proton
+                .handle_certificate(payload, &state.outbounds)
+                .await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        ("POST", "/v1/proton/local-agent/status") => {
+            let payload = body.take_zeroizing();
+            let reply = state
+                .proton
+                .handle_local_agent(payload, &state.outbounds)
+                .await;
+            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            return Ok(());
+        }
+        _ => {}
+    }
 
     match (method, path) {
         ("GET", "/") => {
@@ -3603,6 +3673,77 @@ mod tests {
         );
 
         drop(silent);
+        srv_task.abort();
+    }
+
+    #[cfg(feature = "proton")]
+    #[tokio::test]
+    async fn proton_api_enforces_secret_and_handles_status_logout() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}]}"#)
+                .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "awgm-core test".to_string(),
+            Some("super-secret-token".to_string()),
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        // Without Authorization header -> 401
+        let r_unauth = http_roundtrip(
+            addr,
+            "GET /v1/proton/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"), "unauth: {r_unauth}");
+
+        // With valid Bearer token -> 200
+        let r_ok = http_roundtrip(
+            addr,
+            "GET /v1/proton/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\n\r\n",
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "status: {r_ok}");
+        assert!(r_ok.contains("\"authenticated\":false"));
+
+        // Unknown detour on /v1/proton/guest -> 404
+        let body = r#"{"detour":"no-such-detour"}"#;
+        let r_detour = http_roundtrip(
+            addr,
+            &format!(
+                "POST /v1/proton/guest HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_detour.starts_with("HTTP/1.1 404"), "detour: {r_detour}");
+
+        // Logout -> 200
+        let r_logout = http_roundtrip(
+            addr,
+            "POST /v1/proton/logout HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-token\r\n\r\n",
+        )
+        .await;
+        assert!(r_logout.starts_with("HTTP/1.1 200"), "logout: {r_logout}");
+
         srv_task.abort();
     }
 }

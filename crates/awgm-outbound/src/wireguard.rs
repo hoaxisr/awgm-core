@@ -4170,17 +4170,53 @@ fn select_waiting_detour_dial_target(
         })
 }
 
+fn has_unresolved_waiting_domain_peer(peers: &[PeerState], now: Instant) -> bool {
+    peers.iter().any(|p| {
+        p.is_active_or_waiting(now)
+            && p.resolved_addrs.is_empty()
+            && matches!(p.cfg.endpoint_target, TargetAddr::Domain(_, _))
+    })
+}
+
+/// Record that a peer whose `current_addr(transport)` is currently `None` (either an unresolved
+/// domain or an endpoint whose address family is unsupported by the current transport) needs a
+/// rehandshake once resolvable or once the transport supports its address family.
+///
+/// Never sets `rehandshake_on_dns` for `TargetAddr::Ip` peers because they have no DNS task to
+/// consume that flag.
+fn queue_rehandshake_for_unavailable_addr(
+    peer_idx: usize,
+    peer: &mut PeerState,
+    want_rehs: bool,
+    has_work: bool,
+    dial_opts: &DialOptions,
+    dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
+    trigger_dns_now: bool,
+) {
+    if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
+        if want_rehs || has_work {
+            peer.rehandshake_on_dns = true;
+            if trigger_dns_now {
+                schedule_peer_dns(peer_idx, peer, dial_opts, dns_tasks);
+            }
+        }
+    } else if want_rehs {
+        peer.rehandshake_on_transport = true;
+    }
+}
+
 /// Select the detour dial target when disconnected (`det.stream.is_none()`):
 /// urgent waiting peers -> due keepalive peers -> established/handshaking active peers.
-/// Only falls back to an arbitrary resolved idle peer when multiplexing (`multiplexes == true`),
-/// since a non-mux stream is bound to a single `SocketAddr` and dialing an idle peer cannot serve
-/// unresolved waiting peers and would poison backoff.
+/// Only falls back to an arbitrary resolved idle peer when multiplexing (`multiplexes == true`)
+/// AND an active/waiting unresolved domain peer exists (so an idle IPv4 peer never latches an
+/// IPv4-only multiplexing detour while only an incompatible IPv6 peer is active).
 fn select_detour_dial_target(
     transport: &WgTransport,
     peers: &[PeerState],
     now: Instant,
 ) -> Option<SocketAddr> {
-    let allow_idle_fallback = matches!(transport, WgTransport::Detour(det) if det.multiplexes);
+    let allow_idle_fallback = matches!(transport, WgTransport::Detour(det) if det.multiplexes)
+        && has_unresolved_waiting_domain_peer(peers, now);
     select_waiting_detour_dial_target(transport, peers, true, now)
         .or_else(|| {
             peers
@@ -4259,13 +4295,16 @@ fn should_install_detour_stream(
         return false;
     };
     let addr_fits = |sa: SocketAddr| if sa.is_ipv6() { allow_v6 } else { allow_v4 };
+    let has_unresolved_waiting_domain = has_unresolved_waiting_domain_peer(peers, now);
     if det.stream.is_none() {
         if multiplexes {
-            // Never latch a multiplexing detour stream onto an address family usable by zero peers
-            // (otherwise a Selector/URLTest switch later cannot be picked up while `stream.is_some()`).
-            return peers
-                .iter()
-                .any(|p| peer_addr_for_families(p, allow_v4, allow_v6).is_some());
+            // Never latch a multiplexing detour stream onto an address family usable by zero
+            // active/waiting peers (otherwise an idle IPv4 peer could latch an IPv4-only mux
+            // stream while only an IPv6 peer is active, blocking subsequent Selector failover).
+            return peers.iter().any(|p| {
+                peer_addr_for_families(p, allow_v4, allow_v6).is_some()
+                    && (p.is_active_or_waiting(now) || has_unresolved_waiting_domain)
+            });
         }
         let Some(target) = new_bound_target else {
             return false;
@@ -4283,9 +4322,10 @@ fn should_install_detour_stream(
         if det.bound_target.is_some_and(|b| !addr_fits(b)) {
             return false;
         }
-        return peers
-            .iter()
-            .any(|p| peer_addr_for_families(p, allow_v4, allow_v6).is_some());
+        return peers.iter().any(|p| {
+            peer_addr_for_families(p, allow_v4, allow_v6).is_some()
+                && (p.is_active_or_waiting(now) || has_unresolved_waiting_domain)
+        });
     }
     let Some(target) = new_bound_target else {
         return false;
@@ -4435,7 +4475,13 @@ fn record_detour_dial_failure(
         }
         // On non-multiplexing detours with a known `failed_target`, strictly charge only peers
         // currently targeting `failed_target` (never fall back to penalizing unrelated peers).
+        // On multiplexing detours, never charge peers whose resolved endpoints are address-family
+        // incompatible with the current detour.
         if is_non_mux && failed_target.is_some() && peer.current_addr(transport) != failed_target {
+            continue;
+        }
+        if !is_non_mux && !peer.resolved_addrs.is_empty() && peer.current_addr(transport).is_none()
+        {
             continue;
         }
         if peer.hs_attempts >= peer.max_hs_attempts {
@@ -4742,7 +4788,15 @@ async fn run_wg_control(
                                     );
                                 }
                             } else {
-                                peer.rehandshake_on_dns = true;
+                                queue_rehandshake_for_unavailable_addr(
+                                    0,
+                                    peer,
+                                    true,
+                                    false,
+                                    &dial_opts,
+                                    &mut dns_tasks,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -4832,7 +4886,15 @@ async fn run_wg_control(
                                 need_detour_redial = true;
                             }
                         } else {
-                            peers[peer_idx].rehandshake_on_dns = true;
+                            queue_rehandshake_for_unavailable_addr(
+                                peer_idx,
+                                &mut peers[peer_idx],
+                                true,
+                                false,
+                                &dial_opts,
+                                &mut dns_tasks,
+                                false,
+                            );
                         }
                     }
                 }
@@ -4985,15 +5047,15 @@ async fn run_wg_control(
                                             .is_some_and(|t| now >= t)
                                         || peers[peer_idx].rekey_requested();
                                     let Some(addr) = peers[peer_idx].current_addr(&transport) else {
-                                        if want_rehs || has_work {
-                                            peers[peer_idx].rehandshake_on_dns = true;
-                                            schedule_peer_dns(
-                                                peer_idx,
-                                                &mut peers[peer_idx],
-                                                &dial_opts,
-                                                &mut dns_tasks,
-                                            );
-                                        }
+                                        queue_rehandshake_for_unavailable_addr(
+                                            peer_idx,
+                                            &mut peers[peer_idx],
+                                            want_rehs,
+                                            has_work,
+                                            &dial_opts,
+                                            &mut dns_tasks,
+                                            true,
+                                        );
                                         continue;
                                     };
                                     if !transport.is_ready_for(addr) {
@@ -5517,7 +5579,9 @@ async fn run_wg_control(
                         if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _))
                             && !peer.dns_in_flight
                             && peer.next_dns_retry.is_some_and(|t| now >= t)
-                            && (peer.pending_hs.is_some() || peer.current_addr(&transport).is_none())
+                            && (peer.pending_hs.is_some()
+                                || peer.rehandshake_on_dns
+                                || peer.current_addr(&transport).is_none())
                         {
                             schedule_peer_dns(peer_idx, peer, &dial_opts, &mut dns_tasks);
                         }
@@ -5979,7 +6043,7 @@ fn schedule_peer_dns(
     dial_opts: &DialOptions,
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
 ) {
-    if peer.dns_in_flight {
+    if !matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) || peer.dns_in_flight {
         return;
     }
     if let Some(next_try) = peer.next_dns_retry
@@ -10230,5 +10294,414 @@ mod tests {
             Some(ip_v6),
             now,
         ));
+    }
+
+    #[tokio::test]
+    async fn idle_v4_peer_never_latches_v4_only_mux_detour_for_active_v6_peer() {
+        let local_priv = [47u8; 32];
+        let obf = AwgObfConfig::default();
+        let ip_v4: SocketAddr = "198.51.100.140:51820".parse().unwrap();
+        let ip_v6: SocketAddr = "[2001:db8::140]:51820".parse().unwrap();
+        let pub_v4 = PublicKey::from(&StaticSecret::from([48u8; 32])).to_bytes();
+        let pub_v6 = PublicKey::from(&StaticSecret::from([49u8; 32])).to_bytes();
+
+        let peer0_idle_v4 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v4),
+                public_key: pub_v4,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut peer1_active_v6 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v6),
+                public_key: pub_v6,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer1_active_v6.staged.push_back(vec![0x60; 48]);
+        peer1_active_v6.rehandshake_on_transport = true;
+        peer1_active_v6.max_hs_attempts = 1;
+        let mut peers = vec![peer0_idle_v4, peer1_active_v6];
+        let now = Instant::now();
+
+        let mut transport_v4_mux = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+
+        // 1. Idle IPv4 peer must NOT be chosen to dial or install an IPv4-only mux detour
+        // when only an IPv6 peer is active/waiting.
+        assert_eq!(
+            select_detour_dial_target(&transport_v4_mux, &peers, now),
+            None
+        );
+        assert!(!should_install_detour_stream(
+            &transport_v4_mux,
+            &peers,
+            true,
+            true,
+            false,
+            Some(ip_v4),
+            now,
+        ));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_v4_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let live_non_mux_v4 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_v4_stream),
+            stream_id: 2,
+            multiplexes: false,
+            bound_target: Some(ip_v4),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        assert!(!should_install_detour_stream(
+            &live_non_mux_v4,
+            &peers,
+            true,
+            true,
+            false,
+            Some(ip_v4),
+            now,
+        ));
+
+        // 2. `schedule_detour_dial` with a real IPv4-only mux L3 detour must not dial, and
+        // IPv4 mux dial failures must not charge/exhaust the family-incompatible IPv6 peer.
+        let (mux_ob, _srv_rx) = MockUdpDetourOutbound::new("warp-sel", true);
+        let allow_v6 = Arc::new(AtomicBool::new(false));
+        struct SwitchableL3Detour {
+            inner: Arc<MockUdpDetourOutbound>,
+            allow_v6: Arc<AtomicBool>,
+        }
+        impl awgm_proto::Outbound for SwitchableL3Detour {
+            fn tag(&self) -> &str {
+                self.inner.tag()
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (true, self.allow_v6.load(Ordering::Acquire))
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                self.inner.multiplexes
+            }
+            fn dial_tcp<'a>(&'a self, t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                self.inner.dial_tcp(t)
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                self.inner.dial_udp(t)
+            }
+        }
+        let mut reg = std::collections::HashMap::new();
+        reg.insert(
+            "warp-sel".to_string(),
+            Arc::new(SwitchableL3Detour {
+                inner: Arc::clone(&mux_ob),
+                allow_v6: Arc::clone(&allow_v6),
+            }) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "warp-sel".to_string(),
+                registry: Arc::new(StdRwLock::new(reg)),
+            }),
+            ..Default::default()
+        };
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        schedule_detour_dial(
+            &mut transport_v4_mux,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            false,
+        );
+        assert!(
+            !detour_ctrl.in_flight,
+            "idle IPv4 peer must not trigger dial of IPv4-only mux detour"
+        );
+
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport_v4_mux.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+        for _ in 0..3 {
+            record_detour_dial_failure(
+                "wg-mux-v4",
+                &mut transport_v4_mux,
+                &mut detour_ctrl,
+                &mut peers,
+                &dial_opts,
+                &mut dns_tasks,
+                &snap_tx,
+                &obf,
+                Some(ip_v4),
+            );
+        }
+        assert_eq!(peers[1].hs_attempts, 0);
+        assert!(peers[1].rehandshake_on_transport);
+        assert_eq!(peers[1].staged.len(), 1);
+
+        // 3. Once the Selector switches to a dual-stack member (`allow_v6 = true`), the IPv6 peer
+        // is immediately selectable and installable.
+        allow_v6.store(true, Ordering::Release);
+        assert!(transport_v4_mux.refresh_disconnected_detour_caps(&dial_opts));
+        assert_eq!(
+            select_detour_dial_target(&transport_v4_mux, &peers, now),
+            Some(ip_v6)
+        );
+        assert!(should_install_detour_stream(
+            &transport_v4_mux,
+            &peers,
+            true,
+            true,
+            true,
+            Some(ip_v6),
+            now,
+        ));
+    }
+
+    #[tokio::test]
+    async fn incompatible_ip_literal_rehandshake_recovers_after_selector_family_switch() {
+        let local_priv = [51u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let srv_pub = PublicKey::from(&StaticSecret::from([52u8; 32])).to_bytes();
+        let ip_v4: SocketAddr = "198.51.100.141:51820".parse().unwrap();
+        let ip_v6: SocketAddr = "[2001:db8::141]:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        // 1. Unit check: `queue_rehandshake_for_unavailable_addr` routes `TargetAddr::Ip` to
+        // `rehandshake_on_transport` (never `rehandshake_on_dns`) and spawns zero DNS tasks.
+        let mut ip_peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v6),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut dom_peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Domain("wg-v6.example.test".into(), 51820),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let empty_opts = DialOptions::default();
+        queue_rehandshake_for_unavailable_addr(
+            0,
+            &mut ip_peer,
+            true,
+            true,
+            &empty_opts,
+            &mut dns_tasks,
+            true,
+        );
+        assert!(ip_peer.rehandshake_on_transport);
+        assert!(!ip_peer.rehandshake_on_dns);
+        assert!(dns_tasks.is_empty());
+
+        schedule_peer_dns(0, &mut ip_peer, &empty_opts, &mut dns_tasks);
+        assert!(dns_tasks.is_empty());
+
+        queue_rehandshake_for_unavailable_addr(
+            1,
+            &mut dom_peer,
+            true,
+            false,
+            &empty_opts,
+            &mut dns_tasks,
+            false,
+        );
+        assert!(dom_peer.rehandshake_on_dns);
+        assert!(!dom_peer.rehandshake_on_transport);
+
+        // 2. End-to-end `run_wg_control`: active IPv4 peer swapped to an IPv6 literal while the
+        // Selector is on an IPv4-only non-mux detour, followed by a `net_change` while IPv4-only;
+        // both MUST automatically dial and emit Handshake Initiation once IPv6 is enabled.
+        let (mock_ob, mut srv_rx) = MockUdpDetourOutbound::new("sel-family", false);
+        let allow_v6 = Arc::new(AtomicBool::new(false));
+        struct SwitchableNonMuxL3 {
+            inner: Arc<MockUdpDetourOutbound>,
+            allow_v6: Arc<AtomicBool>,
+        }
+        impl awgm_proto::Outbound for SwitchableNonMuxL3 {
+            fn tag(&self) -> &str {
+                self.inner.tag()
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (true, self.allow_v6.load(Ordering::Acquire))
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                false
+            }
+            fn dial_tcp<'a>(&'a self, t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                self.inner.dial_tcp(t)
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                self.inner.dial_udp(t)
+            }
+        }
+        let mut reg = std::collections::HashMap::new();
+        reg.insert(
+            "sel-family".to_string(),
+            Arc::new(SwitchableNonMuxL3 {
+                inner: Arc::clone(&mock_ob),
+                allow_v6: Arc::clone(&allow_v6),
+            }) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "sel-family".to_string(),
+                registry: Arc::new(StdRwLock::new(reg)),
+            }),
+            ..Default::default()
+        };
+
+        let peer0_v4_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip(ip_v4),
+            public_key: srv_pub,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let mut peer0 = PeerState::new(&local_priv, peer0_v4_cfg.clone(), &obf).unwrap();
+        // Mark Peer 0 active before swap without triggering an immediate IPv4 dial.
+        peer0.rehandshake_on_transport = true;
+        let shared_peers = Arc::new(StdRwLock::new(vec![peer0_v4_cfg]));
+        let transport = WgTransport::disconnected_detour(&dial_opts);
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+        let (_stage_tx, stage_rx) = mpsc::channel(16);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let net_epoch = Arc::new(AtomicU32::new(0));
+        let swap_epoch = Arc::new(AtomicU32::new(1));
+        let net_change = Arc::new(Notify::new());
+
+        // Swap Peer 0 to IPv6 literal BEFORE starting control loop so the very first wake hits
+        // the `swapped && !net_changed` branch while `allow_v6 == false`.
+        {
+            let mut guard = shared_peers.write().unwrap();
+            guard[0].endpoint_target = TargetAddr::Ip(ip_v6);
+        }
+
+        let ctrl_handle = tokio::spawn(run_wg_control(
+            "wg-swap-v6".to_string(),
+            Zeroizing::new(local_priv),
+            local_pub,
+            1220,
+            obf,
+            dial_opts,
+            transport,
+            vec![peer0],
+            Arc::clone(&shared_peers),
+            snap_tx,
+            stage_rx,
+            ctrl_rx,
+            Arc::clone(&net_epoch),
+            Arc::clone(&swap_epoch),
+            Arc::clone(&net_change),
+            0,
+            0,
+            Instant::now(),
+        ));
+
+        // Give the control loop time to process the swap while IPv6 is disabled.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(mock_ob.dial_count.load(Ordering::Acquire), 0);
+
+        // Switch Selector to dual-stack -> control loop must automatically dial & handshake to IPv6.
+        allow_v6.store(true, Ordering::Release);
+        let (_, pkt1, dst1) = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+            .await
+            .expect("timed out waiting for swap-triggered IPv6 handshake after Selector switch")
+            .expect("server channel closed");
+        assert_eq!(dst1, TargetAddr::Ip(ip_v6));
+        assert_eq!(pkt1.len(), MSG_INITIATION_SIZE);
+        let dials_after_swap = mock_ob.dial_count.load(Ordering::Acquire);
+        assert!(dials_after_swap >= 1);
+
+        // Now switch Selector back to IPv4-only and trigger a `net_change` while peer is active.
+        allow_v6.store(false, Ordering::Release);
+        net_epoch.fetch_add(1, Ordering::Release);
+        net_change.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(mock_ob.dial_count.load(Ordering::Acquire), dials_after_swap);
+
+        // Switch Selector back to dual-stack -> control loop must automatically redial & rehandshake.
+        allow_v6.store(true, Ordering::Release);
+        let (_, pkt2, dst2) = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+            .await
+            .expect("timed out waiting for net_change IPv6 rehandshake after Selector switch")
+            .expect("server channel closed");
+        assert_eq!(dst2, TargetAddr::Ip(ip_v6));
+        assert_eq!(pkt2.len(), MSG_INITIATION_SIZE);
+        assert!(mock_ob.dial_count.load(Ordering::Acquire) > dials_after_swap);
+
+        ctrl_handle.abort();
     }
 }

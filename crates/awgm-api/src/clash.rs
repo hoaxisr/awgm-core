@@ -897,6 +897,37 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         _ => {}
     }
 
+    match (method, path) {
+        ("GET" | "DELETE", "/desync2" | "/desync2/") => {
+            let tag = query.get("outbound").filter(|t| !t.is_empty());
+            match state
+                .outbounds
+                .desync2_stats(tag.map(String::as_str), method == "DELETE")
+            {
+                Some(payload) => write_json(&mut stream, 200, "OK", &payload).await?,
+                None => {
+                    write_json(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        r#"{"message":"desync outbound not found"}"#,
+                    )
+                    .await?
+                }
+            }
+            return Ok(());
+        }
+        ("POST", p) if p.starts_with("/desync2/") => {
+            let action = &p["/desync2/".len()..];
+            if ["pin", "unpin", "forget", "unban", "relearn"].contains(&action) {
+                let (code, reason, payload) = desync2_control(&state, body.as_slice(), action);
+                write_json(&mut stream, code, reason, &payload).await?;
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+
     #[cfg(feature = "desync")]
     match (method, path) {
         ("GET", "/v1/desync/status") => {
@@ -1726,6 +1757,52 @@ async fn stream_http_scout_sse(
         }
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Desync2Request {
+    #[serde(default)]
+    outbound: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    strategy: String,
+    #[serde(default)]
+    network: String,
+}
+
+fn desync2_control(
+    state: &ClashApiState,
+    body: &[u8],
+    action: &str,
+) -> (u16, &'static str, String) {
+    let err = |code, reason, msg: String| {
+        (
+            code,
+            reason,
+            serde_json::json!({ "message": msg }).to_string(),
+        )
+    };
+    if body.len() > 16384 {
+        return err(400, "Bad Request", "http: request body too large".into());
+    }
+    let req: Desync2Request = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return err(400, "Bad Request", e.to_string()),
+    };
+    let Some(ob) = state.outbounds.get(&req.outbound) else {
+        return err(404, "Not Found", "desync outbound not found".into());
+    };
+    match ob.desync2_control(action, &req.host, &req.strategy, &req.network) {
+        None => err(
+            400,
+            "Bad Request",
+            "outbound does not support desync control".into(),
+        ),
+        Some(Err(e)) => err(400, "Bad Request", e),
+        Some(Ok(())) => (200, "OK", r#"{"success":true}"#.into()),
+    }
 }
 
 async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> Result<()> {
@@ -2647,6 +2724,107 @@ mod tests {
         assert_eq!(v_final["stats"]["tracked_suspects"], 0);
         assert_eq!(v_final["stats"]["active_cooldowns"], 0);
 
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn desync2_api_reports_controls_and_clears() {
+        let cfg: awgm_proto::Config = serde_json::from_str(
+            r#"{
+                "outbounds": [
+                    { "type": "direct", "tag": "direct" },
+                    { "type": "desync2", "tag": "dpi", "desync2": {"preset": "split", "auto_tune": true} }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let state = Arc::new(ClashApiState::new(
+            "0.1.0".to_string(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(stream, st).await;
+                });
+            }
+        });
+        let body = |r: &str| -> serde_json::Value {
+            serde_json::from_str(&r[r.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let post = |path: &str, b: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            )
+        };
+        let all = http_roundtrip(addr, "GET /desync2 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(all.starts_with("HTTP/1.1 200"), "{all}");
+        let v = body(&all);
+        assert_eq!(v["outbound_count"], 1);
+        let id = v["outbounds"]["dpi"]["candidates"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let pin = format!(r#"{{"outbound":"dpi","host":"example.com","strategy":"{id}"}}"#);
+        let r = http_roundtrip(addr, &post("/desync2/pin", &pin)).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(body(&r), serde_json::json!({"success": true}));
+        let one = http_roundtrip(
+            addr,
+            "GET /desync2/?outbound=dpi HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            body(&one)["outbounds"]["dpi"]["entries"]["host:example.com:443|route:0"]["pinned"],
+            id.as_str()
+        );
+        let r = http_roundtrip(
+            addr,
+            &post("/desync2/pin", r#"{"outbound":"direct","host":"a.com"}"#),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert_eq!(
+            body(&r)["message"],
+            "outbound does not support desync control"
+        );
+        let r = http_roundtrip(
+            addr,
+            &post("/desync2/pin", r#"{"outbound":"nope","host":"a.com"}"#),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        let r = http_roundtrip(
+            addr,
+            &post(
+                "/desync2/unpin",
+                r#"{"outbound":"dpi","host":"a.com","x":1}"#,
+            ),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        let r = http_roundtrip(
+            addr,
+            "GET /desync2?outbound=direct HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        assert_eq!(body(&r)["message"], "desync outbound not found");
+        let r = http_roundtrip(addr, "DELETE /desync2 HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(body(&r)["outbounds"]["dpi"]["entry_count"], 0);
         srv_task.abort();
     }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,10 +29,81 @@ const TUIC_CMD_AUTH: u8 = 0x00;
 const TUIC_CMD_CONNECT: u8 = 0x01;
 const TUIC_CMD_PACKET: u8 = 0x02;
 const TUIC_CMD_DISSOCIATE: u8 = 0x03;
-const MAX_TUIC_RASM_ENTRIES: usize = 64;
 const MAX_TUIC_UDP_LEN: usize = 65_535;
 
-type TuicDemuxMap = Arc<RwLock<HashMap<u16, (u64, mpsc::Sender<(Vec<u8>, TargetAddr)>)>>>;
+#[cfg(target_pointer_width = "64")]
+const MAX_TUIC_RASM_ENTRIES: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_TUIC_RASM_ENTRIES: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_TUIC_UNI_CONCURRENCY: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_TUIC_UNI_CONCURRENCY: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_TUIC_UDP_ASSOCS: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_TUIC_UDP_ASSOCS: usize = 128;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_UDP_CHANNEL_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_UDP_CHANNEL_CAP: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_UDP_ASSOC_MAX_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_UDP_ASSOC_MAX_BYTES: usize = 256 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_DGRAM_BUF_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_DGRAM_BUF_BYTES: usize = 256 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_STREAM_RECV_WINDOW: u32 = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_STREAM_RECV_WINDOW: u32 = 512 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_CONN_RECV_WINDOW: u32 = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_CONN_RECV_WINDOW: u32 = 1024 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_SEND_WINDOW: u64 = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_SEND_WINDOW: u64 = 1024 * 1024;
+
+struct TuicUdpSlot {
+    gen_id: u64,
+    tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+struct TuicUdpDemux {
+    closed: bool,
+    sessions: HashMap<u16, TuicUdpSlot>,
+}
+
+type TuicDemuxMap = Arc<RwLock<TuicUdpDemux>>;
+
+fn try_reserve_queued_bytes(queued: &AtomicUsize, len: usize, cap: usize) -> bool {
+    let mut cur = queued.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match queued.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 pub struct TuicOutbound {
     tag: String,
@@ -192,8 +263,13 @@ impl TuicOutbound {
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams((MAX_TUIC_UNI_CONCURRENCY as u32).into());
+        transport.stream_receive_window(TUIC_STREAM_RECV_WINDOW.into());
+        transport.receive_window(TUIC_CONN_RECV_WINDOW.into());
+        transport.send_window(TUIC_SEND_WINDOW);
+        transport.datagram_receive_buffer_size(Some(TUIC_DGRAM_BUF_BYTES));
+        transport.datagram_send_buffer_size(TUIC_DGRAM_BUF_BYTES);
         let transport = Arc::new(transport);
         let label = format!("tuic '{}'", self.tag);
 
@@ -267,7 +343,10 @@ impl TuicOutbound {
         .context("tuic auth uni stream timeout")??;
 
         // H6 + M3: Per-session UDP demux for BOTH native datagrams and QUIC uni-streams
-        let udp_demux: TuicDemuxMap = Arc::new(RwLock::new(HashMap::new()));
+        let udp_demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
+            closed: false,
+            sessions: HashMap::new(),
+        }));
         let mut demux_tasks = vec![spawn_tuic_datagram_demux(
             conn.clone(),
             Arc::clone(&udp_demux),
@@ -376,15 +455,27 @@ fn dispatch_tuic_packet(
     };
 
     if let Some(pkt) = complete {
-        let tx_opt = demux
+        let slot_opt = demux
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .sessions
             .get(&assoc)
-            .map(|(_, tx)| tx.clone());
-        if let Some(tx) = tx_opt {
-            let _ = tx.try_send(pkt);
+            .map(|s| (s.tx.clone(), Arc::clone(&s.queued_bytes)));
+        if let Some((tx, queued_bytes)) = slot_opt {
+            let plen = pkt.0.len();
+            if try_reserve_queued_bytes(&queued_bytes, plen, TUIC_UDP_ASSOC_MAX_BYTES)
+                && tx.try_send(pkt).is_err()
+            {
+                queued_bytes.fetch_sub(plen, Ordering::AcqRel);
+            }
         }
     }
+}
+
+fn close_tuic_demux(demux: &TuicDemuxMap) {
+    let mut guard = demux.write().unwrap_or_else(|e| e.into_inner());
+    guard.closed = true;
+    guard.sessions.clear();
 }
 
 fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::JoinHandle<()> {
@@ -393,25 +484,24 @@ fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::ta
         while let Ok(dg) = conn.read_datagram().await {
             dispatch_tuic_packet(&dg, &mut rasm, &demux);
         }
-        // H4: Clear demux map when QUIC connection ends so blocked recv_from() wakes immediately.
-        if let Ok(mut map) = demux.write() {
-            map.clear();
-        }
+        // H4: Mark closed and clear demux map when QUIC connection ends so blocked recv_from()
+        // wakes immediately and concurrent dial_udp() registrations fail cleanly.
+        close_tuic_demux(&demux);
     })
 }
 
 fn spawn_tuic_uni_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let rasm = Arc::new(Mutex::new(HashMap::new()));
-        let sem = Arc::new(tokio::sync::Semaphore::new(64));
+        let mut children: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         while let Ok(mut recv) = conn.accept_uni().await {
-            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            while children.try_join_next().is_some() {}
+            if children.len() >= MAX_TUIC_UNI_CONCURRENCY {
                 continue;
-            };
+            }
             let demux_c = Arc::clone(&demux);
             let rasm_c = Arc::clone(&rasm);
-            tokio::spawn(async move {
-                let _permit = permit;
+            children.spawn(async move {
                 if let Ok(Ok(bytes)) = tokio::time::timeout(
                     Duration::from_secs(10),
                     recv.read_to_end(MAX_TUIC_UDP_LEN + 512),
@@ -423,7 +513,10 @@ fn spawn_tuic_uni_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::J
                 }
             });
         }
-        demux.write().unwrap_or_else(|e| e.into_inner()).clear();
+        // Abort any in-flight uni-stream child readers immediately when the QUIC connection ends
+        // (and `JoinSet::drop` also aborts them immediately if `demux_tasks` is aborted on Drop).
+        children.abort_all();
+        close_tuic_demux(&demux);
     })
 }
 
@@ -526,40 +619,90 @@ impl Outbound for TuicOutbound {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            let (sess, _) = self.get_or_connect().await?;
-            let (tx, rx) = mpsc::channel(128);
-            let assoc_gen = self.next_assoc_gen.fetch_add(1, Ordering::Relaxed);
-            let assoc_id = {
-                let mut map = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
-                let mut chosen = None;
-                for _ in 0..=u16::MAX {
-                    let cand = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
-                    match map.entry(cand) {
-                        Entry::Vacant(v) => {
-                            v.insert((assoc_gen, tx));
-                            chosen = Some(cand);
-                            break;
+            for attempt in 0..2 {
+                let (sess, reused) = self.get_or_connect().await?;
+                let (tx, rx) = mpsc::channel(TUIC_UDP_CHANNEL_CAP);
+                let queued_bytes = Arc::new(AtomicUsize::new(0));
+                let assoc_gen = self.next_assoc_gen.fetch_add(1, Ordering::Relaxed);
+                enum RegOutcome {
+                    Ok(u16),
+                    SessionClosed,
+                    LimitReached,
+                }
+                let outcome = {
+                    let mut guard = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.closed || sess.conn.close_reason().is_some() {
+                        RegOutcome::SessionClosed
+                    } else {
+                        if guard.sessions.len() >= MAX_TUIC_UDP_ASSOCS {
+                            guard.sessions.retain(|_, s| !s.tx.is_closed());
                         }
-                        Entry::Occupied(mut o) if o.get().1.is_closed() => {
-                            o.insert((assoc_gen, tx));
-                            chosen = Some(cand);
-                            break;
+                        if guard.sessions.len() >= MAX_TUIC_UDP_ASSOCS {
+                            RegOutcome::LimitReached
+                        } else {
+                            let mut chosen = None;
+                            for _ in 0..=u16::MAX {
+                                let cand = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
+                                match guard.sessions.entry(cand) {
+                                    Entry::Vacant(v) => {
+                                        v.insert(TuicUdpSlot {
+                                            gen_id: assoc_gen,
+                                            tx,
+                                            queued_bytes: Arc::clone(&queued_bytes),
+                                        });
+                                        chosen = Some(cand);
+                                        break;
+                                    }
+                                    Entry::Occupied(mut o) if o.get().tx.is_closed() => {
+                                        o.insert(TuicUdpSlot {
+                                            gen_id: assoc_gen,
+                                            tx,
+                                            queued_bytes: Arc::clone(&queued_bytes),
+                                        });
+                                        chosen = Some(cand);
+                                        break;
+                                    }
+                                    Entry::Occupied(_) => continue,
+                                }
+                            }
+                            match chosen {
+                                Some(id) => RegOutcome::Ok(id),
+                                None => RegOutcome::LimitReached,
+                            }
                         }
-                        Entry::Occupied(_) => continue,
+                    }
+                };
+                match outcome {
+                    RegOutcome::Ok(assoc_id) => {
+                        return Ok(Box::new(TuicUdpStream {
+                            sess,
+                            assoc_id,
+                            assoc_gen,
+                            next_pkt_id: AtomicU16::new(1),
+                            udp_over_stream: self.udp_over_stream,
+                            queued_bytes,
+                            rx: Mutex::new(rx),
+                        }) as Box<dyn PacketStream>);
+                    }
+                    RegOutcome::LimitReached => {
+                        bail!(
+                            "tuic '{}' UDP association limit ({MAX_TUIC_UDP_ASSOCS}) reached",
+                            self.tag
+                        );
+                    }
+                    RegOutcome::SessionClosed => {
+                        self.evict_session(&sess).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                        bail!(
+                            "tuic '{}' QUIC session closed before UDP registration",
+                            self.tag
+                        );
                     }
                 }
-                chosen.ok_or_else(|| {
-                    anyhow::anyhow!("tuic '{}' all 65536 UDP assoc_ids are active", self.tag)
-                })?
-            };
-            Ok(Box::new(TuicUdpStream {
-                sess,
-                assoc_id,
-                assoc_gen,
-                next_pkt_id: AtomicU16::new(1),
-                udp_over_stream: self.udp_over_stream,
-                rx: Mutex::new(rx),
-            }) as Box<dyn PacketStream>)
+            }
+            unreachable!()
         })
     }
 
@@ -574,19 +717,27 @@ struct TuicUdpStream {
     assoc_gen: u64,
     next_pkt_id: AtomicU16,
     udp_over_stream: bool,
+    queued_bytes: Arc<AtomicUsize>,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
 }
 
 impl Drop for TuicUdpStream {
     fn drop(&mut self) {
         let mut removed = false;
-        if let Ok(mut map) = self.sess.udp_demux.write()
-            && map
-                .get(&self.assoc_id)
-                .is_some_and(|(g, _)| *g == self.assoc_gen)
         {
-            map.remove(&self.assoc_id);
-            removed = true;
+            let mut guard = self
+                .sess
+                .udp_demux
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard
+                .sessions
+                .get(&self.assoc_id)
+                .is_some_and(|s| s.gen_id == self.assoc_gen)
+            {
+                guard.sessions.remove(&self.assoc_id);
+                removed = true;
+            }
         }
         if removed
             && self.sess.conn.close_reason().is_none()
@@ -736,6 +887,7 @@ impl PacketStream for TuicUdpStream {
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionReset, "TUIC UDP closed"))?;
+            self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             Ok((n, addr))
@@ -829,5 +981,31 @@ mod tests {
     #[test]
     fn tuic_dissociate_wire_header_uses_v5_cmd_0x03() {
         assert_eq!(encode_tuic_dissociate(0x1234), [0x05, 0x03, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn tuic_demux_close_and_queued_byte_budget_work() {
+        let demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
+            closed: false,
+            sessions: HashMap::new(),
+        }));
+        let (tx, mut rx) = mpsc::channel(4);
+        let q = Arc::new(AtomicUsize::new(0));
+        demux.write().unwrap().sessions.insert(
+            7,
+            TuicUdpSlot {
+                gen_id: 1,
+                tx,
+                queued_bytes: Arc::clone(&q),
+            },
+        );
+        assert!(try_reserve_queued_bytes(&q, 100, 150));
+        assert!(!try_reserve_queued_bytes(&q, 60, 150));
+        assert_eq!(q.load(Ordering::Acquire), 100);
+
+        close_tuic_demux(&demux);
+        assert!(demux.read().unwrap().closed);
+        assert!(demux.read().unwrap().sessions.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 }

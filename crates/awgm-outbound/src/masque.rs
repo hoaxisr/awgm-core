@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use h2::RecvStream as H2RecvStream;
 use h2::SendStream as H2SendStream;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
@@ -18,7 +18,7 @@ use quinn::{
 use tokio::sync::{Mutex, Notify, mpsc};
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config_with_cid_len;
-use awgm_crypto::tls::{parse_ec_p256_private_key, parse_ec_p256_spki_pem};
+use awgm_crypto::tls::{parse_ec_p256_private_key, parse_ec_p256_spki_pem, parse_pem_certificates};
 use awgm_crypto::utls::UtlsClientConfig;
 use awgm_proto::config::{
     EndpointConfig, TlsConfig, parse_ip_or_cidr, split_host_port_default,
@@ -203,15 +203,83 @@ impl MasqueOutbound {
             None => None,
         };
 
+        // Inline file-backed CA / ECH paths once at startup so runtime `swap_endpoint()` never
+        // performs blocking filesystem I/O while holding `swap_mu` on a Tokio worker thread.
+        let mut tls_cfg = ep.tls.clone();
+        if let Some(ref mut tls) = tls_cfg {
+            if let Some(path) = tls
+                .certificate_path
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let content = std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read tls.certificate_path '{path}'"))?;
+                if content.trim().is_empty() {
+                    bail!("tls.certificate_path '{path}' is empty");
+                }
+                if !tls.insecure && pinned_spki.is_none() {
+                    let inline_parts: Vec<&str> = tls
+                        .certificate
+                        .0
+                        .iter()
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !inline_parts.is_empty() {
+                        let inline_certs = parse_pem_certificates(&inline_parts.join("\n"))?;
+                        let mut store = rustls::RootCertStore::empty();
+                        let (ok, _) = store.add_parsable_certificates(inline_certs);
+                        if ok == 0 {
+                            bail!(
+                                "masque '{}': inline tls.certificate contains no usable X.509 CA certificates",
+                                ep.tag
+                            );
+                        }
+                    }
+                    let file_certs = parse_pem_certificates(&content)?;
+                    let mut store = rustls::RootCertStore::empty();
+                    let (ok, _) = store.add_parsable_certificates(file_certs);
+                    if ok == 0 {
+                        bail!(
+                            "masque '{}': tls.certificate_path '{path}' contains no usable X.509 CA certificates",
+                            ep.tag
+                        );
+                    }
+                }
+                tls.certificate.0.push(content);
+            }
+            if let Some(ref mut ech) = tls.ech {
+                let path = ech
+                    .config_path
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let has_inline = ech.config.0.iter().any(|s| !s.trim().is_empty());
+                if ech.enabled
+                    && !has_inline
+                    && let Some(p) = path
+                {
+                    let content = std::fs::read_to_string(&p)
+                        .with_context(|| format!("failed to read tls.ech.config_path '{p}'"))?;
+                    if content.trim().is_empty() {
+                        bail!("tls.ech.config_path '{p}' is empty");
+                    }
+                    ech.config.0.push(content);
+                }
+            }
+        }
+
         let h2_security = StreamSecurity::from_mandatory_tls(
-            ep.tls.as_ref(),
+            tls_cfg.as_ref(),
             &sni,
             vec!["h2".to_string()],
             client_key.as_ref(),
             pinned_spki,
         )?;
         let (h3_quic_crypto, h3_dynamic_ech) = build_outbound_quic_crypto(
-            ep.tls.as_ref(),
+            tls_cfg.as_ref(),
             &sni,
             &["h3".to_string()],
             client_key.as_ref(),
@@ -269,7 +337,11 @@ impl MasqueOutbound {
         }
 
         let initial_packet_size = ep.initial_packet_size.unwrap_or(0);
-        let default_mtu = if !use_h2 && initial_packet_size > 0 {
+        // Apply `initial_packet_size` MTU clamp whenever H3 is possible (including H2 -> H3
+        // live `swap_endpoint` when no detour is configured) so `VirtualIpStack` never emits
+        // packets exceeding QUIC `max_datagram_size`.
+        let h3_possible = !use_h2 || dial_opts.detour.is_none();
+        let default_mtu = if h3_possible && initial_packet_size > 0 {
             (initial_packet_size as usize)
                 .saturating_sub(80)
                 .clamp(576, 1440) as u32
@@ -277,7 +349,7 @@ impl MasqueOutbound {
             DEFAULT_MASQUE_MTU as u32
         };
         let mut mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
-        if !use_h2 && initial_packet_size > 0 {
+        if h3_possible && initial_packet_size > 0 {
             let max_fit = (initial_packet_size as usize)
                 .saturating_sub(80)
                 .clamp(576, 1440);
@@ -285,7 +357,12 @@ impl MasqueOutbound {
                 mtu = max_fit;
             }
         }
-        let keepalive = parse_duration_opt(ep.keepalive.as_deref(), Duration::from_secs(30));
+        let raw_keepalive = parse_duration_opt(ep.keepalive.as_deref(), Duration::from_secs(30));
+        let keepalive = if raw_keepalive.is_zero() {
+            Duration::ZERO
+        } else {
+            raw_keepalive.clamp(Duration::from_secs(1), Duration::from_secs(3600))
+        };
 
         let initial_target = Arc::new(MasqueTargetState {
             server: TargetAddr::from_host_port(&host, port),
@@ -301,7 +378,7 @@ impl MasqueOutbound {
                 tag: ep.tag.clone(),
                 target: StdRwLock::new(initial_target),
                 swap_mu: StdMutex::new(()),
-                tls_cfg: ep.tls.clone(),
+                tls_cfg,
                 client_key,
                 pinned_spki,
                 uri_host,
@@ -836,7 +913,7 @@ async fn connect_masque_h3_once(
     )
     .await?;
     let mut transport = TransportConfig::default();
-    let idle = (cfg.keepalive * 3).max(Duration::from_secs(60));
+    let idle = cfg.keepalive.saturating_mul(3).max(Duration::from_secs(60));
     transport.max_idle_timeout(Some(idle.try_into()?));
     if !cfg.keepalive.is_zero() {
         transport.keep_alive_interval(Some(cfg.keepalive));
@@ -1374,7 +1451,7 @@ async fn run_masque_h2_session(
     };
 
     let download_fut = async move {
-        let mut recv_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut recv_buf = BytesMut::with_capacity(8192);
         while let Some(chunk_res) = h2_recv.data().await {
             let chunk = chunk_res.context("masque H2 data read failed")?;
             let len = chunk.len();
@@ -1479,7 +1556,7 @@ fn decode_h2_datagram_capsule_payload(payload: &[u8], with_context_id: bool) -> 
 
 /// Pops one complete RFC 9297 Capsule `(type, payload)` from `buf`, returning `Ok(None)` if
 /// more bytes are needed. Enforces `MAX_CAPSULE_PAYLOAD` to bound router RAM.
-fn try_pop_capsule(buf: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>> {
+fn try_pop_capsule(buf: &mut BytesMut) -> Result<Option<(u64, Vec<u8>)>> {
     let Some((ctype, n1)) = decode_quic_varint(buf) else {
         return Ok(None);
     };
@@ -1495,7 +1572,7 @@ fn try_pop_capsule(buf: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>> {
         return Ok(None);
     }
     let payload = buf[n1 + n2..total].to_vec();
-    buf.drain(..total);
+    buf.advance(total);
     Ok(Some((ctype, payload)))
 }
 
@@ -1905,7 +1982,7 @@ mod tests {
         // DATAGRAM capsule type 0x00 (Cloudflare raw mode, no Context ID)
         stream.extend_from_slice(&encode_h2_datagram_capsule(&ip, false));
 
-        let mut acc = Vec::new();
+        let mut acc = BytesMut::new();
         let mut extracted = Vec::new();
         for chunk in stream.chunks(7) {
             acc.extend_from_slice(chunk);
@@ -1921,7 +1998,7 @@ mod tests {
         assert_eq!(extracted, vec![ip.clone()]);
 
         // Regression test (H2): Standard RFC 9484 CONNECT-IP over H2 prepends Context ID = 0x00
-        let mut rfc_cap = encode_h2_datagram_capsule(&ip, true);
+        let mut rfc_cap = BytesMut::from(&encode_h2_datagram_capsule(&ip, true)[..]);
         let (ctype, payload) = try_pop_capsule(&mut rfc_cap).unwrap().unwrap();
         assert_eq!(ctype, CAPSULE_DATAGRAM);
         assert_eq!(payload[0], 0x00);
@@ -2219,7 +2296,7 @@ mod tests {
             let resp = http::Response::builder().status(200).body(()).unwrap();
             let mut send = respond.send_response(resp, false).unwrap();
             let mut recv = req.into_body();
-            let mut buf = Vec::new();
+            let mut buf = BytesMut::new();
 
             // Keep driving H2 connection while echoing one UDP IP packet
             let srv_driver = tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
@@ -2364,7 +2441,7 @@ mod tests {
                 .unwrap();
             let mut send = respond.send_response(resp, false).unwrap();
             let mut recv = req.into_body();
-            let mut buf = Vec::new();
+            let mut buf = BytesMut::new();
             let srv_driver = tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
 
             while let Some(Ok(chunk)) = recv.data().await {
@@ -2641,7 +2718,7 @@ mod tests {
                     .unwrap();
                 let mut send = respond.send_response(resp, false).unwrap();
                 let mut recv = req.into_body();
-                let mut buf = Vec::new();
+                let mut buf = BytesMut::new();
                 let srv_driver =
                     tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
                 while let Some(Ok(chunk)) = recv.data().await {
@@ -2751,6 +2828,90 @@ mod tests {
         assert_eq!(u16::from_be_bytes([icmp4[26], icmp4[27]]), 1220);
         assert_eq!(ip_checksum_ones_complement(&icmp4[..20]), 0);
         assert_eq!(ip_checksum_ones_complement(&icmp4[20..]), 0);
+    }
+
+    #[test]
+    fn from_endpoint_clamps_keepalive_and_h2_initial_packet_size_mtu() {
+        let mut ep = EndpointConfig {
+            tag: "masque-clamp".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some("127.0.0.1".to_string()),
+            server_port: Some(443),
+            transport: Some("h2".to_string()),
+            keepalive: Some("18446744073709551615s".to_string()),
+            initial_packet_size: Some(1280),
+            mtu: Some(1408),
+            ..EndpointConfig::default()
+        };
+        let ob = MasqueOutbound::from_endpoint(&ep, DialOptions::default()).unwrap();
+        assert_eq!(ob.cfg.keepalive, Duration::from_secs(3600));
+        // Even when starting on H2, no detour means live swap to H3 is allowed, so MTU is clamped.
+        assert_eq!(ob.cfg.mtu, 1200);
+
+        // Sub-second non-zero keepalive must clamp up to 1s (never 0 or panic on interval).
+        ep.keepalive = Some("10ms".to_string());
+        let ob_min = MasqueOutbound::from_endpoint(&ep, DialOptions::default()).unwrap();
+        assert_eq!(ob_min.cfg.keepalive, Duration::from_secs(1));
+
+        // Explicit 0s disables keepalive.
+        ep.keepalive = Some("0s".to_string());
+        let ob_zero = MasqueOutbound::from_endpoint(&ep, DialOptions::default()).unwrap();
+        assert!(ob_zero.cfg.keepalive.is_zero());
+
+        // Empty tls.ech.config_path must fail instead of falling back to dynamic DNS ECH lookup.
+        let tmp_dir = std::env::temp_dir();
+        let empty_ech_path = tmp_dir.join(format!("awgm_empty_ech_{}.txt", std::process::id()));
+        std::fs::write(&empty_ech_path, "   \n\t  ").unwrap();
+        let mut ep_ech = ep.clone();
+        ep_ech.tls = Some(TlsConfig {
+            enabled: true,
+            ech: Some(awgm_proto::config::EchConfig {
+                enabled: true,
+                config_path: Some(empty_ech_path.to_string_lossy().into_owned()),
+                ..awgm_proto::config::EchConfig::default()
+            }),
+            ..TlsConfig::default()
+        });
+        let err = MasqueOutbound::from_endpoint(&ep_ech, DialOptions::default())
+            .err()
+            .expect("empty tls.ech.config_path must fail");
+        assert!(err.to_string().contains("is empty"));
+        let _ = std::fs::remove_file(&empty_ech_path);
+
+        // Corrupt non-empty tls.certificate_path must fail even when inline tls.certificate is valid.
+        let bad_ca_path = tmp_dir.join(format!("awgm_bad_ca_{}.pem", std::process::id()));
+        std::fs::write(&bad_ca_path, "not a pem certificate").unwrap();
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 33;
+        let sk = P256SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+        let cert_der = awgm_crypto::tls::generate_self_signed_p256_cert(&sk).unwrap();
+        let good_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(cert_der.as_ref())
+        );
+        let mut ep_ca = ep;
+        ep_ca.tls = Some(TlsConfig {
+            enabled: true,
+            certificate: awgm_proto::config::StringOrVec(vec![good_pem]),
+            certificate_path: Some(bad_ca_path.to_string_lossy().into_owned()),
+            ..TlsConfig::default()
+        });
+        let err = MasqueOutbound::from_endpoint(&ep_ca, DialOptions::default())
+            .err()
+            .expect("corrupt tls.certificate_path must fail even with valid inline cert");
+        assert!(err.to_string().contains("no usable X.509 CA certificates"));
+
+        // PEM-framed invalid DER in tls.certificate_path must also fail alongside valid inline cert.
+        std::fs::write(
+            &bad_ca_path,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = MasqueOutbound::from_endpoint(&ep_ca, DialOptions::default())
+            .err()
+            .expect("PEM-framed invalid DER in tls.certificate_path must fail");
+        assert!(err.to_string().contains("no usable X.509 CA certificates"));
+        let _ = std::fs::remove_file(&bad_ca_path);
     }
 
     trait SendDataHelper {

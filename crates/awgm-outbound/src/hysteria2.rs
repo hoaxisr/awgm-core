@@ -36,7 +36,12 @@ const HY2_AUTH_OK_STATUS: u16 = 233;
 const MAX_RASM_ENTRIES: usize = 64;
 const MAX_UDP_REASSEMBLED_LEN: usize = 65_535;
 
-type UdpDemuxMap = Arc<RwLock<HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>>>;
+struct Hy2UdpDemux {
+    closed: bool,
+    sessions: HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>,
+}
+
+type UdpDemuxMap = Arc<RwLock<Hy2UdpDemux>>;
 
 pub struct Hysteria2Outbound {
     tag: String,
@@ -100,7 +105,7 @@ impl Hysteria2Outbound {
                 None
             }
         });
-        let down_bps = cfg.down_mbps.unwrap_or(0) * 125_000;
+        let down_bps = cfg.down_mbps.unwrap_or(0).saturating_mul(125_000);
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -277,7 +282,10 @@ impl Hysteria2Outbound {
         }
 
         // H6 + M3: Single per-session UDP datagram demux + fragment reassembly task
-        let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(HashMap::new()));
+        let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(Hy2UdpDemux {
+            closed: false,
+            sessions: HashMap::new(),
+        }));
         let demux_task = spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux));
 
         Ok(Hy2Session {
@@ -387,6 +395,7 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                 let tx_opt = demux
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
+                    .sessions
                     .get(&sid)
                     .cloned();
                 if let Some(tx) = tx_opt {
@@ -394,10 +403,11 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                 }
             }
         }
-        // H4: Clear demux map when QUIC connection ends so all blocked recv_from() callers wake immediately.
-        if let Ok(mut map) = demux.write() {
-            map.clear();
-        }
+        // H4: Mark demux closed and clear map when QUIC connection ends so both in-flight
+        // recv_from() callers and concurrent dial_udp() registrations fail cleanly instead of hanging.
+        let mut guard = demux.write().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.sessions.clear();
     })
 }
 
@@ -556,22 +566,40 @@ impl Outbound for Hysteria2Outbound {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            let (sess, _) = self.get_or_connect().await?;
-            if !sess.udp_enabled {
-                bail!("hysteria2 '{}' server disabled UDP relay", self.tag);
+            for attempt in 0..2 {
+                let (sess, reused) = self.get_or_connect().await?;
+                if !sess.udp_enabled {
+                    bail!("hysteria2 '{}' server disabled UDP relay", self.tag);
+                }
+                let sid = self.next_udp_sid.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = mpsc::channel(128);
+                let registered = {
+                    let mut guard = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.closed || sess.conn.close_reason().is_some() {
+                        false
+                    } else {
+                        guard.sessions.insert(sid, tx);
+                        true
+                    }
+                };
+                if registered {
+                    return Ok(Box::new(Hy2UdpStream {
+                        sess,
+                        session_id: sid,
+                        next_pkt_id: AtomicU16::new(1),
+                        rx: Mutex::new(rx),
+                    }) as Box<dyn PacketStream>);
+                }
+                self.evict_session(&sess).await;
+                if attempt == 0 && reused {
+                    continue;
+                }
+                bail!(
+                    "hysteria2 '{}' QUIC session closed before UDP registration",
+                    self.tag
+                );
             }
-            let sid = self.next_udp_sid.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = mpsc::channel(128);
-            sess.udp_demux
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(sid, tx);
-            Ok(Box::new(Hy2UdpStream {
-                sess,
-                session_id: sid,
-                next_pkt_id: AtomicU16::new(1),
-                rx: Mutex::new(rx),
-            }) as Box<dyn PacketStream>)
+            unreachable!()
         })
     }
 
@@ -673,9 +701,12 @@ struct Hy2UdpStream {
 
 impl Drop for Hy2UdpStream {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.sess.udp_demux.write() {
-            map.remove(&self.session_id);
-        }
+        self.sess
+            .udp_demux
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .remove(&self.session_id);
     }
 }
 
@@ -811,7 +842,6 @@ fn try_parse_tcp_response(d: &[u8]) -> Result<Option<(bool, String, usize)>> {
     if d.len() < o2 {
         return Ok(None);
     }
-    let msg = String::from_utf8_lossy(&d[o1..o2]).into_owned();
     let Some((pl_u64, k2)) = get_varint(&d[o2..]) else {
         return Ok(None);
     };
@@ -826,6 +856,7 @@ fn try_parse_tcp_response(d: &[u8]) -> Result<Option<(bool, String, usize)>> {
     if d.len() < end {
         return Ok(None);
     }
+    let msg = String::from_utf8_lossy(&d[o1..o2]).into_owned();
     Ok(Some((ok, msg, end)))
 }
 
@@ -971,7 +1002,7 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
         qpack_read_int(sec, &mut pos, 7).ok_or_else(|| anyhow::anyhow!("bad QPACK delta base"))?;
 
     let mut status: Option<u16> = None;
-    let mut udp = true;
+    let mut udp = false;
 
     while pos < sec.len() {
         let b = sec[pos];
@@ -1023,7 +1054,7 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
                     status = Some(code);
                 }
             } else if name.eq_ignore_ascii_case("hysteria-udp") {
-                udp = !val.eq_ignore_ascii_case("false");
+                udp = val.trim().eq_ignore_ascii_case("true");
             }
         } else {
             bail!("unsupported QPACK line prefix {b:#04x}");
@@ -1096,7 +1127,7 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         let mut salt = [0u8; 8];
-        let _ = random_bytes(&mut salt);
+        random_bytes(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
         let key = self.key_for_salt(&salt);
         let mut obfs = Vec::with_capacity(8 + transmit.contents.len());
         obfs.extend_from_slice(&salt);
@@ -1165,10 +1196,23 @@ mod tests {
 
     #[test]
     fn decode_qpack_auth_headers_checks_ric_and_static_bit() {
-        // Valid static :status 200 (0x00, 0x00, 0xc0 | 25 = 0xd9)
+        // Valid static :status 200 (0x00, 0x00, 0xc0 | 25 = 0xd9); absent Hysteria-UDP -> false per spec.
         let (code, udp) = decode_qpack_auth_headers(&[0x00, 0x00, 0xd9]).unwrap();
         assert_eq!(code, 200);
+        assert!(!udp);
+
+        // Explicit Hysteria-UDP: true -> enabled; Hysteria-UDP: false / other -> disabled.
+        let mut with_udp_true = vec![0x00, 0x00, 0xd9];
+        qpack_put_literal_field(&mut with_udp_true, "hysteria-udp", "true");
+        let (code, udp) = decode_qpack_auth_headers(&with_udp_true).unwrap();
+        assert_eq!(code, 200);
         assert!(udp);
+
+        let mut with_udp_false = vec![0x00, 0x00, 0xd9];
+        qpack_put_literal_field(&mut with_udp_false, "hysteria-udp", "false");
+        let (code, udp) = decode_qpack_auth_headers(&with_udp_false).unwrap();
+        assert_eq!(code, 200);
+        assert!(!udp);
 
         // Non-zero Required Insert Count must be rejected.
         assert!(decode_qpack_auth_headers(&[0x01, 0x00, 0xd9]).is_err());
@@ -1182,5 +1226,28 @@ mod tests {
         // Multi-byte delta_base (0x7f, 0x01) followed by static :status 200 must parse cleanly.
         let (code, _) = decode_qpack_auth_headers(&[0x00, 0x7f, 0x01, 0xd9]).unwrap();
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn down_mbps_overflow_saturates_and_partial_tcp_response_waits_for_padding() {
+        let cfg = OutboundConfig {
+            tag: "hy2-ovf".to_string(),
+            outbound_type: "hysteria2".to_string(),
+            server: Some("127.0.0.1".to_string()),
+            server_port: Some(443),
+            down_mbps: Some(u64::MAX),
+            ..OutboundConfig::default()
+        };
+        let ob = Hysteria2Outbound::from_config(&cfg, DialOptions::default()).unwrap();
+        assert_eq!(ob.down_bps, u64::MAX);
+
+        // Partial TCP response with 2-byte msg "ok" and 4-byte padding (only 2 pad bytes arrived).
+        let partial = [0u8, 2, b'o', b'k', 4, b'a', b'b'];
+        assert!(try_parse_tcp_response(&partial).unwrap().is_none());
+        let full = [0u8, 2, b'o', b'k', 4, b'a', b'b', b'c', b'd'];
+        let (ok, msg, used) = try_parse_tcp_response(&full).unwrap().unwrap();
+        assert!(ok);
+        assert_eq!(msg, "ok");
+        assert_eq!(used, full.len());
     }
 }

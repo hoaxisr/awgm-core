@@ -384,13 +384,28 @@ impl NaiveOutbound {
         Ok(Box::new(NaivePaddedStream::new(inner, padding_enabled)) as ProxyStream)
     }
 
-    async fn get_h3_session(&self, slot: usize) -> Result<Arc<H3PooledConn>> {
+    async fn get_h3_session(&self, slot: usize) -> Result<(Arc<H3PooledConn>, bool)> {
+        #[cfg(target_pointer_width = "64")]
+        const NAIVE_H3_STREAM_RECV_WINDOW: u32 = 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const NAIVE_H3_STREAM_RECV_WINDOW: u32 = 512 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const NAIVE_H3_CONN_RECV_WINDOW: u32 = 4 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const NAIVE_H3_CONN_RECV_WINDOW: u32 = 2 * 1024 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const NAIVE_H3_SEND_WINDOW: u64 = 4 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const NAIVE_H3_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.h3_pool[slot].lock().await;
             if let Some(existing) = guard.as_ref() {
                 if existing.epoch == dial_epoch && existing.conn.close_reason().is_none() {
-                    return Ok(Arc::clone(existing));
+                    return Ok((Arc::clone(existing), true));
                 }
                 *guard = None;
             }
@@ -407,13 +422,18 @@ impl NaiveOutbound {
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         if let Some(existing) = guard.as_ref() {
             if existing.epoch == cur_epoch && existing.conn.close_reason().is_none() {
-                return Ok(Arc::clone(existing));
+                return Ok((Arc::clone(existing), true));
             }
             *guard = None;
         }
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams(16u32.into());
+        transport.stream_receive_window(NAIVE_H3_STREAM_RECV_WINDOW.into());
+        transport.receive_window(NAIVE_H3_CONN_RECV_WINDOW.into());
+        transport.send_window(NAIVE_H3_SEND_WINDOW);
         if let Some(cc) = self.quic_congestion_control.as_deref() {
             match cc.trim().to_ascii_lowercase().as_str() {
                 "bbr" => {
@@ -517,7 +537,7 @@ impl NaiveOutbound {
         } else if guard.as_ref().is_some_and(|c| c.epoch != now_epoch) {
             *guard = None;
         }
-        Ok(sess)
+        Ok((sess, false))
     }
 
     async fn evict_h3_slot(&self, slot: usize, gen_id: u64) {
@@ -530,32 +550,6 @@ impl NaiveOutbound {
     async fn dial_h3(&self, target: &TargetAddr) -> Result<ProxyStream> {
         let (authority, _uri) = validate_connect_authority(target)?;
         let slot = self.rr_idx.fetch_add(1, Ordering::Relaxed) % self.h3_pool.len();
-        let mut last_err = None;
-        let mut bi_pair = None;
-        for attempt in 0..2 {
-            let sess = self.get_h3_session(slot).await?;
-            match tokio::time::timeout(self.dial_opts.connect_timeout, sess.conn.open_bi())
-                .await
-                .context("naive H3 open_bi timeout")
-                .and_then(|r| r.context("naive H3 open_bi failed"))
-            {
-                Ok(pair) => {
-                    bi_pair = Some((pair, sess));
-                    break;
-                }
-                Err(e) => {
-                    self.evict_h3_slot(slot, sess.gen_id).await;
-                    last_err = Some(e);
-                    if attempt == 0 {
-                        continue;
-                    }
-                }
-            }
-        }
-        let ((mut send, mut recv), sess) = bi_pair.ok_or_else(|| {
-            last_err.unwrap_or_else(|| anyhow::anyhow!("naive H3 open_bi failed"))
-        })?;
-        let gen_id = sess.gen_id;
         let pad_hdr = generate_naive_padding_header()?;
 
         let mut hdr_block = Vec::with_capacity(256);
@@ -593,70 +587,108 @@ impl NaiveOutbound {
         write_quic_varint(&mut frame, H3_FRAME_HEADERS);
         write_quic_varint(&mut frame, hdr_block.len() as u64);
         frame.extend_from_slice(&hdr_block);
-        if let Err(e) = tokio::time::timeout(self.dial_opts.connect_timeout, send.write_all(&frame))
-            .await
-            .context("naive H3 write CONNECT HEADERS timeout")
-            .and_then(|r| r.context("naive H3 write CONNECT HEADERS failed"))
-        {
-            self.evict_h3_slot(slot, gen_id).await;
-            return Err(e);
-        }
 
-        // Read HTTP/3 response HEADERS frame (rejecting unexpected DATA before HEADERS).
-        // Evict the H3 slot on timeout or transport/frame read error so blackholed sessions recover.
-        let (status, padding_enabled) =
-            match tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                loop {
-                    let ftype = read_quic_varint_async(&mut recv).await?;
-                    let flen = read_quic_varint_async(&mut recv).await?;
-                    if flen > 65_536 {
-                        bail!("naive H3 response frame too large ({flen})");
-                    }
-                    if ftype == H3_FRAME_DATA {
-                        bail!("naive H3 unexpected DATA frame before response HEADERS");
-                    }
-                    let mut body = vec![0u8; flen as usize];
-                    recv.read_exact(&mut body).await?;
-                    if ftype == H3_FRAME_HEADERS {
-                        return parse_h3_connect_response(&body);
-                    }
-                }
-            })
-            .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(e)) => {
+        for attempt in 0..2 {
+            let (sess, reused) = self.get_h3_session(slot).await?;
+            let gen_id = sess.gen_id;
+            let rx_before = sess.conn.stats().udp_rx.datagrams;
+            let open_res =
+                tokio::time::timeout(self.dial_opts.connect_timeout, sess.conn.open_bi())
+                    .await
+                    .context("naive H3 open_bi timeout")
+                    .and_then(|r| r.context("naive H3 open_bi failed"));
+            let (mut send, mut recv) = match open_res {
+                Ok(pair) => pair,
+                Err(e) => {
                     self.evict_h3_slot(slot, gen_id).await;
+                    if attempt == 0 && reused {
+                        continue;
+                    }
                     return Err(e);
-                }
-                Err(_) => {
-                    self.evict_h3_slot(slot, gen_id).await;
-                    bail!("naive H3 CONNECT response timeout");
                 }
             };
 
-        if status != 200 {
-            bail!(
-                "naive '{}' H3 CONNECT rejected with HTTP {status}",
-                self.tag
-            );
-        }
+            if let Err(e) =
+                tokio::time::timeout(self.dial_opts.connect_timeout, send.write_all(&frame))
+                    .await
+                    .context("naive H3 write CONNECT HEADERS timeout")
+                    .and_then(|r| r.context("naive H3 write CONNECT HEADERS failed"))
+            {
+                self.evict_h3_slot(slot, gen_id).await;
+                if attempt == 0 && reused {
+                    continue;
+                }
+                return Err(e);
+            }
 
-        let inner = NaiveH3Stream {
-            _session: sess,
-            send,
-            recv,
-            tx_buf: Vec::with_capacity(16_384 + 16),
-            tx_pos: 0,
-            rx_state: H3RxState::ReadType {
-                buf: [0u8; 8],
-                pos: 0,
-                need: None,
-            },
-            rx_frame_type: 0,
-            rx_frame_rem: 0,
-        };
-        Ok(Box::new(NaivePaddedStream::new(inner, padding_enabled)) as ProxyStream)
+            // Read HTTP/3 response HEADERS frame (rejecting unexpected DATA before HEADERS).
+            // Evict & retry once if a reused pooled QUIC session died silently after `open_bi()`,
+            // while preserving healthy sessions when only a remote target is slow/blackholed.
+            let (status, padding_enabled) =
+                match tokio::time::timeout(self.dial_opts.connect_timeout, async {
+                    loop {
+                        let ftype = read_quic_varint_async(&mut recv).await?;
+                        let flen = read_quic_varint_async(&mut recv).await?;
+                        if flen > 65_536 {
+                            bail!("naive H3 response frame too large ({flen})");
+                        }
+                        if ftype == H3_FRAME_DATA {
+                            bail!("naive H3 unexpected DATA frame before response HEADERS");
+                        }
+                        let mut body = vec![0u8; flen as usize];
+                        recv.read_exact(&mut body).await?;
+                        if ftype == H3_FRAME_HEADERS {
+                            return parse_h3_connect_response(&body);
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        self.evict_h3_slot(slot, gen_id).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        let session_dead = sess.conn.close_reason().is_some()
+                            || sess.conn.stats().udp_rx.datagrams == rx_before;
+                        if session_dead {
+                            self.evict_h3_slot(slot, gen_id).await;
+                            if attempt == 0 && reused {
+                                continue;
+                            }
+                        }
+                        bail!("naive H3 CONNECT response timeout");
+                    }
+                };
+
+            if status != 200 {
+                bail!(
+                    "naive '{}' H3 CONNECT rejected with HTTP {status}",
+                    self.tag
+                );
+            }
+
+            let inner = NaiveH3Stream {
+                _session: sess,
+                send,
+                recv,
+                tx_buf: Vec::with_capacity(16_384 + 16),
+                tx_pos: 0,
+                rx_state: H3RxState::ReadType {
+                    buf: [0u8; 8],
+                    pos: 0,
+                    need: None,
+                },
+                rx_frame_type: 0,
+                rx_frame_rem: 0,
+            };
+            return Ok(Box::new(NaivePaddedStream::new(inner, padding_enabled)) as ProxyStream);
+        }
+        unreachable!()
     }
 }
 
@@ -1205,7 +1237,11 @@ impl<S> NaivePaddedStream<S> {
                 Poll::Ready(Ok(n)) => self.tx_pos += n,
             }
         }
-        self.tx_buf.clear();
+        if self.tx_paddings_left == 0 {
+            self.tx_buf = Vec::new();
+        } else {
+            self.tx_buf.clear();
+        }
         self.tx_pos = 0;
         Poll::Ready(Ok(()))
     }
@@ -1465,6 +1501,12 @@ async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Ta
             let mut len_b = [0u8; 1];
             r.read_exact(&mut len_b).await?;
             let dlen = len_b[0] as usize;
+            if dlen == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty domain in UoT v2 address",
+                ));
+            }
             let mut buf = vec![0u8; dlen + 2];
             r.read_exact(&mut buf).await?;
             let host = String::from_utf8(buf[..dlen].to_vec()).map_err(|_| {
@@ -1982,5 +2024,36 @@ mod tests {
                 "should reject host {h:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn decode_uot_addr_rejects_empty_domain_and_padded_stream_releases_tx_buf() {
+        let mut cursor = std::io::Cursor::new(&[UOT_ATYP_DOMAIN, 0x00, 0x00, 0x35][..]);
+        let err = decode_uot_addr_async(&mut cursor).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let (mut client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let drain_task = tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = server_io.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let mut padded = NaivePaddedStream::new(&mut client_io, true);
+        for _ in 0..8 {
+            padded.write_all(&[0x42u8; 1024]).await.unwrap();
+        }
+        padded.flush().await.unwrap();
+        assert_eq!(padded.tx_paddings_left, 0);
+        assert_eq!(
+            padded.tx_buf.capacity(),
+            0,
+            "tx_buf capacity must be released once padding phase finishes"
+        );
+        drop(padded);
+        drop(client_io);
+        drain_task.await.unwrap();
     }
 }

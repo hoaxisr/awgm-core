@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -486,7 +486,7 @@ impl MasqueOutbound {
         let cfg = Arc::clone(&self.cfg);
         let handle = if cfg.masque_connections <= 1 {
             tokio::spawn(async move {
-                run_masque_supervisor(cfg, rx_from_stack, inbound_disp, None, None, false).await;
+                run_masque_supervisor(cfg, rx_from_stack, inbound_disp, None, false).await;
             })
         } else {
             tokio::spawn(async move {
@@ -993,27 +993,47 @@ impl MasqueFlowRouter {
 
     /// Selects a member index in `0..member_count` for `pkt`, or returns `None` for orphan
     /// non-initial IPv4/IPv6 fragments whose initial fragment was never observed or expired.
+    #[cfg(test)]
     fn route_packet(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+        self.route_packet_with_health(pkt, member_count, now, |_| true)
+    }
+
+    /// Selects a member index in `0..member_count` for `pkt` while applying health-aware failover
+    /// BEFORE recording initial fragments so subsequent fragments follow the actually dispatched
+    /// member even if the preferred slot later recovers.
+    fn route_packet_with_health<F: Fn(usize) -> bool>(
+        &mut self,
+        pkt: &[u8],
+        member_count: usize,
+        now: Instant,
+        is_healthy: F,
+    ) -> Option<usize> {
         if member_count <= 1 {
             return Some(0);
         }
         if pkt.is_empty() {
-            return Some(0);
+            return Some(resolve_healthy_slot(0, member_count, &is_healthy));
         }
         match pkt[0] >> 4 {
-            4 => self.route_ipv4(pkt, member_count, now),
-            6 => self.route_ipv6(pkt, member_count, now),
-            _ => Some(0),
+            4 => self.route_ipv4(pkt, member_count, now, &is_healthy),
+            6 => self.route_ipv6(pkt, member_count, now, &is_healthy),
+            _ => Some(resolve_healthy_slot(0, member_count, &is_healthy)),
         }
     }
 
-    fn route_ipv4(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+    fn route_ipv4<F: Fn(usize) -> bool>(
+        &mut self,
+        pkt: &[u8],
+        member_count: usize,
+        now: Instant,
+        is_healthy: &F,
+    ) -> Option<usize> {
         if pkt.len() < 20 {
-            return Some(0);
+            return Some(resolve_healthy_slot(0, member_count, is_healthy));
         }
         let ihl = ((pkt[0] & 0x0f) as usize) * 4;
         if ihl < 20 || pkt.len() < ihl {
-            return Some(0);
+            return Some(resolve_healthy_slot(0, member_count, is_healthy));
         }
         let src: [u8; 4] = pkt[12..16].try_into().unwrap();
         let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
@@ -1032,11 +1052,12 @@ impl MasqueFlowRouter {
             };
             return self
                 .lookup_frag(key, !more_frags, now)
-                .map(|m| m % member_count);
+                .map(|m| resolve_healthy_slot(m % member_count, member_count, is_healthy));
         }
 
         let l4_key = extract_l4_discriminator(proto, &pkt[ihl..], false);
-        let slot = (self.hash_flow(&src, &dst, proto, l4_key) as usize) % member_count;
+        let preferred = (self.hash_flow(&src, &dst, proto, l4_key) as usize) % member_count;
+        let chosen = resolve_healthy_slot(preferred, member_count, is_healthy);
         if more_frags {
             self.record_frag(
                 FragKey::V4 {
@@ -1045,16 +1066,22 @@ impl MasqueFlowRouter {
                     proto,
                     id,
                 },
-                slot,
+                chosen,
                 now,
             );
         }
-        Some(slot)
+        Some(chosen)
     }
 
-    fn route_ipv6(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+    fn route_ipv6<F: Fn(usize) -> bool>(
+        &mut self,
+        pkt: &[u8],
+        member_count: usize,
+        now: Instant,
+        is_healthy: &F,
+    ) -> Option<usize> {
         if pkt.len() < 40 {
-            return Some(0);
+            return Some(resolve_healthy_slot(0, member_count, is_healthy));
         }
         let src: [u8; 16] = pkt[8..24].try_into().unwrap();
         let dst: [u8; 16] = pkt[24..40].try_into().unwrap();
@@ -1104,9 +1131,9 @@ impl MasqueFlowRouter {
                     ]);
                     if frag_offset > 0 {
                         let key = FragKey::V6 { src, dst, id };
-                        return self
-                            .lookup_frag(key, !more_frags, now)
-                            .map(|m| m % member_count);
+                        return self.lookup_frag(key, !more_frags, now).map(|m| {
+                            resolve_healthy_slot(m % member_count, member_count, is_healthy)
+                        });
                     }
                     initial_frag = Some((id, more_frags));
                     next_hdr = nh;
@@ -1118,11 +1145,27 @@ impl MasqueFlowRouter {
 
         let payload = pkt.get(offset..).unwrap_or(&[]);
         let l4_key = extract_l4_discriminator(next_hdr, payload, true);
-        let slot = (self.hash_flow(&src, &dst, next_hdr, l4_key) as usize) % member_count;
+        let preferred = (self.hash_flow(&src, &dst, next_hdr, l4_key) as usize) % member_count;
+        let chosen = resolve_healthy_slot(preferred, member_count, is_healthy);
         if let Some((id, true)) = initial_frag {
-            self.record_frag(FragKey::V6 { src, dst, id }, slot, now);
+            self.record_frag(FragKey::V6 { src, dst, id }, chosen, now);
         }
-        Some(slot)
+        Some(chosen)
+    }
+}
+
+fn resolve_healthy_slot<F: Fn(usize) -> bool>(
+    preferred: usize,
+    member_count: usize,
+    is_healthy: &F,
+) -> usize {
+    if is_healthy(preferred) {
+        preferred
+    } else {
+        (1..member_count)
+            .map(|off| (preferred + off) % member_count)
+            .find(|&idx| is_healthy(idx))
+            .unwrap_or(preferred)
     }
 }
 
@@ -1147,7 +1190,6 @@ fn extract_l4_discriminator(proto: u8, payload: &[u8], is_v6: bool) -> u32 {
 struct MultiMemberSlot {
     tx: mpsc::Sender<Vec<u8>>,
     healthy: Arc<AtomicBool>,
-    _eff_mtu: Arc<AtomicU16>,
 }
 
 async fn run_masque_multi_supervisor(
@@ -1166,39 +1208,27 @@ async fn run_masque_multi_supervisor(
     for idx in 0..n {
         let (mtx, mrx) = mpsc::channel::<Vec<u8>>(MULTI_MEMBER_CHANNEL_CAP);
         let healthy = Arc::new(AtomicBool::new(false));
-        let eff_mtu = Arc::new(AtomicU16::new(cfg.mtu.min(u16::MAX as usize) as u16));
         let cfg_c = Arc::clone(&cfg);
         let disp_c = inbound_disp.clone();
         let healthy_c = Arc::clone(&healthy);
-        let mtu_c = Arc::clone(&eff_mtu);
         handles.push(tokio::spawn(async move {
             log::debug!(
                 "masque '{}' starting parallel worker {}/{n}",
                 cfg_c.tag,
                 idx + 1
             );
-            run_masque_supervisor(cfg_c, mrx, disp_c, Some(healthy_c), Some(mtu_c), true).await;
+            run_masque_supervisor(cfg_c, mrx, disp_c, Some(healthy_c), true).await;
         }));
-        members.push(MultiMemberSlot {
-            tx: mtx,
-            healthy,
-            _eff_mtu: eff_mtu,
-        });
+        members.push(MultiMemberSlot { tx: mtx, healthy });
     }
     let _worker_guard = AbortVecGuard(handles);
     let mut router = MasqueFlowRouter::new();
 
     let mut dispatch = |pkt: Vec<u8>| {
-        let Some(preferred) = router.route_packet(&pkt, n, Instant::now()) else {
+        let Some(chosen) = router.route_packet_with_health(&pkt, n, Instant::now(), |idx| {
+            members[idx].healthy.load(Ordering::Acquire)
+        }) else {
             return;
-        };
-        let chosen = if members[preferred].healthy.load(Ordering::Acquire) {
-            preferred
-        } else {
-            (1..n)
-                .map(|off| (preferred + off) % n)
-                .find(|&idx| members[idx].healthy.load(Ordering::Acquire))
-                .unwrap_or(preferred)
         };
         let _ = members[chosen].tx.try_send(pkt);
     };
@@ -1214,7 +1244,6 @@ async fn run_masque_supervisor(
     mut rx_from_stack: mpsc::Receiver<Vec<u8>>,
     inbound_disp: L3Dispatcher,
     member_health: Option<Arc<AtomicBool>>,
-    member_mtu: Option<Arc<AtomicU16>>,
     pre_activate: bool,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -1285,7 +1314,6 @@ async fn run_masque_supervisor(
                 &mut rx_from_stack,
                 &inbound_disp,
                 member_health.as_deref(),
-                member_mtu.as_deref(),
             )
             .await
         };
@@ -1345,6 +1373,15 @@ async fn run_masque_supervisor(
                     );
                 } else {
                     backoff = (backoff * 2).min(Duration::from_secs(15));
+                    // Parallel pool workers (pre_activate == true) receive no traffic while
+                    // unhealthy because the flow router fails over to healthy siblings; force
+                    // an active reconnect after backoff so dropped workers self-heal.
+                    if pre_activate {
+                        if rx_from_stack.is_closed() {
+                            return;
+                        }
+                        reconnect_now = true;
+                    }
                 }
             }
         }
@@ -1599,7 +1636,6 @@ async fn run_masque_h3_session(
     rx_from_stack: &mut mpsc::Receiver<Vec<u8>>,
     inbound_disp: &L3Dispatcher,
     member_health: Option<&AtomicBool>,
-    member_mtu: Option<&AtomicU16>,
 ) -> Result<MasqueSessionOutcome> {
     let mut h3 = tokio::select! {
         res = connect_masque_h3(cfg, target) => res?,
@@ -1611,15 +1647,6 @@ async fn run_masque_h3_session(
     let health_guard = HealthGuard::new(member_health);
     health_guard.mark_healthy();
     let qsid = h3.quarter_stream_id;
-    if let Some(mtu_slot) = member_mtu
-        && let Some(max_dg) = h3.conn.max_datagram_size()
-    {
-        let mut qsid_hdr = Vec::with_capacity(9);
-        push_quic_varint(&mut qsid_hdr, qsid);
-        let overhead = qsid_hdr.len() + 1;
-        let eff = max_dg.saturating_sub(overhead).clamp(576, cfg.mtu) as u16;
-        mtu_slot.store(eff, Ordering::Release);
-    }
 
     if let Some(mut first) = pending_first.take() {
         send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first, inbound_disp)?;
@@ -3771,6 +3798,201 @@ mod tests {
             .unwrap();
         assert_eq!(&out[..n2], b"PING-MULTI-2");
         assert_eq!(from2, target2);
+
+        drop(udp);
+        drop(ob);
+        srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn flow_router_fragment_failover_sticks_to_dispatched_slot_after_recovery() {
+        let mut router = MasqueFlowRouter::new();
+        let now = Instant::now();
+        let mut frag0 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(8, 8, 8, 8),
+            53,
+            b"frag-part-0",
+            0x4321,
+        )
+        .unwrap();
+        // Set MF=1, offset=0
+        frag0[6] = 0x20;
+        frag0[7] = 0x00;
+
+        // Discover preferred slot when all members are healthy
+        let mut probe_router = MasqueFlowRouter {
+            seed: router.seed,
+            frags: HashMap::new(),
+            frag_order: VecDeque::new(),
+        };
+        let preferred = probe_router.route_packet(&frag0, 3, now).unwrap();
+
+        // Dispatch frag0 while `preferred` is unhealthy -> fails over to `chosen != preferred`
+        let chosen = router
+            .route_packet_with_health(&frag0, 3, now, |idx| idx != preferred)
+            .unwrap();
+        assert_ne!(chosen, preferred);
+
+        // Now `preferred` recovers before frag1 arrives -> frag1 MUST stay pinned to `chosen`
+        let mut frag1 = frag0.clone();
+        frag1[6] = 0x00;
+        frag1[7] = 0x04; // MF=0, offset=4 (32 bytes)
+        let follow = router
+            .route_packet_with_health(&frag1, 3, now, |_| true)
+            .unwrap();
+        assert_eq!(follow, chosen);
+    }
+
+    #[tokio::test]
+    async fn parallel_masque_worker_automatically_reconnects_after_single_member_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut srv_scalar = [0u8; 32];
+        srv_scalar[31] = 57;
+        let srv_sk = P256SigningKey::from_bytes((&srv_scalar).into()).unwrap();
+        let cert_der = awgm_crypto::tls::generate_self_signed_p256_cert(&srv_sk).unwrap();
+        let sec1_body = {
+            let mut v = vec![0x02, 0x01, 0x01, 0x04, 0x20];
+            v.extend_from_slice(&srv_scalar);
+            let mut seq = vec![0x30, v.len() as u8];
+            seq.extend_from_slice(&v);
+            seq
+        };
+        let pkcs8_der = {
+            let alg = [
+                0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+                0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ];
+            let mut body = vec![0x02, 0x01, 0x00];
+            body.extend_from_slice(&alg);
+            body.push(0x04);
+            body.push(sec1_body.len() as u8);
+            body.extend_from_slice(&sec1_body);
+            let mut seq = vec![0x30, body.len() as u8];
+            seq.extend_from_slice(&body);
+            seq
+        };
+        let mut srv_tls =
+            rustls::ServerConfig::builder_with_provider(awgm_crypto::tls::pure_rust_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert_der],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8_der.into()),
+                )
+                .unwrap();
+        srv_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls));
+
+        let accepted_conns = Arc::new(AtomicU32::new(0));
+        let accepted_srv = Arc::clone(&accepted_conns);
+        let srv_task = tokio::spawn(async move {
+            let mut conn_tasks = Vec::new();
+            for conn_num in 0..3 {
+                let Ok(Ok((tcp, _))) =
+                    tokio::time::timeout(Duration::from_secs(6), listener.accept()).await
+                else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::AcqRel);
+                let acc = acceptor.clone();
+                conn_tasks.push(tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut h2_srv) = h2::server::Builder::new()
+                        .enable_connect_protocol()
+                        .handshake(tls)
+                        .await
+                    else {
+                        return;
+                    };
+                    let Some(Ok((req, mut respond))) = h2_srv.accept().await else {
+                        return;
+                    };
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("capsule-protocol", "?1")
+                        .body(())
+                        .unwrap();
+                    let Ok(mut send) = respond.send_response(resp, false) else {
+                        return;
+                    };
+                    // Drop the very first connection immediately after handshake while sibling stays healthy!
+                    if conn_num == 0 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        drop(send);
+                        drop(req);
+                        drop(h2_srv);
+                        return;
+                    }
+                    let mut recv = req.into_body();
+                    let srv_driver =
+                        tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
+                    let mut buf = BytesMut::new();
+                    while let Some(Ok(chunk)) = recv.data().await {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                        buf.extend_from_slice(&chunk);
+                        while let Some((CAPSULE_DATAGRAM, payload)) =
+                            try_pop_capsule(&mut buf).unwrap()
+                        {
+                            let ip = &payload[1..];
+                            let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                            let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+                            let src_port = u16::from_be_bytes([ip[20], ip[21]]);
+                            let dst_port = u16::from_be_bytes([ip[22], ip[23]]);
+                            let udp_len = u16::from_be_bytes([ip[24], ip[25]]) as usize;
+                            let msg = &ip[28..20 + udp_len];
+                            let reply =
+                                build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, msg, 19)
+                                    .unwrap();
+                            let cap = encode_h2_datagram_capsule(&reply, true);
+                            let _ = send.send_data(Bytes::from(cap), false);
+                        }
+                    }
+                    srv_driver.abort();
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for h in conn_tasks {
+                h.abort();
+            }
+        });
+
+        let cfg_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque",
+                "tag": "masque-reheal-h2",
+                "server": "127.0.0.1",
+                "server_port": addr.port(),
+                "transport": "h2",
+                "masque_connections": 2,
+                "connect_uri": "https://reheal.example.test/masque/ip",
+                "tls": { "enabled": true, "insecure": true },
+                "address": ["10.98.0.2/32"]
+            }]
+        })
+        .to_string();
+        let cfg = awgm_proto::Config::from_json_str(&cfg_json).unwrap();
+        let ob = MasqueOutbound::from_endpoint(&cfg.endpoints[0], DialOptions::default()).unwrap();
+
+        let target = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        let udp = ob.dial_udp(&target).await.unwrap();
+        udp.send_to(b"WAKE-REHEAL", &target).await.unwrap();
+
+        // Worker #0 drops after 80ms while worker #1 stays healthy; worker #0 MUST self-heal
+        // after its 1s backoff without needing any new packets routed to it (accept count -> 3).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while accepted_conns.load(Ordering::Acquire) < 3 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("dropped parallel MASQUE worker must automatically reconnect");
+        assert_eq!(accepted_conns.load(Ordering::Acquire), 3);
 
         drop(udp);
         drop(ob);

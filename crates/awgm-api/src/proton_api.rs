@@ -24,11 +24,12 @@ const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
 const MIN_API_TIMEOUT_MS: u64 = 1_000;
 const MAX_API_TIMEOUT_MS: u64 = 60_000;
 
-/// HTTP status + serialized JSON payload returned to `clash.rs`.
+/// HTTP status + serialized JSON payload returned to `clash.rs` (zeroized on drop so private keys
+/// returned when `include_private_key: true` are wiped from heap memory immediately after sending).
 pub(crate) struct ProtonApiReply {
     pub status: u16,
     pub reason: &'static str,
-    pub body: String,
+    pub body: Zeroizing<String>,
 }
 
 impl ProtonApiReply {
@@ -36,7 +37,7 @@ impl ProtonApiReply {
         Self {
             status,
             reason,
-            body: serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()),
+            body: Zeroizing::new(serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string())),
         }
     }
 
@@ -187,7 +188,7 @@ impl ProtonController {
             Ok(body) => ProtonApiReply {
                 status: 200,
                 reason: "OK",
-                body,
+                body: Zeroizing::new(body),
             },
             Err(e) => ProtonApiReply::err(500, "Internal Server Error", e.to_string()),
         }
@@ -465,14 +466,18 @@ impl ProtonController {
             .store_tunnel(tunnel_id.clone(), bundle.clone())
             .await;
 
-        let mut endpoint_cfg = bundle.to_wireguard_endpoint_config(
+        let wg_detour = req
+            .wg_detour
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let endpoint_cfg = bundle.to_wireguard_endpoint_config(
             tunnel_id,
-            req.wg_detour.filter(|s| !s.trim().is_empty()),
+            wg_detour,
             req.mtu,
+            req.include_private_key,
         );
-        if !req.include_private_key {
-            endpoint_cfg.private_key = None;
-        }
 
         ProtonApiReply::json(
             200,

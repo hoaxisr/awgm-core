@@ -3743,15 +3743,32 @@ async fn run_rx_worker(
                                 }
                                 Err(e) => {
                                     if is_fatal_detour_io_err(&e) {
-                                        closed_stream_id = Some(sid);
-                                        tokio::select! {
-                                            _ = ctrl_tx.send(CtrlEvent::DetourClosed { stream_id: sid }) => {}
-                                            changed = snap_rx.changed() => {
-                                                if changed.is_err() {
+                                        let mut notify_sent = false;
+                                        loop {
+                                            tokio::select! {
+                                                res = ctrl_tx.send(CtrlEvent::DetourClosed { stream_id: sid }) => {
+                                                    let _ = res;
+                                                    notify_sent = true;
                                                     break;
                                                 }
-                                                snap = snap_rx.borrow_and_update().clone();
+                                                changed = snap_rx.changed() => {
+                                                    if changed.is_err() {
+                                                        return;
+                                                    }
+                                                    snap = snap_rx.borrow_and_update().clone();
+                                                    let still_same_stream = matches!(
+                                                        &snap.transport,
+                                                        WgTransport::Detour(d)
+                                                            if d.stream_id == sid && d.stream.is_some()
+                                                    );
+                                                    if !still_same_stream {
+                                                        break;
+                                                    }
+                                                }
                                             }
+                                        }
+                                        if notify_sent {
+                                            closed_stream_id = Some(sid);
                                         }
                                     } else {
                                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7655,5 +7672,101 @@ mod tests {
         assert_eq!(dst1, TargetAddr::Ip(peer2));
         let dialed = detour_ob.dialed_targets.lock().unwrap().clone();
         assert_eq!(dialed, vec![TargetAddr::Ip(peer1), TargetAddr::Ip(peer2)]);
+    }
+
+    #[tokio::test]
+    async fn detour_rx_worker_delivers_detour_closed_despite_concurrent_snapshot_update() {
+        struct ImmediateEofPacketStream;
+        impl PacketStream for ImmediateEofPacketStream {
+            fn send_to<'a>(
+                &'a self,
+                _data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, std::io::Result<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn recv_from<'a>(
+                &'a self,
+                _buf: &'a mut [u8],
+            ) -> awgm_proto::BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+                Box::pin(async {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "mock detour stream closed",
+                    ))
+                })
+            }
+        }
+
+        let stream: Arc<dyn PacketStream> = Arc::new(ImmediateEofPacketStream);
+        let init_snap = Arc::new(DataPlaneSnapshot {
+            transport: WgTransport::Detour(DetourUdpState {
+                stream: Some(Arc::clone(&stream)),
+                stream_id: 7,
+                multiplexes: true,
+                bound_target: None,
+                allow_v4: true,
+                allow_v6: false,
+            }),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        });
+        let (snap_tx, snap_rx) = watch::channel(Arc::clone(&init_snap));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlEvent>(1);
+        // Fill ctrl_tx temporarily so the first select! sees snap_rx.changed() ready simultaneously.
+        ctrl_tx.try_send(CtrlEvent::NeedRekey(0)).unwrap();
+
+        let ip_cfg = VirtualIpConfig {
+            local_v4: Some((Ipv4Addr::new(10, 2, 0, 2), 32)),
+            local_v6: None,
+            mtu: 1220,
+        };
+        let (tx_to_tun, _rx_to_tun) = mpsc::channel::<Vec<u8>>(4);
+        let (tx_to_stack, _rx_to_stack) = mpsc::channel::<Vec<u8>>(4);
+        let l3_hub = L3Hub::new(ip_cfg, tx_to_tun);
+        let inbound_disp = L3Dispatcher::new(tx_to_stack, l3_hub);
+
+        let worker = tokio::spawn(run_rx_worker(
+            snap_rx,
+            ctrl_tx,
+            inbound_disp,
+            AwgObfConfig::default(),
+            1220,
+        ));
+
+        // Publish an unrelated snapshot update carrying the SAME stream_id=7 before draining ctrl_rx.
+        let updated = Arc::new(DataPlaneSnapshot {
+            transport: WgTransport::Detour(DetourUdpState {
+                stream: Some(Arc::clone(&stream)),
+                stream_id: 7,
+                multiplexes: true,
+                bound_target: None,
+                allow_v4: true,
+                allow_v6: false,
+            }),
+            has_reserved: false,
+            any_pending_hs: true,
+            peers: Vec::new(),
+        });
+        snap_tx.send(updated).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Drain the filler event and assert DetourClosed { stream_id: 7 } is still delivered!
+        assert!(matches!(
+            ctrl_rx.recv().await,
+            Some(CtrlEvent::NeedRekey(0))
+        ));
+        let ev = tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .expect("DetourClosed must not be dropped on racing snapshot update")
+            .expect("ctrl_rx unexpectedly closed");
+        assert!(
+            matches!(ev, CtrlEvent::DetourClosed { stream_id: 7 }),
+            "expected DetourClosed(7)"
+        );
+
+        drop(snap_tx);
+        let _ = worker.await;
     }
 }

@@ -10,14 +10,22 @@ use std::cmp::Ordering;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use rand_core::{OsRng, RngCore};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::bcrypt::{bcrypt_2y_hash, bcrypt_base64_decode_salt, bcrypt_base64_encode};
 
 const SRP_BYTE_LEN: usize = 256; // 2048 bits
+
+/// Official Proton SRP modulus OpenPGP Ed25519 verifying key (`proton@srp.modulus`, KeyID `350585c4e9518f26`).
+/// Extracted from `ProtonMail/go-srp`'s `modulusPubkey`.
+const PROTON_SRP_MODULUS_ED25519_PUBKEY: [u8; 32] = [
+    0x16, 0xea, 0xd6, 0x5d, 0x7c, 0x23, 0x4d, 0xe9, 0xaa, 0x8c, 0x3e, 0xc2, 0x5e, 0x35, 0xd5, 0xc8,
+    0xa7, 0xf4, 0xa1, 0xfe, 0xe7, 0xf4, 0x2b, 0x66, 0x2f, 0xcb, 0xfd, 0x7a, 0x79, 0x33, 0x82, 0x01,
+];
 
 /// Computed SRP-6a client exchange payloads ready to submit to `POST /auth/v4`.
 #[derive(Clone)]
@@ -50,7 +58,8 @@ impl SrpProofs {
     }
 }
 
-/// Extracts the base64 modulus body from Proton's OpenPGP clearsigned `Modulus` message.
+/// Extracts and cryptographically verifies the 2048-bit SRP `Modulus` from Proton's OpenPGP
+/// clearsigned message against `PROTON_SRP_MODULUS_ED25519_PUBKEY` (RFC 4880 V4 EdDSA).
 pub fn extract_clearsigned_modulus(signed: &str) -> Result<Vec<u8>> {
     let normalized = signed.replace("\r\n", "\n");
     let begin = "-----BEGIN PGP SIGNED MESSAGE-----";
@@ -60,6 +69,9 @@ pub fn extract_clearsigned_modulus(signed: &str) -> Result<Vec<u8>> {
     let start_hdr = normalized
         .find(begin)
         .ok_or_else(|| anyhow::anyhow!("Proton SRP modulus missing PGP SIGNED MESSAGE header"))?;
+    if !normalized[..start_hdr].trim().is_empty() {
+        bail!("Proton SRP modulus contains unexpected leading data before PGP header");
+    }
     let after_hdr = &normalized[start_hdr + begin.len()..];
     let blank_line = after_hdr
         .find("\n\n")
@@ -68,18 +80,38 @@ pub fn extract_clearsigned_modulus(signed: &str) -> Result<Vec<u8>> {
     let sig_idx = body_start
         .find(sig_begin)
         .ok_or_else(|| anyhow::anyhow!("Proton SRP modulus missing PGP SIGNATURE block"))?;
-    let end_idx = body_start[sig_idx..]
+    let sig_section = &body_start[sig_idx + sig_begin.len()..];
+    let end_idx = sig_section
         .find(sig_end)
         .ok_or_else(|| anyhow::anyhow!("Proton SRP modulus missing END PGP SIGNATURE footer"))?;
-    let trailing = body_start[sig_idx + end_idx + sig_end.len()..].trim();
+    let trailing = sig_section[end_idx + sig_end.len()..].trim();
     if !trailing.is_empty() {
         bail!("Proton SRP modulus contains unexpected trailing data after PGP signature");
     }
 
-    let b64_body: String = body_start[..sig_idx]
-        .lines()
-        .map(|l| l.strip_prefix("- ").unwrap_or(l).trim())
+    // RFC 4880 §7.1: strip the single line-break immediately preceding `-----BEGIN PGP SIGNATURE-----`,
+    // dash-unescape `- `, strip trailing spaces/tabs per line, and join lines with `\r\n`.
+    let raw_signed_text = body_start[..sig_idx].strip_suffix('\n').ok_or_else(|| {
+        anyhow::anyhow!("Proton SRP modulus missing newline before PGP signature")
+    })?;
+    let canonical_lines: Vec<&str> = raw_signed_text
+        .split('\n')
+        .map(|line| {
+            line.strip_prefix("- ")
+                .unwrap_or(line)
+                .trim_end_matches([' ', '\t'])
+        })
         .collect();
+    let canonical_text = canonical_lines.join("\r\n");
+
+    // Verify RFC 4880 V4 EdDSA signature against Proton's pinned SRP verifying key.
+    verify_clearsigned_ed25519_sig(
+        canonical_text.as_bytes(),
+        &sig_section[..end_idx],
+        &PROTON_SRP_MODULUS_ED25519_PUBKEY,
+    )?;
+
+    let b64_body: String = canonical_lines.iter().map(|l| l.trim()).collect();
     if b64_body.is_empty() {
         bail!("Proton SRP modulus payload is empty");
     }
@@ -92,7 +124,239 @@ pub fn extract_clearsigned_modulus(signed: &str) -> Result<Vec<u8>> {
             decoded.len()
         );
     }
+    let n = BigUint::from_le_bytes(&decoded);
+    if n.bit_len() != SRP_BYTE_LEN * 8 || !n.is_odd() {
+        bail!("invalid Proton SRP 2048-bit modulus");
+    }
     Ok(decoded)
+}
+
+fn verify_clearsigned_ed25519_sig(
+    canonical_text: &[u8],
+    armor_inner: &str,
+    pubkey_bytes: &[u8; 32],
+) -> Result<()> {
+    let blank_line = armor_inner
+        .find("\n\n")
+        .ok_or_else(|| anyhow::anyhow!("PGP signature block missing blank header separator"))?;
+    let payload_lines = &armor_inner[blank_line + 2..];
+
+    let mut sig_b64 = String::new();
+    let mut expected_crc: Option<[u8; 3]> = None;
+    for raw_line in payload_lines.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(crc_str) = line.strip_prefix('=') {
+            if expected_crc.is_some() {
+                bail!("duplicate CRC-24 line in PGP signature block");
+            }
+            let crc_bytes = base64::engine::general_purpose::STANDARD
+                .decode(crc_str.as_bytes())
+                .context("invalid base64 CRC-24 in PGP signature")?;
+            if crc_bytes.len() != 3 {
+                bail!("invalid CRC-24 length in PGP signature");
+            }
+            expected_crc = Some([crc_bytes[0], crc_bytes[1], crc_bytes[2]]);
+        } else {
+            if expected_crc.is_some() {
+                bail!("unexpected data after CRC-24 in PGP signature");
+            }
+            sig_b64.push_str(line);
+        }
+    }
+    if sig_b64.is_empty() {
+        bail!("empty PGP signature payload");
+    }
+    let pkt = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.as_bytes())
+        .context("invalid base64 in PGP signature")?;
+
+    if let Some(crc) = expected_crc {
+        let actual = openpgp_crc24(&pkt);
+        if actual != crc {
+            bail!("PGP signature CRC-24 checksum mismatch");
+        }
+    }
+
+    let body = parse_openpgp_signature_packet(&pkt)?;
+    if body.len() < 10 {
+        bail!("truncated OpenPGP signature packet");
+    }
+    let version = body[0];
+    let sig_type = body[1];
+    let pk_alg = body[2];
+    let hash_alg = body[3];
+    if version != 4 || sig_type != 0x01 || pk_alg != 22 {
+        bail!(
+            "unsupported OpenPGP SRP signature parameters (v={version}, type=0x{sig_type:02x}, pk={pk_alg})"
+        );
+    }
+
+    let hsub_len = u16::from_be_bytes([body[4], body[5]]) as usize;
+    let hsub_end = 6usize
+        .checked_add(hsub_len)
+        .filter(|&e| e + 2 <= body.len())
+        .ok_or_else(|| anyhow::anyhow!("OpenPGP hashed subpackets exceed packet length"))?;
+    let sig_header = &body[..hsub_end];
+
+    let usub_len = u16::from_be_bytes([body[hsub_end], body[hsub_end + 1]]) as usize;
+    let left16_off = hsub_end
+        .checked_add(2)
+        .and_then(|v| v.checked_add(usub_len))
+        .filter(|&e| e + 2 <= body.len())
+        .ok_or_else(|| anyhow::anyhow!("OpenPGP unhashed subpackets exceed packet length"))?;
+    let left16 = &body[left16_off..left16_off + 2];
+
+    let mpi_rest = &body[left16_off + 2..];
+    let (r_bytes, mpi_rest) = read_openpgp_mpi_32(mpi_rest)?;
+    let (s_bytes, mpi_tail) = read_openpgp_mpi_32(mpi_rest)?;
+    if !mpi_tail.is_empty() {
+        bail!("trailing bytes in OpenPGP EdDSA signature packet");
+    }
+
+    let mut trailer = [0u8; 6];
+    trailer[0] = 0x04;
+    trailer[1] = 0xff;
+    trailer[2..6].copy_from_slice(&(sig_header.len() as u32).to_be_bytes());
+
+    let digest: Vec<u8> = match hash_alg {
+        8 => {
+            let mut h = Sha256::new();
+            h.update(canonical_text);
+            h.update(sig_header);
+            h.update(trailer);
+            h.finalize().to_vec()
+        }
+        10 => {
+            let mut h = Sha512::new();
+            h.update(canonical_text);
+            h.update(sig_header);
+            h.update(trailer);
+            h.finalize().to_vec()
+        }
+        other => bail!("unsupported OpenPGP hash algorithm {other} for SRP modulus"),
+    };
+    if digest.len() < 2 || &digest[..2] != left16 {
+        bail!("OpenPGP SRP modulus signature hash prefix mismatch");
+    }
+
+    let mut sig64 = [0u8; 64];
+    sig64[..32].copy_from_slice(&r_bytes);
+    sig64[32..].copy_from_slice(&s_bytes);
+    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
+        .context("invalid pinned Proton SRP Ed25519 verifying key")?;
+    let sig = Signature::from_bytes(&sig64);
+    verifying_key
+        .verify_strict(&digest, &sig)
+        .map_err(|_| anyhow::anyhow!("invalid Proton SRP modulus OpenPGP signature"))
+}
+
+fn openpgp_crc24(data: &[u8]) -> [u8; 3] {
+    let mut crc: u32 = 0x00b7_04ce;
+    for &b in data {
+        crc ^= u32::from(b) << 16;
+        for _ in 0..8 {
+            crc <<= 1;
+            if (crc & 0x0100_0000) != 0 {
+                crc ^= 0x0186_4cfb;
+            }
+        }
+    }
+    crc &= 0x00ff_ffff;
+    [(crc >> 16) as u8, (crc >> 8) as u8, crc as u8]
+}
+
+fn parse_openpgp_signature_packet(pkt: &[u8]) -> Result<&[u8]> {
+    let (&tag_byte, rest) = pkt
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("empty OpenPGP packet"))?;
+    if (tag_byte & 0x80) == 0 {
+        bail!("invalid OpenPGP packet tag header");
+    }
+    let (tag, body_len, body_start) = if (tag_byte & 0x40) != 0 {
+        // RFC 4880 §4.2.2 new packet format
+        let tag = tag_byte & 0x3f;
+        let (&l0, r1) = rest
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("truncated OpenPGP new-format length"))?;
+        if l0 < 192 {
+            (tag, usize::from(l0), r1)
+        } else if l0 <= 223 {
+            let (&l1, r2) = r1
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("truncated OpenPGP 2-byte length"))?;
+            let len = ((usize::from(l0) - 192) << 8) + usize::from(l1) + 192;
+            (tag, len, r2)
+        } else if l0 == 255 {
+            if r1.len() < 4 {
+                bail!("truncated OpenPGP 4-byte length");
+            }
+            let len = u32::from_be_bytes([r1[0], r1[1], r1[2], r1[3]]) as usize;
+            (tag, len, &r1[4..])
+        } else {
+            bail!("unsupported OpenPGP partial body length");
+        }
+    } else {
+        // RFC 4880 §4.2.1 old packet format
+        let tag = (tag_byte >> 2) & 0x0f;
+        match tag_byte & 0x03 {
+            0 => {
+                let (&l0, r1) = rest
+                    .split_first()
+                    .ok_or_else(|| anyhow::anyhow!("truncated OpenPGP old 1-byte length"))?;
+                (tag, usize::from(l0), r1)
+            }
+            1 => {
+                if rest.len() < 2 {
+                    bail!("truncated OpenPGP old 2-byte length");
+                }
+                let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                (tag, len, &rest[2..])
+            }
+            2 => {
+                if rest.len() < 4 {
+                    bail!("truncated OpenPGP old 4-byte length");
+                }
+                let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                (tag, len, &rest[4..])
+            }
+            _ => (tag, rest.len(), rest),
+        }
+    };
+    if tag != 2 {
+        bail!("expected OpenPGP signature packet (tag 2), got tag {tag}");
+    }
+    if body_start.len() != body_len {
+        bail!(
+            "OpenPGP signature packet length mismatch ({} != {body_len})",
+            body_start.len()
+        );
+    }
+    Ok(body_start)
+}
+
+fn read_openpgp_mpi_32(input: &[u8]) -> Result<([u8; 32], &[u8])> {
+    if input.len() < 2 {
+        bail!("truncated OpenPGP MPI bit length");
+    }
+    let bit_len = u16::from_be_bytes([input[0], input[1]]) as usize;
+    let byte_len = bit_len.div_ceil(8);
+    if byte_len > 32 || input.len() < 2 + byte_len {
+        bail!("invalid OpenPGP EdDSA MPI length ({bit_len} bits)");
+    }
+    let raw = &input[2..2 + byte_len];
+    if bit_len > 0 {
+        let top_bits = ((bit_len - 1) % 8) + 1;
+        let expected_msb = 1u8 << (top_bits - 1);
+        if raw[0] == 0 || (u16::from(raw[0]) >> top_bits) != 0 || (raw[0] & expected_msb) == 0 {
+            bail!("non-canonical OpenPGP MPI encoding");
+        }
+    }
+    let mut out = [0u8; 32];
+    out[32 - byte_len..].copy_from_slice(raw);
+    Ok((out, &input[2 + byte_len..]))
 }
 
 /// Proton's 2048-bit `expandHash`: `SHA512(data||0) || SHA512(data||1) || SHA512(data||2) || SHA512(data||3)`.
@@ -147,6 +411,9 @@ pub fn compute_srp_proofs(
     }
     let modulus_le = extract_clearsigned_modulus(modulus_pgp)?;
     let n = BigUint::from_le_bytes(&modulus_le);
+    if n.bit_len() != SRP_BYTE_LEN * 8 || !n.is_odd() {
+        bail!("invalid Proton SRP 2048-bit modulus");
+    }
     let one = BigUint::from_u64(1);
     let n_minus_1 = n.sub(&one);
 
@@ -251,6 +518,9 @@ pub(crate) fn compute_srp_proofs_with_secret(
     } else {
         b_int.add(&n).sub(&kgx)
     };
+    if base == zero {
+        bail!("degenerate Proton SRP base (B == k*g^x mod N)");
+    }
 
     // exp = (u * x + a) mod (N - 1)
     let u_mod = u.rem_simple(&n_minus_1);
@@ -263,6 +533,9 @@ pub(crate) fn compute_srp_proofs_with_secret(
 
     // S = base^exp mod N
     let shared_int = reducer_n.mod_pow(&base, &exp);
+    if shared_int == zero {
+        bail!("degenerate Proton SRP shared secret S is zero");
+    }
     let shared_le = Zeroizing::new(shared_int.to_le_bytes_fixed(SRP_BYTE_LEN));
 
     // ClientProof M1 = expandHash(A || B || S)
@@ -636,5 +909,36 @@ mod tests {
     fn rejects_trailing_data_after_clearsigned_modulus() {
         let bad = format!("{OFFICIAL_SIGNED_MODULUS}trailing");
         assert!(extract_clearsigned_modulus(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_leading_data_forged_signature_tampered_modulus_and_zero_modulus() {
+        // Leading data before PGP header
+        let leading = format!("prefix\n{OFFICIAL_SIGNED_MODULUS}");
+        assert!(extract_clearsigned_modulus(&leading).is_err());
+
+        // 1-char tamper in signed modulus body must fail Ed25519 signature verification
+        let tampered_body = OFFICIAL_SIGNED_MODULUS.replacen("W2z5HBi8", "X2z5HBi8", 1);
+        assert!(extract_clearsigned_modulus(&tampered_body).is_err());
+
+        // Truncated/corrupted signature block must fail verification
+        let truncated_sig = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\n=q6vu\n-----END PGP SIGNATURE-----";
+        assert!(extract_clearsigned_modulus(truncated_sig).is_err());
+
+        // All-zero 256-byte modulus must fail cleanly (never panic in BigUint::sub)
+        let zero_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 256]);
+        let fake_zero_msg = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{zero_b64}\n-----BEGIN PGP SIGNATURE-----\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\nGO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N\nkvNM7qIK\n=q6vu\n-----END PGP SIGNATURE-----"
+        );
+        assert!(
+            compute_srp_proofs(
+                4,
+                b"abc123",
+                "yKlc5/CvObfoiw==",
+                &fake_zero_msg,
+                OFFICIAL_SERVER_EPHEMERAL,
+            )
+            .is_err()
+        );
     }
 }

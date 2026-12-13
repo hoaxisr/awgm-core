@@ -189,7 +189,11 @@ impl MasqueL4Pool {
         }
         let target = self.cfg.current_target();
         let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
-        guard.session = Some(Arc::clone(&fresh));
+        if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
+            guard.session = Some(Arc::clone(&fresh));
+        } else {
+            spawn_graceful_drain(Arc::clone(&fresh), self.drain_timeout);
+        }
         Ok((fresh, false))
     }
 
@@ -214,16 +218,19 @@ impl MasqueL4Pool {
             let (session, reused) = self.acquire_session(slot_idx).await?;
             match open_l4_connect_stream(&self.cfg, &session, &hdr_frame).await {
                 Ok(stream) => return Ok(stream),
-                Err(e) => {
+                Err(err) => {
+                    let is_http_rejected = matches!(err, L4ConnectErr::HttpRejected(_));
                     let conn_unhealthy =
                         !session.is_usable(self.cfg.net_epoch.load(Ordering::Acquire));
-                    if conn_unhealthy || reused {
+                    let (evict, retry) =
+                        should_evict_and_retry(is_http_rejected, conn_unhealthy, reused, attempt);
+                    if evict {
                         self.evict_session_if_same(slot_idx, &session).await;
                     }
-                    if attempt == 0 && reused {
+                    if retry {
                         continue;
                     }
-                    return Err(e);
+                    return Err(err.into_anyhow());
                 }
             }
         }
@@ -231,11 +238,42 @@ impl MasqueL4Pool {
     }
 }
 
+enum L4ConnectErr {
+    /// Server rejected a single TCP CONNECT stream with a non-2xx HTTP status (e.g. 403/404/502/504)
+    /// while the underlying QUIC/H3 session itself may remain healthy.
+    HttpRejected(anyhow::Error),
+    /// Stream open/write/response read failed due to a QUIC/H3 transport or timeout error.
+    Transport(anyhow::Error),
+}
+
+impl L4ConnectErr {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::HttpRejected(e) | Self::Transport(e) => e,
+        }
+    }
+}
+
+/// Decides `(evict_session, retry_once)` after an L4 `CONNECT` failure.
+/// Per-target HTTP rejections (403/404/502/504) never evict or retry a healthy pooled session.
+fn should_evict_and_retry(
+    is_http_rejected: bool,
+    conn_unhealthy: bool,
+    reused: bool,
+    attempt: usize,
+) -> (bool, bool) {
+    if is_http_rejected {
+        (conn_unhealthy, false)
+    } else {
+        (conn_unhealthy || reused, attempt == 0 && reused)
+    }
+}
+
 async fn open_l4_connect_stream(
     cfg: &MasqueInnerConfig,
     session: &Arc<H3L4Session>,
     hdr_frame: &[u8],
-) -> Result<ProxyStream> {
+) -> std::result::Result<ProxyStream, L4ConnectErr> {
     let (mut send, mut recv) = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
         let (mut send, recv) = session
             .conn
@@ -248,21 +286,25 @@ async fn open_l4_connect_stream(
         Ok::<(QuicSendStream, QuicRecvStream), anyhow::Error>((send, recv))
     })
     .await
-    .context("masque L4 H3 CONNECT send timeout")??;
+    .context("masque L4 H3 CONNECT send timeout")
+    .and_then(|r| r)
+    .map_err(L4ConnectErr::Transport)?;
 
     let status = tokio::time::timeout(
         cfg.dial_opts.connect_timeout,
         read_h3_response_status(&mut recv),
     )
     .await
-    .context("masque L4 H3 CONNECT response timeout")??;
+    .context("masque L4 H3 CONNECT response timeout")
+    .and_then(|r| r)
+    .map_err(L4ConnectErr::Transport)?;
 
     if !(200..=299).contains(&status) {
         let _ = send.reset(0u32.into());
-        bail!(
+        return Err(L4ConnectErr::HttpRejected(anyhow::anyhow!(
             "masque '{}' (L4) H3 CONNECT rejected with HTTP {status}",
             cfg.tag
-        );
+        )));
     }
 
     Ok(Box::new(MasqueL4Stream::new(Arc::clone(session), send, recv)) as ProxyStream)
@@ -502,17 +544,40 @@ async fn monitor_h3_control_stream<R: AsyncRead + Unpin>(
                 let mut payload = vec![0u8; flen as usize];
                 if tokio::io::AsyncReadExt::read_exact(&mut uni, &mut payload)
                     .await
-                    .is_ok()
+                    .is_err()
                 {
-                    let goaway_id = decode_quic_varint(&payload).map(|(id, _)| id);
-                    log::info!(
-                        "masque '{tag}' (L4) received H3 GOAWAY (id={goaway_id:?}); draining session"
-                    );
+                    draining.store(true, Ordering::Release);
+                    drain_notify.notify_waiters();
+                    return;
                 }
+                let goaway_id = decode_quic_varint(&payload).map(|(id, _)| id);
+                log::info!(
+                    "masque '{tag}' (L4) received H3 GOAWAY (id={goaway_id:?}); draining session"
+                );
+            } else {
+                let mut rem = flen;
+                while rem > 0 {
+                    let step = rem.min(skip_buf.len() as u64) as usize;
+                    if tokio::io::AsyncReadExt::read_exact(&mut uni, &mut skip_buf[..step])
+                        .await
+                        .is_err()
+                    {
+                        draining.store(true, Ordering::Release);
+                        drain_notify.notify_waiters();
+                        return;
+                    }
+                    rem -= step as u64;
+                }
+                log::info!(
+                    "masque '{tag}' (L4) received oversized H3 GOAWAY ({flen}B); draining session"
+                );
             }
             draining.store(true, Ordering::Release);
             drain_notify.notify_waiters();
-            return;
+            // RFC 9114 §6.2.1: keep reading the server critical control stream open until EOF
+            // or session drop; returning early would drop `uni`, send STOP_SENDING, and trigger
+            // fatal H3_CLOSED_CRITICAL_STREAM (0x0104) while in-flight TCP streams are draining.
+            continue;
         }
         // Skip unknown/GREASE control frames without unbounded allocation.
         let mut rem = flen;
@@ -1116,7 +1181,41 @@ mod tests {
             .await
             .expect("GOAWAY must notify drain_notify");
         assert!(draining.load(Ordering::Acquire));
+
+        // RFC 9114 §6.2.1: control monitor must stay alive after first GOAWAY (no STOP_SENDING)
+        // and cleanly accept a subsequent GOAWAY until the server closes the stream.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !mon.is_finished(),
+            "control monitor must keep server control stream open while draining"
+        );
+        let mut goaway2 = Vec::new();
+        push_quic_varint(&mut goaway2, H3_FRAME_GOAWAY);
+        push_quic_varint(&mut goaway2, 1);
+        push_quic_varint(&mut goaway2, 0);
+        srv_ctrl
+            .write_all(&goaway2)
+            .await
+            .expect("second GOAWAY write must succeed while control stream remains open");
+        drop(srv_ctrl);
         mon.await.unwrap();
+    }
+
+    #[test]
+    fn http_connect_rejection_preserves_healthy_pooled_session() {
+        // Healthy reused session + HTTP 403/502 rejection: do NOT evict, do NOT retry.
+        assert_eq!(should_evict_and_retry(true, false, true, 0), (false, false));
+        // Unhealthy session (GOAWAY / closed) + HTTP rejection: evict, do NOT retry.
+        assert_eq!(should_evict_and_retry(true, true, true, 0), (true, false));
+        // Transport failure on reused session attempt 0: evict AND retry once.
+        assert_eq!(should_evict_and_retry(false, false, true, 0), (true, true));
+        // Transport failure on attempt 1: evict, do NOT retry again.
+        assert_eq!(should_evict_and_retry(false, false, true, 1), (true, false));
+        // Transport failure on fresh healthy session: do NOT evict or retry.
+        assert_eq!(
+            should_evict_and_retry(false, false, false, 0),
+            (false, false)
+        );
     }
 
     #[tokio::test]

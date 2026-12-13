@@ -137,6 +137,14 @@ impl ProtonManager {
 
     pub async fn set_session(&self, session: ProtonSession) {
         let mut st = self.state.write().await;
+        if let Some(prev) = st.session.as_ref()
+            && prev.uid != session.uid
+        {
+            // Switching accounts/sessions invalidates cached server list and per-tunnel credentials.
+            st.cached_servers.clear();
+            st.cached_servers_fetched_at = None;
+            st.tunnels.clear();
+        }
         st.session = Some(session);
     }
 
@@ -203,4 +211,64 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_session_clears_cache_and_tunnels_when_switching_uid() {
+        let mgr = ProtonManager::new();
+        let node = ProtonServerNode {
+            logical_id: "l1".into(),
+            server_id: "s1".into(),
+            name: "NL-FREE#1".into(),
+            entry_country: "NL".into(),
+            exit_country: "NL".into(),
+            city: None,
+            domain: "node-nl-01.protonvpn.net".into(),
+            entry_ip: "185.159.157.10".into(),
+            exit_ip: None,
+            port: 51820,
+            x25519_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            label: None,
+            tier: 0,
+            load: 20,
+            score: 1.0,
+            features: 0,
+            status: 1,
+        };
+        let sess1 = ProtonSession::new_for_test("uid-guest", true);
+        mgr.set_session(sess1).await;
+        mgr.set_cached_servers(vec![node.clone()]).await;
+        mgr.store_tunnel(
+            "t1".into(),
+            ProtonTunnelBundle {
+                keypair: ProtonKeyPair::from_ed25519_seed([1u8; 32]),
+                certificate: ProtonCertificateResponse {
+                    serial_number: "1".into(),
+                    certificate_pem: PROTON_VPN_CA_PEM.into(),
+                    refresh_time: 100,
+                    expiration_time: 200,
+                    mode: "session".into(),
+                },
+                server: node,
+                local_ipv4: DEFAULT_PROTON_LOCAL_IPV4.into(),
+            },
+        )
+        .await;
+
+        // Refreshing the SAME uid must preserve cached servers and tunnels.
+        mgr.set_session(ProtonSession::new_for_test("uid-guest", true))
+            .await;
+        assert_eq!(mgr.cached_servers().await.len(), 1);
+        assert!(mgr.get_tunnel("t1").await.is_some());
+
+        // Switching to a DIFFERENT uid must purge stale cache and tunnels.
+        mgr.set_session(ProtonSession::new_for_test("uid-paid", false))
+            .await;
+        assert!(mgr.cached_servers().await.is_empty());
+        assert!(mgr.get_tunnel("t1").await.is_none());
+    }
 }

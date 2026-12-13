@@ -117,7 +117,7 @@ impl ProtonKeyPair {
 }
 
 pub(crate) fn encode_pem(label: &str, der: &[u8]) -> String {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut b64 = base64::engine::general_purpose::STANDARD.encode(der);
     let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
     out.push_str("-----BEGIN ");
     out.push_str(label);
@@ -129,6 +129,7 @@ pub(crate) fn encode_pem(label: &str, der: &[u8]) -> String {
     out.push_str("-----END ");
     out.push_str(label);
     out.push_str("-----\n");
+    b64.zeroize();
     out
 }
 
@@ -143,13 +144,15 @@ pub(crate) fn decode_single_pem(pem: &str, expected_label: &str) -> Result<Vec<u
     let end_idx = rest
         .find(&end)
         .ok_or_else(|| anyhow::anyhow!("missing PEM footer '{end}'"))?;
-    let body: String = rest[..end_idx]
+    let mut body: String = rest[..end_idx]
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
-    base64::engine::general_purpose::STANDARD
+    let res = base64::engine::general_purpose::STANDARD
         .decode(body.as_bytes())
-        .with_context(|| format!("invalid base64 in PEM '{expected_label}'"))
+        .with_context(|| format!("invalid base64 in PEM '{expected_label}'"));
+    body.zeroize();
+    res
 }
 
 #[cfg(test)]

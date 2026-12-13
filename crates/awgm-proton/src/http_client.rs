@@ -27,6 +27,17 @@ pub struct HttpResponse {
     pub body: Zeroizing<Vec<u8>>,
 }
 
+/// Raw HTTP response preserving optional gzip compression so large payloads (e.g. `/vpn/v2/logicals`)
+/// can be stream-decoded directly without holding a full decompressed buffer in RAM.
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub raw_body: Zeroizing<Vec<u8>>,
+    pub is_gzip: bool,
+    pub max_decompressed_bytes: usize,
+}
+
 /// Configuration for `OutboundHttpsClient`.
 #[derive(Clone)]
 pub struct HttpsClientConfig {
@@ -77,6 +88,45 @@ impl OutboundHttpsClient {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
+        let raw = self
+            .request_raw(method, base_url, path_and_query, headers, body)
+            .await?;
+        let max_body = raw.max_decompressed_bytes;
+        let body = if raw.is_gzip && !raw.raw_body.is_empty() {
+            let mut decoder = GzDecoder::new(raw.raw_body.as_slice());
+            let mut out = Vec::with_capacity(raw.raw_body.len().min(max_body));
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = decoder
+                    .read(&mut chunk)
+                    .context("gzip decode HTTP response body")?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) > max_body {
+                    bail!("decompressed gzip HTTP response exceeds limit ({max_body} bytes)");
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Zeroizing::new(out)
+        } else {
+            raw.raw_body
+        };
+        Ok(HttpResponse {
+            status: raw.status,
+            headers: raw.headers,
+            body,
+        })
+    }
+
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        base_url: &str,
+        path_and_query: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<RawHttpResponse> {
         let (is_https, host, port, base_prefix) = parse_base_url(base_url)?;
         if !is_https && !self.cfg.allow_plaintext_http {
             bail!("plaintext http:// is disabled for Proton API requests");
@@ -105,8 +155,9 @@ impl OutboundHttpsClient {
         req_bytes.extend_from_slice(b"Accept-Encoding: gzip\r\n");
         req_bytes.extend_from_slice(b"Connection: close\r\n");
         for (k, v) in headers {
-            if k.bytes().any(|b| b <= 0x20 || b == b':' || b == 0x7f)
-                || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            if k.is_empty()
+                || k.bytes().any(|b| b <= 0x20 || b == b':' || b == 0x7f)
+                || v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
             {
                 bail!("invalid HTTP header '{k}'");
             }
@@ -145,11 +196,11 @@ impl OutboundHttpsClient {
                     .with_context(|| format!("TLS handshake to {host}:{port} failed"))?;
                 tls.write_all(&req_bytes).await?;
                 tls.flush().await?;
-                read_http_response(&mut tls, max_body).await
+                read_raw_http_response(&mut tls, max_body).await
             } else {
                 tcp.write_all(&req_bytes).await?;
                 tcp.flush().await?;
-                read_http_response(&mut tcp, max_body).await
+                read_raw_http_response(&mut tcp, max_body).await
             }
         };
 
@@ -190,10 +241,10 @@ fn join_url_path(prefix: &str, path: &str) -> String {
     }
 }
 
-async fn read_http_response<R: AsyncRead + Unpin>(
+async fn read_raw_http_response<R: AsyncRead + Unpin>(
     stream: &mut R,
     max_body: usize,
-) -> Result<HttpResponse> {
+) -> Result<RawHttpResponse> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut scan_off = 0usize;
@@ -240,10 +291,12 @@ async fn read_http_response<R: AsyncRead + Unpin>(
     }
 
     if status == 204 || status == 304 {
-        return Ok(HttpResponse {
+        return Ok(RawHttpResponse {
             status,
             headers,
-            body: Zeroizing::new(Vec::new()),
+            raw_body: Zeroizing::new(Vec::new()),
+            is_gzip: false,
+            max_decompressed_bytes: max_body,
         });
     }
 
@@ -294,31 +347,12 @@ async fn read_http_response<R: AsyncRead + Unpin>(
     let is_gzip = headers
         .get("content-encoding")
         .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
-    let body = if is_gzip && !raw_body.is_empty() {
-        let mut decoder = GzDecoder::new(raw_body.as_slice());
-        let mut out = Vec::with_capacity(raw_body.len().min(max_body));
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = decoder
-                .read(&mut chunk)
-                .context("gzip decode HTTP response body")?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > max_body {
-                bail!("decompressed gzip HTTP response exceeds limit ({max_body} bytes)");
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        Zeroizing::new(out)
-    } else {
-        Zeroizing::new(raw_body)
-    };
-
-    Ok(HttpResponse {
+    Ok(RawHttpResponse {
         status,
         headers,
-        body,
+        raw_body: Zeroizing::new(raw_body),
+        is_gzip,
+        max_decompressed_bytes: max_body,
     })
 }
 

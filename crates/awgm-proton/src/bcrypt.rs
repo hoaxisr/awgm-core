@@ -422,11 +422,14 @@ pub(crate) fn bcrypt_2y_hash(password: &[u8], cost: u32, salt: &[u8; 16]) -> Res
     for (idx, word) in cdata.iter().enumerate() {
         hash_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
+    cdata.zeroize();
     // OpenBSD bcrypt encodes the first 23 bytes (producing 31 base64 chars).
     let encoded_salt = bcrypt_base64_encode(salt);
-    let encoded_hash = bcrypt_base64_encode(&hash_bytes[..23]);
+    let mut encoded_hash = bcrypt_base64_encode(&hash_bytes[..23]);
     hash_bytes.zeroize();
-    Ok(format!("$2y${cost:02}${encoded_salt}{encoded_hash}"))
+    let out = format!("$2y${cost:02}${encoded_salt}{encoded_hash}");
+    encoded_hash.zeroize();
+    Ok(out)
 }
 
 #[cfg(test)]

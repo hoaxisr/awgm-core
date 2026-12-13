@@ -9,18 +9,21 @@
 //! - Per-tunnel Ed25519/X25519 certificate issuance (`POST /vpn/v1/certificate`)
 
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use flate2::read::GzDecoder;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use awgm_proto::OutboundRef;
 use awgm_proto::config::{EndpointConfig, EndpointPeerConfig, StringOrVec, UintRangeField};
 
-use crate::http_client::{HttpResponse, HttpsClientConfig, OutboundHttpsClient};
+use crate::http_client::{HttpResponse, HttpsClientConfig, OutboundHttpsClient, RawHttpResponse};
 use crate::keys::ProtonKeyPair;
 use crate::srp::compute_srp_proofs;
 
@@ -95,6 +98,18 @@ impl ProtonSession {
 
     pub fn refresh_token(&self) -> &str {
         &self.refresh_token
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(uid: &str, is_guest: bool) -> Self {
+        Self {
+            uid: uid.to_string(),
+            access_token: Zeroizing::new("test-access".to_string()),
+            refresh_token: Zeroizing::new("test-refresh".to_string()),
+            is_guest,
+            two_factor_required: false,
+            scopes: vec!["full".to_string()],
+        }
     }
 }
 
@@ -171,17 +186,24 @@ impl std::fmt::Debug for ProtonTunnelBundle {
 impl ProtonTunnelBundle {
     /// Converts this provisioned tunnel bundle into an `awgm-core` WireGuard `EndpointConfig`
     /// that can be mounted directly (or cascaded over any UDP-capable `detour` such as MASQUE/WARP).
+    /// When `include_private_key` is `false`, `private_key` is left `None` without copying secret bytes.
     pub fn to_wireguard_endpoint_config(
         &self,
         tag: impl Into<String>,
         detour: Option<String>,
         mtu: Option<u32>,
+        include_private_key: bool,
     ) -> EndpointConfig {
+        let private_key = if include_private_key {
+            Some(self.keypair.wg_private_key_b64().to_string())
+        } else {
+            None
+        };
         EndpointConfig {
             endpoint_type: "wireguard".to_string(),
             tag: tag.into(),
             address: StringOrVec(vec![self.local_ipv4.clone()]),
-            private_key: Some(self.keypair.wg_private_key_b64().to_string()),
+            private_key,
             listen_port: None,
             mtu,
             system: Some(false),
@@ -252,11 +274,11 @@ impl ProtonApiClient {
         })
     }
 
-    async fn send_json(
+    async fn send_json_with_auth(
         &self,
         method: &str,
         path_and_query: &str,
-        session: Option<&ProtonSession>,
+        auth: SessionAuth<'_>,
         hv: Option<&HumanVerificationHeaders>,
         body: Option<&Value>,
     ) -> Result<Value, ProtonError> {
@@ -268,17 +290,22 @@ impl ProtonApiClient {
         if body.is_some() {
             headers.push(("content-type", "application/json".to_string()));
         }
-        let auth_bearer: Option<Zeroizing<String>> = session.and_then(|s| {
-            if s.access_token().is_empty() {
-                None
-            } else {
-                Some(Zeroizing::new(format!("Bearer {}", s.access_token())))
+        let mut auth_bearer: Option<Zeroizing<String>> = None;
+        match auth {
+            SessionAuth::None => {}
+            SessionAuth::UidOnly(uid) => {
+                if !uid.is_empty() {
+                    headers.push(("x-pm-uid", uid.to_string()));
+                }
             }
-        });
-        if let Some(s) = session
-            && !s.uid.is_empty()
-        {
-            headers.push(("x-pm-uid", s.uid.clone()));
+            SessionAuth::Bearer(s) => {
+                if !s.uid.is_empty() {
+                    headers.push(("x-pm-uid", s.uid.clone()));
+                }
+                if !s.access_token().is_empty() {
+                    auth_bearer = Some(Zeroizing::new(format!("Bearer {}", s.access_token())));
+                }
+            }
         }
         if let Some(hv) = hv {
             let tt = hv.token_type.trim();
@@ -314,6 +341,22 @@ impl ProtonApiClient {
             .await?;
 
         parse_proton_response(&resp)
+    }
+
+    async fn send_json(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        session: Option<&ProtonSession>,
+        hv: Option<&HumanVerificationHeaders>,
+        body: Option<&Value>,
+    ) -> Result<Value, ProtonError> {
+        let auth = match session {
+            Some(s) => SessionAuth::Bearer(s),
+            None => SessionAuth::None,
+        };
+        self.send_json_with_auth(method, path_and_query, auth, hv, body)
+            .await
     }
 
     /// Creates a Guest (credentialless) ProtonVPN session (`POST /auth/v4/sessions` -> `POST /auth/v4/credentialless`).
@@ -489,7 +532,13 @@ impl ProtonApiClient {
             "RedirectURI": "https://protonvpn.com",
         });
         let val = self
-            .send_json("POST", "/auth/v4/refresh", Some(session), None, Some(&body))
+            .send_json_with_auth(
+                "POST",
+                "/auth/v4/refresh",
+                SessionAuth::UidOnly(&session.uid),
+                None,
+                Some(&body),
+            )
             .await?;
         let uid = optional_str(&val, "UID").unwrap_or_else(|| session.uid.clone());
         let access_token = required_str(&val, "AccessToken")?;
@@ -513,141 +562,50 @@ impl ProtonApiClient {
         })
     }
 
-    /// Fetches `/vpn/v2/logicals`, filters WireGuard UDP entries, and deduplicates by `(entry_ip, x25519_public_key)`.
+    /// Fetches `/vpn/v2/logicals`, streaming directly through gzip/JSON without building an untyped
+    /// `serde_json::Value` DOM (keeping RSS low on 64 MiB routers), filters WireGuard UDP entries,
+    /// and deduplicates by `(entry_ip, x25519_public_key)`.
     pub async fn fetch_logicals(
         &self,
         session: &ProtonSession,
         filter: &ProtonServerFilter,
     ) -> Result<Vec<ProtonServerNode>, ProtonError> {
-        let val = self
-            .send_json(
+        let mut headers: Vec<(&str, String)> = vec![
+            ("x-pm-appversion", DEFAULT_PROTON_APP_VERSION.to_string()),
+            ("user-agent", DEFAULT_PROTON_USER_AGENT.to_string()),
+            ("accept", "application/vnd.protonmail.v1+json".to_string()),
+        ];
+        if !session.uid.is_empty() {
+            headers.push(("x-pm-uid", session.uid.clone()));
+        }
+        let auth_bearer = if session.access_token().is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(format!("Bearer {}", session.access_token())))
+        };
+        let mut hdr_refs: Vec<(&str, &str)> =
+            headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if let Some(ref bearer) = auth_bearer {
+            hdr_refs.push(("authorization", bearer.as_str()));
+        }
+
+        let raw_resp = self
+            .http
+            .request_raw(
                 "GET",
+                &self.base_url,
                 "/vpn/v2/logicals?WithEntriesForProtocols=WireGuardUDP&WithState=true",
-                Some(session),
-                None,
+                &hdr_refs,
                 None,
             )
             .await?;
 
-        let logicals = val
-            .get("LogicalServers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ProtonError::InvalidResponse("missing LogicalServers array".to_string())
-            })?;
-
-        let country_filter = filter
-            .country
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_uppercase());
-
-        // Deduplicate by `(entry_ip, x25519_public_key)` keeping best online/lowest-load node.
-        let mut dedup: HashMap<(String, String), ProtonServerNode> = HashMap::new();
-
-        for logical in logicals {
-            let logical_status = logical.get("Status").and_then(Value::as_u64).unwrap_or(0) as u8;
-            if filter.online_only && logical_status == 0 {
-                continue;
-            }
-            let tier = logical.get("Tier").and_then(Value::as_u64).unwrap_or(0) as u8;
-            if let Some(max_tier) = filter.max_tier
-                && tier > max_tier
-            {
-                continue;
-            }
-            let load = logical.get("Load").and_then(Value::as_u64).unwrap_or(100) as u8;
-            if let Some(max_load) = filter.max_load
-                && load > max_load
-            {
-                continue;
-            }
-            let entry_country = optional_str(logical, "EntryCountry").unwrap_or_default();
-            let exit_country =
-                optional_str(logical, "ExitCountry").unwrap_or_else(|| entry_country.clone());
-            if let Some(ref want_cc) = country_filter
-                && !exit_country.eq_ignore_ascii_case(want_cc)
-                && !entry_country.eq_ignore_ascii_case(want_cc)
-            {
-                continue;
-            }
-
-            let logical_id = optional_str(logical, "ID").unwrap_or_default();
-            let name = optional_str(logical, "Name").unwrap_or_default();
-            let logical_domain = optional_str(logical, "Domain").unwrap_or_default();
-            let city = optional_str(logical, "City");
-            let score = logical
-                .get("Score")
-                .and_then(Value::as_f64)
-                .unwrap_or(100.0);
-            let features = logical.get("Features").and_then(Value::as_u64).unwrap_or(0);
-
-            let Some(servers) = logical.get("Servers").and_then(Value::as_array) else {
-                continue;
-            };
-            for srv in servers {
-                let srv_status = srv.get("Status").and_then(Value::as_u64).unwrap_or(0) as u8;
-                if filter.online_only && srv_status == 0 {
-                    continue;
-                }
-                let Some(pubkey) = optional_str(srv, "X25519PublicKey") else {
-                    continue;
-                };
-                if !is_valid_x25519_b64(&pubkey) {
-                    continue;
-                }
-                let (entry_ip, port) = extract_wg_udp_entry(srv);
-                let Some(entry_ip) = entry_ip else {
-                    continue;
-                };
-                if entry_ip.parse::<IpAddr>().is_err() {
-                    continue;
-                }
-                let domain = optional_str(srv, "Domain").unwrap_or_else(|| logical_domain.clone());
-                let server_id = optional_str(srv, "ID").unwrap_or_default();
-                let exit_ip = optional_str(srv, "ExitIP");
-                let label = optional_str(srv, "Label");
-
-                let candidate = ProtonServerNode {
-                    logical_id: logical_id.clone(),
-                    server_id,
-                    name: name.clone(),
-                    entry_country: entry_country.clone(),
-                    exit_country: exit_country.clone(),
-                    city: city.clone(),
-                    domain,
-                    entry_ip: entry_ip.clone(),
-                    exit_ip,
-                    port,
-                    x25519_public_key: pubkey.clone(),
-                    label,
-                    tier,
-                    load,
-                    score,
-                    features,
-                    status: srv_status.min(logical_status),
-                };
-
-                let key = (entry_ip, pubkey);
-                match dedup.get(&key) {
-                    Some(existing) if !is_better_node(&candidate, existing) => {}
-                    _ => {
-                        dedup.insert(key, candidate);
-                    }
-                }
-            }
-        }
-
-        let mut out: Vec<ProtonServerNode> = dedup.into_values().collect();
-        out.sort_by(|a, b| {
-            a.load
-                .cmp(&b.load)
-                .then_with(|| a.score.total_cmp(&b.score))
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.entry_ip.cmp(&b.entry_ip))
-        });
-        Ok(out)
+        let filter_owned = filter.clone();
+        tokio::task::spawn_blocking(move || stream_parse_logicals(raw_resp, &filter_owned))
+            .await
+            .map_err(|e| {
+                ProtonError::Transport(anyhow::anyhow!("logicals parser worker failed: {e}"))
+            })?
     }
 
     /// Issues or renews a ProtonVPN Ed25519/WireGuard client certificate (`POST /vpn/v1/certificate`).
@@ -730,36 +688,425 @@ impl ProtonApiClient {
     }
 }
 
-fn is_better_node(candidate: &ProtonServerNode, existing: &ProtonServerNode) -> bool {
-    (
-        std::cmp::Reverse(candidate.status),
-        candidate.load,
-        candidate.score.to_bits(),
-        &candidate.name,
-    ) < (
-        std::cmp::Reverse(existing.status),
-        existing.load,
-        existing.score.to_bits(),
-        &existing.name,
-    )
+enum SessionAuth<'a> {
+    None,
+    UidOnly(&'a str),
+    Bearer(&'a ProtonSession),
 }
 
-fn extract_wg_udp_entry(srv: &Value) -> (Option<String>, u16) {
-    if let Some(wg) = srv
-        .get("EntryPerProtocol")
-        .and_then(|e| e.get("WireGuardUDP"))
-    {
-        let ip = optional_str(wg, "IPv4").or_else(|| optional_str(srv, "EntryIP"));
-        let port = wg
-            .get("Ports")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.iter().find_map(Value::as_u64))
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_PROTON_WG_PORT);
-        return (ip, port);
+struct BoundedReader<R> {
+    inner: R,
+    read_so_far: usize,
+    limit: usize,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_so_far = self.read_so_far.saturating_add(n);
+        if self.read_so_far > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed HTTP response exceeds limit ({} bytes)",
+                    self.limit
+                ),
+            ));
+        }
+        Ok(n)
     }
-    (optional_str(srv, "EntryIP"), DEFAULT_PROTON_WG_PORT)
+}
+
+#[derive(Deserialize)]
+struct WireWgUdpEntry {
+    #[serde(rename = "IPv4", default)]
+    ipv4: Option<String>,
+    #[serde(rename = "Ports", default)]
+    ports: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+struct WireEntryPerProtocol {
+    #[serde(rename = "WireGuardUDP", default)]
+    wireguard_udp: Option<WireWgUdpEntry>,
+}
+
+#[derive(Deserialize)]
+struct WirePhysicalServer {
+    #[serde(rename = "ID", default)]
+    id: Option<String>,
+    #[serde(rename = "EntryIP", default)]
+    entry_ip: Option<String>,
+    #[serde(rename = "ExitIP", default)]
+    exit_ip: Option<String>,
+    #[serde(rename = "Domain", default)]
+    domain: Option<String>,
+    #[serde(rename = "Status", default)]
+    status: u64,
+    #[serde(rename = "Label", default)]
+    label: Option<String>,
+    #[serde(rename = "X25519PublicKey", default)]
+    x25519_public_key: Option<String>,
+    #[serde(rename = "EntryPerProtocol", default)]
+    entry_per_protocol: Option<WireEntryPerProtocol>,
+}
+
+#[derive(Deserialize)]
+struct WireLogicalServer {
+    #[serde(rename = "ID", default)]
+    id: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "EntryCountry", default)]
+    entry_country: Option<String>,
+    #[serde(rename = "ExitCountry", default)]
+    exit_country: Option<String>,
+    #[serde(rename = "Domain", default)]
+    domain: Option<String>,
+    #[serde(rename = "City", default)]
+    city: Option<String>,
+    #[serde(rename = "Tier", default)]
+    tier: u64,
+    #[serde(rename = "Load", default = "default_wire_load")]
+    load: u64,
+    #[serde(rename = "Score", default = "default_wire_score")]
+    score: f64,
+    #[serde(rename = "Features", default)]
+    features: u64,
+    #[serde(rename = "Status", default)]
+    status: u64,
+    #[serde(rename = "Servers", default)]
+    servers: Vec<WirePhysicalServer>,
+}
+
+const fn default_wire_load() -> u64 {
+    100
+}
+
+const fn default_wire_score() -> f64 {
+    100.0
+}
+
+struct LogicalServerListSeed<'a> {
+    filter: &'a ProtonServerFilter,
+    country_filter: Option<&'a str>,
+    dedup: &'a mut HashMap<(String, String), ProtonServerNode>,
+}
+
+impl<'de> DeserializeSeed<'de> for LogicalServerListSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct SeqVisitor<'a> {
+            filter: &'a ProtonServerFilter,
+            country_filter: Option<&'a str>,
+            dedup: &'a mut HashMap<(String, String), ProtonServerNode>,
+        }
+
+        impl<'de> Visitor<'de> for SeqVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("LogicalServers array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while let Some(logical) = seq.next_element::<WireLogicalServer>()? {
+                    ingest_wire_logical(logical, self.filter, self.country_filter, self.dedup);
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(SeqVisitor {
+            filter: self.filter,
+            country_filter: self.country_filter,
+            dedup: self.dedup,
+        })
+    }
+}
+
+struct LogicalsEnvelope {
+    code: i64,
+    error: Option<String>,
+    details: Option<Value>,
+    saw_logical_servers: bool,
+    dedup: HashMap<(String, String), ProtonServerNode>,
+}
+
+struct LogicalsEnvelopeSeed<'a> {
+    filter: &'a ProtonServerFilter,
+    country_filter: Option<&'a str>,
+}
+
+impl<'de> DeserializeSeed<'de> for LogicalsEnvelopeSeed<'_> {
+    type Value = LogicalsEnvelope;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct EnvVisitor<'a> {
+            filter: &'a ProtonServerFilter,
+            country_filter: Option<&'a str>,
+        }
+
+        impl<'de> Visitor<'de> for EnvVisitor<'_> {
+            type Value = LogicalsEnvelope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Proton /vpn/v2/logicals JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut code = 0i64;
+                let mut error = None;
+                let mut details = None;
+                let mut saw_logical_servers = false;
+                let mut dedup = HashMap::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "Code" => {
+                            code = map.next_value::<Option<i64>>()?.unwrap_or(0);
+                        }
+                        "Error" => {
+                            error = map.next_value::<Option<String>>()?;
+                        }
+                        "Details" => {
+                            details = map.next_value::<Option<Value>>()?;
+                        }
+                        "LogicalServers" => {
+                            saw_logical_servers = true;
+                            map.next_value_seed(LogicalServerListSeed {
+                                filter: self.filter,
+                                country_filter: self.country_filter,
+                                dedup: &mut dedup,
+                            })?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(LogicalsEnvelope {
+                    code,
+                    error,
+                    details,
+                    saw_logical_servers,
+                    dedup,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(EnvVisitor {
+            filter: self.filter,
+            country_filter: self.country_filter,
+        })
+    }
+}
+
+fn clamp_u8(v: u64) -> u8 {
+    v.min(u64::from(u8::MAX)) as u8
+}
+
+fn clean_opt_str(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn ingest_wire_logical(
+    logical: WireLogicalServer,
+    filter: &ProtonServerFilter,
+    country_filter: Option<&str>,
+    dedup: &mut HashMap<(String, String), ProtonServerNode>,
+) {
+    let logical_status = clamp_u8(logical.status);
+    if filter.online_only && logical_status == 0 {
+        return;
+    }
+    let tier = clamp_u8(logical.tier);
+    if let Some(max_tier) = filter.max_tier
+        && tier > max_tier
+    {
+        return;
+    }
+    let load = clamp_u8(logical.load);
+    if let Some(max_load) = filter.max_load
+        && load > max_load
+    {
+        return;
+    }
+    let entry_country = clean_opt_str(logical.entry_country).unwrap_or_default();
+    let exit_country = clean_opt_str(logical.exit_country).unwrap_or_else(|| entry_country.clone());
+    if let Some(want_cc) = country_filter
+        && !exit_country.eq_ignore_ascii_case(want_cc)
+        && !entry_country.eq_ignore_ascii_case(want_cc)
+    {
+        return;
+    }
+
+    let logical_id = clean_opt_str(logical.id).unwrap_or_default();
+    let name = clean_opt_str(logical.name).unwrap_or_default();
+    let logical_domain = clean_opt_str(logical.domain).unwrap_or_default();
+    let city = clean_opt_str(logical.city);
+    let score = if logical.score.is_finite() {
+        logical.score
+    } else {
+        100.0
+    };
+    let features = logical.features;
+
+    for srv in logical.servers {
+        let srv_status = clamp_u8(srv.status);
+        if filter.online_only && srv_status == 0 {
+            continue;
+        }
+        let Some(pubkey) = clean_opt_str(srv.x25519_public_key) else {
+            continue;
+        };
+        if !is_valid_x25519_b64(&pubkey) {
+            continue;
+        }
+        let (entry_ip, port) =
+            if let Some(wg) = srv.entry_per_protocol.and_then(|ep| ep.wireguard_udp) {
+                let ip = clean_opt_str(wg.ipv4).or_else(|| clean_opt_str(srv.entry_ip));
+                let port = wg
+                    .ports
+                    .into_iter()
+                    .find_map(|p| u16::try_from(p).ok().filter(|&v| v > 0))
+                    .unwrap_or(DEFAULT_PROTON_WG_PORT);
+                (ip, port)
+            } else {
+                (clean_opt_str(srv.entry_ip), DEFAULT_PROTON_WG_PORT)
+            };
+        let Some(entry_ip) = entry_ip else {
+            continue;
+        };
+        if entry_ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        let domain = clean_opt_str(srv.domain).unwrap_or_else(|| logical_domain.clone());
+        let server_id = clean_opt_str(srv.id).unwrap_or_default();
+        let exit_ip = clean_opt_str(srv.exit_ip);
+        let label = clean_opt_str(srv.label);
+
+        let candidate = ProtonServerNode {
+            logical_id: logical_id.clone(),
+            server_id,
+            name: name.clone(),
+            entry_country: entry_country.clone(),
+            exit_country: exit_country.clone(),
+            city: city.clone(),
+            domain,
+            entry_ip: entry_ip.clone(),
+            exit_ip,
+            port,
+            x25519_public_key: pubkey.clone(),
+            label,
+            tier,
+            load,
+            score,
+            features,
+            status: srv_status.min(logical_status),
+        };
+
+        let key = (entry_ip, pubkey);
+        match dedup.get(&key) {
+            Some(existing) if !is_better_node(&candidate, existing) => {}
+            _ => {
+                dedup.insert(key, candidate);
+            }
+        }
+    }
+}
+
+fn stream_parse_logicals(
+    raw: RawHttpResponse,
+    filter: &ProtonServerFilter,
+) -> Result<Vec<ProtonServerNode>, ProtonError> {
+    let country_filter = filter
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase());
+
+    let seed = LogicalsEnvelopeSeed {
+        filter,
+        country_filter: country_filter.as_deref(),
+    };
+
+    let parse_res = if raw.is_gzip && !raw.raw_body.is_empty() {
+        let reader = BoundedReader {
+            inner: GzDecoder::new(raw.raw_body.as_slice()),
+            read_so_far: 0,
+            limit: raw.max_decompressed_bytes,
+        };
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        seed.deserialize(&mut de)
+    } else {
+        let mut de = serde_json::Deserializer::from_slice(&raw.raw_body);
+        seed.deserialize(&mut de)
+    };
+
+    let env = match parse_res {
+        Ok(e) => e,
+        Err(e) => {
+            if raw.status == 401 {
+                return Err(ProtonError::SessionExpired);
+            }
+            if raw.status >= 400 {
+                return Err(ProtonError::Api {
+                    http_status: raw.status,
+                    code: 0,
+                    message: format!(
+                        "HTTP {} (failed to decode Proton response: {e})",
+                        raw.status
+                    ),
+                });
+            }
+            return Err(ProtonError::InvalidResponse(format!(
+                "failed to stream-parse /vpn/v2/logicals (HTTP {}): {e}",
+                raw.status
+            )));
+        }
+    };
+
+    check_proton_envelope(
+        raw.status,
+        env.code,
+        env.error.as_deref(),
+        env.details.as_ref(),
+    )?;
+    if !env.saw_logical_servers {
+        return Err(ProtonError::InvalidResponse(
+            "missing LogicalServers array".to_string(),
+        ));
+    }
+
+    let mut out: Vec<ProtonServerNode> = env.dedup.into_values().collect();
+    out.sort_by(|a, b| {
+        a.load
+            .cmp(&b.load)
+            .then_with(|| a.score.total_cmp(&b.score))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.entry_ip.cmp(&b.entry_ip))
+    });
+    Ok(out)
+}
+
+fn is_better_node(candidate: &ProtonServerNode, existing: &ProtonServerNode) -> bool {
+    std::cmp::Reverse(candidate.status)
+        .cmp(&std::cmp::Reverse(existing.status))
+        .then_with(|| candidate.load.cmp(&existing.load))
+        .then_with(|| candidate.score.total_cmp(&existing.score))
+        .then_with(|| candidate.name.cmp(&existing.name))
+        .is_lt()
 }
 
 fn is_valid_x25519_b64(key: &str) -> bool {
@@ -768,32 +1115,13 @@ fn is_valid_x25519_b64(key: &str) -> bool {
         .is_ok_and(|raw| raw.len() == 32)
 }
 
-fn parse_proton_response(resp: &HttpResponse) -> Result<Value, ProtonError> {
-    let parsed: Result<Value, _> = serde_json::from_slice(&resp.body);
-    let val = match parsed {
-        Ok(v) => v,
-        Err(e) => {
-            if resp.status == 401 {
-                return Err(ProtonError::SessionExpired);
-            }
-            if resp.status >= 400 {
-                let snippet = String::from_utf8_lossy(&resp.body[..resp.body.len().min(256)]);
-                return Err(ProtonError::Api {
-                    http_status: resp.status,
-                    code: 0,
-                    message: snippet.trim().to_string(),
-                });
-            }
-            return Err(ProtonError::InvalidResponse(format!(
-                "non-JSON Proton response (HTTP {}): {e}",
-                resp.status
-            )));
-        }
-    };
-
-    let code = val.get("Code").and_then(Value::as_i64).unwrap_or(0);
+fn check_proton_envelope(
+    http_status: u16,
+    code: i64,
+    error_msg: Option<&str>,
+    details: Option<&Value>,
+) -> Result<(), ProtonError> {
     if code == 9001 {
-        let details = val.get("Details");
         let token = details
             .and_then(|d| d.get("HumanVerificationToken"))
             .and_then(Value::as_str)
@@ -824,23 +1152,49 @@ fn parse_proton_response(resp: &HttpResponse) -> Result<Value, ProtonError> {
         }));
     }
 
-    if resp.status == 401 || code == 401 || code == 10013 {
+    if http_status == 401 || code == 401 || code == 10013 {
         return Err(ProtonError::SessionExpired);
     }
 
-    if resp.status >= 400 || (code != 0 && code != 1000) {
-        let message = val
-            .get("Error")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown Proton API error")
-            .to_string();
+    if http_status >= 400 || (code != 0 && code != 1000) {
+        let message = error_msg.unwrap_or("unknown Proton API error").to_string();
         return Err(ProtonError::Api {
-            http_status: resp.status,
+            http_status,
             code,
             message,
         });
     }
 
+    Ok(())
+}
+
+fn parse_proton_response(resp: &HttpResponse) -> Result<Value, ProtonError> {
+    let parsed: Result<Value, _> = serde_json::from_slice(&resp.body);
+    let val = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            if resp.status == 401 {
+                return Err(ProtonError::SessionExpired);
+            }
+            if resp.status >= 400 {
+                let snippet = String::from_utf8_lossy(&resp.body[..resp.body.len().min(256)]);
+                return Err(ProtonError::Api {
+                    http_status: resp.status,
+                    code: 0,
+                    message: snippet.trim().to_string(),
+                });
+            }
+            return Err(ProtonError::InvalidResponse(format!(
+                "non-JSON Proton response (HTTP {}): {e}",
+                resp.status
+            )));
+        }
+    };
+
+    let code = val.get("Code").and_then(Value::as_i64).unwrap_or(0);
+    let error_msg = val.get("Error").and_then(Value::as_str);
+    let details = val.get("Details");
+    check_proton_envelope(resp.status, code, error_msg, details)?;
     Ok(val)
 }
 
@@ -1146,11 +1500,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bundle.certificate.serial_number, "42");
-        let ep = bundle.to_wireguard_endpoint_config("proton-nl", Some("masque".to_string()), None);
+        let ep = bundle.to_wireguard_endpoint_config(
+            "proton-nl",
+            Some("masque".to_string()),
+            None,
+            false,
+        );
         assert_eq!(ep.endpoint_type, "wireguard");
         assert_eq!(ep.detour.as_deref(), Some("masque"));
+        assert!(ep.private_key.is_none());
         assert_eq!(ep.peers[0].address.as_deref(), Some("185.159.157.10"));
         assert_eq!(ep.peers[0].port, Some(51820));
+        let ep_with_key = bundle.to_wireguard_endpoint_config("proton-nl", None, None, true);
+        assert!(ep_with_key.private_key.is_some());
     }
 
     #[tokio::test]
@@ -1228,7 +1590,7 @@ mod tests {
 
     #[tokio::test]
     async fn srp_rejects_tampered_server_proof_and_2fa_refresh_succeed() {
-        let modulus = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\n=q6vu\n-----END PGP SIGNATURE-----";
+        let modulus = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nW2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==\n-----BEGIN PGP SIGNATURE-----\nVersion: ProtonMail\nComment: https://protonmail.com\n\nwl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa\nGO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N\nkvNM7qIK\n=q6vu\n-----END PGP SIGNATURE-----";
         let srv_eph = "l13IQSVFBEV0ZZREuRQ4ZgP6OpGiIfIjbSDYQG3Yp39FkT2B/k3n1ZhwqrAdy+qvPPFq/le0b7UDtayoX4aOTJihoRvifas8Hr3icd9nAHqd0TUBbkZkT6Iy6UpzmirCXQtEhvGQIdOLuwvy+vZWh24G2ahBM75dAqwkP961EJMh67/I5PA5hJdQZjdPT5luCyVa7BS1d9ZdmuR0/VCjUOdJbYjgtIH7BQoZs+KacjhUN8gybu+fsycvTK3eC+9mCN2Y6GdsuCMuR3pFB0RF9eKae7cA6RbJfF1bjm0nNfWLXzgKguKBOeF3GEAsnCgK68q82/pq9etiUDizUlUBcA==";
         let bad_proof = base64::engine::general_purpose::STANDARD.encode([0xAAu8; 256]);
 
@@ -1272,6 +1634,12 @@ mod tests {
                     (200, json!({ "Code": 1000, "Scopes": ["full"] }))
                 }
                 ("POST", "/auth/v4/refresh") => {
+                    // Must send x-pm-uid ONLY and omit expired Authorization: Bearer header
+                    assert_eq!(headers.get("x-pm-uid").map(String::as_str), Some("u-2fa"));
+                    assert!(
+                        !headers.contains_key("authorization"),
+                        "POST /auth/v4/refresh must omit Authorization: Bearer"
+                    );
                     let req: Value = serde_json::from_str(&body).unwrap();
                     assert_eq!(req["RefreshToken"], "ref-old");
                     (
@@ -1332,5 +1700,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("https://"));
+    }
+
+    #[test]
+    fn stream_parse_logicals_handles_gzip_and_clamps_overflowing_u8_fields() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let pk = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let payload = json!({
+            "Code": 1000,
+            "LogicalServers": [
+                {
+                    "ID": "wrap-test",
+                    "Name": "CH-OVERFLOW#1",
+                    "EntryCountry": "CH",
+                    "ExitCountry": "CH",
+                    "Domain": "node-ch-01.protonvpn.net",
+                    "Tier": 256,
+                    "Load": 300,
+                    "Score": 1.0,
+                    "Status": 512,
+                    "Servers": [{
+                        "ID": "s-wrap",
+                        "EntryIP": "185.159.158.1",
+                        "Status": 512,
+                        "X25519PublicKey": pk
+                    }]
+                },
+                {
+                    "ID": "good-test",
+                    "Name": "CH-FREE#1",
+                    "EntryCountry": "CH",
+                    "ExitCountry": "CH",
+                    "Domain": "node-ch-02.protonvpn.net",
+                    "Tier": 0,
+                    "Load": 15,
+                    "Score": 0.8,
+                    "Status": 1,
+                    "Servers": [{
+                        "ID": "s-good",
+                        "EntryIP": "185.159.158.2",
+                        "Status": 1,
+                        "X25519PublicKey": pk
+                    }]
+                }
+            ]
+        });
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let gz = enc.finish().unwrap();
+
+        let raw = RawHttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            raw_body: Zeroizing::new(gz),
+            is_gzip: true,
+            max_decompressed_bytes: 1024 * 1024,
+        };
+        // max_tier=0 MUST filter out Tier=256 (clamped to 255, NOT wrapped to 0!)
+        let free_only = stream_parse_logicals(
+            raw.clone(),
+            &ProtonServerFilter {
+                country: Some("CH".into()),
+                max_tier: Some(0),
+                max_load: Some(50),
+                online_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(free_only.len(), 1);
+        assert_eq!(free_only[0].name, "CH-FREE#1");
+
+        // Unfiltered confirms Tier=256 -> 255, Load=300 -> 255, Status=512 -> 255
+        let all = stream_parse_logicals(raw, &ProtonServerFilter::default()).unwrap();
+        assert_eq!(all.len(), 2);
+        let overflow = all.iter().find(|n| n.name == "CH-OVERFLOW#1").unwrap();
+        assert_eq!(overflow.tier, 255);
+        assert_eq!(overflow.load, 255);
+        assert_eq!(overflow.status, 255);
     }
 }

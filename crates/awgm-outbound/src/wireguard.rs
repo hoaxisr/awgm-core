@@ -4084,27 +4084,57 @@ impl DetourCtrlState {
     }
 }
 
-fn has_active_or_waiting_peer(peers: &[PeerState]) -> bool {
+fn has_active_or_waiting_peer(peers: &[PeerState], now: Instant) -> bool {
     peers.iter().any(|p| {
         p.current.is_some()
             || p.pending_hs.is_some()
             || p.rehandshake_on_transport
             || p.rehandshake_on_dns
             || !p.staged.is_empty()
-            || p.next_persistent_keepalive.is_some()
+            || p.next_persistent_keepalive.is_some_and(|t| now >= t)
     })
 }
 
-fn select_detour_dial_target(transport: &WgTransport, peers: &[PeerState]) -> Option<SocketAddr> {
+/// Select the endpoint address of a peer that urgently needs the detour transport
+/// (`staged`, `rehandshake_on_transport`, or `rekey_requested`). When `allow_keepalive_only`
+/// is true (only when no non-mux stream is currently connected), also consider peers with a
+/// due `persistent_keepalive`.
+fn select_waiting_detour_dial_target(
+    transport: &WgTransport,
+    peers: &[PeerState],
+    allow_keepalive_only: bool,
+    now: Instant,
+) -> Option<SocketAddr> {
     peers
         .iter()
-        .filter(|p| {
-            !p.staged.is_empty()
-                || p.rehandshake_on_transport
-                || p.rekey_requested()
-                || (p.needs_handshake() && p.next_persistent_keepalive.is_some())
-        })
+        .filter(|p| !p.staged.is_empty() || p.rehandshake_on_transport || p.rekey_requested())
         .find_map(|p| p.current_addr(transport))
+        .or_else(|| {
+            if !allow_keepalive_only {
+                return None;
+            }
+            peers
+                .iter()
+                .filter(|p| p.next_persistent_keepalive.is_some_and(|t| now >= t))
+                .find_map(|p| p.current_addr(transport))
+        })
+}
+
+/// Select the detour dial target when disconnected (`det.stream.is_none()`):
+/// urgent waiting peers -> due keepalive peers -> established/handshaking active peers ->
+/// first resolved peer fallback.
+fn select_detour_dial_target(
+    transport: &WgTransport,
+    peers: &[PeerState],
+    now: Instant,
+) -> Option<SocketAddr> {
+    select_waiting_detour_dial_target(transport, peers, true, now)
+        .or_else(|| {
+            peers
+                .iter()
+                .filter(|p| p.current.is_some() || p.pending_hs.is_some())
+                .find_map(|p| p.current_addr(transport))
+        })
         .or_else(|| peers.iter().find_map(|p| p.current_addr(transport)))
 }
 
@@ -4119,22 +4149,33 @@ fn schedule_detour_dial(
     if !transport.is_detour() || detour_ctrl.in_flight {
         return;
     }
-    if !force_now && detour_ctrl.next_retry.is_some_and(|t| Instant::now() < t) {
+    let now = Instant::now();
+    if !force_now && detour_ctrl.next_retry.is_some_and(|t| now < t) {
         return;
     }
     let Some(detour) = dial_opts.detour.as_ref() else {
         return;
     };
     let multiplexes_hint = detour.udp_multiplexes_targets();
-    let resolved_addr = select_detour_dial_target(transport, peers);
-    // Avoid redundant redials when the detour stream is already connected and either multiplexes
-    // all targets or is already bound to the selected non-mux target.
-    if let WgTransport::Detour(det) = transport
-        && det.stream.is_some()
-        && (det.multiplexes || det.bound_target == resolved_addr)
-    {
-        return;
-    }
+    let resolved_addr = match transport {
+        WgTransport::Detour(det) if det.stream.is_some() => {
+            if det.multiplexes {
+                return;
+            }
+            // Stream is already connected to a non-mux target: only switch targets when a
+            // peer has urgent traffic/handshake/rekey work for a different address (never on
+            // idle fallback or keepalive-only peers).
+            let Some(urgent_addr) = select_waiting_detour_dial_target(transport, peers, false, now)
+            else {
+                return;
+            };
+            if det.bound_target == Some(urgent_addr) {
+                return;
+            }
+            Some(urgent_addr)
+        }
+        _ => select_detour_dial_target(transport, peers, now),
+    };
     if !multiplexes_hint && resolved_addr.is_none() {
         for (peer_idx, peer) in peers.iter_mut().enumerate() {
             if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
@@ -4220,8 +4261,9 @@ fn record_detour_dial_failure(
     if snap_dirty {
         publish_snapshot(snap_tx, transport, peers, obf);
     }
-    if has_active_or_waiting_peer(peers) {
-        detour_ctrl.next_retry = Some(Instant::now() + detour_ctrl.backoff);
+    let now = Instant::now();
+    if has_active_or_waiting_peer(peers, now) {
+        detour_ctrl.next_retry = Some(now + detour_ctrl.backoff);
         detour_ctrl.backoff = (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
     } else {
         detour_ctrl.next_retry = None;
@@ -4275,10 +4317,12 @@ fn handle_detour_closed(
     detour_ctrl.connected_at = None;
     publish_snapshot(snap_tx, transport, peers, obf);
     log::debug!("WG '{tag}': detour UDP stream #{stream_id} closed");
-    if has_active_or_waiting_peer(peers) && !detour_ctrl.in_flight {
-        detour_ctrl.next_retry = Some(Instant::now() + detour_ctrl.backoff);
+    let now = Instant::now();
+    let active_or_waiting = has_active_or_waiting_peer(peers, now);
+    if active_or_waiting && !detour_ctrl.in_flight {
+        detour_ctrl.next_retry = Some(now + detour_ctrl.backoff);
         detour_ctrl.backoff = (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
-    } else if !has_active_or_waiting_peer(peers) {
+    } else if !active_or_waiting {
         detour_ctrl.next_retry = None;
     }
 }
@@ -4621,13 +4665,16 @@ async fn run_wg_control(
                                     "WG '{tag}': detour UDP stream connected (mux={multiplexes}, v4={allow_v4}, v6={allow_v6})"
                                 );
 
+                                let now = Instant::now();
                                 let peer_count = peers.len();
                                 for peer_idx in 0..peer_count {
                                     let want_rehs =
                                         std::mem::take(&mut peers[peer_idx].rehandshake_on_transport);
                                     let needs_hs = peers[peer_idx].needs_handshake();
                                     let has_work = !peers[peer_idx].staged.is_empty()
-                                        || peers[peer_idx].next_persistent_keepalive.is_some()
+                                        || peers[peer_idx]
+                                            .next_persistent_keepalive
+                                            .is_some_and(|t| now >= t)
                                         || peers[peer_idx].rekey_requested();
                                     let Some(addr) = peers[peer_idx].current_addr(&transport) else {
                                         if want_rehs || has_work {
@@ -4861,6 +4908,7 @@ async fn run_wg_control(
                                 .filter(|&a| transport.supports_addr_family(a))
                                 .collect();
                             if !compat.is_empty() {
+                                let now = Instant::now();
                                 let (want_rehs, addr_obsolete, needs_hs, has_work) = {
                                     let peer = &mut peers[peer_idx];
                                     let prev_addr = peer.current_addr(&transport);
@@ -4873,7 +4921,7 @@ async fn run_wg_control(
                                         && prev_addr.is_none_or(|a| !peer.resolved_addrs.contains(&a));
                                     let needs_hs = peer.needs_handshake();
                                     let has_work = !peer.staged.is_empty()
-                                        || peer.next_persistent_keepalive.is_some();
+                                        || peer.next_persistent_keepalive.is_some_and(|t| now >= t);
                                     (want_rehs, addr_obsolete, needs_hs, has_work)
                                 };
                                 publish_snapshot(&snap_tx, &transport, &peers, &obf);
@@ -4901,7 +4949,29 @@ async fn run_wg_control(
                                     .await;
                                 } else if want_rehs || has_work {
                                     if want_rehs || needs_hs {
-                                        if peers[peer_idx].pending_hs.is_none()
+                                        let keepalive_only_hijacks_non_mux = !want_rehs
+                                            && peers[peer_idx].staged.is_empty()
+                                            && matches!(
+                                                &transport,
+                                                WgTransport::Detour(det)
+                                                    if det.stream.is_some() && !det.multiplexes
+                                            )
+                                            && peers[peer_idx]
+                                                .current_addr(&transport)
+                                                .is_some_and(|a| !transport.is_ready_for(a));
+                                        if keepalive_only_hijacks_non_mux {
+                                            if !peers[peer_idx].cfg.persistent_keepalive.is_zero() {
+                                                let secs = u64::from(
+                                                    rng.pick_range(
+                                                        peers[peer_idx].cfg.persistent_keepalive,
+                                                    )
+                                                    .max(1),
+                                                );
+                                                peers[peer_idx].persistent_ka_interval_secs = secs;
+                                                peers[peer_idx].next_persistent_keepalive =
+                                                    Some(now + Duration::from_secs(secs));
+                                            }
+                                        } else if peers[peer_idx].pending_hs.is_none()
                                             && !peers[peer_idx].rehandshake_on_transport
                                         {
                                             peers[peer_idx].hs_attempts = 0;
@@ -4993,15 +5063,17 @@ async fn run_wg_control(
 
                 if transport.is_detour()
                     && !detour_ctrl.in_flight
-                    && has_active_or_waiting_peer(&peers)
+                    && has_active_or_waiting_peer(&peers, now)
                     && detour_ctrl.next_retry.is_none_or(|t| now >= t)
                 {
                     let need_dial = match &transport {
                         WgTransport::Detour(det) => {
                             det.stream.is_none()
                                 || (!det.multiplexes
-                                    && select_detour_dial_target(&transport, &peers)
-                                        .is_some_and(|a| det.bound_target != Some(a)))
+                                    && select_waiting_detour_dial_target(
+                                        &transport, &peers, false, now,
+                                    )
+                                    .is_some_and(|a| det.bound_target != Some(a)))
                         }
                         WgTransport::Direct(_) => false,
                     };
@@ -5202,9 +5274,19 @@ async fn run_wg_control(
                             peers[peer_idx].next_persistent_keepalive =
                                 Some(now + Duration::from_secs(rem));
                         } else if peers[peer_idx].needs_handshake() {
-                            if peers[peer_idx].pending_hs.is_none()
+                            let hijacks_other_non_mux = matches!(
+                                &transport,
+                                WgTransport::Detour(det) if det.stream.is_some() && !det.multiplexes
+                            ) && peers[peer_idx]
+                                .current_addr(&transport)
+                                .is_some_and(|a| !transport.is_ready_for(a));
+                            if !hijacks_other_non_mux
+                                && peers[peer_idx].pending_hs.is_none()
                                 && !peers[peer_idx].rehandshake_on_transport
                             {
+                                peers[peer_idx].hs_attempts = 0;
+                                peers[peer_idx].max_hs_attempts =
+                                    rng.pick_range(obf.max_handshake_attempts).max(1);
                                 let _ = initiate_peer_handshake(
                                     &tag,
                                     &mut transport,
@@ -8598,9 +8680,112 @@ mod tests {
         });
 
         let peers = vec![peer0_idle, peer1_waiting_unusable, peer2_waiting_ready];
+        let now = Instant::now();
         assert_eq!(
-            select_detour_dial_target(&transport_v4_only, &peers),
+            select_detour_dial_target(&transport_v4_only, &peers, now),
             Some(ip_waiting_v4)
+        );
+    }
+
+    #[test]
+    fn multi_peer_non_mux_selection_preserves_active_peer_and_respects_keepalive_deadline() {
+        let local_priv = [23u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let obf = AwgObfConfig::default();
+        let ip0: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let ip1: SocketAddr = "198.51.100.20:51820".parse().unwrap();
+
+        let make_peer = |seed: u8, addr: SocketAddr, ka: u32| {
+            let pub_k = PublicKey::from(&StaticSecret::from([seed; 32])).to_bytes();
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: TargetAddr::Ip(addr),
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(ka),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        let now = Instant::now();
+        let peer0_idle = make_peer(51, ip0, 0);
+        let mut peer1_active = make_peer(52, ip1, 0);
+        // Simulate an active handshaking/established secondary peer on a non-mux detour.
+        let mut clock = Tai64nClock::new();
+        let _ = peer1_active
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+
+        let transport_disconnected = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let peers = vec![peer0_idle, peer1_active];
+
+        // 1. When already connected to peer1 (`bound_target == Some(ip1)`), waiting-target selection
+        // must return `None` instead of falling back to idle peer0 (no 500ms hijack thrash).
+        assert_eq!(
+            select_waiting_detour_dial_target(&transport_disconnected, &peers, false, now),
+            None
+        );
+
+        // 2. When disconnected, reconnect must prefer active peer1 over idle peer0.
+        assert_eq!(
+            select_detour_dial_target(&transport_disconnected, &peers, now),
+            Some(ip1)
+        );
+
+        // 3. A secondary peer with a future keepalive deadline (e.g. post-exhaustion) must NOT
+        // make `has_active_or_waiting_peer` true or preempt a connected non-mux stream.
+        let mut peer_ka = make_peer(53, ip1, 25);
+        peer_ka.next_persistent_keepalive = Some(now + Duration::from_secs(25));
+        assert!(!has_active_or_waiting_peer(
+            std::slice::from_ref(&peer_ka),
+            now
+        ));
+        assert_eq!(
+            select_waiting_detour_dial_target(
+                &transport_disconnected,
+                std::slice::from_ref(&peer_ka),
+                true,
+                now,
+            ),
+            None
+        );
+
+        // Once the keepalive deadline is due (`now + 26s`), disconnected selection picks it,
+        // while connected non-mux (`allow_keepalive_only = false`) still refuses to hijack.
+        let due_now = now + Duration::from_secs(26);
+        assert!(has_active_or_waiting_peer(
+            std::slice::from_ref(&peer_ka),
+            due_now
+        ));
+        assert_eq!(
+            select_waiting_detour_dial_target(
+                &transport_disconnected,
+                std::slice::from_ref(&peer_ka),
+                true,
+                due_now,
+            ),
+            Some(ip1)
+        );
+        assert_eq!(
+            select_waiting_detour_dial_target(
+                &transport_disconnected,
+                std::slice::from_ref(&peer_ka),
+                false,
+                due_now,
+            ),
+            None
         );
     }
 

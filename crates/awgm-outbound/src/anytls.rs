@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use md5::Md5;
@@ -13,7 +13,7 @@ use portable_atomic::AtomicU64;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 
 use awgm_crypto::random_bytes;
 use awgm_proto::config::{OutboundConfig, TlsConfig};
@@ -42,7 +42,26 @@ const MAX_PADDING_STOP: u32 = 64;
 const MAX_PADDING_RULES: usize = 64;
 const MAX_PADDING_ACTIONS_PER_RULE: usize = 16;
 const MAX_WASTE_BYTES_PER_BATCH: usize = 65_536;
-const STREAM_RX_CHANNEL_CAP: usize = 256;
+#[cfg(target_pointer_width = "64")]
+const STREAM_RX_CHANNEL_CAP: usize = 128;
+#[cfg(not(target_pointer_width = "64"))]
+const STREAM_RX_CHANNEL_CAP: usize = 32;
+#[cfg(target_pointer_width = "64")]
+const WRITER_TX_CHANNEL_CAP: usize = 256;
+#[cfg(not(target_pointer_width = "64"))]
+const WRITER_TX_CHANNEL_CAP: usize = 64;
+#[cfg(target_pointer_width = "64")]
+const MAX_STREAM_RX_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_STREAM_RX_BYTES: usize = 256 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_SESSION_RX_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_SESSION_RX_BYTES: usize = 1536 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_ANYTLS_POOL_SESSIONS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_ANYTLS_POOL_SESSIONS: usize = 8;
 const STREAM_RX_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_PADDING_SCHEME: &str = "\
 stop=8\n\
@@ -55,11 +74,9 @@ stop=8\n\
 6=500-1000\n\
 7=500-1000";
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn monotonic_now_secs() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 fn rand_range(min: usize, max: usize) -> usize {
@@ -249,7 +266,7 @@ impl AnytlsOutbound {
     async fn get_or_open_session(&self) -> Result<Arc<AnyTlsSession>> {
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
-            let now = unix_now_secs();
+            let now = monotonic_now_secs();
             let mut pool = self.sessions.lock().await;
 
             let max_idle_keep = self.min_idle_session.max(1);
@@ -295,17 +312,41 @@ impl AnytlsOutbound {
             )
             .await?;
 
+        let mut pool = self.sessions.lock().await;
+        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+        let now = monotonic_now_secs();
+        pool.retain(|s| {
+            s.is_pool_eligible()
+                && s.epoch == cur_epoch
+                && !(s.active_streams() == 0
+                    && now.saturating_sub(s.last_active_secs()) > self.idle_timeout_secs)
+        });
+        // Re-check pool under lock to coalesce thundering-herd dials before spawning session tasks.
+        if cur_epoch == dial_epoch
+            && let Some(existing) = pool
+                .iter()
+                .filter(|s| s.active_streams() < 64)
+                .min_by_key(|s| s.active_streams())
+                .cloned()
+        {
+            drop(tls_stream);
+            return Ok(existing);
+        }
         let sess = AnyTlsSession::from_stream_with_epoch(
             tls_stream,
             self.password_sha256,
             Arc::clone(&self.padding_scheme),
             dial_epoch,
         );
-        let mut pool = self.sessions.lock().await;
-        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-        pool.retain(|s| s.is_pool_eligible() && s.epoch == cur_epoch);
         if cur_epoch == dial_epoch {
-            pool.push(Arc::clone(&sess));
+            if pool.len() >= MAX_ANYTLS_POOL_SESSIONS
+                && let Some(idle_idx) = pool.iter().position(|s| s.active_streams() == 0)
+            {
+                pool.swap_remove(idle_idx);
+            }
+            if pool.len() < MAX_ANYTLS_POOL_SESSIONS {
+                pool.push(Arc::clone(&sess));
+            }
         }
         Ok(sess)
     }
@@ -420,10 +461,62 @@ impl StreamCloseState {
     }
 }
 
+struct RxChunk {
+    data: Vec<u8>,
+    reserved: usize,
+    stream_queued: Arc<AtomicUsize>,
+    session_queued: Arc<AtomicUsize>,
+    space_notify: Arc<Notify>,
+}
+
+impl Drop for RxChunk {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.stream_queued
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+            self.session_queued
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+            self.space_notify.notify_waiters();
+        }
+    }
+}
+
+fn try_reserve_rx_pair(stream_q: &AtomicUsize, session_q: &AtomicUsize, len: usize) -> bool {
+    let mut s_cur = stream_q.load(Ordering::Relaxed);
+    loop {
+        let Some(s_next) = s_cur.checked_add(len) else {
+            return false;
+        };
+        if s_next > MAX_STREAM_RX_BYTES {
+            return false;
+        }
+        match stream_q.compare_exchange_weak(s_cur, s_next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => s_cur = actual,
+        }
+    }
+    let mut g_cur = session_q.load(Ordering::Relaxed);
+    loop {
+        let Some(g_next) = g_cur.checked_add(len) else {
+            stream_q.fetch_sub(len, Ordering::AcqRel);
+            return false;
+        };
+        if g_next > MAX_SESSION_RX_BYTES {
+            stream_q.fetch_sub(len, Ordering::AcqRel);
+            return false;
+        }
+        match session_q.compare_exchange_weak(g_cur, g_next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => g_cur = actual,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct StreamEntry {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<RxChunk>,
     close: Arc<StreamCloseState>,
+    queued_bytes: Arc<AtomicUsize>,
 }
 
 type StreamTable = Arc<RwLock<HashMap<u32, StreamEntry>>>;
@@ -463,7 +556,7 @@ struct AnyTlsSession {
     alive: Arc<AtomicBool>,
     evicted: AtomicBool,
     last_active: Arc<AtomicU64>,
-    stop_writer: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
@@ -471,7 +564,7 @@ struct AnyTlsSession {
 impl Drop for AnyTlsSession {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        self.stop_writer.notify_one();
+        let _ = self.stop_tx.send(true);
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -500,20 +593,25 @@ impl AnyTlsSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (rx, tx) = tokio::io::split(stream);
-        let (writer_tx, writer_rx) = mpsc::channel::<AnyTlsOutMsg>(512);
+        let (writer_tx, writer_rx) = mpsc::channel::<AnyTlsOutMsg>(WRITER_TX_CHANNEL_CAP);
         let streams: StreamTable = Arc::new(RwLock::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
-        let last_active = Arc::new(AtomicU64::new(unix_now_secs()));
-        let stop_writer = Arc::new(Notify::new());
+        let last_active = Arc::new(AtomicU64::new(monotonic_now_secs()));
+        let (stop_tx, stop_rx_w) = watch::channel(false);
+        let stop_rx_r = stop_tx.subscribe();
+        let session_rx_bytes = Arc::new(AtomicUsize::new(0));
+        let rx_space_notify = Arc::new(Notify::new());
 
         let writer_task = tokio::spawn(run_anytls_writer(
             tx,
             writer_rx,
             password_sha256,
             Arc::clone(&padding_scheme),
+            Arc::clone(&streams),
             Arc::clone(&alive),
             Arc::clone(&last_active),
-            Arc::clone(&stop_writer),
+            stop_tx.clone(),
+            stop_rx_w,
         ));
 
         let reader_task = tokio::spawn(run_anytls_reader(
@@ -523,7 +621,10 @@ impl AnyTlsSession {
             padding_scheme,
             Arc::clone(&alive),
             Arc::clone(&last_active),
-            Arc::clone(&stop_writer),
+            stop_tx.clone(),
+            stop_rx_r,
+            session_rx_bytes,
+            rx_space_notify,
         ));
 
         Arc::new(Self {
@@ -534,7 +635,7 @@ impl AnyTlsSession {
             alive,
             evicted: AtomicBool::new(false),
             last_active,
-            stop_writer,
+            stop_tx,
             reader_task,
             writer_task,
         })
@@ -575,7 +676,7 @@ impl AnyTlsSession {
             self.evict_from_pool();
             bail!("AnyTLS stream ID wraparound");
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(STREAM_RX_CHANNEL_CAP);
+        let (tx, rx) = mpsc::channel::<RxChunk>(STREAM_RX_CHANNEL_CAP);
         let close = Arc::new(StreamCloseState::new());
         self.streams
             .write()
@@ -585,6 +686,7 @@ impl AnyTlsSession {
                 StreamEntry {
                     tx,
                     close: Arc::clone(&close),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
                 },
             );
 
@@ -633,9 +735,10 @@ impl AnyTlsSession {
             sid,
             rx,
             close,
-            rx_buf: Vec::new(),
+            rx_buf: None,
             rx_pos: 0,
             rx_eof: false,
+            write_closed: false,
             fin_sent: false,
             reserve_fut: None,
             flush_rx: None,
@@ -718,14 +821,17 @@ async fn write_shaped_batch<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     mut tx: W,
     mut rx: mpsc::Receiver<AnyTlsOutMsg>,
     password_sha256: [u8; 32],
     padding_scheme: Arc<RwLock<PaddingScheme>>,
+    streams: StreamTable,
     alive: Arc<AtomicBool>,
     last_active: Arc<AtomicU64>,
-    stop: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut handshake_sent = false;
     let mut pkt_counter = 0u32;
@@ -733,7 +839,8 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
 
     loop {
         let msg = tokio::select! {
-            _ = stop.notified() => break,
+            biased;
+            _ = stop_rx.wait_for(|&v| v) => break,
             m = rx.recv() => match m {
                 Some(m) => m,
                 None => break,
@@ -789,7 +896,7 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
         };
         let res = tokio::select! {
             biased;
-            _ = stop.notified() => break,
+            _ = stop_rx.wait_for(|&v| v) => break,
             timed = tokio::time::timeout(ANYTLS_WRITE_TIMEOUT, write_op) => {
                 match timed {
                     Ok(r) => r,
@@ -803,7 +910,7 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
 
         match res {
             Ok(()) => {
-                last_active.store(unix_now_secs(), Ordering::Relaxed);
+                last_active.store(monotonic_now_secs(), Ordering::Relaxed);
                 if let Some(ack) = open_ack {
                     let _ = ack.send(Ok(()));
                 }
@@ -821,9 +928,12 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     }
 
     alive.store(false, Ordering::Release);
+    let _ = stop_tx.send(true);
+    streams.write().unwrap_or_else(|e| e.into_inner()).clear();
     let _ = tokio::time::timeout(Duration::from_secs(2), tx.shutdown()).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_anytls_reader<R: AsyncRead + Unpin>(
     mut rx: R,
     writer_tx: mpsc::Sender<AnyTlsOutMsg>,
@@ -831,22 +941,37 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
     padding_scheme: Arc<RwLock<PaddingScheme>>,
     alive: Arc<AtomicBool>,
     last_active: Arc<AtomicU64>,
-    stop_writer: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+    session_rx_bytes: Arc<AtomicUsize>,
+    rx_space_notify: Arc<Notify>,
 ) {
     let mut hdr = [0u8; 7];
-    loop {
-        if rx.read_exact(&mut hdr).await.is_err() {
-            break;
+    'reader: loop {
+        let hdr_ok = tokio::select! {
+            biased;
+            _ = stop_rx.wait_for(|&v| v) => false,
+            r = rx.read_exact(&mut hdr) => r.is_ok(),
+        };
+        if !hdr_ok {
+            break 'reader;
         }
         let cmd = hdr[0];
         let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
         let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
 
         let mut data = vec![0u8; len];
-        if len > 0 && rx.read_exact(&mut data).await.is_err() {
-            break;
+        if len > 0 {
+            let body_ok = tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|&v| v) => false,
+                r = rx.read_exact(&mut data) => r.is_ok(),
+            };
+            if !body_ok {
+                break 'reader;
+            }
         }
-        last_active.store(unix_now_secs(), Ordering::Relaxed);
+        last_active.store(monotonic_now_secs(), Ordering::Relaxed);
 
         match cmd {
             CMD_WASTE | CMD_HEART_RESPONSE => {}
@@ -858,10 +983,64 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                     .cloned();
                 match target {
                     Some(entry) if !data.is_empty() => {
-                        // Avoid head-of-line blocking sibling streams & heartbeats: try non-blocking
-                        // delivery first, then allow a bounded backpressure window before evicting
-                        // only the stalled stream with `CMD_FIN(sid)`.
-                        match entry.tx.try_send(data) {
+                        let plen = data.len();
+                        let deadline = tokio::time::Instant::now() + STREAM_RX_DELIVERY_TIMEOUT;
+                        // Reserve both per-stream and session-wide RX byte budgets before enqueueing
+                        // so slow readers cannot OOM 64 MiB routers; evict only stalled streams.
+                        let mut reserved =
+                            try_reserve_rx_pair(&entry.queued_bytes, &session_rx_bytes, plen);
+                        while !reserved {
+                            if entry.tx.is_closed() {
+                                break;
+                            }
+                            let notified = rx_space_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if try_reserve_rx_pair(&entry.queued_bytes, &session_rx_bytes, plen) {
+                                reserved = true;
+                                break;
+                            }
+                            let wait_res = tokio::select! {
+                                biased;
+                                _ = stop_rx.wait_for(|&v| v) => break 'reader,
+                                _ = entry.tx.closed() => break,
+                                t = tokio::time::timeout_at(deadline, &mut notified) => t,
+                            };
+                            if wait_res.is_err() {
+                                break;
+                            }
+                            reserved =
+                                try_reserve_rx_pair(&entry.queued_bytes, &session_rx_bytes, plen);
+                        }
+
+                        if !reserved {
+                            if !entry.tx.is_closed() {
+                                log::debug!(
+                                    "AnyTLS stream {sid} exceeded RX byte budget > {:?}; closing stream to protect session",
+                                    STREAM_RX_DELIVERY_TIMEOUT
+                                );
+                            }
+                            streams
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&sid);
+                            let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
+                                cmd: CMD_FIN,
+                                sid,
+                                data: Vec::new(),
+                            });
+                            continue;
+                        }
+
+                        let chunk = RxChunk {
+                            data,
+                            reserved: plen,
+                            stream_queued: Arc::clone(&entry.queued_bytes),
+                            session_queued: Arc::clone(&session_rx_bytes),
+                            space_notify: Arc::clone(&rx_space_notify),
+                        };
+
+                        match entry.tx.try_send(chunk) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 streams
@@ -875,28 +1054,29 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                                 });
                             }
                             Err(mpsc::error::TrySendError::Full(item)) => {
-                                match tokio::time::timeout(
-                                    STREAM_RX_DELIVERY_TIMEOUT,
-                                    entry.tx.send(item),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    _ => {
-                                        log::debug!(
-                                            "AnyTLS stream {sid} stalled reader > {:?}; closing stream to protect session",
-                                            STREAM_RX_DELIVERY_TIMEOUT
-                                        );
-                                        streams
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .remove(&sid);
-                                        let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
-                                            cmd: CMD_FIN,
-                                            sid,
-                                            data: Vec::new(),
-                                        });
+                                let delivered = tokio::select! {
+                                    biased;
+                                    _ = stop_rx.wait_for(|&v| v) => {
+                                        break 'reader;
                                     }
+                                    r = tokio::time::timeout_at(deadline, entry.tx.send(item)) => {
+                                        matches!(r, Ok(Ok(())))
+                                    }
+                                };
+                                if !delivered {
+                                    log::debug!(
+                                        "AnyTLS stream {sid} stalled reader > {:?}; closing stream to protect session",
+                                        STREAM_RX_DELIVERY_TIMEOUT
+                                    );
+                                    streams
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&sid);
+                                    let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
+                                        cmd: CMD_FIN,
+                                        sid,
+                                        data: Vec::new(),
+                                    });
                                 }
                             }
                         }
@@ -971,7 +1151,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
     }
 
     alive.store(false, Ordering::Release);
-    stop_writer.notify_one();
+    let _ = stop_tx.send(true);
     streams.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -986,11 +1166,12 @@ type ReserveOutFut = Pin<
 struct AnyTlsStream {
     session: Arc<AnyTlsSession>,
     sid: u32,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<RxChunk>,
     close: Arc<StreamCloseState>,
-    rx_buf: Vec<u8>,
+    rx_buf: Option<RxChunk>,
     rx_pos: usize,
     rx_eof: bool,
+    write_closed: bool,
     fin_sent: bool,
     reserve_fut: Option<ReserveOutFut>,
     flush_rx: Option<oneshot::Receiver<()>>,
@@ -1058,14 +1239,17 @@ impl AsyncRead for AnyTlsStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
-        if this.rx_pos < this.rx_buf.len() {
-            let avail = &this.rx_buf[this.rx_pos..];
+        if let Some(ref chunk) = this.rx_buf {
+            let avail = &chunk.data[this.rx_pos..];
             let n = avail.len().min(buf.remaining());
             buf.put_slice(&avail[..n]);
             this.rx_pos += n;
-            if this.rx_pos == this.rx_buf.len() {
-                this.rx_buf.clear();
+            if this.rx_pos >= chunk.data.len() {
+                this.rx_buf = None;
                 this.rx_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -1097,13 +1281,13 @@ impl AsyncRead for AnyTlsStream {
                 )))
             }
             Poll::Ready(Some(chunk)) => {
-                if chunk.is_empty() {
+                if chunk.data.is_empty() {
                     return Poll::Ready(Ok(()));
                 }
-                let n = chunk.len().min(buf.remaining());
-                buf.put_slice(&chunk[..n]);
-                if n < chunk.len() {
-                    this.rx_buf = chunk;
+                let n = chunk.data.len().min(buf.remaining());
+                buf.put_slice(&chunk.data[..n]);
+                if n < chunk.data.len() {
+                    this.rx_buf = Some(chunk);
                     this.rx_pos = n;
                 }
                 Poll::Ready(Ok(()))
@@ -1119,7 +1303,7 @@ impl AsyncWrite for AnyTlsStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if this.fin_sent {
+        if this.write_closed || this.fin_sent {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS stream write half closed",
@@ -1187,23 +1371,12 @@ impl AsyncWrite for AnyTlsStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if !this.fin_sent {
-            match this.poll_writer_permit(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(_)) => {
-                    this.fin_sent = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Ok(permit)) => {
-                    permit.send(AnyTlsOutMsg::Frame {
-                        cmd: CMD_FIN,
-                        sid: this.sid,
-                        data: Vec::new(),
-                    });
-                    this.fin_sent = true;
-                    this.flush_rx = None;
-                }
-            }
+        this.write_closed = true;
+        // AnyTLS `CMD_FIN` closes both directions on the server; do NOT send `CMD_FIN` on
+        // TCP write-half shutdown so half-closed request/response flows can still read replies.
+        // `CMD_FIN` is emitted on `Drop` once both halves are finished.
+        if !this.session.is_alive() {
+            return Poll::Ready(Ok(()));
         }
         self.poll_flush(cx)
     }
@@ -1456,5 +1629,206 @@ mod tests {
             .await;
         assert!(res.is_err(), "wedged writer_tx queue must time out cleanly");
         assert_eq!(sess4.active_streams(), 0);
+    }
+
+    #[tokio::test]
+    async fn anytls_poll_shutdown_preserves_read_half_and_writer_failure_wakes_reader() {
+        let mut pw_hash = [0u8; 32];
+        pw_hash.copy_from_slice(&Sha256::digest(b"half-close-pw"));
+
+        // 1. Half-closing writes via shutdown() must NOT emit CMD_FIN before Drop, so the server
+        // can still reply and the client reads the full response cleanly.
+        let (mut srv, cli) = tokio::io::duplex(65_536);
+        let sess = AnyTlsSession::from_stream(
+            cli,
+            pw_hash,
+            Arc::new(RwLock::new(PaddingScheme::parse("stop=0\n0=0-0"))),
+        );
+        let srv_task = tokio::spawn(async move {
+            let mut auth = [0u8; 34];
+            srv.read_exact(&mut auth).await.unwrap();
+            let mut got = Vec::new();
+            let mut saw_fin_after_drop = false;
+            loop {
+                let mut hdr = [0u8; 7];
+                if srv.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let cmd = hdr[0];
+                let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                let mut data = vec![0u8; len];
+                if len > 0 {
+                    srv.read_exact(&mut data).await.unwrap();
+                }
+                if cmd == CMD_PSH && sid == 1 {
+                    got.extend_from_slice(&data);
+                    if got.ends_with(b"REQ") {
+                        // Actively probe the wire after client's `shutdown()` to prove NO `CMD_FIN`
+                        // arrived before `drop(s)`.
+                        let mut probe = [0u8; 1];
+                        let unexpected = tokio::time::timeout(
+                            Duration::from_millis(40),
+                            srv.read_exact(&mut probe),
+                        )
+                        .await;
+                        assert!(
+                            unexpected.is_err(),
+                            "poll_shutdown must NOT emit CMD_FIN before Drop"
+                        );
+                        let mut rep = Vec::new();
+                        encode_frame(&mut rep, CMD_PSH, 1, b"RESP");
+                        encode_frame(&mut rep, CMD_FIN, 1, &[]);
+                        srv.write_all(&rep).await.unwrap();
+                        srv.flush().await.unwrap();
+                    }
+                } else if cmd == CMD_FIN && sid == 1 {
+                    saw_fin_after_drop = true;
+                    break;
+                }
+            }
+            assert!(saw_fin_after_drop, "Drop must emit final CMD_FIN");
+        });
+
+        let mut s = sess
+            .open_stream(b"\x01\x7f\x00\x00\x01\x00\x50", Duration::from_secs(2))
+            .await
+            .unwrap();
+        s.write_all(b"REQ").await.unwrap();
+        s.shutdown().await.unwrap();
+        // Further writes after shutdown must fail with BrokenPipe.
+        assert_eq!(
+            s.write_all(b"NO").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        // Read half must still receive the full response!
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"RESP");
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Writer exit must stop reader & clear streams so blocked poll_read wakes immediately.
+        struct FailWriteHangRead;
+        impl AsyncRead for FailWriteHangRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for FailWriteHangRead {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "blackholed write failure",
+                )))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let sess_fail = AnyTlsSession::from_stream(
+            FailWriteHangRead,
+            pw_hash,
+            Arc::new(RwLock::new(PaddingScheme::parse("stop=0\n0=0-0"))),
+        );
+        // Trigger writer failure via a write frame; reader must exit and clear streams promptly.
+        let (tx, mut rx) = mpsc::channel(4);
+        sess_fail.streams.write().unwrap().insert(
+            99,
+            StreamEntry {
+                tx,
+                close: Arc::new(StreamCloseState::new()),
+                queued_bytes: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        let _ = sess_fail
+            .writer_tx
+            .send(AnyTlsOutMsg::Frame {
+                cmd: CMD_HEART_REQUEST,
+                sid: 0,
+                data: Vec::new(),
+            })
+            .await;
+        // Blocked stream receiver must wake with None (closed) within 1s, not hang forever,
+        // and BOTH writer_task and reader_task must exit promptly without leaking the FD.
+        let got = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("writer exit must wake blocked stream reader");
+        assert!(got.is_none());
+        assert!(!sess_fail.is_alive());
+        let mut both_finished = false;
+        for _ in 0..100 {
+            if sess_fail.reader_task.is_finished() && sess_fail.writer_task.is_finished() {
+                both_finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            both_finished,
+            "writer failure must stop reader_task as well as writer_task"
+        );
+
+        // 3. RxChunk RAII byte budget enforces per-stream/session caps, wakes waiters on drop,
+        // and releases counters cleanly to 0 with no drift.
+        let stream_q = Arc::new(AtomicUsize::new(0));
+        let session_q = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        assert!(try_reserve_rx_pair(
+            &stream_q,
+            &session_q,
+            MAX_STREAM_RX_BYTES
+        ));
+        assert!(!try_reserve_rx_pair(&stream_q, &session_q, 1));
+        let chunk = RxChunk {
+            data: vec![0xABu8; 16],
+            reserved: MAX_STREAM_RX_BYTES,
+            stream_queued: Arc::clone(&stream_q),
+            session_queued: Arc::clone(&session_q),
+            space_notify: Arc::clone(&notify),
+        };
+        let (armed_tx, armed_rx) = oneshot::channel::<()>();
+        let waiter = {
+            let n = Arc::clone(&notify);
+            let sq = Arc::clone(&stream_q);
+            let gq = Arc::clone(&session_q);
+            tokio::spawn(async move {
+                let fut = n.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                assert!(!try_reserve_rx_pair(&sq, &gq, 16));
+                let _ = armed_tx.send(());
+                fut.await;
+                assert!(try_reserve_rx_pair(&sq, &gq, 16));
+                sq.fetch_sub(16, Ordering::AcqRel);
+                gq.fetch_sub(16, Ordering::AcqRel);
+            })
+        };
+        armed_rx.await.unwrap();
+        drop(chunk);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("dropping RxChunk must wake notified waiter")
+            .unwrap();
+        assert_eq!(stream_q.load(Ordering::Acquire), 0);
+        assert_eq!(session_q.load(Ordering::Acquire), 0);
     }
 }

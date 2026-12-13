@@ -43,7 +43,18 @@ const SMUX_CMD_FIN: u8 = 1;
 const SMUX_CMD_PSH: u8 = 2;
 const SMUX_CMD_NOP: u8 = 3;
 const SMUX_CMD_UPD: u8 = 4;
+#[cfg(target_pointer_width = "64")]
 const SMUX_MAX_STREAM_BUF: usize = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const SMUX_MAX_STREAM_BUF: usize = 256 * 1024;
+#[cfg(target_pointer_width = "64")]
+const FRAMED_MUX_SESSION_RX_BUDGET: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const FRAMED_MUX_SESSION_RX_BUDGET: usize = 2 * 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+const FRAMED_MUX_TX_DATA_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const FRAMED_MUX_TX_DATA_CAP: usize = 32;
 const SMUX_MAX_PAYLOAD: usize = 32 * 1024;
 
 const YAMUX_VER: u8 = 0;
@@ -65,7 +76,8 @@ const FRAMED_MUX_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAMED_MUX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAMED_MUX_KEEPALIVE_SECS: u64 = 30;
 const FRAMED_MUX_PING_TIMEOUT_SECS: u64 = 15;
-const SMUX_IDLE_CLOSE_SECS: u64 = 90;
+const SMUX_KEEPALIVE_TX_SECS: u64 = 10;
+const SMUX_DEAD_PEER_RX_SECS: u64 = 45;
 
 pub fn sing_mux_target() -> TargetAddr {
     TargetAddr::Domain(SING_MUX_HOST.to_string(), SING_MUX_PORT)
@@ -468,12 +480,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        this.write_buf.clear();
-        this.write_pos = 0;
-
         if this.write_count >= SING_MUX_FIRST_PADDINGS {
+            this.write_buf = Vec::new();
+            this.write_pos = 0;
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
+        this.write_buf.clear();
+        this.write_pos = 0;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -505,7 +518,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
             }
         }
         if this.write_pos == this.write_buf.len() {
-            this.write_buf.clear();
+            if this.write_count >= SING_MUX_FIRST_PADDINGS {
+                this.write_buf = Vec::new();
+            } else {
+                this.write_buf.clear();
+            }
             this.write_pos = 0;
         }
         Poll::Ready(Ok(chunk_len))
@@ -526,7 +543,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        this.write_buf.clear();
+        if this.write_count >= SING_MUX_FIRST_PADDINGS {
+            this.write_buf = Vec::new();
+        } else {
+            this.write_buf.clear();
+        }
         this.write_pos = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -774,10 +795,27 @@ struct StreamRxInner {
 
 struct StreamRxQueue {
     inner: std::sync::Mutex<StreamRxInner>,
+    session_rx_bytes: Arc<AtomicUsize>,
+}
+
+fn try_reserve_rx_budget(counter: &AtomicUsize, len: usize, cap: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 impl StreamRxQueue {
-    fn new() -> Arc<Self> {
+    fn new(session_rx_bytes: Arc<AtomicUsize>) -> Arc<Self> {
         Arc::new(Self {
             inner: std::sync::Mutex::new(StreamRxInner {
                 chunks: VecDeque::new(),
@@ -786,12 +824,18 @@ impl StreamRxQueue {
                 reset: false,
                 waker: None,
             }),
+            session_rx_bytes,
         })
     }
 
     /// Pushes an inbound chunk without blocking the session reader. Returns `false` if the
-    /// stream exceeded `max_bytes` (caller should reset the offending stream without stalling peers).
-    fn push_nonblocking(&self, data: Bytes, max_bytes: usize) -> bool {
+    /// stream or session RX budget was exceeded (caller should reset the offending stream without stalling peers).
+    fn push_nonblocking(
+        &self,
+        data: Bytes,
+        max_stream_bytes: usize,
+        max_session_bytes: usize,
+    ) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -799,19 +843,42 @@ impl StreamRxQueue {
         if g.eof || g.reset {
             return true;
         }
-        if g.buffered_bytes.saturating_add(data.len()) > max_bytes {
+        let len = data.len();
+        if g.buffered_bytes.saturating_add(len) > max_stream_bytes
+            || !try_reserve_rx_budget(&self.session_rx_bytes, len, max_session_bytes)
+        {
+            g.chunks.clear();
+            let released = std::mem::take(&mut g.buffered_bytes);
             g.reset = true;
             if let Some(w) = g.waker.take() {
                 w.wake();
             }
+            drop(g);
+            if released > 0 {
+                self.session_rx_bytes.fetch_sub(released, Ordering::AcqRel);
+            }
             return false;
         }
-        g.buffered_bytes += data.len();
+        g.buffered_bytes += len;
         g.chunks.push_back(data);
         if let Some(w) = g.waker.take() {
             w.wake();
         }
         true
+    }
+
+    fn clear_and_release(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.chunks.clear();
+        let released = std::mem::take(&mut g.buffered_bytes);
+        g.eof = true;
+        if let Some(w) = g.waker.take() {
+            w.wake();
+        }
+        drop(g);
+        if released > 0 {
+            self.session_rx_bytes.fetch_sub(released, Ordering::AcqRel);
+        }
     }
 
     fn mark_eof(&self) {
@@ -836,6 +903,21 @@ impl StreamRxQueue {
     }
 }
 
+impl Drop for StreamRxQueue {
+    fn drop(&mut self) {
+        let released = std::mem::take(
+            &mut self
+                .inner
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .buffered_bytes,
+        );
+        if released > 0 {
+            self.session_rx_bytes.fetch_sub(released, Ordering::AcqRel);
+        }
+    }
+}
+
 struct FramedStreamEntry {
     rx: Arc<StreamRxQueue>,
     send_window: Arc<AtomicU32>,
@@ -853,6 +935,7 @@ struct FramedMuxSession {
     streams: Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     closed: Arc<AtomicBool>,
     active_streams: Arc<AtomicUsize>,
+    session_rx_bytes: Arc<AtomicUsize>,
 }
 
 fn encode_smux_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
@@ -892,7 +975,7 @@ impl FramedMuxSession {
     fn start(proto: MuxProtocol, underlay: ProxyStream) -> Self {
         let (mut rd, mut wr) = tokio::io::split(underlay);
         let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<Vec<u8>>(256);
-        let (tx_data, mut rx_data) = mpsc::channel::<Vec<u8>>(128);
+        let (tx_data, mut rx_data) = mpsc::channel::<Vec<u8>>(FRAMED_MUX_TX_DATA_CAP);
         let (tx_defer_close, mut rx_defer_close) = mpsc::channel::<Vec<u8>>(256);
         let (shutdown_tx, mut shutdown_rx_w) = watch::channel(false);
         let mut shutdown_rx_r = shutdown_tx.subscribe();
@@ -903,12 +986,16 @@ impl FramedMuxSession {
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let active_streams = Arc::new(AtomicUsize::new(0));
+        let session_rx_bytes = Arc::new(AtomicUsize::new(0));
+        let start_at = Instant::now();
+        let last_tx_sec = Arc::new(AtomicU64::new(0));
 
         let closed_w = Arc::clone(&closed);
         let streams_w = Arc::clone(&streams);
         let shutdown_tx_w = shutdown_tx.clone();
         let ping_slot_w = Arc::clone(&ping_ack_slot);
         let ping_notify_w = Arc::clone(&ping_ack_notify);
+        let last_tx_w = Arc::clone(&last_tx_sec);
         tokio::spawn(async move {
             loop {
                 if *shutdown_rx_w.borrow() {
@@ -980,6 +1067,7 @@ impl FramedMuxSession {
                 if !write_ok {
                     break;
                 }
+                last_tx_w.store(start_at.elapsed().as_secs(), Ordering::Release);
             }
             let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, wr.shutdown()).await;
             closed_w.store(true, Ordering::Release);
@@ -995,10 +1083,10 @@ impl FramedMuxSession {
         let ping_slot_r = Arc::clone(&ping_ack_slot);
         let ping_notify_r = Arc::clone(&ping_ack_notify);
         let active_streams_r = Arc::clone(&active_streams);
-        let start_at = Instant::now();
         let last_rx_sec = Arc::new(AtomicU64::new(0));
         let rx_frames = Arc::new(AtomicU64::new(0));
         let last_rx_ka = Arc::clone(&last_rx_sec);
+        let last_tx_ka = Arc::clone(&last_tx_sec);
         let rx_frames_ka = Arc::clone(&rx_frames);
         tokio::spawn(async move {
             let reader_fut = async {
@@ -1068,14 +1156,22 @@ impl FramedMuxSession {
                                 }
                             }
                             MuxProtocol::Smux => {
-                                if active_streams_r.load(Ordering::Acquire) == 0 {
-                                    if now_s.saturating_sub(rx_s) >= SMUX_IDLE_CLOSE_SECS {
-                                        break;
-                                    }
-                                } else if now_s.saturating_sub(rx_s) >= FRAMED_MUX_KEEPALIVE_SECS
-                                    && now_s.saturating_sub(last_nop_sec) >= FRAMED_MUX_KEEPALIVE_SECS
+                                // Tear down blackholed/dead peers regardless of active_streams
+                                // (alive smux peers emit SMUX_CMD_NOP every 10s, so >=45s of RX
+                                // silence indicates a dead session and avoids reusing stale pool entries).
+                                if now_s.saturating_sub(rx_s) >= SMUX_DEAD_PEER_RX_SECS {
+                                    break;
+                                }
+                                let tx_s = last_tx_ka.load(Ordering::Acquire);
+                                if active_streams_r.load(Ordering::Acquire) > 0
+                                    && now_s.saturating_sub(tx_s) >= SMUX_KEEPALIVE_TX_SECS
+                                    && now_s.saturating_sub(last_nop_sec)
+                                        >= SMUX_KEEPALIVE_TX_SECS
                                 {
-                                    let _ = tx_ctrl_ka.try_send(encode_smux_frame(SMUX_CMD_NOP, 0, &[]));
+                                    // Emit client-side SMUX_CMD_NOP based on TX inactivity (not RX) so
+                                    // download-only or quiet streams keep upstream `sing-box` alive past 30s.
+                                    let _ = tx_ctrl_ka
+                                        .try_send(encode_smux_frame(SMUX_CMD_NOP, 0, &[]));
                                     last_nop_sec = now_s;
                                 }
                             }
@@ -1100,6 +1196,7 @@ impl FramedMuxSession {
             streams,
             closed,
             active_streams,
+            session_rx_bytes,
         }
     }
 
@@ -1127,7 +1224,7 @@ impl FramedMuxSession {
             bail!("multiplex session closed");
         }
         let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
-        let rx = StreamRxQueue::new();
+        let rx = StreamRxQueue::new(Arc::clone(&self.session_rx_bytes));
         let send_window = Arc::new(AtomicU32::new(match self.proto {
             MuxProtocol::Yamux => YAMUX_INIT_WINDOW,
             MuxProtocol::Smux | MuxProtocol::H2Mux => u32::MAX,
@@ -1222,7 +1319,11 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
                     .get(&sid)
                     .map(|e| Arc::clone(&e.rx));
                 if let Some(rx) = rx_opt
-                    && !rx.push_nonblocking(Bytes::from(payload), SMUX_MAX_STREAM_BUF)
+                    && !rx.push_nonblocking(
+                        Bytes::from(payload),
+                        SMUX_MAX_STREAM_BUF,
+                        FRAMED_MUX_SESSION_RX_BUDGET,
+                    )
                 {
                     if let Some(removed) = streams
                         .lock()
@@ -1294,7 +1395,11 @@ async fn run_yamux_reader<R: AsyncRead + Unpin>(
                         .get(&sid)
                         .map(|e| Arc::clone(&e.rx));
                     if let Some(rx) = rx_opt {
-                        if !rx.push_nonblocking(Bytes::from(payload), yamux_rx_cap) {
+                        if !rx.push_nonblocking(
+                            Bytes::from(payload),
+                            yamux_rx_cap,
+                            FRAMED_MUX_SESSION_RX_BUDGET,
+                        ) {
                             if let Some(removed) = streams
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -1353,9 +1458,15 @@ async fn run_yamux_reader<R: AsyncRead + Unpin>(
                         .get(&sid)
                         .map(|e| (Arc::clone(&e.send_window), Arc::clone(&e.send_win_notify)));
                     if let Some((win, notify)) = win_info {
-                        let _ = win.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_add(length))
-                        });
+                        let mut cur = win.load(Ordering::Acquire);
+                        while let Err(actual) = win.compare_exchange_weak(
+                            cur,
+                            cur.saturating_add(length),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            cur = actual;
+                        }
                         notify.notify_waiters();
                     }
                 }
@@ -1541,6 +1652,7 @@ impl FramedMuxStream {
 impl Drop for FramedMuxStream {
     fn drop(&mut self) {
         self.send_drop_close_best_effort();
+        self.rx.clear_and_release();
         self.streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1570,6 +1682,9 @@ impl AsyncRead for FramedMuxStream {
             let mut g = this.rx.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(chunk) = g.chunks.pop_front() {
                 g.buffered_bytes = g.buffered_bytes.saturating_sub(chunk.len());
+                this.rx
+                    .session_rx_bytes
+                    .fetch_sub(chunk.len(), Ordering::AcqRel);
                 Some(Ok(chunk))
             } else if g.reset {
                 Some(Err(io::Error::new(
@@ -2750,5 +2865,46 @@ mod tests {
         assert_eq!(src, fixed);
         assert_eq!(&buf[..n], b"HELLO");
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_rx_queue_enforces_session_budget_and_padding_releases_write_buf() {
+        let session_bytes = Arc::new(AtomicUsize::new(0));
+        let q1 = StreamRxQueue::new(Arc::clone(&session_bytes));
+        let q2 = StreamRxQueue::new(Arc::clone(&session_bytes));
+        assert!(q1.push_nonblocking(Bytes::from(vec![1u8; 64]), 128, 100));
+        assert_eq!(session_bytes.load(Ordering::Acquire), 64);
+        // Second stream pushing 40 bytes exceeds shared 100-byte session cap -> rejected & reset.
+        assert!(!q2.push_nonblocking(Bytes::from(vec![2u8; 40]), 128, 100));
+        assert_eq!(session_bytes.load(Ordering::Acquire), 64);
+        // Overflowing q1 (64 + 80 > 128) must immediately release q1's 64 bytes so siblings aren't starved.
+        assert!(!q1.push_nonblocking(Bytes::from(vec![1u8; 80]), 128, 100));
+        assert_eq!(session_bytes.load(Ordering::Acquire), 0);
+        // Subsequent clear_and_release / Drop on already-released q1 must not underflow.
+        q1.clear_and_release();
+        assert_eq!(session_bytes.load(Ordering::Acquire), 0);
+
+        // SingMuxPaddingStream releases write_buf heap allocation once padding phase completes.
+        let (cli, mut srv) = tokio::io::duplex(256 * 1024);
+        let drain = tokio::spawn(async move {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = srv.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let mut pad_stream = SingMuxPaddingStream::new(Box::new(cli) as ProxyStream);
+        for _ in 0..SING_MUX_FIRST_PADDINGS {
+            pad_stream.write_all(&[0x55u8; 1024]).await.unwrap();
+        }
+        pad_stream.flush().await.unwrap();
+        assert_eq!(
+            pad_stream.write_buf.capacity(),
+            0,
+            "write_buf capacity must be freed after SING_MUX_FIRST_PADDINGS frames"
+        );
+        drop(pad_stream);
+        drain.await.unwrap();
     }
 }

@@ -1,6 +1,8 @@
 pub mod catalogue;
 pub mod engine;
 pub mod options;
+pub mod quic;
+pub mod udp;
 
 use crate::v2::gojson::{self, J};
 use crate::v2::options::{DErr, go_quote};

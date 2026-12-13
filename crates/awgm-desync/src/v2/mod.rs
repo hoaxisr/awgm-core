@@ -16,11 +16,11 @@ pub mod udp_learn;
 use gojson::J;
 use options::{DErr, Options};
 
-fn is_ws(c: char) -> bool {
+pub(crate) fn is_ws(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
-fn json_prefix(s: &str) -> Result<(J, usize), String> {
+pub(crate) fn json_prefix(s: &str) -> Result<(J, usize), String> {
     let lead = s.len() - s.trim_start_matches(is_ws).len();
     let body = &s[lead..];
     if body.is_empty() {

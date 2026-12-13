@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use awgm_desync::{ProfileCatalog, ProfileProtocol};
 #[cfg(unix)]
 use awgm_desync::{
     build_fake_tls_client_hello, connect_tcp_with_options, execute_tcp_stream_plan_tokio,
@@ -87,38 +86,6 @@ const KNOWN_ADAPTIVE_KEYS: &[&str] = &[
 ];
 
 #[derive(Debug, Serialize)]
-struct ProfileFamilyDto {
-    number: u32,
-    first: u32,
-    last: u32,
-    count: u32,
-    name: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct ProfileEntryDto {
-    number: u32,
-    family: u32,
-    preset: String,
-    needs_timestamps: bool,
-    requires_raw: bool,
-    stage_count: u32,
-    name: String,
-    chain_label: String,
-    processing: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct ProfilesCatalogDto {
-    source: &'static str,
-    commit: &'static str,
-    profile_count: usize,
-    family_count: usize,
-    families: Vec<ProfileFamilyDto>,
-    profiles: Vec<ProfileEntryDto>,
-}
-
-#[derive(Debug, Serialize)]
 pub(crate) struct DesyncProbeResult {
     pub success: bool,
     pub protocol: String,
@@ -146,12 +113,13 @@ pub fn cmd_desync_sync(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     let res = match sub {
-        "profiles" => cmd_desync_profiles(),
-        "check" => cmd_desync_check(),
+        "profiles" | "check" | "import" | "export" | "describe" => {
+            desync_v1_run(sub, rest).map(|out| print!("{out}"))
+        }
         "probe" => cmd_desync_probe_sync(rest),
         "" | "-h" | "--help" | "help" => {
             println!(
-                "USAGE:\n  awgm-core desync profiles\n  awgm-core desync check < options.json\n  awgm-core desync probe --options <file> --target <host[:port]> --protocol <tls|http> [--timeout <dur>] [--dns-server <url>] [--ch-size <512..4000>] [--interface <dev>]"
+                "USAGE:\n  awgm-core desync profiles [number]\n  awgm-core desync check|import|export [strategy-or-json]\n  awgm-core desync describe\n  awgm-core desync probe --options <file> --target <host[:port]> --protocol <tls|http> [--timeout <dur>] [--dns-server <url>] [--ch-size <512..4000>] [--interface <dev>]"
             );
             Ok(())
         }
@@ -164,89 +132,6 @@ pub fn cmd_desync_sync(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-pub(crate) fn build_profiles_catalog_json() -> serde_json::Value {
-    let tcp_cat = ProfileCatalog::default_tcp();
-    let quic_cat = ProfileCatalog::default_quic();
-
-    let mut socket_safe = Vec::new();
-    let mut zapret = Vec::new();
-    let mut classic = Vec::new();
-    for p in tcp_cat.profiles() {
-        if !p.requires_raw() {
-            socket_safe.push(p);
-        } else if p.id.starts_with("zapret-") {
-            zapret.push(p);
-        } else {
-            classic.push(p);
-        }
-    }
-
-    let mut families = Vec::new();
-    let mut profiles = Vec::new();
-    let mut next_num: u32 = 1;
-
-    let mut push_group =
-        |family_num: u32, family_name: &'static str, list: &[&awgm_desync::DesyncProfile]| {
-            if list.is_empty() {
-                return;
-            }
-            let first = next_num;
-            for p in list {
-                let needs_ts = p.tcp.as_ref().is_some_and(|t| {
-                    t.fooling.bad_timestamp
-                        || t.fooling.ts_first
-                        || matches!(t.fooling.ts_offset, Some(v) if v != 0)
-                });
-                let processing = match p.protocol {
-                    ProfileProtocol::Tcp => "tls",
-                    ProfileProtocol::Quic => "quic",
-                };
-                profiles.push(ProfileEntryDto {
-                    number: next_num,
-                    family: family_num,
-                    preset: p.id.clone(),
-                    needs_timestamps: needs_ts,
-                    requires_raw: p.requires_raw(),
-                    stage_count: 1,
-                    name: p.description.clone(),
-                    chain_label: p.description.clone(),
-                    processing,
-                });
-                next_num += 1;
-            }
-            let last = next_num - 1;
-            families.push(ProfileFamilyDto {
-                number: family_num,
-                first,
-                last,
-                count: last - first + 1,
-                name: family_name,
-            });
-        };
-
-    push_group(1, "Socket-Safe TCP (awgm-core native)", &socket_safe);
-    push_group(2, "Zapret2 Curated TCP", &zapret);
-    push_group(3, "Classic & GT TCP", &classic);
-    let quic_refs: Vec<&awgm_desync::DesyncProfile> = quic_cat.profiles().iter().collect();
-    push_group(4, "Golden QUIC", &quic_refs);
-
-    let dto = ProfilesCatalogDto {
-        source: "awgm-desync",
-        commit: env!("CARGO_PKG_VERSION"),
-        profile_count: profiles.len(),
-        family_count: families.len(),
-        families,
-        profiles,
-    };
-    serde_json::to_value(dto).expect("ProfilesCatalogDto serialization is infallible")
-}
-
-fn cmd_desync_profiles() -> Result<()> {
-    let val = build_profiles_catalog_json();
-    println!("{}", serde_json::to_string(&val)?);
-    Ok(())
 }
 
 /// Parses JSON options object, `desync://...` URI, or `key=value` strategy string
@@ -318,22 +203,6 @@ pub(crate) fn parse_desync_input(raw: &str) -> Result<OutboundConfig> {
         strategy: Some(trimmed.to_string()),
         ..Default::default()
     })
-}
-
-fn cmd_desync_check() -> Result<()> {
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .take((MAX_DESYNC_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .context("read stdin")?;
-    if buf.len() > MAX_DESYNC_INPUT_BYTES {
-        bail!("desync check input exceeds {MAX_DESYNC_INPUT_BYTES} bytes");
-    }
-    let raw = String::from_utf8(buf).context("desync check input must be valid UTF-8")?;
-    let ob = parse_desync_input(&raw)?;
-    let resolved = resolve_desync_options(&ob)?;
-    println!("{}", serde_json::to_string(&resolved.normalized_json())?);
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -1151,6 +1020,18 @@ fn desync2_input(rest: &[String]) -> Result<String> {
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
+fn desync_v1_run(sub: &str, rest: &[String]) -> Result<String> {
+    use awgm_desync::v1;
+    let plain = |r: std::result::Result<String, String>| r.map_err(|e| anyhow!(e));
+    match sub {
+        "check" => plain(v1::check(&desync2_input(rest)?)),
+        "import" => plain(v1::import(&desync2_input(rest)?)),
+        "export" => plain(v1::export(&desync2_input(rest)?)),
+        "profiles" => plain(v1::profiles(rest.first().map(String::as_str))),
+        _ => plain(v1::describe()),
+    }
+}
+
 fn desync2_run(sub: &str, rest: &[String]) -> Result<String> {
     use awgm_desync::v2;
     let plain = |r: std::result::Result<String, String>| r.map_err(|e| anyhow!(e));
@@ -1242,23 +1123,6 @@ mod tests {
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn profiles_catalog_has_valid_shape() {
-        let cat = build_profiles_catalog_json();
-        assert!(cat["profile_count"].as_u64().unwrap() >= 40);
-        assert!(cat["family_count"].as_u64().unwrap() >= 3);
-        assert!(cat["families"].as_array().unwrap().len() >= 3);
-        assert!(cat["profiles"].as_array().unwrap().len() >= 40);
-        // R4 L5: Zapret2 ts_offset presets (e.g. zapret-1 / zapret-2) must advertise needs_timestamps=true
-        let z1 = cat["profiles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["preset"] == "zapret-1")
-            .expect("zapret-1 in profiles catalog");
-        assert_eq!(z1["needs_timestamps"], true);
     }
 
     #[test]

@@ -134,11 +134,11 @@ impl fmt::Display for DErr {
     }
 }
 
-fn msg(s: impl Into<String>) -> DErr {
+pub(crate) fn msg(s: impl Into<String>) -> DErr {
     DErr::Msg(s.into())
 }
 
-fn wrap(e: DErr, st: &str, field: &str) -> DErr {
+pub(crate) fn wrap(e: DErr, st: &str, field: &str) -> DErr {
     match e {
         DErr::Type {
             value,
@@ -159,17 +159,17 @@ fn wrap(e: DErr, st: &str, field: &str) -> DErr {
     }
 }
 
-struct Ctx {
-    st: &'static str,
+pub(crate) struct Ctx {
+    pub(crate) st: &'static str,
     saved: Option<DErr>,
 }
 
 impl Ctx {
-    fn new(st: &'static str) -> Self {
+    pub(crate) fn new(st: &'static str) -> Self {
         Ctx { st, saved: None }
     }
 
-    fn save(&mut self, value: &str, ty: &str, field: &str) {
+    pub(crate) fn save(&mut self, value: &str, ty: &str, field: &str) {
         if self.saved.is_none() {
             self.saved = Some(DErr::Type {
                 value: value.to_string(),
@@ -180,13 +180,13 @@ impl Ctx {
         }
     }
 
-    fn unknown(&mut self, key: &str) {
+    pub(crate) fn unknown(&mut self, key: &str) {
         if self.saved.is_none() {
             self.saved = Some(msg(format!("json: unknown field \"{key}\"")));
         }
     }
 
-    fn string(&mut self, v: &J, field: &str, out: &mut String) {
+    pub(crate) fn string(&mut self, v: &J, field: &str, out: &mut String) {
         match v {
             J::Str(s) => *out = s.clone(),
             J::Null => {}
@@ -194,7 +194,7 @@ impl Ctx {
         }
     }
 
-    fn int(&mut self, v: &J, field: &str, bits: u32, out: &mut i64) {
+    pub(crate) fn int(&mut self, v: &J, field: &str, bits: u32, out: &mut i64) {
         let ty = if bits == 32 { "int32" } else { "int" };
         match v {
             J::Num(t) => match t.parse::<i64>() {
@@ -206,7 +206,7 @@ impl Ctx {
         }
     }
 
-    fn opt_int(&mut self, v: &J, field: &str, out: &mut Option<i64>) {
+    pub(crate) fn opt_int(&mut self, v: &J, field: &str, out: &mut Option<i64>) {
         match v {
             J::Null => *out = None,
             J::Num(t) => match t.parse::<i64>() {
@@ -217,7 +217,7 @@ impl Ctx {
         }
     }
 
-    fn boolean(&mut self, v: &J, field: &str, out: &mut bool) {
+    pub(crate) fn boolean(&mut self, v: &J, field: &str, out: &mut bool) {
         match v {
             J::Bool(b) => *out = *b,
             J::Null => {}
@@ -225,7 +225,7 @@ impl Ctx {
         }
     }
 
-    fn opt_bool(&mut self, v: &J, field: &str, out: &mut Option<bool>) {
+    pub(crate) fn opt_bool(&mut self, v: &J, field: &str, out: &mut Option<bool>) {
         match v {
             J::Bool(b) => *out = Some(*b),
             J::Null => *out = None,
@@ -233,7 +233,7 @@ impl Ctx {
         }
     }
 
-    fn strings(&mut self, v: &J, field: &str, out: &mut Option<Vec<String>>) {
+    pub(crate) fn strings(&mut self, v: &J, field: &str, out: &mut Option<Vec<String>>) {
         match v {
             J::Arr(items) => {
                 let mut list = Vec::with_capacity(items.len());
@@ -249,7 +249,7 @@ impl Ctx {
         }
     }
 
-    fn duration(&mut self, v: &J, out: &mut i64) -> Result<(), DErr> {
+    pub(crate) fn duration(&mut self, v: &J, out: &mut i64) -> Result<(), DErr> {
         let raw = match v {
             J::Str(s) => s.as_str(),
             J::Null => "",
@@ -264,7 +264,7 @@ impl Ctx {
         Ok(())
     }
 
-    fn list<T>(
+    pub(crate) fn list<T>(
         &mut self,
         v: &J,
         field: &str,
@@ -286,7 +286,7 @@ impl Ctx {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), DErr> {
+    pub(crate) fn finish(self) -> Result<(), DErr> {
         match self.saved {
             Some(e) => Err(e),
             None => Ok(()),
@@ -294,7 +294,7 @@ impl Ctx {
     }
 }
 
-fn find<'a>(names: &[&'a str], key: &str) -> Option<&'a str> {
+pub(crate) fn find<'a>(names: &[&'a str], key: &str) -> Option<&'a str> {
     names
         .iter()
         .find(|n| **n == key)
@@ -302,7 +302,7 @@ fn find<'a>(names: &[&'a str], key: &str) -> Option<&'a str> {
         .copied()
 }
 
-fn object<'a>(v: &'a J, go_type: &str) -> Result<Option<&'a [(String, J)]>, DErr> {
+pub(crate) fn object<'a>(v: &'a J, go_type: &str) -> Result<Option<&'a [(String, J)]>, DErr> {
     match v {
         J::Obj(items) => Ok(Some(items)),
         J::Null => Ok(None),
@@ -760,7 +760,7 @@ pub(crate) fn b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     base64::engine::general_purpose::STANDARD.decode(clean)
 }
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }

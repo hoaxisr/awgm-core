@@ -224,17 +224,46 @@ pub fn normalize_sockaddr(sa: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Detects legacy BSD `inet_aton` / WHATWG non-canonical IPv4 notations (e.g., decimal
+/// `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, shortened `127.1` / `192.168.23041`)
+/// that Rust's strict `IpAddr::from_str` rejects as domains, preventing IP CIDR / `ip_is_private`
+/// ACL bypasses when OS `getaddrinfo` or an upstream proxy resolves them as IPv4.
+fn is_legacy_ipv4_notation(host: &str) -> bool {
+    let mut parts = 0usize;
+    for part in host.split('.') {
+        parts += 1;
+        if part.is_empty() || parts > 4 {
+            return false;
+        }
+        let is_num = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"))
+        {
+            hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            part.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !is_num {
+            return false;
+        }
+    }
+    parts > 0
+}
+
 /// Canonicalizes an inbound `TargetAddr` so IP literals (including bracketed IPv6 like `"[::1]"`
 /// and trailing-dot IPv4 like `"192.168.90.1."`) sent as `TargetAddr::Domain` are converted into
 /// normalized `TargetAddr::Ip`, preventing IP CIDR/private ACL, FakeIP, and sniffing bypasses.
 pub(crate) fn canonicalize_inbound_target(target: TargetAddr) -> Result<TargetAddr> {
     match target {
-        TargetAddr::Ip(sa) => Ok(TargetAddr::Ip(normalize_sockaddr(sa))),
+        TargetAddr::Ip(sa) => {
+            if matches!(sa, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+                anyhow::bail!("IPv6 scope_id is not allowed in proxy targets");
+            }
+            Ok(TargetAddr::Ip(normalize_sockaddr(sa)))
+        }
         TargetAddr::Domain(raw, port) => {
             if raw.is_empty()
                 || raw.len() > 255
                 || raw.bytes().any(|b| {
-                    b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+                    b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'%')
                 })
             {
                 anyhow::bail!("invalid target domain");
@@ -255,6 +284,9 @@ pub(crate) fn canonicalize_inbound_target(target: TargetAddr) -> Result<TargetAd
                 return Ok(TargetAddr::Ip(normalize_sockaddr(SocketAddr::new(
                     ip, port,
                 ))));
+            }
+            if is_legacy_ipv4_notation(no_dot) {
+                anyhow::bail!("non-canonical IPv4 target domain rejected");
             }
             if no_dot.bytes().any(|b| matches!(b, b':' | b'[' | b']')) {
                 anyhow::bail!("invalid characters in target domain");
@@ -1091,7 +1123,7 @@ fn validate_sniffed_hostname(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if no_dot.parse::<IpAddr>().is_ok() {
+    if no_dot.parse::<IpAddr>().is_ok() || is_legacy_ipv4_notation(no_dot) {
         return None;
     }
     Some(no_dot.to_ascii_lowercase())
@@ -1114,13 +1146,16 @@ pub fn sniff_http_host(data: &[u8]) -> Option<String> {
         return None;
     }
     let header_bytes = match data.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(end) => &data[..end],
+        Some(end) => &data[..end + 2],
         None => data,
     };
-    let mut lines = header_bytes.split(|&b| b == b'\n');
+    let mut lines = header_bytes.split_inclusive(|&b| b == b'\n');
     lines.next()?;
     for raw_line in lines {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(no_lf) = raw_line.strip_suffix(b"\n") else {
+            break;
+        };
+        let line = no_lf.strip_suffix(b"\r").unwrap_or(no_lf);
         if line.is_empty() {
             break;
         }
@@ -1201,11 +1236,50 @@ mod tests {
             None
         );
         assert_eq!(validate_sniffed_hostname("192.168.90.1."), None);
+        assert_eq!(validate_sniffed_hostname("127.1"), None);
+        assert_eq!(validate_sniffed_hostname("0177.0.0.1"), None);
+        assert_eq!(validate_sniffed_hostname("2130706433"), None);
+        assert_eq!(validate_sniffed_hostname("0x7f000001"), None);
         assert_eq!(validate_sniffed_hostname("evil.com:443"), None);
         assert_eq!(validate_sniffed_hostname(" allowed.example "), None);
         assert_eq!(
             validate_sniffed_hostname("Example.COM."),
             Some("example.com".to_string())
+        );
+
+        // Unterminated Host: header lines (split across TCP segments) must not be accepted early.
+        assert_eq!(sniff_http_host(b"GET / HTTP/1.1\r\nHost: blo"), None);
+        assert_eq!(sniff_http_host(b"GET / HTTP/1.1\r\nHost: blo\r"), None);
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: blocked.example\r\n").as_deref(),
+            Some("blocked.example")
+        );
+        assert_eq!(
+            sniff_http_host(b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n").as_deref(),
+            Some("blocked.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_sniff_prefix_reassembles_split_http_host_header() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let writer = tokio::spawn(async move {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: blo")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(b"cked.example\r\n\r\n").await.unwrap();
+        });
+        let mut pre_buf = Vec::new();
+        let has_data = read_sniff_prefix(&mut server, &mut pre_buf, Duration::from_secs(1))
+            .await
+            .unwrap();
+        writer.await.unwrap();
+        assert!(has_data);
+        assert_eq!(
+            sniff_http_host(&pre_buf).as_deref(),
+            Some("blocked.example")
         );
     }
 
@@ -1233,6 +1307,32 @@ mod tests {
             TargetAddr::Domain("example.com".into(), 443)
         );
         assert!(canonicalize_inbound_target(TargetAddr::Domain("...".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("127.1".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("0177.0.0.1".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("2130706433".into(), 80)).is_err());
+        assert!(canonicalize_inbound_target(TargetAddr::Domain("0x7f000001".into(), 80)).is_err());
+        assert!(
+            canonicalize_inbound_target(TargetAddr::Domain("192.168.0x5a01".into(), 80)).is_err()
+        );
+        assert!(
+            canonicalize_inbound_target(TargetAddr::Domain("127%2e0%2e0%2e1".into(), 80)).is_err()
+        );
+        assert!(
+            canonicalize_inbound_target(TargetAddr::Ip(SocketAddr::V6(
+                std::net::SocketAddrV6::new(
+                    std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                    80,
+                    0,
+                    2,
+                )
+            )))
+            .is_err()
+        );
+        assert_eq!(
+            canonicalize_inbound_target(TargetAddr::Domain("12345.example.com".into(), 443))
+                .unwrap(),
+            TargetAddr::Domain("12345.example.com".into(), 443)
+        );
         assert!(canonicalize_inbound_target(TargetAddr::Domain("a@b.com".into(), 80)).is_err());
         assert!(canonicalize_inbound_target(TargetAddr::Domain("a.com:443".into(), 80)).is_err());
         assert!(

@@ -417,8 +417,9 @@ fn parse_http_request_line(request_line: &str) -> Result<(&str, &str, &str)> {
 fn parse_http_authority(raw: &str, default_port: u16) -> Result<TargetAddr> {
     let s = raw.trim_matches([' ', '\t']);
     if s.is_empty()
-        || s.bytes()
-            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\'))
+        || s.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'%')
+        })
     {
         bail!("empty or invalid HTTP authority");
     }
@@ -434,7 +435,7 @@ fn parse_http_authority(raw: &str, default_port: u16) -> Result<TargetAddr> {
     } else if s.contains(':') {
         TargetAddr::parse_host_port(s)?
     } else {
-        TargetAddr::from_host_port(s, default_port)
+        TargetAddr::Domain(s.to_string(), default_port)
     };
     if target.port() == 0 {
         bail!("HTTP port cannot be 0");
@@ -451,7 +452,8 @@ fn parse_http_connect_target(raw: &str) -> Result<TargetAddr> {
 /// Splits an absolute `http://` proxy request target (case-insensitive scheme), handling both
 /// `http://host/path` and `http://host?query` without leaking `?query` into the hostname.
 fn split_http_absolute_url(target_str: &str) -> Option<(&str, std::borrow::Cow<'_, str>)> {
-    if target_str.len() < 7 || !target_str[..7].eq_ignore_ascii_case("http://") {
+    let prefix = target_str.as_bytes().get(..7)?;
+    if !prefix.eq_ignore_ascii_case(b"http://") {
         return None;
     }
     let rest = &target_str[7..];
@@ -1301,6 +1303,13 @@ Upgrade: websocket";
         assert!(parse_http_authority("example.com:0", 80).is_err());
         assert!(parse_http_authority("example.com:99999", 80).is_err());
         assert!(parse_http_authority("user:pass@example.com", 80).is_err());
+        assert!(parse_http_authority("example.com]", 80).is_err());
+        assert!(parse_http_authority("127.0.0.1]", 80).is_err());
+        assert!(parse_http_connect_target("example.com]").is_err());
+        assert!(parse_http_authority("[fe80::1%2]:80", 80).is_err());
+        assert!(parse_http_authority("[2001:db8::1%99]:80", 80).is_err());
+        assert!(parse_http_authority("[::ffff:127.0.0.1%2]:80", 80).is_err());
+        assert!(parse_http_authority("127%2e0%2e0%2e1", 80).is_err());
         assert_eq!(
             parse_http_authority("192.168.90.1.:80", 80).unwrap(),
             TargetAddr::Ip("192.168.90.1:80".parse().unwrap())
@@ -1329,6 +1338,10 @@ Upgrade: websocket";
         let (h2, p2) = split_http_absolute_url("http://example.com/path?x=2").unwrap();
         assert_eq!(h2, "example.com");
         assert_eq!(p2, "/path?x=2");
+
+        // Multi-byte UTF-8 straddling byte index 7 must never panic.
+        assert!(split_http_absolute_url("/aaaaa\u{00e9}").is_none());
+        assert!(split_http_absolute_url("/\u{0442}\u{0435}\u{0441}\u{0442}").is_none());
 
         // Strict HTTP request-line parsing
         assert_eq!(

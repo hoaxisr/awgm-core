@@ -16,8 +16,97 @@ pub enum Outcome {
     Suspected,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    pub phase: &'static str,
+    pub cause: &'static str,
+    pub outcome: &'static str,
+    pub counts: [u64; 10],
+}
+
+pub const DIAGNOSTIC_COUNTS: [&str; 10] = [
+    "timeout",
+    "eof",
+    "reset",
+    "tls_alert",
+    "stall",
+    "slow_read",
+    "refused",
+    "unreachable",
+    "permission",
+    "transport",
+];
+
+pub fn observation_class(reason: &str) -> (&'static str, &'static str) {
+    let t = reason.to_lowercase();
+    let has = |x: &str| t.contains(x);
+    let phase = if t.starts_with("connect:") {
+        "connect"
+    } else if t.starts_with("background") {
+        "verification"
+    } else if has("udp") || t.starts_with("quic response") || t.starts_with("stun error response") {
+        "udp"
+    } else if t.starts_with("server response") {
+        "first_flight"
+    } else if t.starts_with("unverified transport degradation")
+        || has("transfer")
+        || has("active slow")
+        || has("active stalled")
+    {
+        "transfer"
+    } else {
+        "first_flight"
+    };
+    let cause = if t == "tls alert" {
+        "tls_alert"
+    } else if has("partial response") || has("stalled-read") {
+        "stall"
+    } else if has("slow-read") {
+        "slow_read"
+    } else if has("timeout")
+        || has("timed out")
+        || has("deadline exceeded")
+        || t == "initial probe budget exhausted"
+    {
+        "timeout"
+    } else if has("connection reset") || has("broken pipe") {
+        "reset"
+    } else if has("eof") {
+        "eof"
+    } else if has("connection refused") {
+        "refused"
+    } else if has("unreachable") || has("no route to host") {
+        "unreachable"
+    } else if has("permission denied") || has("operation not permitted") {
+        "permission"
+    } else {
+        "transport"
+    };
+    (phase, cause)
+}
+
+fn update_diagnostics(s: &mut Score, reason: &str, outcome: Outcome) {
+    let mut d = s.diagnostics.take().unwrap_or_default();
+    (d.phase, d.cause) = observation_class(reason);
+    match outcome {
+        Outcome::Verified => (d.outcome, d.cause) = ("verified", "verified_transfer"),
+        Outcome::Handshake => (d.outcome, d.cause) = ("observed", "unverified_response"),
+        Outcome::Suspected => d.outcome = "suspected",
+        Outcome::Failure => d.outcome = "failure",
+    }
+    if matches!(outcome, Outcome::Failure | Outcome::Suspected) {
+        let i = DIAGNOSTIC_COUNTS
+            .iter()
+            .position(|c| *c == d.cause)
+            .unwrap_or(9);
+        d.counts[i] += 1;
+    }
+    s.diagnostics = Some(d);
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Score {
+    pub diagnostics: Option<Diagnostics>,
     pub success: u64,
     pub failure: u64,
     pub latency_ms: f64,
@@ -52,6 +141,7 @@ impl Score {
         }
         if let Some(Some(p)) = self.slot(protocol) {
             return Score {
+                diagnostics: p.diagnostics.clone(),
                 success: p.success,
                 failure: p.failure,
                 latency_ms: p.latency_ms,
@@ -72,8 +162,9 @@ impl Score {
         r
     }
 
-    fn set_protocol(&mut self, protocol: &str, v: &Score) {
+    pub(crate) fn set_protocol(&mut self, protocol: &str, v: &Score) {
         let p = Box::new(Score {
+            diagnostics: v.diagnostics.clone(),
             success: v.success,
             failure: v.failure,
             latency_ms: v.latency_ms,
@@ -595,7 +686,7 @@ impl Learner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn prune(&self, s: &mut State, now: SystemTime) {
+    pub(crate) fn prune(&self, s: &mut State, now: SystemTime) {
         let ttl = self.limits.ttl;
         s.entries
             .retain(|_, e| now.duration_since(e.updated).unwrap_or_default() <= ttl);
@@ -779,9 +870,11 @@ impl Learner {
             if !protocol.is_empty() {
                 let mut p = sc.for_protocol(protocol);
                 update_score(&mut p, outcome, latency, now);
+                update_diagnostics(&mut p, reason, outcome);
                 sc.set_protocol(protocol, &p);
             }
             update_score(sc, outcome, latency, now);
+            update_diagnostics(sc, reason, outcome);
             if protocol == "quic" {
                 match outcome {
                     Outcome::Verified => sc.quic_last_success = Some(now),

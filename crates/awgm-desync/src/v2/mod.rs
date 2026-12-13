@@ -8,6 +8,7 @@ pub mod options;
 pub mod presets;
 #[cfg(target_os = "linux")]
 pub mod raw;
+pub mod snapshot;
 pub mod tcp;
 pub mod udp;
 pub mod udp_learn;

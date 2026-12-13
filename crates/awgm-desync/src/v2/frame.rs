@@ -23,6 +23,11 @@ pub struct RawPacket {
     pub urgent: bool,
     pub urgent_pointer: usize,
     pub application: bool,
+    pub fake: bool,
+    pub fake_length: usize,
+    pub decoy: bool,
+    pub fooling: String,
+    pub window: u16,
 }
 
 struct Info {
@@ -73,6 +78,54 @@ fn packet_info(p: &RawPacket, s: &Seq, rng: Rng) -> Result<Info, String> {
         info.options = vec![1, 1, 8, 10];
         info.options.extend_from_slice(&s.timestamp.to_be_bytes());
         info.options.extend_from_slice(&[0; 4]);
+    }
+    if p.decoy {
+        if p.fake || p.offset < 0 {
+            return Err("desync: invalid host decoy sequence range".into());
+        }
+        info.corrupt = true;
+    }
+    if p.fake {
+        let len = if p.fake_length == 0 {
+            p.payload.len()
+        } else {
+            p.fake_length
+        };
+        let n = p.payload.len();
+        if len > 60000 || p.offset < 0 || len < n || p.offset as usize > len - n {
+            return Err("desync: fake sequence range would overlap server stream".into());
+        }
+        if p.mods.is_some_and(|m| m.seq != 0) {
+            return Err("desync: exact sequence modifiers require Fake=false".into());
+        }
+        info.seq = s
+            .send_next
+            .wrapping_sub(len as u32)
+            .wrapping_add(p.offset as u32);
+    }
+    for f in p.fooling.split(['_', ',', '+']).filter(|f| !f.is_empty()) {
+        match f {
+            "none" | "badseq" | "datanoack" | "hopbyhop" | "destopt" | "ipfrag" => {}
+            "badsum" => info.corrupt = true,
+            "badack" => info.ack = info.ack.wrapping_sub(0x7fffffff),
+            "md5" => info.options.extend_from_slice(&md5_option()),
+            "ts" | "badtimestamp" => {
+                if !s.timestamps {
+                    return Err(
+                        "desync: timestamp fooling requires negotiated TCP timestamps".into(),
+                    );
+                }
+                if let Some(i) = option_at(&info.options, 8) {
+                    info.options[i + 2..i + 6].fill(0);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "desync: unknown fooling {}",
+                    super::options::go_quote(other)
+                ));
+            }
+        }
     }
     if let Some(m) = p.mods {
         info.seq = info.seq.wrapping_add(m.seq as i32 as u32);
@@ -184,6 +237,12 @@ fn build(src: SocketAddr, dst: SocketAddr, info: &Info, p: &RawPacket, rng: Rng)
     f[t + 20 + info.options.len()..].copy_from_slice(&p.payload);
     if p.ttl > 0 {
         f[if v4 { 8 } else { 7 }] = p.ttl;
+    }
+    if p.window > 0 {
+        f[t + 14..t + 16].copy_from_slice(&p.window.to_be_bytes());
+    }
+    if p.fooling.contains("datanoack") {
+        f[t + 13] &= !0x10;
     }
     if p.urgent {
         f[t + 13] |= 0x20;
@@ -356,16 +415,28 @@ pub fn frames(
         return Err("desync: empty raw payload".into());
     }
     let ip_size = if path.src.is_ipv4() { 20 } else { 40 };
+    let ext_fooling = p.fooling.contains("hopbyhop") || p.fooling.contains("destopt");
     let mut max_payload: i64 = 1120;
     if path.mtu > 0 {
-        let ext = if p.ipv6_ext.is_empty() { 0 } else { 24 };
+        let ext = if !p.ipv6_ext.is_empty() {
+            24
+        } else if ext_fooling && ip_size == 40 {
+            8
+        } else {
+            0
+        };
         max_payload = max_payload.min(path.mtu as i64 - ip_size - 60 - ext);
     }
     if max_payload < 1 {
         return Err("desync: route MTU too small for TCP".into());
     }
     let max_payload = max_payload as usize;
-    if p.fragment == 0 && p.payload.len() > max_payload {
+    if p.fake && p.fake_length == 0 {
+        let mut p = p.clone();
+        p.fake_length = p.payload.len();
+        return frames(&p, path, seq, rng, next_id);
+    }
+    if p.fragment == 0 && !p.fooling.contains("ipfrag") && p.payload.len() > max_payload {
         let urgent = if p.urgent && p.urgent_pointer == 0 {
             p.payload.len()
         } else {
@@ -396,7 +467,21 @@ pub fn frames(
     if !p.ipv6_ext.is_empty() {
         frame = add_ipv6_ext(&frame, &p.ipv6_ext)?;
     }
+    if ext_fooling {
+        if ip_size != 40 {
+            return Err("desync: IPv6 extension fooling needs IPv6 destination".into());
+        }
+        let kind = if p.fooling.contains("destopt") {
+            "destopt"
+        } else {
+            "hopbyhop"
+        };
+        frame = add_ipv6_ext(&frame, kind)?;
+    }
     let mut size = p.fragment;
+    if size == 0 && p.fooling.contains("ipfrag") {
+        size = 48;
+    }
     if size > 0 && path.mtu > 0 {
         let mut overhead = ip_size as usize;
         if overhead == 40 {

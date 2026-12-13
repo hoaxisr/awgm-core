@@ -361,6 +361,28 @@ impl Session {
         result
     }
 
+    pub fn queue_prefix(&mut self, payload: &[u8]) -> Result<usize, String> {
+        self.prepare(false)?;
+        let fd = self.tcp;
+        if repair(fd, true).is_err() {
+            return Ok(0);
+        }
+        let mut queued = 0usize;
+        if setopt(fd, libc::IPPROTO_TCP, libc::TCP_REPAIR_QUEUE, SEND_QUEUE).is_ok() {
+            while queued < payload.len() {
+                let chunk = &payload[queued..];
+                // SAFETY: fd is the live TCP socket; chunk is a valid slice.
+                let n = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+                if n <= 0 {
+                    break;
+                }
+                queued += n as usize;
+            }
+        }
+        repair(fd, false).map_err(|_| errno("desync: leave TCP_REPAIR"))?;
+        Ok(queued)
+    }
+
     pub fn send(&mut self, p: &RawPacket) -> Result<(), String> {
         self.prepare(false)?;
         let frames = frame::frames(p, &self.path, &self.seq, &mut os_rng, &mut || {

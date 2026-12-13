@@ -392,7 +392,7 @@ impl Learner {
     }
 }
 
-fn go_is_domain_name(s: &str) -> bool {
+pub fn is_domain_name(s: &str) -> bool {
     if s == "." {
         return true;
     }
@@ -460,7 +460,7 @@ pub fn control_keys(host: &str, generation: u64) -> Result<Vec<String>, String> 
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return Ok(destination_keys(Dest::Ip(ip), port, generation));
     }
-    if name.is_empty() || !go_is_domain_name(name) {
+    if name.is_empty() || !is_domain_name(name) {
         return Err("host must be a hostname or IP with an optional port".into());
     }
     let lower = name.to_ascii_lowercase();

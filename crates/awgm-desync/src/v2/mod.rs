@@ -10,6 +10,7 @@ pub mod presets;
 pub mod raw;
 pub mod tcp;
 pub mod udp;
+pub mod udp_learn;
 
 use gojson::J;
 use options::{DErr, Options};

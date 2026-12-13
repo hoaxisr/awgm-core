@@ -29,6 +29,67 @@ pub struct Score {
     pub banned_until: Option<SystemTime>,
     pub last_failure: Option<SystemTime>,
     pub last_success: Option<SystemTime>,
+    pub quic: Option<Box<Score>>,
+    pub stun: Option<Box<Score>>,
+    pub discord: Option<Box<Score>>,
+    pub quic_last_failure: Option<SystemTime>,
+    pub quic_last_success: Option<SystemTime>,
+}
+
+impl Score {
+    fn slot(&self, protocol: &str) -> Option<&Option<Box<Score>>> {
+        match protocol {
+            "quic" => Some(&self.quic),
+            "stun" => Some(&self.stun),
+            "discord" => Some(&self.discord),
+            _ => None,
+        }
+    }
+
+    pub fn for_protocol(&self, protocol: &str) -> Score {
+        if protocol.is_empty() {
+            return self.clone();
+        }
+        if let Some(Some(p)) = self.slot(protocol) {
+            return Score {
+                success: p.success,
+                failure: p.failure,
+                latency_ms: p.latency_ms,
+                consecutive_failures: p.consecutive_failures,
+                banned_until: p.banned_until,
+                last_failure: p.last_failure,
+                last_success: p.last_success,
+                ..Score::default()
+            };
+        }
+        let mut r = Score::default();
+        if protocol == "quic" {
+            r.last_failure = self.quic_last_failure;
+            r.last_success = self.quic_last_success;
+            r.failure = u64::from(r.last_failure.is_some());
+            r.success = u64::from(r.last_success.is_some());
+        }
+        r
+    }
+
+    fn set_protocol(&mut self, protocol: &str, v: &Score) {
+        let p = Box::new(Score {
+            success: v.success,
+            failure: v.failure,
+            latency_ms: v.latency_ms,
+            consecutive_failures: v.consecutive_failures,
+            banned_until: v.banned_until,
+            last_failure: v.last_failure,
+            last_success: v.last_success,
+            ..Score::default()
+        });
+        match protocol {
+            "quic" => self.quic = Some(p),
+            "stun" => self.stun = Some(p),
+            "discord" => self.discord = Some(p),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +259,200 @@ pub fn catalog(o: &Options) -> Vec<Options> {
     out
 }
 
+pub fn udp_catalog(o: &Options) -> Vec<Options> {
+    let mut out: Vec<Options> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |profiles: &[Profile]| {
+        let c = Options {
+            profiles: Some(
+                profiles
+                    .iter()
+                    .filter(|p| p.network == "udp")
+                    .cloned()
+                    .collect(),
+            ),
+            detour: o.detour.clone(),
+            ..Options::default()
+        };
+        if options::validate_engine(&c).is_ok() && seen.insert(strategy_id(&c)) {
+            out.push(c);
+        }
+    };
+    add(o.profiles.as_deref().unwrap_or(&[]));
+    let stage = |blob: &str, ttl: i64, repeats: i64| options::Stage {
+        kind: "fake".into(),
+        blob: blob.into(),
+        ip_ttl: ttl,
+        repeats,
+        ..options::Stage::default()
+    };
+    for recipe in 0..6i64 {
+        let blob = match recipe {
+            2 => "quic_initial_v2",
+            1 | 4 | 5 => "udp_opaque",
+            _ => "quic_initial",
+        };
+        let mut stages = Vec::new();
+        if recipe == 4 {
+            stages.extend((2..=5).map(|ttl| stage(blob, ttl, 2)));
+        } else {
+            let mut fake = stage(blob, 2 + recipe % 3, 2 + recipe);
+            if blob != "udp_opaque" {
+                fake.sni_pool = Some(
+                    ["www.google.com", "fonts.googleapis.com", "dl.google.com"]
+                        .map(String::from)
+                        .to_vec(),
+                );
+            }
+            stages.push(fake);
+        }
+        if recipe == 1 || recipe == 5 {
+            stages.push(options::Stage {
+                kind: "udplen".into(),
+                increment: 16 + recipe * 4,
+                ..options::Stage::default()
+            });
+        }
+        add(&[Profile {
+            name: format!("udp-{recipe}"),
+            network: "udp".into(),
+            payload: Some(
+                ["quic_initial", "stun", "discord_ip_discovery"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            stages: Some(stages),
+            ..Profile::default()
+        }]);
+    }
+    for p in o
+        .adaptive
+        .as_ref()
+        .and_then(|a| a.programs.as_deref())
+        .unwrap_or(&[])
+    {
+        add(p.profiles.as_deref().unwrap_or(&[]));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyKey {
+    pub kind: &'static str,
+    pub id: Vec<u8>,
+    pub method: u16,
+}
+
+fn quic_reply_ids(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    if b.len() < 7 || b[0] & 0x80 == 0 {
+        return None;
+    }
+    let n = usize::from(b[5]);
+    if n > 20 || 6 + n >= b.len() {
+        return None;
+    }
+    let dst = &b[6..6 + n];
+    let p = 6 + n;
+    let n = usize::from(b[p]);
+    if n > 20 || p + 1 + n > b.len() {
+        return None;
+    }
+    Some((dst, &b[p + 1..p + 1 + n]))
+}
+
+pub fn established_quic_packet(b: &[u8]) -> bool {
+    if b.is_empty() || b[0] & 0x40 == 0 {
+        return false;
+    }
+    if b[0] & 0x80 == 0 {
+        return true;
+    }
+    if quic_reply_ids(b).is_none() {
+        return false;
+    }
+    matches!(
+        u32::from_be_bytes([b[1], b[2], b[3], b[4]]),
+        1 | 0x6b33_43cf | 0xff00_001d
+    )
+}
+
+fn be16(b: &[u8], i: usize) -> u16 {
+    u16::from_be_bytes([b[i], b[i + 1]])
+}
+
+fn stun_shape(b: &[u8]) -> bool {
+    b.len() >= 20
+        && b[0] & 0xc0 == 0
+        && u32::from_be_bytes([b[4], b[5], b[6], b[7]]) == 0x2112_a442
+        && usize::from(be16(b, 2)) + 20 == b.len()
+}
+
+pub fn request_key(b: &[u8]) -> Option<ReplyKey> {
+    if super::udp::quic_initial(b) {
+        let (_, src) = quic_reply_ids(b)?;
+        return Some(ReplyKey {
+            kind: "quic",
+            id: src.to_vec(),
+            method: 0,
+        });
+    }
+    if stun_shape(b) && be16(b, 0) & 0x0110 == 0 {
+        return Some(ReplyKey {
+            kind: "stun",
+            id: b[8..20].to_vec(),
+            method: be16(b, 0) & 0x3eef,
+        });
+    }
+    if b.len() == 74 && be16(b, 0) == 1 && be16(b, 2) == 70 {
+        return Some(ReplyKey {
+            kind: "discord",
+            id: b[4..8].to_vec(),
+            method: 0,
+        });
+    }
+    None
+}
+
+impl ReplyKey {
+    pub fn matches(&self, b: &[u8]) -> bool {
+        match self.kind {
+            "stun" => {
+                stun_shape(b) && {
+                    let typ = be16(b, 0);
+                    typ & 0x0100 != 0 && typ & 0x3eef == self.method && b[8..20] == self.id[..]
+                }
+            }
+            "discord" => {
+                b.len() == 74 && be16(b, 0) == 2 && be16(b, 2) == 70 && b[4..8] == self.id[..]
+            }
+            "quic" => {
+                if b.is_empty() {
+                    return false;
+                }
+                if b[0] & 0x80 != 0 {
+                    return quic_reply_ids(b).is_some_and(|(d, _)| d == &self.id[..]);
+                }
+                b[0] & 0x40 != 0
+                    && b.len() >= 1 + self.id.len() + 17
+                    && b[1..1 + self.id.len()] == self.id[..]
+            }
+            _ => false,
+        }
+    }
+
+    pub fn error_response(&self, b: &[u8]) -> bool {
+        self.kind == "stun" && b.len() >= 2 && b[1] & 0x10 != 0
+    }
+}
+
+pub fn expects_reply(b: &[u8]) -> bool {
+    match super::udp::udp_payload_type(b) {
+        "quic_initial" | "discord_ip_discovery" => true,
+        "stun" => be16(b, 0) & 0x0110 == 0,
+        _ => false,
+    }
+}
+
 fn parent_domain(host: &str) -> Option<String> {
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
@@ -304,8 +559,15 @@ fn update_score(s: &mut Score, outcome: Outcome, latency: Duration, now: SystemT
 
 impl Learner {
     pub fn new(o: &Options) -> Self {
+        Self::with_catalog(o, catalog(o))
+    }
+
+    pub fn new_udp(o: &Options) -> Self {
+        Self::with_catalog(o, udp_catalog(o))
+    }
+
+    fn with_catalog(o: &Options, catalog: Vec<Options>) -> Self {
         let a = o.adaptive.clone().unwrap_or_default();
-        let catalog = catalog(o);
         Self {
             limits: Limits {
                 max_attempts: a.max_attempts.max(1) as usize,
@@ -384,6 +646,15 @@ impl Learner {
     }
 
     pub fn weights(&self, keys: &[String], now: SystemTime) -> Result<Vec<f64>, usize> {
+        self.weights_for(keys, now, "")
+    }
+
+    pub fn weights_for(
+        &self,
+        keys: &[String],
+        now: SystemTime,
+        protocol: &str,
+    ) -> Result<Vec<f64>, usize> {
         let mut s = self.lock();
         self.prune(&mut s, now);
         let first = s.entries.get(&keys[0]);
@@ -395,9 +666,10 @@ impl Learner {
         let mut latest: Option<(&str, SystemTime)> = None;
         if let Some(e) = first {
             for (id, sc) in &e.strategies {
+                let sc = sc.for_protocol(protocol);
                 if after(sc.last_success, latest.map(|l| l.1))
                     && after(sc.last_success, sc.last_failure)
-                    && !banned(sc, now)
+                    && !banned(&sc, now)
                 {
                     latest = sc.last_success.map(|t| (id.as_str(), t));
                 }
@@ -406,7 +678,7 @@ impl Learner {
         let weight = |id: &str| -> f64 {
             if first
                 .and_then(|e| e.strategies.get(id))
-                .is_some_and(|sc| banned(sc, now))
+                .is_some_and(|sc| banned(&sc.for_protocol(protocol), now))
             {
                 return -1.0;
             }
@@ -420,6 +692,7 @@ impl Learner {
                 let Some(sc) = e.strategies.get(id) else {
                     continue;
                 };
+                let sc = sc.for_protocol(protocol);
                 if i > 0 && !key.starts_with("global") && (e.hosts.len() < 3 || sc.success < 8) {
                     continue;
                 }
@@ -434,7 +707,17 @@ impl Learner {
     }
 
     pub fn ranked(&self, keys: &[String], limit: usize, now: SystemTime) -> Vec<usize> {
-        let weights = match self.weights(keys, now) {
+        self.ranked_for(keys, limit, now, "")
+    }
+
+    pub fn ranked_for(
+        &self,
+        keys: &[String],
+        limit: usize,
+        now: SystemTime,
+        protocol: &str,
+    ) -> Vec<usize> {
+        let weights = match self.weights_for(keys, now, protocol) {
             Ok(w) => w,
             Err(pinned) => return vec![pinned],
         };
@@ -463,6 +746,20 @@ impl Learner {
         latency: Duration,
         now: SystemTime,
     ) {
+        self.record_for(keys, id, reason, outcome, latency, now, "");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_for(
+        &self,
+        keys: &[String],
+        id: &str,
+        reason: &str,
+        outcome: Outcome,
+        latency: Duration,
+        now: SystemTime,
+        protocol: &str,
+    ) {
         let mut s = self.lock();
         if s.closed {
             return;
@@ -475,7 +772,19 @@ impl Learner {
                 pinned: String::new(),
             });
             let sc = e.strategies.entry(id.into()).or_default();
+            if !protocol.is_empty() {
+                let mut p = sc.for_protocol(protocol);
+                update_score(&mut p, outcome, latency, now);
+                sc.set_protocol(protocol, &p);
+            }
             update_score(sc, outcome, latency, now);
+            if protocol == "quic" {
+                match outcome {
+                    Outcome::Verified => sc.quic_last_success = Some(now),
+                    Outcome::Failure => sc.quic_last_failure = Some(now),
+                    _ => {}
+                }
+            }
             sc.last_reason = reason.into();
             e.updated = now;
             if e.hosts.len() < 8 && !e.hosts.contains(&keys[0]) {

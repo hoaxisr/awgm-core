@@ -498,10 +498,11 @@ impl AutoGroupOutbound {
                 Ok(ob) => ob,
                 Err(e) => {
                     log::debug!(
-                        "group '{}' skipping unresolvable member '{}': {e:#}",
+                        "group '{}' unresolvable member '{}': {e:#}",
                         self.tag,
                         member_tag
                     );
+                    results.push((member_tag, Err(e)));
                     continue;
                 }
             };
@@ -675,31 +676,31 @@ impl Outbound for AutoGroupOutbound {
                 .unwrap_or_else(|e| e.into_inner())
                 .selected
                 .clone();
-            let primary_ob = resolve_immediate_member(&self.tag, &primary, &self.resolver)?;
-            match dial_tcp_next_hop(primary_ob, target).await {
-                Ok(stream) => {
-                    self.record_success(&primary);
-                    Ok(stream)
-                }
-                Err(first_err) => {
-                    self.record_failure(&primary);
-                    if let Some(backup) = self.pick_backup_candidate(&[&primary], false)
-                        && let Ok(backup_ob) =
-                            resolve_immediate_member(&self.tag, &backup, &self.resolver)
-                    {
-                        match dial_tcp_next_hop(backup_ob, target).await {
-                            Ok(stream) => {
-                                self.record_success(&backup);
-                                return Ok(stream);
-                            }
-                            Err(_) => {
-                                self.record_failure(&backup);
-                            }
-                        }
+            let first_err = match resolve_immediate_member(&self.tag, &primary, &self.resolver) {
+                Ok(primary_ob) => match dial_tcp_next_hop(primary_ob, target).await {
+                    Ok(stream) => {
+                        self.record_success(&primary);
+                        return Ok(stream);
                     }
-                    Err(first_err)
+                    Err(err) => err,
+                },
+                Err(err) => err,
+            };
+            self.record_failure(&primary);
+            if let Some(backup) = self.pick_backup_candidate(&[&primary], false)
+                && let Ok(backup_ob) = resolve_immediate_member(&self.tag, &backup, &self.resolver)
+            {
+                match dial_tcp_next_hop(backup_ob, target).await {
+                    Ok(stream) => {
+                        self.record_success(&backup);
+                        return Ok(stream);
+                    }
+                    Err(_) => {
+                        self.record_failure(&backup);
+                    }
                 }
             }
+            Err(first_err)
         })
     }
 
@@ -714,33 +715,37 @@ impl Outbound for AutoGroupOutbound {
                 .unwrap_or_else(|e| e.into_inner())
                 .selected
                 .clone();
-            let primary_ob = resolve_immediate_member(&self.tag, &primary, &self.resolver)?;
-            if primary_ob.supports_udp() {
-                match dial_udp_next_hop(primary_ob, target).await {
-                    Ok(pkt) => {
-                        self.record_success(&primary);
-                        return Ok(pkt);
-                    }
-                    Err(first_err) => {
-                        self.record_failure(&primary);
-                        if let Some(backup) = self.pick_backup_candidate(&[&primary], true)
-                            && let Ok(backup_ob) =
-                                resolve_immediate_member(&self.tag, &backup, &self.resolver)
-                            && backup_ob.supports_udp()
-                        {
-                            match dial_udp_next_hop(backup_ob, target).await {
-                                Ok(pkt) => {
-                                    self.record_success(&backup);
-                                    return Ok(pkt);
-                                }
-                                Err(_) => {
-                                    self.record_failure(&backup);
-                                }
-                            }
+            let primary_err = match resolve_immediate_member(&self.tag, &primary, &self.resolver) {
+                Ok(primary_ob) if primary_ob.supports_udp() => {
+                    match dial_udp_next_hop(primary_ob, target).await {
+                        Ok(pkt) => {
+                            self.record_success(&primary);
+                            return Ok(pkt);
                         }
-                        return Err(first_err);
+                        Err(err) => Some(err),
                     }
                 }
+                Ok(_) => None,
+                Err(err) => Some(err),
+            };
+            if let Some(first_err) = primary_err {
+                self.record_failure(&primary);
+                if let Some(backup) = self.pick_backup_candidate(&[&primary], true)
+                    && let Ok(backup_ob) =
+                        resolve_immediate_member(&self.tag, &backup, &self.resolver)
+                    && backup_ob.supports_udp()
+                {
+                    match dial_udp_next_hop(backup_ob, target).await {
+                        Ok(pkt) => {
+                            self.record_success(&backup);
+                            return Ok(pkt);
+                        }
+                        Err(_) => {
+                            self.record_failure(&backup);
+                        }
+                    }
+                }
+                return Err(first_err);
             }
 
             // Selected primary is statically TCP-only: never poison TCP selection.

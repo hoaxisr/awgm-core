@@ -190,6 +190,8 @@ impl Outbound for TrojanOutbound {
     }
 }
 
+const MAX_TROJAN_INITIAL_BUNDLE: usize = 16_384;
+
 /// Trojan TCP stream: bundles Trojan auth + destination header with the first write
 /// (or flushes header on `poll_flush` for server-speaks-first protocols).
 struct TrojanTcpStream<S> {
@@ -197,6 +199,7 @@ struct TrojanTcpStream<S> {
     pending_req: Option<Zeroizing<Vec<u8>>>,
     tx_buf: Vec<u8>,
     tx_pos: usize,
+    write_failed: bool,
 }
 
 impl<S> Drop for TrojanTcpStream<S> {
@@ -216,6 +219,7 @@ impl<S> TrojanTcpStream<S> {
             },
             tx_buf: Vec::new(),
             tx_pos: 0,
+            write_failed: false,
         }
     }
 
@@ -223,6 +227,12 @@ impl<S> TrojanTcpStream<S> {
         self.tx_buf.zeroize();
         self.tx_buf = Vec::new();
         self.tx_pos = 0;
+    }
+
+    fn mark_write_failed(&mut self) {
+        self.write_failed = true;
+        self.pending_req = None;
+        self.release_tx_buf();
     }
 }
 
@@ -243,11 +253,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Trojan stream write closed after fatal error",
+            )));
+        }
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "Trojan inner stream closed",
@@ -261,14 +284,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
         }
 
         if let Some(hdr) = this.pending_req.take() {
-            this.tx_buf.reserve_exact(hdr.len() + buf.len());
+            let take = buf.len().min(MAX_TROJAN_INITIAL_BUNDLE);
+            this.tx_buf.reserve_exact(hdr.len() + take);
             this.tx_buf.extend_from_slice(&hdr);
-            this.tx_buf.extend_from_slice(buf);
+            this.tx_buf.extend_from_slice(&buf[..take]);
             while this.tx_pos < this.tx_buf.len() {
                 match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                     Poll::Pending => break,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
+                    Poll::Ready(Err(e)) => {
+                        this.mark_write_failed();
+                        return Poll::Ready(Err(e));
+                    }
                     Poll::Ready(Ok(0)) => {
+                        this.mark_write_failed();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::WriteZero,
                             "Trojan inner stream closed",
@@ -280,7 +309,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
             if this.tx_pos == this.tx_buf.len() {
                 this.release_tx_buf();
             }
-            return Poll::Ready(Ok(buf.len()));
+            return Poll::Ready(Ok(take));
         }
 
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -288,14 +317,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Trojan stream write closed after fatal error",
+            )));
+        }
         if let Some(hdr) = this.pending_req.take() {
             this.tx_buf.extend_from_slice(&hdr);
         }
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "Trojan inner stream closed",

@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -33,12 +33,60 @@ use crate::transport::{
 
 const HY2_FRAME_TCP: u64 = 0x401;
 const HY2_AUTH_OK_STATUS: u16 = 233;
+#[cfg(target_pointer_width = "64")]
 const MAX_RASM_ENTRIES: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_RASM_ENTRIES: usize = 16;
 const MAX_UDP_REASSEMBLED_LEN: usize = 65_535;
+#[cfg(target_pointer_width = "64")]
+const HY2_UDP_CHAN_CAP: usize = 128;
+#[cfg(not(target_pointer_width = "64"))]
+const HY2_UDP_CHAN_CAP: usize = 32;
+#[cfg(target_pointer_width = "64")]
+const HY2_UDP_MAX_QUEUED_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const HY2_UDP_MAX_QUEUED_BYTES: usize = 256 * 1024;
+
+struct Hy2UdpRxPkt {
+    data: Vec<u8>,
+    addr: TargetAddr,
+    reserved: usize,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Drop for Hy2UdpRxPkt {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.queued.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+fn try_reserve_udp_bytes(queued: &AtomicUsize, len: usize) -> bool {
+    let mut cur = queued.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > HY2_UDP_MAX_QUEUED_BYTES {
+            return false;
+        }
+        match queued.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Hy2UdpSessionTx {
+    tx: mpsc::Sender<Hy2UdpRxPkt>,
+    queued_bytes: Arc<AtomicUsize>,
+}
 
 struct Hy2UdpDemux {
     closed: bool,
-    sessions: HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>,
+    sessions: HashMap<u32, Hy2UdpSessionTx>,
 }
 
 type UdpDemuxMap = Arc<RwLock<Hy2UdpDemux>>;
@@ -70,6 +118,7 @@ struct Hy2Session {
 
 impl Drop for Hy2Session {
     fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"");
         self.demux_task.abort();
     }
 }
@@ -82,9 +131,11 @@ impl Hysteria2Outbound {
         let host = cfg
             .server
             .as_deref()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?;
         let port = cfg
             .server_port
+            .filter(|&p| p != 0)
             .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server_port", cfg.tag))?;
         let password = cfg.password.clone().unwrap_or_default();
         let sni = cfg
@@ -98,13 +149,29 @@ impl Hysteria2Outbound {
             .to_string();
         let (quic_crypto, dynamic_ech) =
             build_outbound_quic_crypto(cfg.tls.as_ref(), &sni, &["h3".to_string()], None, None)?;
-        let salamander_psk = cfg.obfs.as_ref().and_then(|o| {
-            if o.obfs_type.eq_ignore_ascii_case("salamander") && !o.password.is_empty() {
-                Some(o.password.as_bytes().to_vec())
-            } else {
-                None
+        let salamander_psk = match cfg.obfs.as_ref() {
+            None => None,
+            Some(o) => {
+                let kind = o.obfs_type.trim();
+                if kind.is_empty() {
+                    None
+                } else if kind.eq_ignore_ascii_case("salamander") {
+                    if o.password.is_empty() {
+                        bail!(
+                            "hysteria2 '{}' salamander obfs requires non-empty password",
+                            cfg.tag
+                        );
+                    }
+                    Some(o.password.as_bytes().to_vec())
+                } else {
+                    bail!(
+                        "hysteria2 '{}' unsupported obfs type '{}'",
+                        cfg.tag,
+                        o.obfs_type
+                    );
+                }
             }
-        });
+        };
         let down_bps = cfg.down_mbps.unwrap_or(0).saturating_mul(125_000);
 
         Ok(Self {
@@ -177,11 +244,36 @@ impl Hysteria2Outbound {
         quic_crypto: ResolvedQuicCrypto,
         epoch: u32,
     ) -> Result<Hy2Session> {
+        #[cfg(target_pointer_width = "64")]
+        const HY2_STREAM_RECV_WINDOW: u32 = 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const HY2_STREAM_RECV_WINDOW: u32 = 512 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const HY2_CONN_RECV_WINDOW: u32 = 4 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const HY2_CONN_RECV_WINDOW: u32 = 2 * 1024 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const HY2_SEND_WINDOW: u64 = 4 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const HY2_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const HY2_DGRAM_BUF: usize = 2 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const HY2_DGRAM_BUF: usize = 512 * 1024;
+
         let mut transport = TransportConfig::default();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams(4u32.into());
+        transport.stream_receive_window(HY2_STREAM_RECV_WINDOW.into());
+        transport.receive_window(HY2_CONN_RECV_WINDOW.into());
+        transport.send_window(HY2_SEND_WINDOW);
+        transport.datagram_receive_buffer_size(Some(HY2_DGRAM_BUF));
+        transport.datagram_send_buffer_size(HY2_DGRAM_BUF);
         let transport = Arc::new(transport);
         let label = format!("hysteria2 '{}'", self.tag);
 
@@ -317,6 +409,17 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                 continue;
             }
             let sid = u32::from_be_bytes([dg[0], dg[1], dg[2], dg[3]]);
+            let session_tx = {
+                demux
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get(&sid)
+                    .cloned()
+            };
+            let Some(session_tx) = session_tx else {
+                continue;
+            };
             let pkt_id = u16::from_be_bytes([dg[4], dg[5]]);
             let frag_id = dg[6];
             let frag_count = dg[7];
@@ -350,17 +453,23 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                 Some((payload.to_vec(), target))
             } else {
                 let now = Instant::now();
-                if rasm.len() >= MAX_RASM_ENTRIES {
-                    rasm.retain(|_, e| now.duration_since(e.created) < Duration::from_secs(5));
-                    if rasm.len() >= MAX_RASM_ENTRIES {
-                        rasm.clear();
-                    }
-                }
                 let replace_stale = rasm.get(&(sid, pkt_id)).is_some_and(|e| {
-                    now.duration_since(e.created) >= Duration::from_secs(5) || e.count != frag_count
+                    now.saturating_duration_since(e.created) >= Duration::from_secs(5)
+                        || e.count != frag_count
                 });
                 if replace_stale {
                     rasm.remove(&(sid, pkt_id));
+                }
+                if !rasm.contains_key(&(sid, pkt_id)) && rasm.len() >= MAX_RASM_ENTRIES {
+                    rasm.retain(|_, e| {
+                        now.saturating_duration_since(e.created) < Duration::from_secs(5)
+                    });
+                    if rasm.len() >= MAX_RASM_ENTRIES
+                        && let Some(oldest_key) =
+                            rasm.iter().min_by_key(|(_, e)| e.created).map(|(k, _)| *k)
+                    {
+                        rasm.remove(&oldest_key);
+                    }
                 }
                 let entry = rasm.entry((sid, pkt_id)).or_insert_with(|| RasmEntry {
                     created: now,
@@ -370,36 +479,41 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                     addr: target.clone(),
                     parts: vec![None; frag_count as usize],
                 });
-                if entry.count == frag_count
-                    && (frag_id as usize) < entry.parts.len()
-                    && entry.parts[frag_id as usize].is_none()
-                    && entry.total_len.saturating_add(payload.len()) <= MAX_UDP_REASSEMBLED_LEN
-                {
+                if entry.count != frag_count || (frag_id as usize) >= entry.parts.len() {
+                    None
+                } else if entry.parts[frag_id as usize].is_some() {
+                    // Ignore duplicate/retransmitted fragment without aborting in-progress reassembly.
+                    None
+                } else if entry.total_len.saturating_add(payload.len()) > MAX_UDP_REASSEMBLED_LEN {
+                    rasm.remove(&(sid, pkt_id));
+                    None
+                } else {
                     entry.total_len += payload.len();
                     entry.parts[frag_id as usize] = Some(payload.to_vec());
                     entry.received += 1;
-                }
-                if entry.received == entry.count {
-                    let done = rasm.remove(&(sid, pkt_id)).unwrap();
-                    let mut assembled = Vec::with_capacity(done.total_len);
-                    for p in done.parts.into_iter().flatten() {
-                        assembled.extend_from_slice(&p);
+                    if entry.received == entry.count {
+                        let done = rasm.remove(&(sid, pkt_id)).unwrap();
+                        let mut assembled = Vec::with_capacity(done.total_len);
+                        for p in done.parts.into_iter().flatten() {
+                            assembled.extend_from_slice(&p);
+                        }
+                        Some((assembled, done.addr))
+                    } else {
+                        None
                     }
-                    Some((assembled, done.addr))
-                } else {
-                    None
                 }
             };
 
-            if let Some(pkt) = complete {
-                let tx_opt = demux
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sessions
-                    .get(&sid)
-                    .cloned();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.try_send(pkt);
+            if let Some((data, addr)) = complete {
+                let dlen = data.len();
+                if dlen == 0 || try_reserve_udp_bytes(&session_tx.queued_bytes, dlen) {
+                    let pkt = Hy2UdpRxPkt {
+                        data,
+                        addr,
+                        reserved: dlen,
+                        queued: Arc::clone(&session_tx.queued_bytes),
+                    };
+                    let _ = session_tx.tx.try_send(pkt);
                 }
             }
         }
@@ -572,13 +686,17 @@ impl Outbound for Hysteria2Outbound {
                     bail!("hysteria2 '{}' server disabled UDP relay", self.tag);
                 }
                 let sid = self.next_udp_sid.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = mpsc::channel(128);
+                let (tx, rx) = mpsc::channel(HY2_UDP_CHAN_CAP);
+                let session_tx = Hy2UdpSessionTx {
+                    tx,
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                };
                 let registered = {
                     let mut guard = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
                     if guard.closed || sess.conn.close_reason().is_some() {
                         false
                     } else {
-                        guard.sessions.insert(sid, tx);
+                        guard.sessions.insert(sid, session_tx);
                         true
                     }
                 };
@@ -696,7 +814,7 @@ struct Hy2UdpStream {
     sess: Arc<Hy2Session>,
     session_id: u32,
     next_pkt_id: AtomicU16,
-    rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    rx: Mutex<mpsc::Receiver<Hy2UdpRxPkt>>,
 }
 
 impl Drop for Hy2UdpStream {
@@ -775,13 +893,13 @@ impl PacketStream for Hy2UdpStream {
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut rx = self.rx.lock().await;
-            let (data, addr) = rx
+            let pkt = rx
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionReset, "HY2 UDP closed"))?;
-            let n = data.len().min(buf.len());
-            buf[..n].copy_from_slice(&data[..n]);
-            Ok((n, addr))
+            let n = pkt.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt.data[..n]);
+            Ok((n, pkt.addr.clone()))
         })
     }
 }

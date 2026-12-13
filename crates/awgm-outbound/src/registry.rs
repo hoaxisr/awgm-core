@@ -75,6 +75,12 @@ pub struct OutboundRegistry {
     cache_save_lock: std::sync::Mutex<()>,
 }
 
+impl Drop for OutboundRegistry {
+    fn drop(&mut self) {
+        self.map.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 impl OutboundLookup for OutboundRegistry {
     fn get_outbound(&self, tag: &str) -> Option<OutboundRef> {
         self.get(tag)
@@ -88,8 +94,9 @@ impl OutboundRegistry {
         let mut map = HashMap::with_capacity(entries.len());
         let mut order = Vec::with_capacity(entries.len());
         for (tag, ob) in entries {
-            order.push(tag.clone());
-            map.insert(tag, ob);
+            if map.insert(tag.clone(), ob).is_none() {
+                order.push(tag);
+            }
         }
         Arc::new(Self {
             map: Arc::new(RwLock::new(map)),
@@ -126,10 +133,27 @@ impl OutboundRegistry {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let map: Arc<RwLock<HashMap<String, OutboundRef>>> = Arc::new(RwLock::new(HashMap::new()));
+        struct MapClearGuard {
+            map: Arc<RwLock<HashMap<String, OutboundRef>>>,
+            armed: bool,
+        }
+        impl Drop for MapClearGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.map.write().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+            }
+        }
+        let mut map_guard = MapClearGuard {
+            map: Arc::clone(&map),
+            armed: true,
+        };
         let history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let domain_resolver: DomainResolverSlot = Arc::new(RwLock::new(None));
         let mut order = Vec::with_capacity(cfg.outbounds.len() + cfg.endpoints.len());
+        let mut seen_tags =
+            std::collections::HashSet::with_capacity(cfg.outbounds.len() + cfg.endpoints.len());
         let mut auto_groups = Vec::new();
         let mut local_dial_opts = HashMap::new();
         #[cfg(feature = "desync")]
@@ -137,6 +161,9 @@ impl OutboundRegistry {
 
         // Pass 1a: instantiate top-level sing-box 1.11+ endpoints (`wireguard`, `awg`, `masque`)
         for ep in &cfg.endpoints {
+            if !seen_tags.insert(ep.tag.clone()) {
+                bail!("duplicate outbound/endpoint tag '{}'", ep.tag);
+            }
             order.push(ep.tag.clone());
             let detour = ep
                 .detour
@@ -172,7 +199,8 @@ impl OutboundRegistry {
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
                     Duration::from_secs(10),
-                ),
+                )
+                .clamp(Duration::from_millis(100), Duration::from_secs(300)),
                 tcp_user_timeout: None,
                 tcp_fast_open: ep.tcp_fast_open,
                 detour,
@@ -191,6 +219,9 @@ impl OutboundRegistry {
 
         // Pass 1b: instantiate leaf outbounds
         for ob in &cfg.outbounds {
+            if !seen_tags.insert(ob.tag.clone()) {
+                bail!("duplicate outbound/endpoint tag '{}'", ob.tag);
+            }
             order.push(ob.tag.clone());
             let detour = ob
                 .detour
@@ -226,7 +257,8 @@ impl OutboundRegistry {
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
                     Duration::from_secs(10),
-                ),
+                )
+                .clamp(Duration::from_millis(100), Duration::from_secs(300)),
                 tcp_user_timeout: None,
                 tcp_fast_open: ob.tcp_fast_open,
                 detour,
@@ -334,16 +366,26 @@ impl OutboundRegistry {
             && let Ok(saved) =
                 serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
         {
-            let guard = map.read().unwrap_or_else(|e| e.into_inner());
-            for (group_tag, member) in saved {
-                if let Some(ob) = guard.get(&group_tag)
-                    && ob.kind().eq_ignore_ascii_case("Selector")
-                {
-                    let _ = ob.select(&member);
-                }
+            let to_restore: Vec<(OutboundRef, String)> = {
+                let guard = map.read().unwrap_or_else(|e| e.into_inner());
+                saved
+                    .into_iter()
+                    .filter_map(|(group_tag, member)| {
+                        let ob = guard.get(&group_tag)?;
+                        if ob.kind().eq_ignore_ascii_case("Selector") {
+                            Some((Arc::clone(ob), member))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            for (ob, member) in to_restore {
+                let _ = ob.select(&member);
             }
         }
 
+        map_guard.armed = false;
         Ok(Arc::new(Self {
             map,
             order,
@@ -570,6 +612,19 @@ impl OutboundRegistry {
     }
 
     /// Performs an HTTP GET latency probe through outbound `tag` (for Clash API `/proxies/:name/delay`).
+    /// Downloads an HTTP/HTTPS URL through outbound `tag`, applying outbound-aware local DNS
+    /// resolution + RFC 6890/FakeIP redirect SSRF checks when `tag` resolves to a direct/L3 outbound.
+    pub async fn fetch_http_bytes(
+        &self,
+        tag: &str,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let (ob, local_dns_opts) = self.resolve_concrete_outbound(tag)?;
+        fetch_http_bytes_via_outbound_inner(ob, local_dns_opts, url, max_bytes, timeout).await
+    }
+
     pub async fn test_delay(&self, tag: &str, url: &str, timeout_ms: u64) -> Result<u32> {
         let ob = self
             .get(tag)
@@ -736,7 +791,7 @@ async fn probe_outbound_delay_timed_inner(
             match initial_target {
                 TargetAddr::Domain(ref domain, _) => {
                     opts.connect_timeout = timeout;
-                    let resolved =
+                    let mut resolved =
                         crate::direct::resolve_target_with_opts(&initial_target, &opts).await?;
                     if resolved.is_empty() {
                         bail!("DNS lookup returned no addresses for probe host '{domain}'");
@@ -747,15 +802,33 @@ async fn probe_outbound_delay_timed_inner(
                             bad.ip()
                         );
                     }
+                    cap_probe_addrs(&mut resolved, 8);
+                    let probe_deadline = tokio::time::Instant::now()
+                        .checked_add(timeout.saturating_sub(start.elapsed()))
+                        .unwrap_or_else(tokio::time::Instant::now);
+                    let total = resolved.len();
                     let mut last_err = None;
                     let mut connected = None;
-                    for sa in resolved {
-                        match ob.dial_tcp(&TargetAddr::Ip(sa)).await {
-                            Ok(s) => {
+                    for (idx, sa) in resolved.into_iter().enumerate() {
+                        let Some(rem) = probe_deadline
+                            .checked_duration_since(tokio::time::Instant::now())
+                            .filter(|d| !d.is_zero())
+                        else {
+                            break;
+                        };
+                        let left = total - idx;
+                        let step = split_probe_timeout(rem, left);
+                        match tokio::time::timeout(step, ob.dial_tcp(&TargetAddr::Ip(sa))).await {
+                            Ok(Ok(s)) => {
                                 connected = Some(s);
                                 break;
                             }
-                            Err(e) => last_err = Some(e),
+                            Ok(Err(e)) => last_err = Some(e),
+                            Err(_) => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "probe connect timeout to {sa} for '{domain}'"
+                                ));
+                            }
                         }
                     }
                     match connected {
@@ -1071,12 +1144,33 @@ pub async fn fetch_http_bytes_via_outbound(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    fetch_http_bytes_via_outbound_inner(ob, None, url, max_bytes, timeout).await
+}
+
+async fn fetch_http_bytes_via_outbound_inner(
+    ob: OutboundRef,
+    local_dns_opts: Option<DialOptions>,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let deadline = tokio::time::Instant::now() + timeout;
+    let now = tokio::time::Instant::now();
+    let deadline = now
+        .checked_add(timeout.min(Duration::from_secs(365 * 86_400)))
+        .unwrap_or(now);
     let mut current_url = url.to_string();
     let mut seen_https = false;
     let mut initial_is_local = false;
+    let kind = ob.kind();
+    let is_local_underlay = local_dns_opts.is_some()
+        || (kind.eq_ignore_ascii_case("Direct") && ob.detour_tag().is_none())
+        || kind.eq_ignore_ascii_case("Desync")
+        || kind.eq_ignore_ascii_case("WireGuard")
+        || kind.eq_ignore_ascii_case("AmneziaWG")
+        || kind.eq_ignore_ascii_case("MASQUE-H3")
+        || kind.eq_ignore_ascii_case("MASQUE-H2");
     for redirect_hop in 0..=3 {
         let (is_https, host, port, path) = parse_probe_url(&current_url)?;
         validate_redirect_hop(
@@ -1107,7 +1201,77 @@ pub async fn fetch_http_bytes_via_outbound(
             .checked_duration_since(tokio::time::Instant::now())
             .ok_or_else(|| anyhow::anyhow!("remote fetch timeout for {current_url}"))?;
         let mut raw_stream: awgm_proto::ProxyStream = tokio::time::timeout(rem, async {
-            let tcp = ob.dial_tcp(&target).await?;
+            if local_dns_opts.is_none()
+                && redirect_hop > 0
+                && !initial_is_local
+                && (ob.selected().is_some()
+                    || (kind.eq_ignore_ascii_case("Direct") && ob.detour_tag().is_some()))
+            {
+                bail!(
+                    "cannot safely follow HTTP redirect via group or detoured direct outbound without registry context; use OutboundRegistry::fetch_http_bytes"
+                );
+            }
+            let tcp = if redirect_hop > 0 && !initial_is_local && is_local_underlay {
+                match &target {
+                    TargetAddr::Domain(domain, _) => {
+                        let mut opts = local_dns_opts.clone().unwrap_or_default();
+                        opts.connect_timeout = rem;
+                        let mut resolved =
+                            crate::direct::resolve_target_with_opts(&target, &opts).await?;
+                        if resolved.is_empty() {
+                            bail!("DNS lookup returned no addresses for redirect host '{domain}'");
+                        }
+                        if let Some(bad) = resolved.iter().find(|sa| is_non_global_ip(sa.ip())) {
+                            bail!(
+                                "disallowed local or private redirect IP '{}' for '{domain}'",
+                                bad.ip()
+                            );
+                        }
+                        cap_probe_addrs(&mut resolved, 8);
+                        let total = resolved.len();
+                        let mut last_err = None;
+                        let mut connected = None;
+                        for (idx, sa) in resolved.into_iter().enumerate() {
+                            let Some(left_dur) = deadline
+                                .checked_duration_since(tokio::time::Instant::now())
+                                .filter(|d| !d.is_zero())
+                            else {
+                                break;
+                            };
+                            let step = split_probe_timeout(left_dur, total - idx);
+                            match tokio::time::timeout(step, ob.dial_tcp(&TargetAddr::Ip(sa))).await
+                            {
+                                Ok(Ok(s)) => {
+                                    connected = Some(s);
+                                    break;
+                                }
+                                Ok(Err(e)) => last_err = Some(e),
+                                Err(_) => {
+                                    last_err = Some(anyhow::anyhow!(
+                                        "redirect connect timeout to {sa} for '{domain}'"
+                                    ));
+                                }
+                            }
+                        }
+                        match connected {
+                            Some(s) => s,
+                            None => {
+                                return Err(last_err.unwrap_or_else(|| {
+                                    anyhow::anyhow!("failed to connect to redirect host '{domain}'")
+                                }));
+                            }
+                        }
+                    }
+                    TargetAddr::Ip(sa) => {
+                        if is_non_global_ip(sa.ip()) {
+                            bail!("disallowed local or private redirect IP '{}'", sa.ip());
+                        }
+                        ob.dial_tcp(&target).await?
+                    }
+                }
+            } else {
+                ob.dial_tcp(&target).await?
+            };
             if is_https {
                 let tls_cfg =
                     awgm_crypto::tls::build_tls_client_config(&["http/1.1".to_string()], false)?;
@@ -1126,102 +1290,393 @@ pub async fn fetch_http_bytes_via_outbound(
         let rem = deadline
             .checked_duration_since(tokio::time::Instant::now())
             .ok_or_else(|| anyhow::anyhow!("remote fetch timeout for {current_url}"))?;
-        let raw_resp = tokio::time::timeout(rem, async {
+        enum FetchOutcome {
+            Redirect(String),
+            Body(Vec<u8>),
+        }
+        let outcome = tokio::time::timeout(rem, async {
+            const MAX_HTTP_HEADER_BYTES: usize = 16_384;
             raw_stream.write_all(req.as_bytes()).await?;
             raw_stream.flush().await?;
+
             let mut out = Vec::with_capacity(8192);
             let mut buf = vec![0u8; 8192];
-            let hard_cap = max_bytes.saturating_add(16_384);
+            let head_end = loop {
+                if let Some(pos) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos > MAX_HTTP_HEADER_BYTES {
+                        bail!("HTTP response headers exceed {MAX_HTTP_HEADER_BYTES} byte limit");
+                    }
+                    break pos;
+                }
+                if out.len() > MAX_HTTP_HEADER_BYTES + 3 {
+                    bail!("HTTP response headers exceed {MAX_HTTP_HEADER_BYTES} byte limit");
+                }
+                let n = raw_stream.read(&mut buf).await?;
+                if n == 0 {
+                    bail!("malformed HTTP response from {current_url}");
+                }
+                out.extend_from_slice(&buf[..n]);
+            };
+
+            let (status_code, location, is_chunked, content_length) = {
+                let head_str = std::str::from_utf8(&out[..head_end])
+                    .context("non-UTF-8 HTTP response headers")?;
+                let mut lines = head_str.split("\r\n");
+                let status_line = lines.next().unwrap_or("");
+                if status_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+                    bail!("bare CR or LF in HTTP status line from {current_url}");
+                }
+                let mut status_parts = status_line.split(' ');
+                let proto = status_parts.next().unwrap_or("");
+                let code_str = status_parts.next().unwrap_or("");
+                if !matches!(proto, "HTTP/1.0" | "HTTP/1.1")
+                    || code_str.len() != 3
+                    || !code_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    bail!("malformed HTTP status line from {current_url}");
+                }
+                let status_code: u16 = code_str.parse().unwrap_or(0);
+                let mut location: Option<String> = None;
+                let mut saw_chunked = false;
+                let mut content_length: Option<usize> = None;
+                for line in lines {
+                    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+                        bail!("bare CR or LF in HTTP response headers from {current_url}");
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("location") {
+                            location = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                            for raw_tok in v.split(',') {
+                                let tok = raw_tok.trim_matches([' ', '\t']);
+                                if tok.is_empty() {
+                                    continue;
+                                }
+                                if saw_chunked {
+                                    bail!(
+                                        "Transfer-Encoding token '{tok}' after chunked is not allowed"
+                                    );
+                                }
+                                if tok.eq_ignore_ascii_case("identity") {
+                                    continue;
+                                }
+                                if tok.eq_ignore_ascii_case("chunked") {
+                                    saw_chunked = true;
+                                } else {
+                                    bail!("unsupported Transfer-Encoding '{tok}'");
+                                }
+                            }
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            let v_trim = v.trim();
+                            if v_trim.is_empty() || !v_trim.bytes().all(|b| b.is_ascii_digit()) {
+                                bail!("invalid Content-Length header '{v_trim}'");
+                            }
+                            let parsed = v_trim.parse::<usize>().with_context(|| {
+                                format!("invalid Content-Length header '{v_trim}'")
+                            })?;
+                            if let Some(prev) = content_length
+                                && prev != parsed
+                            {
+                                bail!("conflicting Content-Length headers ({prev} vs {parsed})");
+                            }
+                            content_length = Some(parsed);
+                        }
+                    }
+                }
+                (status_code, location, saw_chunked, content_length)
+            };
+
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = location
+            {
+                return Ok::<FetchOutcome, anyhow::Error>(FetchOutcome::Redirect(loc));
+            }
+            if !(200..300).contains(&status_code) {
+                bail!("HTTP {status_code} fetching {current_url}");
+            }
+
+            // Shift any already-buffered body bytes to index 0 so we reuse `out` in-place
+            // without a second full-body allocation on 64 MiB routers.
+            let body_start = head_end + 4;
+            let already = out.len() - body_start;
+            out.copy_within(body_start.., 0);
+            out.truncate(already);
+
+            if is_chunked {
+                let decoded = read_http_chunked_streaming(&mut raw_stream, out, max_bytes).await?;
+                return Ok(FetchOutcome::Body(decoded));
+            }
+
+            if let Some(cl) = content_length {
+                if cl > max_bytes {
+                    bail!("remote body Content-Length {cl} exceeds {max_bytes} byte limit");
+                }
+                if out.len() > cl {
+                    out.truncate(cl);
+                }
+                while out.len() < cl {
+                    let rem_bytes = cl - out.len();
+                    let to_read = buf.len().min(rem_bytes);
+                    let n = raw_stream.read(&mut buf[..to_read]).await?;
+                    if n == 0 {
+                        bail!(
+                            "truncated HTTP response from {current_url} ({} of {cl} bytes)",
+                            out.len()
+                        );
+                    }
+                    if out.capacity() < out.len() + n {
+                        let grow = out.len().max(8192).min(cl - out.len()).max(n);
+                        out.try_reserve_exact(grow)
+                            .map_err(|_| anyhow::anyhow!("out of memory allocating HTTP body"))?;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                return Ok(FetchOutcome::Body(out));
+            }
+
+            if out.len() > max_bytes {
+                bail!("remote body exceeds {max_bytes} byte limit");
+            }
             loop {
                 let n = raw_stream.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
-                if out.len().saturating_add(n) > hard_cap {
-                    bail!("remote response exceeds {max_bytes} byte limit");
+                if out
+                    .len()
+                    .checked_add(n)
+                    .is_none_or(|total| total > max_bytes)
+                {
+                    bail!("remote body exceeds {max_bytes} byte limit");
+                }
+                if out.capacity() < out.len() + n {
+                    let grow = (out.len().max(8192)).min(max_bytes - out.len()).max(n);
+                    out.try_reserve_exact(grow)
+                        .map_err(|_| anyhow::anyhow!("out of memory buffering HTTP body"))?;
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Ok::<Vec<u8>, anyhow::Error>(out)
+            Ok(FetchOutcome::Body(out))
         })
         .await
         .with_context(|| format!("remote fetch read timeout for {current_url}"))??;
 
-        let head_end = raw_resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| anyhow::anyhow!("malformed HTTP response from {current_url}"))?;
-        let head_str = std::str::from_utf8(&raw_resp[..head_end])
-            .context("non-UTF-8 HTTP response headers")?;
-        let mut lines = head_str.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let mut location: Option<String> = None;
-        let mut is_chunked = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("location") {
-                    location = Some(v.trim().to_string());
-                } else if k.eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                }
+        match outcome {
+            FetchOutcome::Redirect(loc) => {
+                current_url = resolve_redirect_location(is_https, &host_hdr, &current_url, &loc)?;
+                continue;
             }
+            FetchOutcome::Body(body) => return Ok(body),
         }
-        if matches!(status_code, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = location
-        {
-            current_url = resolve_redirect_location(is_https, &host_hdr, &current_url, &loc)?;
-            continue;
-        }
-        if !(200..300).contains(&status_code) {
-            bail!("HTTP {status_code} fetching {current_url}");
-        }
-        let body_slice = &raw_resp[head_end + 4..];
-        let body = if is_chunked {
-            decode_http_chunked_body(body_slice, max_bytes)?
-        } else {
-            if body_slice.len() > max_bytes {
-                bail!("remote body exceeds {max_bytes} byte limit");
-            }
-            body_slice.to_vec()
-        };
-        return Ok(body);
     }
     bail!("too many HTTP redirects fetching {url}")
 }
 
-fn decode_http_chunked_body(mut data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+fn cap_probe_addrs(addrs: &mut Vec<std::net::SocketAddr>, max: usize) {
+    if addrs.len() <= max {
+        return;
+    }
+    let first_is_v4 = addrs[0].is_ipv4();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for sa in addrs.drain(..) {
+        if sa.is_ipv4() == first_is_v4 {
+            primary.push(sa);
+        } else {
+            secondary.push(sa);
+        }
+    }
+    let keep_secondary = secondary.len().min(max / 2);
+    let keep_primary = primary.len().min(max - keep_secondary);
+    let extra_secondary =
+        (max - keep_primary - keep_secondary).min(secondary.len() - keep_secondary);
+    addrs.extend(primary.into_iter().take(keep_primary));
+    addrs.extend(secondary.into_iter().take(keep_secondary + extra_secondary));
+}
+
+fn split_probe_timeout(remaining: Duration, left: usize) -> Duration {
+    if left <= 1 {
+        return remaining;
+    }
+    let divisor = u32::try_from(left).unwrap_or(u32::MAX);
+    let share = remaining / divisor;
+    if share.is_zero() && !remaining.is_zero() {
+        Duration::from_millis(1).min(remaining)
+    } else {
+        share
+    }
+}
+
+async fn read_http_chunked_streaming<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    mut stage: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    const MAX_CHUNK_LINE: usize = 8192;
+    const MAX_TRAILER_BYTES: usize = 16_384;
+
+    async fn read_line_crlf<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+        stage: &mut Vec<u8>,
+        pos: &mut usize,
+        scratch: &mut [u8],
+        max_len: usize,
+    ) -> Result<Vec<u8>> {
+        loop {
+            if let Some(rel) = stage[*pos..].windows(2).position(|w| w == b"\r\n") {
+                if rel > max_len {
+                    bail!("HTTP chunk line exceeds {max_len} byte limit");
+                }
+                let line = stage[*pos..*pos + rel].to_vec();
+                if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+                    bail!("bare CR or LF in HTTP chunked line");
+                }
+                *pos += rel + 2;
+                if *pos == stage.len() {
+                    stage.clear();
+                    *pos = 0;
+                }
+                return Ok(line);
+            }
+            if stage.len() - *pos > max_len + 1 {
+                bail!("HTTP chunk line exceeds {max_len} byte limit");
+            }
+            if *pos > 0 {
+                stage.drain(..*pos);
+                *pos = 0;
+            }
+            let n = stream.read(scratch).await?;
+            if n == 0 {
+                bail!("truncated chunked HTTP body");
+            }
+            stage.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    let mut stage_pos = 0usize;
+    let mut scratch = vec![0u8; 8192];
+    let mut decoded = Vec::new();
+
     loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            bail!("truncated chunked HTTP body");
-        };
-        let size_str = std::str::from_utf8(&data[..crlf])
+        let line = read_line_crlf(
+            stream,
+            &mut stage,
+            &mut stage_pos,
+            &mut scratch,
+            MAX_CHUNK_LINE,
+        )
+        .await?;
+        let size_str = std::str::from_utf8(&line)
             .context("invalid UTF-8 chunk size")?
             .split(';')
             .next()
             .unwrap_or("")
-            .trim();
+            .trim_end_matches([' ', '\t']);
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid hex chunk size '{size_str}'");
+        }
         let sz = usize::from_str_radix(size_str, 16)
             .with_context(|| format!("invalid hex chunk size '{size_str}'"))?;
-        data = &data[crlf + 2..];
         if sz == 0 {
-            return Ok(out);
+            // Consume optional trailer headers up to the terminating empty CRLF line, then return
+            // immediately without waiting for peer EOF (RFC 9112 §7.1).
+            let mut trailer_bytes = 0usize;
+            loop {
+                let tline = read_line_crlf(
+                    stream,
+                    &mut stage,
+                    &mut stage_pos,
+                    &mut scratch,
+                    MAX_CHUNK_LINE,
+                )
+                .await?;
+                if tline.is_empty() {
+                    return Ok(decoded);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(tline.len() + 2);
+                if trailer_bytes > MAX_TRAILER_BYTES {
+                    bail!("HTTP chunked trailers exceed {MAX_TRAILER_BYTES} byte limit");
+                }
+            }
         }
-        if out.len().saturating_add(sz) > max_bytes {
+        if decoded
+            .len()
+            .checked_add(sz)
+            .is_none_or(|total| total > max_bytes)
+        {
             bail!("chunked remote body exceeds {max_bytes} byte limit");
         }
-        if data.len() < sz + 2 {
-            bail!("truncated chunk payload in HTTP body");
+
+        let mut remaining = sz;
+        while remaining > 0 {
+            let avail = stage.len() - stage_pos;
+            if avail > 0 {
+                let take = avail.min(remaining);
+                if decoded.capacity() < decoded.len() + take {
+                    let grow = decoded
+                        .len()
+                        .max(8192)
+                        .min(max_bytes - decoded.len())
+                        .max(take);
+                    decoded
+                        .try_reserve_exact(grow)
+                        .map_err(|_| anyhow::anyhow!("out of memory decoding chunked body"))?;
+                }
+                decoded.extend_from_slice(&stage[stage_pos..stage_pos + take]);
+                stage_pos += take;
+                if stage_pos == stage.len() {
+                    stage.clear();
+                    stage_pos = 0;
+                }
+                remaining -= take;
+            } else {
+                let to_read = scratch.len().min(remaining);
+                let n = stream.read(&mut scratch[..to_read]).await?;
+                if n == 0 {
+                    bail!("truncated chunk payload in HTTP body");
+                }
+                if decoded.capacity() < decoded.len() + n {
+                    let grow = decoded
+                        .len()
+                        .max(8192)
+                        .min(max_bytes - decoded.len())
+                        .max(n);
+                    decoded
+                        .try_reserve_exact(grow)
+                        .map_err(|_| anyhow::anyhow!("out of memory decoding chunked body"))?;
+                }
+                decoded.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
         }
-        out.extend_from_slice(&data[..sz]);
-        data = &data[sz + 2..];
+
+        // Verify the mandatory trailing `\r\n` after every chunk payload.
+        let mut delim = [0u8; 2];
+        let mut got = 0usize;
+        while got < 2 {
+            let avail = stage.len() - stage_pos;
+            if avail > 0 {
+                let take = avail.min(2 - got);
+                delim[got..got + take].copy_from_slice(&stage[stage_pos..stage_pos + take]);
+                stage_pos += take;
+                if stage_pos == stage.len() {
+                    stage.clear();
+                    stage_pos = 0;
+                }
+                got += take;
+            } else {
+                let n = stream.read(&mut delim[got..]).await?;
+                if n == 0 {
+                    bail!("truncated chunk delimiter in HTTP body");
+                }
+                got += n;
+            }
+        }
+        if &delim != b"\r\n" {
+            bail!("malformed HTTP chunk delimiter");
+        }
     }
 }
 
@@ -1254,8 +1709,8 @@ pub(crate) fn format_rfc3339_utc(secs_since_epoch: u64) -> String {
 }
 
 fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
-    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        bail!("invalid control or whitespace character in probe URL");
+    if url.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        bail!("invalid control, non-ASCII, or whitespace character in probe URL");
     }
     let (is_https, rest) = if let Some((scheme, after)) = url.split_once("://")
         && !scheme.contains(['/', '?', '#'])
@@ -1287,6 +1742,9 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
         ipv6.parse::<std::net::Ipv6Addr>()
             .with_context(|| format!("invalid IPv6 address in probe URL: {url}"))?;
         let port = if let Some(p_str) = tail.strip_prefix(':') {
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid port in probe URL: {url}");
+            }
             p_str
                 .parse::<u16>()
                 .with_context(|| format!("invalid port in probe URL: {url}"))?
@@ -1302,6 +1760,9 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
         if h.contains(':') {
             bail!("invalid unbracketed host with ':' in probe URL: {url}");
         }
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid port in probe URL: {url}");
+        }
         let port_num = p
             .parse::<u16>()
             .with_context(|| format!("invalid port in probe URL: {url}"))?;
@@ -1309,7 +1770,7 @@ fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> {
     } else {
         (authority.to_string(), default_port)
     };
-    if host.is_empty() || port == 0 || host.contains(['[', ']']) {
+    if host.is_empty() || host.len() > 255 || port == 0 || host.contains(['[', ']', '\\', '%']) {
         bail!("invalid probe URL: {url}");
     }
     Ok((is_https, host, port, path))

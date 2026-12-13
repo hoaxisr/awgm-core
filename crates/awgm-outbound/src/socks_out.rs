@@ -7,6 +7,7 @@ use http::Uri;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -24,7 +25,7 @@ pub struct SocksOutbound {
     tag: String,
     server: TargetAddr,
     username: Option<String>,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     udp_enabled: bool,
     dial_opts: DialOptions,
 }
@@ -53,7 +54,11 @@ impl SocksOutbound {
             );
         }
         let username = cfg.username.clone().filter(|s| !s.is_empty());
-        let password = cfg.password.clone().filter(|s| !s.is_empty());
+        let password = cfg
+            .password
+            .clone()
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
         if let Some(u) = &username
             && u.len() > 255
         {
@@ -112,8 +117,13 @@ impl SocksOutbound {
                     );
                 }
                 let u = self.username.as_deref().unwrap_or("").as_bytes();
-                let p = self.password.as_deref().unwrap_or("").as_bytes();
-                let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+                let p = self
+                    .password
+                    .as_ref()
+                    .map(|s| s.as_str())
+                    .unwrap_or("")
+                    .as_bytes();
+                let mut auth = Zeroizing::new(Vec::with_capacity(3 + u.len() + p.len()));
                 auth.push(0x01);
                 auth.push(u.len() as u8);
                 auth.extend_from_slice(u);
@@ -252,6 +262,7 @@ impl Outbound for SocksOutbound {
                 let mut discard = [0u8; 64];
                 loop {
                     match ctrl.read(&mut discard).await {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(_) => {}
                     }
@@ -368,7 +379,14 @@ impl PacketStream for Socks5UdpStream {
                         let mut raw = vec![0u8; raw_cap];
                         match sock.try_recv(&mut raw) {
                             Ok(n) => (raw, n),
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -409,7 +427,7 @@ impl PacketStream for Socks5UdpStream {
 pub struct HttpOutbound {
     tag: String,
     server: TargetAddr,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     extra_headers: Vec<(String, String)>,
     security: StreamSecurity,
     dial_opts: DialOptions,
@@ -430,9 +448,10 @@ impl HttpOutbound {
         let user = cfg.username.as_deref().unwrap_or("");
         let pass = cfg.password.as_deref().unwrap_or("");
         let auth_header = if !user.is_empty() || !pass.is_empty() {
+            let creds = Zeroizing::new(format!("{user}:{pass}"));
             let encoded =
-                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {encoded}"))
+                Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(creds.as_bytes()));
+            Some(Zeroizing::new(format!("Basic {}", encoded.as_str())))
         } else {
             None
         };
@@ -499,12 +518,34 @@ impl Outbound for HttpOutbound {
                 )
                 .await?;
 
-            let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+            let mut req_len = "CONNECT ".len()
+                + authority.len()
+                + " HTTP/1.1\r\nHost: ".len()
+                + authority.len()
+                + "\r\n".len()
+                + "\r\n".len();
             if let Some(auth) = &self.auth_header {
-                req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+                req_len += "Proxy-Authorization: ".len() + auth.len() + "\r\n".len();
             }
             for (k, v) in &self.extra_headers {
-                req.push_str(&format!("{k}: {v}\r\n"));
+                req_len += k.len() + ": ".len() + v.len() + "\r\n".len();
+            }
+            let mut req = Zeroizing::new(String::with_capacity(req_len));
+            req.push_str("CONNECT ");
+            req.push_str(&authority);
+            req.push_str(" HTTP/1.1\r\nHost: ");
+            req.push_str(&authority);
+            req.push_str("\r\n");
+            if let Some(auth) = &self.auth_header {
+                req.push_str("Proxy-Authorization: ");
+                req.push_str(auth.as_str());
+                req.push_str("\r\n");
+            }
+            for (k, v) in &self.extra_headers {
+                req.push_str(k);
+                req.push_str(": ");
+                req.push_str(v);
+                req.push_str("\r\n");
             }
             req.push_str("\r\n");
 

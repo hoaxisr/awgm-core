@@ -5,6 +5,8 @@ pub mod godur;
 pub mod gojson;
 pub mod options;
 pub mod presets;
+#[cfg(target_os = "linux")]
+pub mod raw;
 pub mod tcp;
 pub mod udp;
 

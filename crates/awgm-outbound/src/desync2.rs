@@ -13,6 +13,7 @@ use awgm_desync::v2::flight::{
 };
 use awgm_desync::v2::gojson::J;
 use awgm_desync::v2::options::{self, Options};
+use awgm_desync::v2::raw::Session;
 use awgm_desync::v2::tcp::{self, Step};
 use awgm_desync::v2::udp;
 use awgm_proto::config::OutboundConfig;
@@ -96,8 +97,26 @@ impl Outbound for Desync2Outbound {
             if !self.profiles().iter().any(|p| p.network == "tcp") {
                 return Ok(inner.into_stream());
             }
+            let mut ipv6 = matches!(target, TargetAddr::Ip(SocketAddr::V6(_)));
+            let mut session = None;
+            if let Inner::Tcp(t) = &inner {
+                let peer = t.peer_addr()?;
+                ipv6 = peer.ip().to_canonical().is_ipv6();
+                if tcp::needs_raw(&self.opts) {
+                    session = Some(
+                        Session::new(std::os::fd::AsRawFd::as_raw_fd(t), t.local_addr()?, peer)
+                            .map_err(|e| anyhow!(e))?,
+                    );
+                }
+            } else if tcp::needs_raw(&self.opts) {
+                bail!(
+                    "tls_spoof: no established TCP connection of its own under this one (it does not work with tcp_fast_open, nor over a multiplexed transport)"
+                );
+            }
             Ok(Box::new(FlightStream {
                 inner,
+                session,
+                ipv6,
                 opts: Arc::clone(&self.opts),
                 port: target.port(),
                 state: State::Buffering {
@@ -143,6 +162,12 @@ impl Inner {
         match self {
             Inner::Tcp(t) => Pin::new(t),
             Inner::Other(s) => Pin::new(s),
+        }
+    }
+
+    fn push(&self) {
+        if let Inner::Tcp(t) = self {
+            let _ = t.set_nodelay(true);
         }
     }
 
@@ -208,6 +233,8 @@ enum State {
 
 struct FlightStream {
     inner: Inner,
+    session: Option<Session>,
+    ipv6: bool,
     opts: Arc<Options>,
     port: u16,
     state: State,
@@ -225,7 +252,7 @@ impl FlightStream {
         };
         let buf = std::mem::take(buf);
         let profiles = self.opts.profiles.as_deref().unwrap_or(&[]);
-        match tcp::plan(profiles, self.port, buf, transform) {
+        match tcp::plan(profiles, self.port, self.ipv6, buf, transform) {
             Ok(steps) => {
                 self.state = State::Flushing {
                     steps: steps.into(),
@@ -254,6 +281,9 @@ impl FlightStream {
                         *sleep = None;
                     }
                     let Some(step) = steps.front() else {
+                        if let Some(session) = &mut self.session {
+                            session.close();
+                        }
                         self.state = State::Done;
                         continue;
                     };
@@ -279,6 +309,7 @@ impl FlightStream {
                                     ) {
                                         steps.pop_front();
                                         *at = 0;
+                                        self.inner.push();
                                     }
                                 }
                                 Err(e) => return Poll::Ready(Err(self.fail(e))),
@@ -288,8 +319,29 @@ impl FlightStream {
                             if let Err(e) = ready!(self.inner.poll_urgent(cx)) {
                                 return Poll::Ready(Err(self.fail(e)));
                             }
+                            self.inner.push();
                             if let State::Flushing { steps, .. } = &mut self.state {
                                 steps.pop_front();
+                            }
+                        }
+                        Step::Prepare(_) | Step::Queue(..) | Step::Raw(_) => {
+                            let Some(step) = steps.pop_front() else {
+                                continue;
+                            };
+                            let Some(session) = &mut self.session else {
+                                return Poll::Ready(Err(self.fail(io::Error::other(
+                                    "desync: raw TCP session is unavailable",
+                                ))));
+                            };
+                            let r = match step {
+                                Step::Prepare(ts) => session.prepare(ts),
+                                Step::Queue(data, urgent) => session.queue(&data, urgent),
+                                Step::Raw(p) => session.send(&p),
+                                _ => Ok(()),
+                            };
+                            if let Err(e) = r {
+                                session.close();
+                                return Poll::Ready(Err(self.fail(io::Error::other(e))));
                             }
                         }
                         Step::Pause(d) => {
@@ -603,13 +655,47 @@ mod tests {
     }
 
     #[test]
-    fn raw_tcp_presets_are_refused_until_the_raw_engine_lands() {
-        let e = outbound(json!({"preset": "fake-md5"})).err().unwrap();
+    fn autottl_presets_are_refused_until_syn_ack_observation_lands() {
+        let e = outbound(json!({"preset": "fake-autottl"})).err().unwrap();
         assert_eq!(
             e.to_string(),
-            "desync2: TCP stage fake is not supported by this build yet"
+            "desync2: ip_autottl is not supported by this build yet"
         );
-        assert!(outbound(json!({"preset": "split"})).is_ok());
+        assert!(outbound(json!({"preset": "fake-md5"})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn raw_stages_over_a_detour_fail_at_dial() {
+        let ob = OutboundConfig {
+            outbound_type: "desync2".into(),
+            tag: "d".into(),
+            desync2: Some(json!({"preset": "fake-md5"})),
+            ..Default::default()
+        };
+        let registry: Arc<std::sync::RwLock<HashMap<String, awgm_proto::OutboundRef>>> =
+            Default::default();
+        registry.write().unwrap().insert(
+            "x".into(),
+            Arc::new(crate::direct::DirectOutbound::new(
+                "x".into(),
+                DialOptions::default(),
+            )),
+        );
+        let dial = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "x".into(),
+                registry,
+            }),
+            ..DialOptions::default()
+        };
+        let d = Desync2Outbound::from_config(&ob, dial).unwrap();
+        let (_l, target) = listener(false).await;
+        let e = d.dial_tcp(&target).await.err().unwrap();
+        assert!(
+            e.to_string()
+                .starts_with("tls_spoof: no established TCP connection"),
+            "{e}"
+        );
     }
 
     fn recv_ttl(sock: &std::net::UdpSocket, buf: &mut [u8]) -> (usize, i32) {

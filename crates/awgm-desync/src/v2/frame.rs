@@ -12,7 +12,7 @@ pub struct Seq {
     pub timestamps: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawPacket {
     pub payload: Vec<u8>,
     pub offset: i64,

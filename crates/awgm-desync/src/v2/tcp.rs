@@ -1,11 +1,12 @@
 use std::time::Duration;
 
-use super::fake::{Rng, repeat_pattern, resolve_stage_blob, stage_pattern};
+use super::fake::{Rng, os_rng, repeat_pattern, resolve_stage_blob, stage_pattern};
 use super::flight::{
     HelloView, HostPositions, client_hello, cuts, flight_hostname, initial_tls_record,
     matching_stages, payload_type, position, raw_stage, record_split, select_profile,
     tls_positions,
 };
+use super::frame::RawPacket;
 use super::options::{Options, Profile, Stage, validate_chain};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,11 +14,15 @@ pub enum Step {
     Write(Vec<u8>),
     Urgent,
     Pause(Duration),
+    Prepare(bool),
+    Queue(Vec<u8>, Option<usize>),
+    Raw(RawPacket),
 }
 
 pub fn plan(
     profiles: &[Profile],
     port: u16,
+    ipv6: bool,
     b: Vec<u8>,
     transform: bool,
 ) -> Result<Vec<Step>, String> {
@@ -44,7 +49,7 @@ pub fn plan(
         if stages.is_empty() {
             return Ok(vec![Step::Write(b)]);
         }
-        return Err("desync: raw TCP stages are not supported by this build".into());
+        return flush_stages(b, &stages, ipv6);
     };
     let delay = Duration::from_nanos(stage.delay.max(0) as u64);
     match stage.kind.as_str() {
@@ -72,28 +77,91 @@ pub fn plan(
             }
             Ok(steps)
         }
-        _ => Err("desync: raw TCP stages are not supported by this build".into()),
+        "disoob" => {
+            let Some(&cut) = cuts(&b, &stage.pos).first() else {
+                return Ok(vec![Step::Write(b)]);
+            };
+            if cut > 65534 {
+                return Err(
+                    "desync: urgent disorder position exceeds the TCP urgent pointer".into(),
+                );
+            }
+            let mut wire = b[..cut].to_vec();
+            wire.push(0);
+            wire.extend_from_slice(&b[cut..]);
+            let tail = RawPacket {
+                payload: wire[cut + 1..].to_vec(),
+                offset: cut as i64 + 1,
+                ..RawPacket::default()
+            };
+            let head = RawPacket {
+                payload: wire[..=cut].to_vec(),
+                urgent: true,
+                ..RawPacket::default()
+            };
+            let mut steps = vec![Step::Prepare(false), Step::Queue(wire, Some(cut))];
+            for p in [tail, head] {
+                if !p.payload.is_empty() {
+                    steps.push(Step::Raw(p));
+                }
+                steps.push(Step::Pause(delay));
+            }
+            Ok(steps)
+        }
+        _ => flush_stages(b, &stages, ipv6),
     }
+}
+
+fn flush_stages(b: Vec<u8>, stages: &[&Stage], ipv6: bool) -> Result<Vec<Step>, String> {
+    let (packets, consumed) = chain_plan(&b, stages, 0, &mut os_rng)?;
+    if !ipv6 && packets.iter().any(|p| !p.ipv6_ext.is_empty()) {
+        return Err("desync: IPv6 extensions require an IPv6 destination".into());
+    }
+    let mut steps = Vec::new();
+    if !packets.is_empty() {
+        steps.push(Step::Prepare(packets.iter().any(|p| p.mods.ts != 0)));
+    }
+    if consumed > 0 {
+        steps.push(Step::Queue(b[..consumed].to_vec(), None));
+    }
+    for p in packets {
+        let delay = p.delay;
+        steps.push(Step::Raw(RawPacket {
+            payload: p.payload,
+            offset: p.offset,
+            ttl: p.ttl,
+            mods: Some(p.mods),
+            fragment: p.fragment,
+            ipv6_ext: p.ipv6_ext,
+            ..RawPacket::default()
+        }));
+        if !delay.is_zero() {
+            steps.push(Step::Pause(delay));
+        }
+    }
+    if consumed < b.len() {
+        steps.push(Step::Write(b[consumed..].to_vec()));
+    }
+    Ok(steps)
+}
+
+pub fn needs_raw(o: &Options) -> bool {
+    o.profiles
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|p| p.network == "tcp" && p.stages.as_deref().unwrap_or(&[]).iter().any(raw_stage))
 }
 
 pub fn unsupported(o: &Options) -> Option<String> {
     let profiles = o.profiles.as_deref().unwrap_or(&[]);
     for p in profiles {
         for s in p.stages.as_deref().unwrap_or(&[]) {
-            if p.network == "tcp" && raw_stage(s) {
-                return Some(format!("TCP stage {}", s.kind));
-            }
             if !s.ip_autottl.is_empty() {
                 return Some("ip_autottl".into());
             }
-            if !s.ipv6_ext.is_empty() {
-                return Some("ipv6_ext".into());
-            }
-            if matches!(s.blob.as_str(), "quic_initial" | "quic_initial_v2") {
-                return Some(format!("blob {}", s.blob));
-            }
-            if s.sni_pool.as_ref().is_some_and(|p| !p.is_empty()) {
-                return Some("sni_pool".into());
+            if p.network == "udp" && !s.ipv6_ext.is_empty() {
+                return Some("UDP ipv6_ext".into());
             }
         }
     }

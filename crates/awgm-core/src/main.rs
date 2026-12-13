@@ -1171,6 +1171,7 @@ fn awgm_box_version_text(name_only: bool) -> String {
     let mut caps: Vec<&str> = Vec::new();
     if cfg!(feature = "desync") {
         caps.push("forkop-desync-v1");
+        caps.push("desync2");
     }
     format!(
         "awgm-box version {version}\nbased on awgm-core {VERSION}\n\nCapabilities: {}\n",
@@ -1445,7 +1446,7 @@ mod tests {
             .map(|r| r.split_whitespace().collect())
             .unwrap_or_default();
         let expected: Vec<&str> = if cfg!(feature = "desync") {
-            vec!["forkop-desync-v1"]
+            vec!["forkop-desync-v1", "desync2"]
         } else {
             vec![]
         };

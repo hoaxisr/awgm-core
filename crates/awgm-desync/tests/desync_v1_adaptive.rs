@@ -189,6 +189,30 @@ fn a_parent_domain_counts_only_with_three_hosts() {
 }
 
 #[test]
+fn default_limits_keep_learning_for_a_day() {
+    let o = decode(r#"{"preset":"auto"}"#).unwrap();
+    let l = Learner::new("tag", &o);
+    assert_eq!(l.timeout, Duration::from_secs(10));
+    assert_eq!((l.max_attempts, l.max_buffer), (3, 32768));
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    l.observe(&host("www.youtube.com"), 1, "ok", true, Duration::ZERO, t0);
+    let later = t0 + Duration::from_secs(23 * 3600);
+    l.observe(
+        &host("www.google.com"),
+        0,
+        "ok",
+        true,
+        Duration::ZERO,
+        later,
+    );
+    assert_eq!(l.stats(later).entries.len(), 5);
+    assert_eq!(
+        l.stats(t0 + Duration::from_secs(25 * 3600)).entries.len(),
+        3
+    );
+}
+
+#[test]
 fn stale_and_excess_entries_are_pruned() {
     let o = decode(r#"{"mode":"split","auto_tune":true,"adaptive":{"max_entries":16,"ttl":"1m"}}"#)
         .unwrap();

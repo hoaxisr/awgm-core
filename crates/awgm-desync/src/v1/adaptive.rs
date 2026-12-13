@@ -257,7 +257,7 @@ fn int(a: Option<&Rec>, key: &str) -> usize {
 }
 
 fn nanos(a: Option<&Rec>, key: &str) -> Duration {
-    Duration::from_nanos(int(a, key) as u64)
+    Duration::from_nanos(a.map_or(0, |a| a.i(key).max(0) as u64))
 }
 
 impl Learner {

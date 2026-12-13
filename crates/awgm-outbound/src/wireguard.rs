@@ -4286,7 +4286,8 @@ fn should_install_detour_stream(
         return addr_fits(target)
             && peers.iter().any(|p| {
                 p.is_active_or_waiting(now)
-                    && peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
+                    && (peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
+                        || p.current_addr(transport) == Some(target))
             });
     }
     if det.multiplexes {
@@ -4294,7 +4295,16 @@ fn should_install_detour_stream(
     }
     if multiplexes {
         if det.bound_target.is_some_and(|b| !addr_fits(b)) {
-            return false;
+            if peers
+                .iter()
+                .any(|p| p.pending_hs.is_some() && p.current_addr(transport) == det.bound_target)
+            {
+                return false;
+            }
+            return peers.iter().any(|p| {
+                (!p.staged.is_empty() || p.rehandshake_on_transport || p.rekey_requested())
+                    && peer_addr_for_families(p, allow_v4, allow_v6).is_some()
+            });
         }
         return peers.iter().any(|p| {
             p.is_active_or_waiting(now) && peer_addr_for_families(p, allow_v4, allow_v6).is_some()
@@ -4314,7 +4324,8 @@ fn should_install_detour_stream(
         return false;
     }
     peers.iter().any(|p| {
-        peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
+        (peer_addr_for_families(p, allow_v4, allow_v6) == Some(target)
+            || p.current_addr(transport) == Some(target))
             && (!p.staged.is_empty() || p.rehandshake_on_transport || p.rekey_requested())
     })
 }
@@ -4950,10 +4961,17 @@ async fn run_wg_control(
                                                 true,
                                             );
                                         } else {
-                                            detour_ctrl.next_retry =
-                                                Some(now + detour_ctrl.backoff);
-                                            detour_ctrl.backoff =
-                                                (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+                                            record_detour_dial_failure(
+                                                &tag,
+                                                &mut transport,
+                                                &mut detour_ctrl,
+                                                &mut peers,
+                                                &dial_opts,
+                                                &mut dns_tasks,
+                                                &snap_tx,
+                                                &obf,
+                                                res.bound_target,
+                                            );
                                         }
                                     } else if matches!(
                                         &transport,
@@ -4992,6 +5010,22 @@ async fn run_wg_control(
                                     for peer in peers.iter_mut() {
                                         if peer.pending_hs.is_some() {
                                             peer.rehandshake_on_transport = true;
+                                        }
+                                    }
+                                }
+                                if !multiplexes
+                                    && let Some(target) = res.bound_target
+                                {
+                                    // When a non-mux stream widens address families (e.g. v6-only
+                                    // -> dual-stack) for a dual-stack peer whose `addr_idx` points
+                                    // at the other family, align active address to `bound_target`
+                                    // so `is_ready_for(addr)` holds and the handshake sends at once.
+                                    for peer in peers.iter_mut() {
+                                        if peer.is_active_or_waiting(now)
+                                            && peer.resolved_addrs.contains(&target)
+                                            && peer.current_addr(&transport) != Some(target)
+                                        {
+                                            peer.set_active_addr(target);
                                         }
                                     }
                                 }
@@ -10246,7 +10280,9 @@ mod tests {
             "mux IPv4-only detour must not dial when only IPv6 peers exist"
         );
 
-        // 3. Upgrading a live IPv4 non-mux stream to an IPv6-only mux stream is rejected.
+        // 3. Switching a live IPv4 non-mux stream to an IPv6-only mux stream is rejected while
+        // a peer on `det.bound_target` is actively handshaking, and accepted once no peer is
+        // handshaking on `bound_target` and an IPv6 peer urgently needs the new detour.
         let (tx, _rx) = mpsc::unbounded_channel();
         let (_in_tx, in_rx) = mpsc::unbounded_channel();
         let live_v4_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
@@ -10262,7 +10298,36 @@ mod tests {
             allow_v4: true,
             allow_v6: false,
         });
+        let mut peer_v4_hs = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v4),
+                public_key: PublicKey::from(&StaticSecret::from([47u8; 32])).to_bytes(),
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let mut clock = Tai64nClock::new();
+        let _ = peer_v4_hs
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        peers.insert(0, peer_v4_hs);
         assert!(!should_install_detour_stream(
+            &live_non_mux_v4,
+            &peers,
+            true,
+            false,
+            true,
+            Some(ip_v6),
+            now,
+        ));
+        peers.remove(0);
+        assert!(should_install_detour_stream(
             &live_non_mux_v4,
             &peers,
             true,
@@ -11090,5 +11155,229 @@ mod tests {
             !allow_v6,
             "reactive failover to v4-only stream MUST record allow_v6 = false"
         );
+    }
+
+    #[tokio::test]
+    async fn non_mux_switch_to_narrower_mux_and_widening_dual_stack_non_mux_succeed_and_handshake()
+    {
+        let local_priv = [58u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let pub0 = PublicKey::from(&StaticSecret::from([59u8; 32])).to_bytes();
+        let pub1 = PublicKey::from(&StaticSecret::from([60u8; 32])).to_bytes();
+        let obf = AwgObfConfig::default();
+
+        // --- Case 1: Live dual-stack non-mux bound to v4_0 switching to IPv6-only mux for v6_1 ---
+        let v4_0: SocketAddr = "198.51.100.160:51820".parse().unwrap();
+        let v6_1: SocketAddr = "[2001:db8::161]:51820".parse().unwrap();
+
+        struct V6OnlyMuxDetour(Arc<MockUdpDetourOutbound>);
+        impl awgm_proto::Outbound for V6OnlyMuxDetour {
+            fn tag(&self) -> &str {
+                self.0.tag()
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (false, true)
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                true
+            }
+            fn dial_tcp<'a>(&'a self, t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                self.0.dial_tcp(t)
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                self.0.dial_udp(t)
+            }
+        }
+
+        let (v6_mux_ob, mut v6_srv_rx) = MockUdpDetourOutbound::new("v6-mux", true);
+        let mut reg1 = std::collections::HashMap::new();
+        reg1.insert(
+            "v6-mux".to_string(),
+            Arc::new(V6OnlyMuxDetour(Arc::clone(&v6_mux_ob))) as awgm_proto::OutboundRef,
+        );
+        let dial_opts1 = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "v6-mux".to_string(),
+                registry: Arc::new(StdRwLock::new(reg1)),
+            }),
+            ..Default::default()
+        };
+
+        let (tx_old, _rx_old) = mpsc::unbounded_channel();
+        let (_in_tx_old, in_rx_old) = mpsc::unbounded_channel();
+        let live_old_non_mux: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx_old,
+            inbound_rx: Mutex::new(in_rx_old),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let transport1 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_old_non_mux),
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: Some(v4_0),
+            allow_v4: true,
+            allow_v6: true,
+        });
+        let peer0_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip(v4_0),
+            public_key: pub0,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let peer1_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip(v6_1),
+            public_key: pub1,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["::/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let p0 = PeerState::new(&local_priv, peer0_cfg.clone(), &obf).unwrap();
+        let p1 = PeerState::new(&local_priv, peer1_cfg.clone(), &obf).unwrap();
+        let (snap_tx1, _snap_rx1) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport1.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+        let (stage_tx1, stage_rx1) = mpsc::channel(16);
+        let (_ctrl_tx1, ctrl_rx1) = mpsc::channel(16);
+        let ctrl1 = tokio::spawn(run_wg_control(
+            "wg-narrow-mux".to_string(),
+            Zeroizing::new(local_priv),
+            local_pub,
+            1220,
+            obf.clone(),
+            dial_opts1,
+            transport1,
+            vec![p0, p1],
+            Arc::new(StdRwLock::new(vec![peer0_cfg, peer1_cfg])),
+            snap_tx1,
+            stage_rx1,
+            ctrl_rx1,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Notify::new()),
+            0,
+            0,
+            Instant::now(),
+        ));
+        stage_tx1.send((1, vec![0x60; 48])).await.unwrap();
+        let (_, pkt_mux, dst_mux) = tokio::time::timeout(Duration::from_secs(3), v6_srv_rx.recv())
+            .await
+            .expect("timed out waiting for switch to narrower IPv6-only mux detour")
+            .expect("server channel closed");
+        assert_eq!(dst_mux, TargetAddr::Ip(v6_1));
+        assert_eq!(pkt_mux.len(), MSG_INITIATION_SIZE);
+        assert_eq!(v6_mux_ob.dial_count.load(Ordering::Acquire), 1);
+        ctrl1.abort();
+
+        // --- Case 2: Live IPv6-only non-mux bound to v6_0 switching to dual-stack non-mux ---
+        // Peer 1 has `resolved_addrs = [v4_1, v6_1]` with `addr_idx = 0`.
+        let v6_0: SocketAddr = "[2001:db8::160]:51820".parse().unwrap();
+        let v4_1: SocketAddr = "198.51.100.161:51820".parse().unwrap();
+
+        let (dual_nomux_ob, mut dual_srv_rx) = MockUdpDetourOutbound::new("dual-nomux", false);
+        let mut reg2 = std::collections::HashMap::new();
+        reg2.insert(
+            "dual-nomux".to_string(),
+            Arc::clone(&dual_nomux_ob) as awgm_proto::OutboundRef,
+        );
+        let dial_opts2 = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "dual-nomux".to_string(),
+                registry: Arc::new(StdRwLock::new(reg2)),
+            }),
+            ..Default::default()
+        };
+
+        let (tx_old2, _rx_old2) = mpsc::unbounded_channel();
+        let (_in_tx_old2, in_rx_old2) = mpsc::unbounded_channel();
+        let live_v6_non_mux: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx_old2,
+            inbound_rx: Mutex::new(in_rx_old2),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let transport2 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_v6_non_mux),
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: Some(v6_0),
+            allow_v4: false,
+            allow_v6: true,
+        });
+        let p0_v6_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip(v6_0),
+            public_key: pub0,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["::/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let p1_dual_cfg = PeerConfig {
+            endpoint_target: TargetAddr::Domain("dual.example.test".into(), 51820),
+            public_key: pub1,
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let p0_v6 = PeerState::new(&local_priv, p0_v6_cfg.clone(), &obf).unwrap();
+        let mut p1_dual = PeerState::new(&local_priv, p1_dual_cfg.clone(), &obf).unwrap();
+        p1_dual.resolved_addrs = vec![v4_1, v6_1];
+        p1_dual.addr_idx = 0;
+
+        let (snap_tx2, _snap_rx2) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport2.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+        let (stage_tx2, stage_rx2) = mpsc::channel(16);
+        let (_ctrl_tx2, ctrl_rx2) = mpsc::channel(16);
+        let ctrl2 = tokio::spawn(run_wg_control(
+            "wg-widen-nomux".to_string(),
+            Zeroizing::new(local_priv),
+            local_pub,
+            1220,
+            obf,
+            dial_opts2,
+            transport2,
+            vec![p0_v6, p1_dual],
+            Arc::new(StdRwLock::new(vec![p0_v6_cfg, p1_dual_cfg])),
+            snap_tx2,
+            stage_rx2,
+            ctrl_rx2,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Notify::new()),
+            0,
+            0,
+            Instant::now(),
+        ));
+        stage_tx2.send((1, vec![0x60; 48])).await.unwrap();
+        let (_, pkt_dual, dst_dual) =
+            tokio::time::timeout(Duration::from_secs(3), dual_srv_rx.recv())
+                .await
+                .expect("timed out waiting for dual-stack non-mux switch + addr_idx alignment")
+                .expect("server channel closed");
+        assert_eq!(dst_dual, TargetAddr::Ip(v6_1));
+        assert_eq!(pkt_dual.len(), MSG_INITIATION_SIZE);
+        assert_eq!(dual_nomux_ob.dial_count.load(Ordering::Acquire), 1);
+        ctrl2.abort();
     }
 }

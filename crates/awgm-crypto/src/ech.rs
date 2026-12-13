@@ -23,8 +23,9 @@ const HPKE_VERSION_LABEL: &[u8] = b"HPKE-v1";
 const KEM_SUITE_ID: [u8; 5] = [b'K', b'E', b'M', 0x00, 0x20];
 
 fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let mut labeled_ikm =
-        Vec::with_capacity(HPKE_VERSION_LABEL.len() + suite_id.len() + label.len() + ikm.len());
+    let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
+        HPKE_VERSION_LABEL.len() + suite_id.len() + label.len() + ikm.len(),
+    ));
     labeled_ikm.extend_from_slice(HPKE_VERSION_LABEL);
     labeled_ikm.extend_from_slice(suite_id);
     labeled_ikm.extend_from_slice(label);
@@ -82,21 +83,21 @@ fn aead_key_len(aead_id: u16) -> Result<usize> {
 fn make_hpke_cipher(aead_id: u16, key: &[u8]) -> Result<AeadCipher> {
     match aead_id {
         HPKE_AEAD_AES_128_GCM => {
-            let k: [u8; 16] = key
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("bad HPKE AES-128 key"))?;
+            let k = Zeroizing::new(
+                <[u8; 16]>::try_from(key).map_err(|_| anyhow::anyhow!("bad HPKE AES-128 key"))?,
+            );
             Ok(AeadCipher::new_aes128_gcm(&k))
         }
         HPKE_AEAD_AES_256_GCM => {
-            let k: [u8; 32] = key
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("bad HPKE AES-256 key"))?;
+            let k = Zeroizing::new(
+                <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad HPKE AES-256 key"))?,
+            );
             Ok(AeadCipher::new_aes256_gcm(&k))
         }
         HPKE_AEAD_CHACHA20_POLY1305 => {
-            let k: [u8; 32] = key
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("bad HPKE ChaCha20 key"))?;
+            let k = Zeroizing::new(
+                <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad HPKE ChaCha20 key"))?,
+            );
             Ok(AeadCipher::new_chacha20_poly1305(&k))
         }
         other => bail!("unsupported HPKE AEAD id {other:#06x}"),
@@ -107,7 +108,7 @@ fn make_hpke_cipher(aead_id: u16, key: &[u8]) -> Result<AeadCipher> {
 /// Uses `awgm_crypto::aead::AeadCipher` so ARM64/x86_64 automatically get AWS-LC hardware ASM.
 pub struct HpkeSenderContext {
     cipher: AeadCipher,
-    base_nonce: [u8; AEAD_NONCE_LEN],
+    base_nonce: Zeroizing<[u8; AEAD_NONCE_LEN]>,
     seq: u64,
 }
 
@@ -184,7 +185,7 @@ impl HpkeSenderContext {
             &ks_context,
             AEAD_NONCE_LEN,
         )?);
-        let mut base_nonce = [0u8; AEAD_NONCE_LEN];
+        let mut base_nonce = Zeroizing::new([0u8; AEAD_NONCE_LEN]);
         base_nonce.copy_from_slice(&nonce_vec);
 
         let cipher = make_hpke_cipher(aead_id, &key)?;
@@ -196,7 +197,7 @@ impl HpkeSenderContext {
     }
 
     fn current_nonce(&self) -> [u8; AEAD_NONCE_LEN] {
-        let mut nonce = self.base_nonce;
+        let mut nonce = *self.base_nonce;
         let seq_be = self.seq.to_be_bytes();
         for i in 0..8 {
             nonce[4 + i] ^= seq_be[i];
@@ -297,13 +298,15 @@ impl ParsedEchConfig {
 /// Decodes an `ECHConfigList` from raw base64, PEM (`-----BEGIN ECH CONFIGS-----`),
 /// or multi-line sing-box string arrays.
 pub fn decode_ech_config_list_text(text: &str) -> Result<Vec<u8>> {
+    // RFC 9849 `ECHConfigList` has a 2-byte `u16` length prefix (max 65,537 wire bytes -> <= 87,384 b64 chars).
+    const MAX_ECH_B64_CHARS: usize = 87_384;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         bail!("empty ECH config text");
     }
-    let b64: String = if trimmed.contains("-----BEGIN ") {
+    let mut b64 = String::new();
+    if trimmed.contains("-----BEGIN ") {
         let mut inside = false;
-        let mut out = String::new();
         for line in trimmed.lines() {
             let l = line.trim();
             if l.starts_with("-----BEGIN ") {
@@ -314,16 +317,26 @@ pub fn decode_ech_config_list_text(text: &str) -> Result<Vec<u8>> {
                 break;
             }
             if inside {
-                out.push_str(l);
+                if b64.len().saturating_add(l.len()) > MAX_ECH_B64_CHARS {
+                    bail!("ECHConfigList base64 exceeds RFC 9849 maximum size");
+                }
+                b64.push_str(l);
             }
         }
-        out
     } else {
-        trimmed
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect()
-    };
+        for ch in trimmed.chars() {
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            if b64.len() >= MAX_ECH_B64_CHARS {
+                bail!("ECHConfigList base64 exceeds RFC 9849 maximum size");
+            }
+            b64.push(ch);
+        }
+    }
+    if b64.is_empty() {
+        bail!("empty ECH config base64");
+    }
     let wire = base64::engine::general_purpose::STANDARD
         .decode(&b64)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&b64))
@@ -351,6 +364,7 @@ pub fn select_ech_config(wire: &[u8]) -> Result<ParsedEchConfig> {
     }
 
     let mut pos = 2usize;
+    let mut selected: Option<ParsedEchConfig> = None;
     while pos < wire.len() {
         if pos + 4 > wire.len() {
             bail!("truncated ECHConfig header");
@@ -369,11 +383,13 @@ pub fn select_ech_config(wire: &[u8]) -> Result<ParsedEchConfig> {
         if version != ECH_VERSION {
             continue;
         }
-        if let Some(parsed) = parse_ech_config_contents(raw_config, contents)? {
-            return Ok(parsed);
+        if let Some(parsed) = parse_ech_config_contents(raw_config, contents)?
+            && selected.is_none()
+        {
+            selected = Some(parsed);
         }
     }
-    bail!("no supported ECHConfig found in ECHConfigList")
+    selected.ok_or_else(|| anyhow::anyhow!("no supported ECHConfig found in ECHConfigList"))
 }
 
 fn parse_ech_config_contents(
@@ -390,8 +406,8 @@ fn parse_ech_config_contents(
     p += 2;
     let pk_len = u16::from_be_bytes([contents[p], contents[p + 1]]) as usize;
     p += 2;
-    if p + pk_len + 2 > contents.len() {
-        bail!("truncated ECHConfig public_key");
+    if pk_len == 0 || p + pk_len + 2 > contents.len() {
+        bail!("invalid ECHConfig public_key");
     }
     let pk_slice = &contents[p..p + pk_len];
     p += pk_len;
@@ -427,19 +443,19 @@ fn parse_ech_config_contents(
     }
     let public_name_bytes = &contents[p..p + name_len];
     p += name_len;
-    let public_name = std::str::from_utf8(public_name_bytes)
-        .context("ECHConfig public_name is not valid UTF-8")?
-        .to_string();
-    validate_ech_public_name(&public_name)?;
 
     let exts_len = u16::from_be_bytes([contents[p], contents[p + 1]]) as usize;
     p += 2;
     if p + exts_len != contents.len() {
         bail!("invalid ECHConfig extensions length");
     }
-    // RFC 9849 §4: skip config if it carries any unrecognized mandatory extension (MSB set).
+    // RFC 9849 §4 / §4.2: validate full extensions framing, reject duplicate extension types,
+    // and skip the config only after validating the entire extensions block if any unrecognized
+    // mandatory extension (MSB set) is present.
     let mut ep = p;
     let exts_end = p + exts_len;
+    let mut seen_exts = (exts_len > 0).then(std::collections::HashSet::new);
+    let mut has_mandatory_ext = false;
     while ep < exts_end {
         if ep + 4 > exts_end {
             bail!("truncated ECHConfig extension");
@@ -450,10 +466,18 @@ fn parse_ech_config_contents(
         if ep + ext_len > exts_end {
             bail!("truncated ECHConfig extension body");
         }
+        if let Some(seen) = seen_exts.as_mut()
+            && !seen.insert(ext_type)
+        {
+            bail!("duplicate ECHConfig extension type {ext_type:#06x}");
+        }
         ep += ext_len;
         if (ext_type & 0x8000) != 0 {
-            return Ok(None);
+            has_mandatory_ext = true;
         }
+    }
+    if has_mandatory_ext {
+        return Ok(None);
     }
 
     if kem_id != HPKE_KEM_X25519_SHA256 || pk_slice.len() != 32 {
@@ -462,6 +486,14 @@ fn parse_ech_config_contents(
     let Some(suite) = selected_suite else {
         return Ok(None);
     };
+    // RFC 9849 §4: ignore entries with invalid `public_name` instead of aborting the whole list.
+    let Ok(public_name) = std::str::from_utf8(public_name_bytes) else {
+        return Ok(None);
+    };
+    if validate_ech_public_name(public_name).is_err() {
+        return Ok(None);
+    }
+    let public_name = public_name.to_string();
     let mut public_key = [0u8; 32];
     public_key.copy_from_slice(pk_slice);
     Ok(Some(ParsedEchConfig {
@@ -486,6 +518,7 @@ fn validate_ech_public_name(name: &str) -> Result<()> {
     {
         bail!("invalid ECHConfig public_name '{name}'");
     }
+    let mut last_label = "";
     for label in name.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -497,6 +530,11 @@ fn validate_ech_public_name(name: &str) -> Result<()> {
         {
             bail!("invalid DNS label '{label}' in ECHConfig public_name '{name}'");
         }
+        last_label = label;
+    }
+    // RFC 9849 §4 / RFC 3696 §2: reject shorthand numeric IPv4 / all-numeric final TLD labels.
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("numeric final label in ECHConfig public_name '{name}'");
     }
     Ok(())
 }
@@ -528,10 +566,18 @@ pub fn encode_ech_outer_extension(
     config_id: u8,
     enc: &[u8],
     payload: &[u8],
-) -> Vec<u8> {
-    let enc_len = u16::try_from(enc.len()).expect("ECH outer enc exceeds u16::MAX");
-    let payload_len = u16::try_from(payload.len()).expect("ECH outer payload exceeds u16::MAX");
-    let mut out = Vec::with_capacity(1 + 2 + 2 + 1 + 2 + enc.len() + 2 + payload.len());
+) -> Result<Vec<u8>> {
+    let enc_len = u16::try_from(enc.len())
+        .map_err(|_| anyhow::anyhow!("ECH outer enc exceeds u16::MAX ({})", enc.len()))?;
+    let payload_len = u16::try_from(payload.len())
+        .map_err(|_| anyhow::anyhow!("ECH outer payload exceeds u16::MAX ({})", payload.len()))?;
+    let total_len = 10usize
+        .saturating_add(enc.len())
+        .saturating_add(payload.len());
+    if total_len > usize::from(u16::MAX) {
+        bail!("ECH outer extension body exceeds u16::MAX ({total_len})");
+    }
+    let mut out = Vec::with_capacity(total_len);
     out.push(0x00); // ClientHelloType::outer
     out.extend_from_slice(&kdf_id.to_be_bytes());
     out.extend_from_slice(&aead_id.to_be_bytes());
@@ -540,28 +586,30 @@ pub fn encode_ech_outer_extension(
     out.extend_from_slice(enc);
     out.extend_from_slice(&payload_len.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 /// Builds a browser-authentic GREASE ECH (`0xfe0d`) extension payload (RFC 9849 §6.2)
-/// matching Chrome 131+ / Firefox wire shape when real ECH is not configured.
+/// matching Chrome 131+ / Firefox wire shape (`32*k + 16` post-tag lengths) when real ECH is off.
 pub fn build_grease_ech_extension() -> Result<Vec<u8>> {
-    const PAYLOAD_LENS: [usize; 3] = [144, 176, 208];
+    // Plaintext padded EncodedClientHelloInner lengths (multiples of 32); sealing adds 16B AEAD tag
+    // -> post-tag payload lengths {144, 176, 208, 240}, all congruent to 16 (mod 32) per RFC 9849 §6.2.
+    const PLAINTEXT_LENS: [usize; 4] = [128, 160, 192, 224];
     let mut rnd = [0u8; 2];
     random_bytes(&mut rnd)?;
     let config_id = rnd[0];
-    let payload_len = PAYLOAD_LENS[(rnd[1] as usize) % PAYLOAD_LENS.len()] + AEAD_TAG_LEN;
+    let payload_len = PLAINTEXT_LENS[(rnd[1] as usize) % PLAINTEXT_LENS.len()] + AEAD_TAG_LEN;
     let mut enc = [0u8; 32];
     random_bytes(&mut enc)?;
     let mut payload = vec![0u8; payload_len];
     random_bytes(&mut payload)?;
-    Ok(encode_ech_outer_extension(
+    encode_ech_outer_extension(
         HPKE_KDF_SHA256,
         HPKE_AEAD_AES_128_GCM,
         config_id,
         &enc,
         &payload,
-    ))
+    )
 }
 
 fn tls13_hkdf_expand_label_ech(
@@ -571,13 +619,18 @@ fn tls13_hkdf_expand_label_ech(
     context: &[u8],
     len: usize,
 ) -> Result<Vec<u8>> {
-    let full_label_len = 6 + label.len();
-    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + context.len());
-    info.extend_from_slice(&(len as u16).to_be_bytes());
-    info.push(full_label_len as u8);
+    let len_u16 = u16::try_from(len)
+        .map_err(|_| anyhow::anyhow!("ECH HKDF expand length {len} exceeds u16::MAX"))?;
+    let full_label_len = u8::try_from(6usize.saturating_add(label.len()))
+        .map_err(|_| anyhow::anyhow!("ECH HKDF label too long"))?;
+    let context_len = u8::try_from(context.len())
+        .map_err(|_| anyhow::anyhow!("ECH HKDF context length exceeds u8::MAX"))?;
+    let mut info = Vec::with_capacity(2 + 1 + full_label_len as usize + 1 + context.len());
+    info.extend_from_slice(&len_u16.to_be_bytes());
+    info.push(full_label_len);
     info.extend_from_slice(b"tls13 ");
     info.extend_from_slice(label);
-    info.push(context.len() as u8);
+    info.push(context_len);
     info.extend_from_slice(context);
 
     let mut out = vec![0u8; len];
@@ -603,13 +656,20 @@ pub fn compute_ech_accept_confirmation(
     transcript_hash: &[u8],
     is_hrr: bool,
 ) -> Result<[u8; 8]> {
-    let extract_secret: Vec<u8> = if is_sha384 {
+    let expected_hash_len = if is_sha384 { 48 } else { 32 };
+    if transcript_hash.len() != expected_hash_len {
+        bail!(
+            "ECH confirmation transcript_hash length {} != expected {expected_hash_len}",
+            transcript_hash.len()
+        );
+    }
+    let extract_secret = Zeroizing::new(if is_sha384 {
         let (prk, _) = Hkdf::<Sha384>::extract(Some(&[0u8; 48]), client_hello_inner_random);
         prk.to_vec()
     } else {
         let (prk, _) = Hkdf::<Sha256>::extract(Some(&[0u8; 32]), client_hello_inner_random);
         prk.to_vec()
-    };
+    });
     let label: &[u8] = if is_hrr {
         b"hrr ech accept confirmation"
     } else {
@@ -838,9 +898,60 @@ mod tests {
         // RFC 9849 §4 public_name validation (reject IPs, empty labels, leading/trailing dots/hyphens)
         assert!(validate_ech_public_name("cloudflare-ech.com").is_ok());
         assert!(validate_ech_public_name("1.2.3.4").is_err());
+        assert!(validate_ech_public_name("127.1").is_err());
+        assert!(validate_ech_public_name("2130706433").is_err());
         assert!(validate_ech_public_name("::1").is_err());
         assert!(validate_ech_public_name(".example.com").is_err());
         assert!(validate_ech_public_name("example..com").is_err());
         assert!(validate_ech_public_name("-bad.example.com").is_err());
+
+        // RFC 9849 §6.2 GREASE ECH payload length must be 16 (mod 32)
+        for _ in 0..16 {
+            let ext = build_grease_ech_extension().unwrap();
+            let enc_len = u16::from_be_bytes([ext[6], ext[7]]) as usize;
+            let pay_off = 8 + enc_len;
+            let pay_len = u16::from_be_bytes([ext[pay_off], ext[pay_off + 1]]) as usize;
+            assert_eq!(
+                pay_len % 32,
+                16,
+                "GREASE ECH payload len {pay_len} must be 16 mod 32"
+            );
+        }
+        // Invalid transcript_hash length must fail cleanly
+        assert!(compute_ech_accept_confirmation(false, &inner_rand, &[0u8; 16], false).is_err());
+
+        // Oversized ECH outer extension body must return Err instead of panicking
+        let huge = vec![0u8; usize::from(u16::MAX)];
+        assert!(
+            encode_ech_outer_extension(
+                HPKE_KDF_SHA256,
+                HPKE_AEAD_AES_128_GCM,
+                1,
+                &[0u8; 32],
+                &huge
+            )
+            .is_err()
+        );
+
+        // RFC 9849 §4.2: duplicate ECHConfig extension types must be rejected
+        let mut dup_contents = contents[..contents.len() - 2].to_vec();
+        dup_contents.extend_from_slice(&8u16.to_be_bytes());
+        dup_contents.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
+        let mut dup_cfg = Vec::new();
+        dup_cfg.extend_from_slice(&ECH_VERSION.to_be_bytes());
+        dup_cfg.extend_from_slice(&(dup_contents.len() as u16).to_be_bytes());
+        dup_cfg.extend_from_slice(&dup_contents);
+        let mut dup_list = Vec::new();
+        dup_list.extend_from_slice(&(dup_cfg.len() as u16).to_be_bytes());
+        dup_list.extend_from_slice(&dup_cfg);
+        assert!(select_ech_config(&dup_list).is_err());
+
+        // Trailing truncated entry after a valid first ECHConfig must fail full-list validation
+        let mut bad_tail = Vec::new();
+        let bad_tail_len = cfg.len() + 2;
+        bad_tail.extend_from_slice(&(bad_tail_len as u16).to_be_bytes());
+        bad_tail.extend_from_slice(&cfg);
+        bad_tail.extend_from_slice(&[0xfe, 0x0d]);
+        assert!(select_ech_config(&bad_tail).is_err());
     }
 }

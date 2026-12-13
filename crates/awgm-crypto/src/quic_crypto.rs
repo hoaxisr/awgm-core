@@ -82,7 +82,7 @@ fn chacha20_block_first5(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8;
         s[b] = s[b].rotate_left(7);
     }
 
-    let mut init = [0u32; 16];
+    let mut init = Zeroizing::new([0u32; 16]);
     init[0] = 0x6170_7865;
     init[1] = 0x3320_646e;
     init[2] = 0x7962_2d32;
@@ -100,7 +100,7 @@ fn chacha20_block_first5(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8;
             nonce[4 * i + 3],
         ]);
     }
-    let mut st = init;
+    let mut st = Zeroizing::new(*init);
     for _ in 0..10 {
         qr(&mut st, 0, 4, 8, 12);
         qr(&mut st, 1, 5, 9, 13);
@@ -242,17 +242,14 @@ mod pure_quic_suites {
             packet_number: &mut [u8],
         ) -> std::result::Result<(), rustls::Error> {
             let mask = self.compute_mask(sample)?;
-            if *first & 0x80 != 0 {
-                *first ^= mask[0] & 0x0f;
-            } else {
-                *first ^= mask[0] & 0x1f;
-            }
-            let pn_len = ((*first & 0x03) as usize) + 1;
+            let unmasked_first = *first ^ (mask[0] & if *first & 0x80 != 0 { 0x0f } else { 0x1f });
+            let pn_len = ((unmasked_first & 0x03) as usize) + 1;
             if packet_number.len() < pn_len {
                 return Err(rustls::Error::General(
                     "QUIC packet_number buffer too short".into(),
                 ));
             }
+            *first = unmasked_first;
             for i in 0..pn_len {
                 packet_number[i] ^= mask[1 + i];
             }
@@ -955,7 +952,7 @@ impl HeaderKey for UtlsQuicHeaderKey {
 struct UtlsQuicPacketKey {
     suite: Tls13CipherSuite,
     aead: AeadCipher,
-    iv: [u8; AEAD_NONCE_LEN],
+    iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
 }
 
 impl PacketKey for UtlsQuicPacketKey {
@@ -1039,7 +1036,7 @@ fn derive_utls_quic_packet_key(
         &[],
         AEAD_NONCE_LEN,
     )?);
-    let mut iv = [0u8; AEAD_NONCE_LEN];
+    let mut iv = Zeroizing::new([0u8; AEAD_NONCE_LEN]);
     iv.copy_from_slice(&iv_vec);
     let aead = suite.make_aead(&key)?;
     Ok(Box::new(UtlsQuicPacketKey { suite, aead, iv }))
@@ -1312,6 +1309,13 @@ impl Session for UtlsQuicSession {
                 break;
             }
         }
+        if self.hs_rx_buf.is_empty() {
+            if self.engine.is_connected() {
+                self.hs_rx_buf = Vec::new();
+            } else if self.hs_rx_buf.capacity() > 4096 {
+                self.hs_rx_buf.shrink_to(4096);
+            }
+        }
         if !self.got_handshake_data
             && (self.engine.alpn().is_some()
                 || self.engine.server_quic_transport_params().is_some()
@@ -1343,27 +1347,25 @@ impl Session for UtlsQuicSession {
         // RFC 9001 §4.1.4: when transitioning Initial -> Handshake, return Handshake keys
         // WITHOUT draining Handshake-level outbound bytes into the Initial `buf`.
         if let Some(hs_keys) = self.engine.take_handshake_keys() {
-            return derive_utls_quic_keys(
-                self.version,
-                hs_keys.suite,
-                &hs_keys.client_secret,
-                &hs_keys.server_secret,
-            )
-            .ok();
+            let suite = hs_keys.suite;
+            let client_secret = hs_keys.client_secret;
+            let server_secret = hs_keys.server_secret;
+            return derive_utls_quic_keys(self.version, suite, &client_secret, &server_secret).ok();
         }
         let out = self.engine.take_handshake_out();
         if !out.is_empty() {
             buf.extend_from_slice(&out);
         }
         if let Some(app_keys) = self.engine.take_application_keys() {
-            self.app_suite = Some(app_keys.suite);
-            self.client_app_secret = Zeroizing::new(app_keys.client_secret.clone());
-            self.server_app_secret = Zeroizing::new(app_keys.server_secret.clone());
+            let suite = app_keys.suite;
+            self.app_suite = Some(suite);
+            self.client_app_secret = app_keys.client_secret;
+            self.server_app_secret = app_keys.server_secret;
             return derive_utls_quic_keys(
                 self.version,
-                app_keys.suite,
-                &app_keys.client_secret,
-                &app_keys.server_secret,
+                suite,
+                &self.client_app_secret,
+                &self.server_app_secret,
             )
             .ok();
         }
@@ -1437,8 +1439,10 @@ impl Session for UtlsQuicSession {
             return Err(ExportKeyingMaterialError);
         }
         let empty_h = crate::utls::tls13_empty_hash(suite);
-        let derived = tls13_hkdf_expand_label(suite, exp_master, label, &empty_h, suite.hash_len())
-            .map_err(|_| ExportKeyingMaterialError)?;
+        let derived = Zeroizing::new(
+            tls13_hkdf_expand_label(suite, exp_master, label, &empty_h, suite.hash_len())
+                .map_err(|_| ExportKeyingMaterialError)?,
+        );
         let ctx_hash: Vec<u8> = if suite.is_sha384() {
             use sha2::Digest;
             sha2::Sha384::digest(context).to_vec()
@@ -1446,8 +1450,10 @@ impl Session for UtlsQuicSession {
             use sha2::Digest;
             sha2::Sha256::digest(context).to_vec()
         };
-        let out = tls13_hkdf_expand_label(suite, &derived, b"exporter", &ctx_hash, output.len())
-            .map_err(|_| ExportKeyingMaterialError)?;
+        let out = Zeroizing::new(
+            tls13_hkdf_expand_label(suite, &derived, b"exporter", &ctx_hash, output.len())
+                .map_err(|_| ExportKeyingMaterialError)?,
+        );
         output.copy_from_slice(&out);
         Ok(())
     }

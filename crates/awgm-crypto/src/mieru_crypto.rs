@@ -95,7 +95,6 @@ pub fn increase_nonce_be(nonce: &mut [u8; MIERU_NONCE_LEN]) {
 
 /// Mieru v3 XChaCha20-Poly1305 block cipher supporting both TCP stateful (`implicit_nonce = true`)
 /// and UDP stateless (`implicit_nonce = false`) modes.
-#[derive(Clone)]
 pub struct MieruCipher {
     key: Zeroizing<[u8; MIERU_KEY_LEN]>,
     aead: XChaCha20Poly1305,
@@ -138,17 +137,16 @@ impl MieruCipher {
     ) -> Result<[u8; MIERU_NONCE_LEN]> {
         let need_send_nonce = self.is_first_write();
         let nonce = if self.implicit_nonce_mode {
-            match &mut self.implicit_nonce {
+            match self.implicit_nonce {
                 None => {
                     let mut n = [0u8; MIERU_NONCE_LEN];
                     random_bytes(&mut n)?;
                     apply_user_hint(&self.username, &mut n);
-                    self.implicit_nonce = Some(n);
                     n
                 }
-                Some(n) => {
-                    increase_nonce_be(n);
-                    *n
+                Some(mut n) => {
+                    increase_nonce_be(&mut n);
+                    n
                 }
             }
         } else {
@@ -162,6 +160,9 @@ impl MieruCipher {
             .aead
             .encrypt(XNonce::from_slice(&nonce), plaintext)
             .map_err(|_| anyhow::anyhow!("Mieru XChaCha20-Poly1305 encrypt failed"))?;
+        if self.implicit_nonce_mode {
+            self.implicit_nonce = Some(nonce);
+        }
         if need_send_nonce {
             out.extend_from_slice(&nonce);
         }

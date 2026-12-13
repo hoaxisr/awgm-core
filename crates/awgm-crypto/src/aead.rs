@@ -66,19 +66,30 @@ impl SsCipherKind {
     pub fn derive_master_key(self, password: &str) -> Result<Vec<u8>> {
         if self.is_2022() {
             let trimmed = password.trim();
-            // Support multi-user SS-2022 format `server_psk:user_psk` by taking the last key for single-user or splitting later.
-            let key = base64::engine::general_purpose::STANDARD
-                .decode(trimmed)
-                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
-                .map_err(|e| anyhow::anyhow!("invalid base64 SS-2022 password: {e}"))?;
-            if key.len() != self.key_len() {
+            let want = self.key_len();
+            let (min_b64, max_b64) = match want {
+                16 => (22, 24),
+                32 => (43, 44),
+                _ => (1, 64),
+            };
+            if !(min_b64..=max_b64).contains(&trimmed.len()) {
                 bail!(
-                    "SS-2022 key must be {} bytes, got {}",
-                    self.key_len(),
-                    key.len()
+                    "SS-2022 key must be {want} bytes (invalid encoded length {})",
+                    trimmed.len()
                 );
             }
-            Ok(key)
+            let mut scratch = Zeroizing::new([0u8; 48]);
+            let n = base64::engine::general_purpose::STANDARD
+                .decode_slice(trimmed, &mut *scratch)
+                .or_else(|_| {
+                    base64::engine::general_purpose::STANDARD_NO_PAD
+                        .decode_slice(trimmed, &mut *scratch)
+                })
+                .map_err(|e| anyhow::anyhow!("invalid base64 SS-2022 password: {e}"))?;
+            if n != want {
+                bail!("SS-2022 key must be {want} bytes, got {n}");
+            }
+            Ok(scratch[..want].to_vec())
         } else {
             Ok(evp_bytes_to_key(password.as_bytes(), self.key_len()))
         }
@@ -97,15 +108,15 @@ impl SsCipherKind {
 /// Legacy Shadowsocks key derivation (OpenSSL EVP_BytesToKey with MD5, no salt).
 pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(key_len + 16);
-    let mut prev: Option<[u8; 16]> = None;
+    let mut prev: Option<Zeroizing<[u8; 16]>> = None;
     while out.len() < key_len {
         let mut hasher = Md5::new();
-        if let Some(p) = prev {
-            hasher.update(p);
+        if let Some(ref p) = prev {
+            hasher.update(**p);
         }
         hasher.update(password);
-        let digest: [u8; 16] = hasher.finalize().into();
-        out.extend_from_slice(&digest);
+        let digest = Zeroizing::new(<[u8; 16]>::from(hasher.finalize()));
+        out.extend_from_slice(&*digest);
         prev = Some(digest);
     }
     out.truncate(key_len);
@@ -123,11 +134,14 @@ pub fn ss_aead_subkey(master_key: &[u8], salt: &[u8], key_len: usize) -> Result<
 
 /// Shadowsocks-2022 per-session subkey: BLAKE3 derive_key("shadowsocks 2022 session subkey", psk || salt).
 pub fn ss2022_session_subkey(psk: &[u8], salt: &[u8], key_len: usize) -> Vec<u8> {
-    let mut hasher = blake3::Hasher::new_derive_key("shadowsocks 2022 session subkey");
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(
+        "shadowsocks 2022 session subkey",
+    ));
     hasher.update(psk);
     hasher.update(salt);
     let mut out = vec![0u8; key_len];
-    hasher.finalize_xof().fill(&mut out);
+    let mut xof = Zeroizing::new(hasher.finalize_xof());
+    xof.fill(&mut out);
     out
 }
 

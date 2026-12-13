@@ -95,21 +95,21 @@ impl Tls13Suite {
     fn make_cipher(self, key: &[u8]) -> Result<AeadCipher> {
         match self {
             Self::Aes128GcmSha256 => {
-                let k: [u8; 16] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad aes128 key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 16]>::try_from(key).map_err(|_| anyhow::anyhow!("bad aes128 key"))?,
+                );
                 Ok(AeadCipher::new_aes128_gcm(&k))
             }
             Self::Aes256GcmSha384 => {
-                let k: [u8; 32] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad aes256 key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad aes256 key"))?,
+                );
                 Ok(AeadCipher::new_aes256_gcm(&k))
             }
             Self::ChaCha20Poly1305Sha256 => {
-                let k: [u8; 32] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad chacha key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad chacha key"))?,
+                );
                 Ok(AeadCipher::new_chacha20_poly1305(&k))
             }
         }
@@ -218,10 +218,22 @@ fn tls_hmac(suite: Tls13Suite, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 fn derive_traffic_keys(
     suite: Tls13Suite,
     traffic_secret: &[u8],
-) -> Result<(AeadCipher, [u8; AEAD_NONCE_LEN])> {
-    let key = hkdf_expand_label(suite, traffic_secret, b"key", &[], suite.key_len())?;
-    let iv_vec = hkdf_expand_label(suite, traffic_secret, b"iv", &[], AEAD_NONCE_LEN)?;
-    let mut iv = [0u8; AEAD_NONCE_LEN];
+) -> Result<(AeadCipher, Zeroizing<[u8; AEAD_NONCE_LEN]>)> {
+    let key = Zeroizing::new(hkdf_expand_label(
+        suite,
+        traffic_secret,
+        b"key",
+        &[],
+        suite.key_len(),
+    )?);
+    let iv_vec = Zeroizing::new(hkdf_expand_label(
+        suite,
+        traffic_secret,
+        b"iv",
+        &[],
+        AEAD_NONCE_LEN,
+    )?);
+    let mut iv = Zeroizing::new([0u8; AEAD_NONCE_LEN]);
     iv.copy_from_slice(&iv_vec);
     let cipher = suite.make_cipher(&key)?;
     Ok((cipher, iv))
@@ -238,6 +250,7 @@ fn push_ext(buf: &mut Vec<u8>, ext_type: u16, body: &[u8]) -> Result<()> {
 
 struct ClientHelloOut {
     record: Vec<u8>,
+    session_id: [u8; 32],
     ephemeral_secret: StaticSecret,
     pq_x25519_secret: StaticSecret,
     pq_mlkem_dk: Box<DecapsulationKey<MlKem768Params>>,
@@ -468,9 +481,12 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
 
     rec[sid_pos..sid_pos + 16].copy_from_slice(&plain);
     rec[sid_pos + 16..sid_pos + 32].copy_from_slice(&tag);
+    let mut session_id = [0u8; 32];
+    session_id.copy_from_slice(&rec[sid_pos..sid_pos + 32]);
 
     Ok(ClientHelloOut {
         record: rec,
+        session_id,
         ephemeral_secret,
         pq_x25519_secret,
         pq_mlkem_dk: Box::new(pq_mlkem_dk),
@@ -489,25 +505,38 @@ struct ServerHelloParsed {
     key_share: ServerKeyShare,
 }
 
-fn parse_server_hello(body: &[u8], offered_suites: &[u16]) -> Result<ServerHelloParsed> {
+fn parse_server_hello(
+    body: &[u8],
+    expected_session_id: &[u8; 32],
+    offered_suites: &[u16],
+) -> Result<ServerHelloParsed> {
     if body.len() < 2 + 32 + 1 {
         bail!("ServerHello too short");
+    }
+    if body[0..2] != [0x03, 0x03] {
+        bail!("ServerHello invalid legacy_version");
     }
     if body[2..34] == HELLO_RETRY_REQUEST_RANDOM {
         bail!("server sent HelloRetryRequest (unsupported key_share group)");
     }
     let sid_len = body[34] as usize;
-    let mut pos = 35 + sid_len;
-    if pos + 3 > body.len() {
-        bail!("ServerHello truncated after session_id");
+    if sid_len != 32 || 35 + sid_len + 3 > body.len() {
+        bail!("ServerHello invalid or truncated legacy_session_id_echo");
     }
+    if !bool::from(body[35..67].ct_eq(expected_session_id)) {
+        bail!("ServerHello legacy_session_id_echo mismatch");
+    }
+    let mut pos = 35 + sid_len;
     let suite_u16 = u16::from_be_bytes([body[pos], body[pos + 1]]);
     if !offered_suites.contains(&suite_u16) {
         bail!("ServerHello selected unoffered TLS 1.3 cipher suite {suite_u16:#06x}");
     }
     let suite = Tls13Suite::from_u16(suite_u16)?;
     pos += 2;
-    let _compression = body[pos];
+    let compression = body[pos];
+    if compression != 0x00 {
+        bail!("ServerHello invalid legacy_compression_method {compression:#04x}");
+    }
     pos += 1;
 
     if pos + 2 > body.len() {
@@ -569,7 +598,9 @@ fn parse_server_hello(body: &[u8], offered_suites: &[u16]) -> Result<ServerHello
                     );
                 }
             }
-            _ => {}
+            other => {
+                bail!("unexpected extension {other:#06x} in TLS 1.3 ServerHello");
+            }
         }
     }
     if pos != exts_end {
@@ -609,10 +640,13 @@ fn compute_reality_shared_secret(
             // draft-kwiatkowski-tls-ecdhe-mlkem-03 §3.2: ML-KEM-768 ct (1088) || X25519 pk (32)
             let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&server_share[..MLKEM768_CT_LEN])
                 .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 ciphertext"))?;
-            let pq_ss = ch
+            let mut pq_ss = ch
                 .pq_mlkem_dk
                 .decapsulate(&ct)
                 .map_err(|_| anyhow::anyhow!("ML-KEM-768 decapsulation failed"))?;
+            let mut pq_ss_z = Zeroizing::new([0u8; 32]);
+            pq_ss_z.copy_from_slice(pq_ss.as_slice());
+            zeroize::Zeroize::zeroize(pq_ss.as_mut_slice());
             let mut srv_x = [0u8; 32];
             srv_x.copy_from_slice(&server_share[MLKEM768_CT_LEN..MLKEM768_CT_LEN + 32]);
             let x_ss = ch.pq_x25519_secret.diffie_hellman(&PublicKey::from(srv_x));
@@ -620,7 +654,7 @@ fn compute_reality_shared_secret(
                 bail!("non-contributory X25519 component in X25519MLKEM768");
             }
             let mut combined = Vec::with_capacity(64);
-            combined.extend_from_slice(pq_ss.as_slice());
+            combined.extend_from_slice(&*pq_ss_z);
             combined.extend_from_slice(x_ss.as_bytes());
             Ok(combined)
         }
@@ -661,8 +695,11 @@ fn verify_reality_certificate(cert_body: &[u8], authkey: &[u8; 32]) -> Result<[u
     if cert_body.is_empty() {
         bail!("empty TLS 1.3 Certificate body");
     }
-    let ctx_len = cert_body[0] as usize;
-    let mut pos = 1 + ctx_len;
+    // RFC 8446 §4.4.2: server Certificate MUST carry an empty certificate_request_context.
+    if cert_body[0] != 0 {
+        bail!("non-empty certificate_request_context in server Certificate");
+    }
+    let mut pos = 1usize;
     if pos + 3 > cert_body.len() {
         bail!("truncated Certificate list length");
     }
@@ -670,51 +707,98 @@ fn verify_reality_certificate(cert_body: &[u8], authkey: &[u8; 32]) -> Result<[u
         | ((cert_body[pos + 1] as usize) << 8)
         | (cert_body[pos + 2] as usize);
     pos += 3;
-    if list_len < 3 || pos + 3 > cert_body.len() {
-        bail!("empty Certificate list");
+    if list_len < 5 || pos + list_len != cert_body.len() {
+        bail!("invalid TLS 1.3 Certificate list length");
     }
+    let list_end = pos + list_len;
     let clen = ((cert_body[pos] as usize) << 16)
         | ((cert_body[pos + 1] as usize) << 8)
         | (cert_body[pos + 2] as usize);
     pos += 3;
-    if clen == 0 || pos + clen > cert_body.len() {
+    if clen == 0 || pos + clen + 2 > list_end {
         bail!("truncated leaf certificate DER");
     }
     let der = &cert_body[pos..pos + clen];
-
-    // Locate Ed25519 SPKI header inside leaf DER
-    const ED25519_SPKI: [u8; 12] = [
-        0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    let pub_offset = der
-        .windows(ED25519_SPKI.len())
-        .position(|w| w == ED25519_SPKI)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "REALITY auth rejected: server returned non-Ed25519 camouflage certificate"
-            )
-        })?;
-    let pub_start = pub_offset + ED25519_SPKI.len();
-    if pub_start + 32 > der.len() {
-        bail!("truncated Ed25519 public key in certificate");
+    pos += clen;
+    let leaf_ext_len = u16::from_be_bytes([cert_body[pos], cert_body[pos + 1]]) as usize;
+    pos += 2;
+    if pos + leaf_ext_len > list_end {
+        bail!("truncated leaf CertificateEntry extensions");
     }
-    let mut ed_pub = [0u8; 32];
-    ed_pub.copy_from_slice(&der[pub_start..pub_start + 32]);
+    // Validate framing of any remaining CertificateEntry items in `certificate_list`.
+    pos += leaf_ext_len;
+    while pos < list_end {
+        if pos + 3 > list_end {
+            bail!("truncated trailing CertificateEntry length");
+        }
+        let entry_len = ((cert_body[pos] as usize) << 16)
+            | ((cert_body[pos + 1] as usize) << 8)
+            | (cert_body[pos + 2] as usize);
+        pos += 3;
+        if pos + entry_len + 2 > list_end {
+            bail!("truncated trailing CertificateEntry DER");
+        }
+        pos += entry_len;
+        let ext_len = u16::from_be_bytes([cert_body[pos], cert_body[pos + 1]]) as usize;
+        pos += 2;
+        if pos + ext_len > list_end {
+            bail!("truncated trailing CertificateEntry extensions");
+        }
+        pos += ext_len;
+    }
 
-    // Walk outer Certificate SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    // Structurally parse outer Certificate SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
     let mut outer = der;
     let (tag, cert_seq) = der_next(&mut outer)?;
-    if tag != 0x30 {
-        bail!("expected DER SEQUENCE for Certificate");
+    if tag != 0x30 || !outer.is_empty() {
+        bail!("expected exact DER SEQUENCE for Certificate");
     }
     let mut inner = cert_seq;
-    let (t1, _) = der_next(&mut inner)?;
+    let (t1, tbs_seq) = der_next(&mut inner)?;
     let (t2, _) = der_next(&mut inner)?;
     let (t3, sig_bits) = der_next(&mut inner)?;
-    if t1 != 0x30 || t2 != 0x30 || t3 != 0x03 || sig_bits.len() < 2 || sig_bits[0] != 0 {
+    if !inner.is_empty()
+        || t1 != 0x30
+        || t2 != 0x30
+        || t3 != 0x03
+        || sig_bits.len() < 2
+        || sig_bits[0] != 0
+    {
         bail!("malformed X.509 certificate signature");
     }
     let cert_sig = &sig_bits[1..];
+
+    // Structurally parse RFC 5280 TBSCertificate up to `subjectPublicKeyInfo`:
+    //   [0] EXPLICIT version (optional), serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
+    let mut tbs = tbs_seq;
+    let (mut field_tag, _) = der_next(&mut tbs)?;
+    if field_tag == 0xA0 {
+        let (next_tag, _) = der_next(&mut tbs)?;
+        field_tag = next_tag;
+    }
+    if field_tag != 0x02 {
+        bail!("malformed X.509 tbsCertificate serialNumber");
+    }
+    for _ in 0..4 {
+        let (seq_tag, _) = der_next(&mut tbs)?;
+        if seq_tag != 0x30 {
+            bail!("malformed X.509 tbsCertificate field");
+        }
+    }
+    let spki_before = tbs;
+    let (spki_tag, _) = der_next(&mut tbs)?;
+    if spki_tag != 0x30 {
+        bail!("malformed X.509 subjectPublicKeyInfo");
+    }
+    let spki_tlv = &spki_before[..spki_before.len() - tbs.len()];
+    const ED25519_SPKI: [u8; 12] = [
+        0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    if spki_tlv.len() != ED25519_SPKI.len() + 32 || !spki_tlv.starts_with(&ED25519_SPKI) {
+        bail!("REALITY auth rejected: server returned non-Ed25519 camouflage certificate");
+    }
+    let mut ed_pub = [0u8; 32];
+    ed_pub.copy_from_slice(&spki_tlv[ED25519_SPKI.len()..]);
 
     // REALITY proves authenticity by setting leaf cert signature = HMAC-SHA512(authkey, ed25519_pub)
     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(authkey)
@@ -905,11 +989,11 @@ pub struct Tls13Stream<S = TcpStream> {
     io: S,
     suite: Tls13Suite,
     read_cipher: AeadCipher,
-    read_iv: [u8; AEAD_NONCE_LEN],
+    read_iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
     read_seq: u64,
     server_app_secret: Zeroizing<Vec<u8>>,
     write_cipher: AeadCipher,
-    write_iv: [u8; AEAD_NONCE_LEN],
+    write_iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
     write_seq: u64,
     client_app_secret: Zeroizing<Vec<u8>>,
 
@@ -921,6 +1005,7 @@ pub struct Tls13Stream<S = TcpStream> {
     post_hs_buf: Vec<u8>,
     pending_key_updates: usize,
     read_eof: bool,
+    read_fatal: bool,
     read_direct: bool,
     batch_read: bool,
     pending_err: Option<io::Error>,
@@ -929,6 +1014,7 @@ pub struct Tls13Stream<S = TcpStream> {
     enc_out: Vec<u8>,
     enc_out_pos: usize,
     write_direct: bool,
+    write_shutdown: bool,
     /// True ONLY while an `AsyncWrite` call is parked (`Poll::Pending`) on `io`,
     /// so `poll_read` KeyUpdate(0) best-effort flush never steals the writer's epoll waker.
     writer_parked: bool,
@@ -956,6 +1042,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             let (rtype, _hdr, payload) = read_tls_record_raw(&mut stream).await?;
             match rtype {
                 0x14 => {
+                    if payload.as_slice() != [0x01] || !hs_buf.is_empty() {
+                        bail!("invalid or interleaved ChangeCipherSpec during ServerHello");
+                    }
                     ccs_seen += 1;
                     if ccs_seen > MAX_CCS_RECORDS {
                         bail!("too many ChangeCipherSpec records during ServerHello");
@@ -990,7 +1079,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                                 );
                             }
                             transcript.update(&msg);
-                            break parse_server_hello(&msg[4..], ch.offered_suites)?;
+                            break parse_server_hello(
+                                &msg[4..],
+                                &ch.session_id,
+                                ch.offered_suites,
+                            )?;
                         }
                     }
                 }
@@ -1047,6 +1140,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             let (rtype, hdr, mut payload) = read_tls_record_raw(&mut stream).await?;
             match rtype {
                 0x14 => {
+                    if payload.as_slice() != [0x01] || !enc_hs_buf.is_empty() {
+                        bail!("invalid or interleaved ChangeCipherSpec during encrypted handshake");
+                    }
                     ccs_seen += 1;
                     if ccs_seen > MAX_CCS_RECORDS {
                         bail!("too many ChangeCipherSpec records during encrypted handshake");
@@ -1221,12 +1317,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
             read_eof: false,
+            read_fatal: false,
             read_direct: false,
             batch_read: true,
             pending_err: None,
             enc_out: Vec::new(),
             enc_out_pos: 0,
             write_direct: false,
+            write_shutdown: false,
             writer_parked: false,
         })
     }
@@ -1243,12 +1341,27 @@ impl<S> Tls13Stream<S> {
     /// Switches read path to raw underlying TCP pass-through (used by `xtls-rprx-vision` DIRECT).
     pub fn enable_read_direct(&mut self) {
         self.read_direct = true;
+        if self.plain_in_pos >= self.plain_in.len() {
+            self.plain_in = Vec::new();
+            self.plain_in_pos = 0;
+        }
+        if self.raw_in_pos >= self.raw_in.len() {
+            self.raw_in = Vec::new();
+            self.raw_in_pos = 0;
+        }
+        if self.post_hs_buf.is_empty() {
+            self.post_hs_buf = Vec::new();
+        }
     }
 
     /// Switches write path to raw underlying TCP pass-through (used by `xtls-rprx-vision` DIRECT).
     /// Must only be called after flushing the final TLS-encrypted Vision command record!
     pub fn enable_write_direct(&mut self) {
         self.write_direct = true;
+        if self.enc_out_pos >= self.enc_out.len() {
+            self.enc_out = Vec::new();
+            self.enc_out_pos = 0;
+        }
     }
 
     pub fn is_read_direct(&self) -> bool {
@@ -1361,7 +1474,7 @@ impl<S> Tls13Stream<S> {
                     self.read_seq = 0;
                     self.server_app_secret = next_s;
 
-                    if body[0] == 1 && !self.write_direct {
+                    if body[0] == 1 && !self.write_direct && !self.write_shutdown {
                         if self.pending_key_updates >= MAX_PENDING_KEY_UPDATES
                             || self.enc_out.len().saturating_sub(self.enc_out_pos)
                                 >= MAX_TLS_PLAINTEXT * 2
@@ -1383,6 +1496,9 @@ impl<S> Tls13Stream<S> {
                 }
             }
         }
+        if self.post_hs_buf.is_empty() && self.post_hs_buf.capacity() > 0 {
+            self.post_hs_buf = Vec::new();
+        }
         Ok(())
     }
 }
@@ -1391,6 +1507,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
     fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
         while !self.writer_parked
             && !self.write_direct
+            && !self.write_shutdown
             && self.pending_key_updates > 0
             && self.enc_out_pos < self.enc_out.len()
         {
@@ -1423,7 +1540,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
             buf.put_slice(&avail[..n]);
             this.plain_in_pos += n;
             if this.plain_in_pos == this.plain_in.len() {
-                this.plain_in.clear();
+                if this.read_direct {
+                    this.plain_in = Vec::new();
+                } else {
+                    this.plain_in.clear();
+                }
                 this.plain_in_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -1432,6 +1553,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
         // 1b. Surface any deferred error captured after partial batch plaintext delivery.
         if let Some(err) = this.pending_err.take() {
             return Poll::Ready(Err(err));
+        }
+        if this.read_fatal {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream read closed after fatal error",
+            )));
         }
 
         // 2. If switched to XTLS-Vision direct mode, drain buffered raw bytes then read TcpStream directly
@@ -1442,7 +1569,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                 buf.put_slice(&avail[..n]);
                 this.raw_in_pos += n;
                 if this.raw_in_pos == this.raw_in.len() {
-                    this.raw_in.clear();
+                    this.raw_in = Vec::new();
                     this.raw_in_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -1458,6 +1585,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
         macro_rules! fail_or_defer {
             ($err:expr) => {{
                 let err = $err;
+                this.read_fatal = true;
                 if buf.filled().len() > start_filled {
                     this.pending_err = Some(err);
                     return Poll::Ready(Ok(()));
@@ -1652,6 +1780,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                     if n == 0 {
                         this.read_eof = true;
                         if this.raw_in_pos < this.raw_in.len() || !this.post_hs_buf.is_empty() {
+                            this.read_fatal = true;
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "truncated TLS 1.3 record at EOF",
@@ -1703,13 +1832,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
                 }
             }
         }
+        if this.write_direct {
+            if !this.enc_out.is_empty() || this.enc_out.capacity() > 0 {
+                this.enc_out = Vec::new();
+            }
+            this.enc_out_pos = 0;
+            this.pending_key_updates = 0;
+            return Pin::new(&mut this.io).poll_write(cx, buf);
+        }
         this.enc_out.clear();
         this.enc_out_pos = 0;
         this.pending_key_updates = 0;
-
-        if this.write_direct {
-            return Pin::new(&mut this.io).poll_write(cx, buf);
-        }
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -1742,6 +1875,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         while this.enc_out_pos < this.enc_out.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.enc_out[this.enc_out_pos..]) {
                 Poll::Pending => break,
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
                 Poll::Ready(Err(e)) => {
                     this.enc_out.clear();
                     this.enc_out_pos = 0;
@@ -1788,7 +1922,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
                 }
             }
         }
-        this.enc_out.clear();
+        if this.write_direct {
+            this.enc_out = Vec::new();
+        } else {
+            this.enc_out.clear();
+        }
         this.enc_out_pos = 0;
         this.pending_key_updates = 0;
         match Pin::new(&mut this.io).poll_flush(cx) {
@@ -1806,7 +1944,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        Pin::new(&mut self.as_mut().get_mut().io).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        this.write_shutdown = true;
+        match Pin::new(&mut this.io).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.writer_parked = true;
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.writer_parked = false;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -1962,7 +2111,8 @@ mod tests {
         let mut sh = Vec::new();
         sh.extend_from_slice(&0x0303u16.to_be_bytes());
         sh.extend_from_slice(&[0x44u8; 32]); // random
-        sh.push(0); // session_id len
+        sh.push(32); // session_id len
+        sh.extend_from_slice(&out.session_id);
         sh.extend_from_slice(&0x1301u16.to_be_bytes()); // AES-128-GCM-SHA256
         sh.push(0); // compression
         let mut exts = Vec::new();
@@ -1976,7 +2126,7 @@ mod tests {
         sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         sh.extend_from_slice(&exts);
 
-        let parsed = parse_server_hello(&sh, out.offered_suites).unwrap();
+        let parsed = parse_server_hello(&sh, &out.session_id, out.offered_suites).unwrap();
         assert_eq!(parsed.suite, Tls13Suite::Aes128GcmSha256);
         let client_ss = compute_reality_shared_secret(&out, &parsed.key_share).unwrap();
         assert_eq!(client_ss, expected_ss);
@@ -2006,11 +2156,13 @@ mod tests {
         };
         assert!(build_reality_client_hello(&huge_alpn).is_err());
 
+        let expected_sid = [0x66u8; 32];
         let make_sh = |exts: &[u8], trailing: &[u8]| {
             let mut sh = Vec::new();
             sh.extend_from_slice(&0x0303u16.to_be_bytes());
             sh.extend_from_slice(&[0x55u8; 32]);
-            sh.push(0);
+            sh.push(32);
+            sh.extend_from_slice(&expected_sid);
             sh.extend_from_slice(&0x1301u16.to_be_bytes());
             sh.push(0);
             sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
@@ -2030,33 +2182,43 @@ mod tests {
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
         let all_suites = reality_cipher_suites(false);
-        assert!(parse_server_hello(&make_sh(&dup_ks, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&dup_ks, &[]), &expected_sid, all_suites).is_err());
 
         // Duplicate 0x002b supported_versions must be rejected
         let mut dup_sv = Vec::new();
         push_ext(&mut dup_sv, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut dup_sv, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut dup_sv, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&dup_sv, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&dup_sv, &[]), &expected_sid, all_suites).is_err());
 
         // Truncated 0x0033 followed by valid 0x0033 must be rejected
         let mut bad_ks = Vec::new();
         push_ext(&mut bad_ks, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut bad_ks, 0x0033, &[0x00, 0x1d]).unwrap();
         push_ext(&mut bad_ks, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&bad_ks, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&bad_ks, &[]), &expected_sid, all_suites).is_err());
 
         // Valid extensions + trailing garbage outside extensions must be rejected
         let mut valid_exts = Vec::new();
         push_ext(&mut valid_exts, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut valid_exts, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), all_suites).is_ok());
-        assert!(parse_server_hello(&make_sh(&valid_exts, &[0x00]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), &expected_sid, all_suites).is_ok());
+        assert!(
+            parse_server_hello(&make_sh(&valid_exts, &[0x00]), &expected_sid, all_suites).is_err()
+        );
+        // Wrong session_id echo must be rejected
+        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), &[0x99u8; 32], all_suites).is_err());
+        // Unexpected extension in TLS 1.3 ServerHello must be rejected
+        let mut extra_ext = valid_exts.clone();
+        push_ext(&mut extra_ext, 0x0017, &[]).unwrap();
+        assert!(parse_server_hello(&make_sh(&extra_ext, &[]), &expected_sid, all_suites).is_err());
 
         // Trailing 2 bytes inside extensions block must be rejected
         let mut trailing_inner = valid_exts.clone();
         trailing_inner.extend_from_slice(&[0xaa, 0xbb]);
-        assert!(parse_server_hello(&make_sh(&trailing_inner, &[]), all_suites).is_err());
+        assert!(
+            parse_server_hello(&make_sh(&trailing_inner, &[]), &expected_sid, all_suites).is_err()
+        );
     }
 
     fn make_test_tls13_stream<S>(io: S, key: [u8; 16], iv: [u8; 12]) -> Tls13Stream<S> {
@@ -2064,11 +2226,11 @@ mod tests {
             io,
             suite: Tls13Suite::Aes128GcmSha256,
             read_cipher: AeadCipher::new_aes128_gcm(&key),
-            read_iv: iv,
+            read_iv: Zeroizing::new(iv),
             read_seq: 0,
             server_app_secret: Zeroizing::new(vec![0x11u8; 32]),
             write_cipher: AeadCipher::new_aes128_gcm(&key),
-            write_iv: iv,
+            write_iv: Zeroizing::new(iv),
             write_seq: 0,
             client_app_secret: Zeroizing::new(vec![0x22u8; 32]),
             raw_in: Vec::with_capacity(32 * 1024),
@@ -2078,12 +2240,14 @@ mod tests {
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
             read_eof: false,
+            read_fatal: false,
             read_direct: false,
             batch_read: true,
             pending_err: None,
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            write_shutdown: false,
             writer_parked: false,
         }
     }
@@ -2232,18 +2396,22 @@ mod tests {
         ks.extend_from_slice(&32u16.to_be_bytes());
         ks.extend_from_slice(&[0x7au8; 32]);
         push_ext(&mut exts, 0x0033, &ks).unwrap();
+        let expected_sid = [0x33u8; 32];
         let mut sh_1302 = Vec::new();
         sh_1302.extend_from_slice(&0x0303u16.to_be_bytes());
         sh_1302.extend_from_slice(&[0x55u8; 32]);
-        sh_1302.push(0);
+        sh_1302.push(32);
+        sh_1302.extend_from_slice(&expected_sid);
         sh_1302.extend_from_slice(&0x1302u16.to_be_bytes());
         sh_1302.push(0);
         sh_1302.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         sh_1302.extend_from_slice(&exts);
 
-        assert!(parse_server_hello(&sh_1302, no_hw_aes).is_err());
+        assert!(parse_server_hello(&sh_1302, &expected_sid, no_hw_aes).is_err());
         assert_eq!(
-            parse_server_hello(&sh_1302, hw_aes).unwrap().suite,
+            parse_server_hello(&sh_1302, &expected_sid, hw_aes)
+                .unwrap()
+                .suite,
             Tls13Suite::Aes256GcmSha384
         );
     }
@@ -2261,11 +2429,11 @@ mod tests {
             io: cli,
             suite,
             read_cipher: derive_traffic_keys(suite, &s_secret).unwrap().0,
-            read_iv: s_iv0,
+            read_iv: s_iv0.clone(),
             read_seq: 0,
             server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: derive_traffic_keys(suite, &c_secret).unwrap().0,
-            write_iv: c_iv0,
+            write_iv: c_iv0.clone(),
             write_seq: 0,
             client_app_secret: Zeroizing::new(c_secret.clone()),
             raw_in: Vec::with_capacity(32 * 1024),
@@ -2275,12 +2443,14 @@ mod tests {
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
             read_eof: false,
+            read_fatal: false,
             read_direct: false,
             batch_read: true,
             pending_err: None,
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            write_shutdown: false,
             writer_parked: false,
         };
 
@@ -2379,7 +2549,7 @@ mod tests {
             read_seq: 0,
             server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: derive_traffic_keys(suite, &c_secret).unwrap().0,
-            write_iv: c_iv0,
+            write_iv: c_iv0.clone(),
             write_seq: AES_GCM_KEY_UPDATE_SEQ,
             client_app_secret: Zeroizing::new(c_secret.clone()),
             raw_in: Vec::new(),
@@ -2389,12 +2559,14 @@ mod tests {
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
             read_eof: false,
+            read_fatal: false,
             read_direct: false,
             batch_read: true,
             pending_err: None,
             enc_out: Vec::new(),
             enc_out_pos: 0,
             write_direct: false,
+            write_shutdown: false,
             writer_parked: false,
         };
         tls.write_all(b"rotated").await.unwrap();

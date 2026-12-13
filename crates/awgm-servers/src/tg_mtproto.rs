@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,6 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::guard::{ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id};
 use crate::util::{
@@ -78,7 +80,7 @@ pub fn default_telegram_dc_addrs(dc: u16) -> &'static [&'static str] {
 }
 
 /// Authorized Telegram proxy user configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct TelegramUserSpec {
     pub id: String,
     pub secret_key: [u8; 16],
@@ -87,11 +89,39 @@ pub struct TelegramUserSpec {
     pub max_ips: u32,
 }
 
+impl fmt::Debug for TelegramUserSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramUserSpec")
+            .field("id", &self.id)
+            .field("secret_key", &"[REDACTED]")
+            .field("allow_mtproto", &self.allow_mtproto)
+            .field("allow_web", &self.allow_web)
+            .field("max_ips", &self.max_ips)
+            .finish()
+    }
+}
+
+impl PartialEq for TelegramUserSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && bool::from(self.secret_key.ct_eq(&other.secret_key))
+            && self.allow_mtproto == other.allow_mtproto
+            && self.allow_web == other.allow_web
+            && self.max_ips == other.max_ips
+    }
+}
+
+impl Drop for TelegramUserSpec {
+    fn drop(&mut self) {
+        self.secret_key.zeroize();
+    }
+}
+
 impl TelegramUserSpec {
     /// Parse hex secret in raw 32-hex, `dd`+32-hex, or `ee`+32-hex+<domain-hex> format.
     pub fn parse_secret_key(raw_hex: &str) -> Result<[u8; 16]> {
         let s = raw_hex.trim();
-        let bytes = hex::decode(s).context("invalid hex secret")?;
+        let bytes = Zeroizing::new(hex::decode(s).context("invalid hex secret")?);
         let key_slice = match bytes.len() {
             16 => &bytes[0..16],
             17 if bytes[0] == 0xdd => &bytes[1..17],
@@ -127,7 +157,7 @@ impl Default for TelegramProxyConfig {
 /// Parsed 64-byte `obfuscated2` client handshake.
 pub struct ParsedObfuscated2 {
     pub user_id: String,
-    pub secret_key: [u8; 16],
+    pub secret_key: Zeroizing<[u8; 16]>,
     pub conn_type: [u8; 4],
     pub dc_bytes: [u8; 2],
     pub dc: u16,
@@ -144,11 +174,13 @@ where
         let mut h = Sha256::new();
         h.update(&frame[8..40]);
         h.update(secret_key);
-        let recv_key = h.finalize();
-        let mut recv_cipher = Aes256Ctr::new_from_slices(&recv_key, &frame[40..56]).ok()?;
+        let mut recv_key = h.finalize();
+        let recv_cipher_res = Aes256Ctr::new_from_slices(&recv_key, &frame[40..56]);
+        recv_key.zeroize();
+        let mut recv_cipher = recv_cipher_res.ok()?;
 
-        let mut dec = *frame;
-        recv_cipher.apply_keystream(&mut dec);
+        let mut dec = Zeroizing::new(*frame);
+        recv_cipher.apply_keystream(&mut *dec);
 
         let conn_type: [u8; 4] = [dec[56], dec[57], dec[58], dec[59]];
         let is_secure = bool::from(conn_type.ct_eq(&CONN_TYPE_SECURE));
@@ -158,15 +190,17 @@ where
             continue;
         }
 
-        let mut rev = [0u8; 48];
+        let mut rev = Zeroizing::new([0u8; 48]);
         rev.copy_from_slice(&frame[8..56]);
         rev.reverse();
 
         let mut sh = Sha256::new();
         sh.update(&rev[0..32]);
         sh.update(secret_key);
-        let send_key = sh.finalize();
-        let send_cipher = Aes256Ctr::new_from_slices(&send_key, &rev[32..48]).ok()?;
+        let mut send_key = sh.finalize();
+        let send_cipher_res = Aes256Ctr::new_from_slices(&send_key, &rev[32..48]);
+        send_key.zeroize();
+        let send_cipher = send_cipher_res.ok()?;
 
         let dc_bytes = [dec[60], dec[61]];
         let dc_raw = i16::from_le_bytes(dc_bytes);
@@ -177,7 +211,7 @@ where
 
         return Some(ParsedObfuscated2 {
             user_id: user_id.to_string(),
-            secret_key: *secret_key,
+            secret_key: Zeroizing::new(*secret_key),
             conn_type,
             dc_bytes,
             dc,
@@ -223,24 +257,24 @@ pub fn build_dc_obfuscated2_handshake(
 
     // Preserve plaintext hs[0..56] (both prefix hs[0..8] and key/IV hs[8..56]);
     // only hs[56..64] is encrypted on the wire while advancing the keystream by 64 bytes.
-    let mut orig_prefix = [0u8; 56];
+    let mut orig_prefix = Zeroizing::new([0u8; 56]);
     orig_prefix.copy_from_slice(&hs[0..56]);
 
     let mut send_cipher = Aes256Ctr::new_from_slices(&orig_prefix[8..40], &orig_prefix[40..56])
         .map_err(|e| anyhow!("init DC send cipher: {e}"))?;
 
-    let mut rev = [0u8; 48];
+    let mut rev = Zeroizing::new([0u8; 48]);
     rev.copy_from_slice(&orig_prefix[8..56]);
     rev.reverse();
     let recv_cipher = Aes256Ctr::new_from_slices(&rev[0..32], &rev[32..48])
         .map_err(|e| anyhow!("init DC recv cipher: {e}"))?;
 
     send_cipher.apply_keystream(&mut hs);
-    hs[0..56].copy_from_slice(&orig_prefix);
+    hs[0..56].copy_from_slice(&*orig_prefix);
     Ok((hs, send_cipher, recv_cipher))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ParsedFakeTlsHello {
     pub user_id: String,
     pub secret_key: [u8; 16],
@@ -248,6 +282,24 @@ pub struct ParsedFakeTlsHello {
     /// Un-malleable 28-byte HMAC digest prefix used as the anti-replay cache key.
     pub replay_key: [u8; 28],
     pub session_id: Vec<u8>,
+}
+
+impl fmt::Debug for ParsedFakeTlsHello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedFakeTlsHello")
+            .field("user_id", &self.user_id)
+            .field("secret_key", &"[REDACTED]")
+            .field("client_random", &self.client_random)
+            .field("replay_key", &self.replay_key)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+impl Drop for ParsedFakeTlsHello {
+    fn drop(&mut self) {
+        self.secret_key.zeroize();
+    }
 }
 
 /// Validate a raw TLS `ClientHello` record (including 5-byte TLS record header) against candidate users.
@@ -467,9 +519,15 @@ fn x25519_basepoint(mut z: [u8; 32]) -> [u8; 32] {
 
 /// Build TLS 1.3 Fake-TLS server response (`ServerHello` + `ChangeCipherSpec` + padded `ApplicationData`).
 pub fn build_fake_tls_server_response(hello: &ParsedFakeTlsHello) -> Result<Vec<u8>> {
-    let mut scalar = [0u8; 32];
-    getrandom::getrandom(&mut scalar).map_err(|e| anyhow!("getrandom key_share: {e}"))?;
-    let key_share_pub = x25519_basepoint(scalar);
+    if hello.session_id.len() > 32 {
+        bail!(
+            "Fake-TLS session_id length {} exceeds TLS 1.3 maximum (32)",
+            hello.session_id.len()
+        );
+    }
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *scalar).map_err(|e| anyhow!("getrandom key_share: {e}"))?;
+    let key_share_pub = x25519_basepoint(*scalar);
 
     let mut pad_len_byte = [0u8; 1];
     getrandom::getrandom(&mut pad_len_byte).map_err(|e| anyhow!("getrandom pad_len: {e}"))?;
@@ -577,8 +635,7 @@ async fn read_initial_client_hello_or_probe<S: AsyncRead + Unpin>(
 /// Dedicated read half for a Fake-TLS connection (owned exclusively by the c2d task, never cancelled mid-record by d2c).
 struct FakeTlsReader<R> {
     inner: R,
-    buf: Vec<u8>,
-    pos: usize,
+    record_rem: usize,
     consecutive_non_data: usize,
 }
 
@@ -586,23 +643,26 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            buf: Vec::new(),
-            pos: 0,
+            record_rem: 0,
             consecutive_non_data: 0,
         }
     }
 
     async fn read_app_data(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         loop {
-            if self.pos < self.buf.len() {
-                let avail = &self.buf[self.pos..];
-                let n = avail.len().min(dst.len());
-                dst[..n].copy_from_slice(&avail[..n]);
-                self.pos += n;
-                if self.pos == self.buf.len() {
-                    self.buf = Vec::new();
-                    self.pos = 0;
+            if self.record_rem > 0 {
+                if dst.is_empty() {
+                    return Ok(0);
                 }
+                let want = self.record_rem.min(dst.len());
+                let n = self.inner.read(&mut dst[..want]).await?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated Fake-TLS application record",
+                    ));
+                }
+                self.record_rem -= n;
                 return Ok(n);
             }
 
@@ -652,16 +712,12 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
                         }
                         continue;
                     }
-                    let mut payload = vec![0u8; rec_len];
-                    self.inner.read_exact(&mut payload).await?;
                     self.consecutive_non_data = 0;
-                    let n = payload.len().min(dst.len());
-                    dst[..n].copy_from_slice(&payload[..n]);
-                    if n < payload.len() {
-                        self.buf = payload;
-                        self.pos = n;
+                    self.record_rem = rec_len;
+                    if dst.is_empty() {
+                        return Ok(0);
                     }
-                    return Ok(n);
+                    continue;
                 }
                 TLS_TYPE_ALERT => return Ok(0),
                 _ => {
@@ -852,13 +908,13 @@ impl TelegramProxyServer {
         // 2. Atomically swap config and compute rotated-secret / revoked-capability / removed kicks under write lock.
         let (rotated_ids, revoked_mt_ids, revoked_web_ids) = {
             let mut w = self.config.write().unwrap_or_else(|e| e.into_inner());
-            let old_by_id: HashMap<String, (bool, bool, [u8; 16])> = w
+            let old_by_id: HashMap<String, (bool, bool, Zeroizing<[u8; 16]>)> = w
                 .users
                 .iter()
                 .map(|u| {
                     (
                         normalize_client_id(&u.id),
-                        (u.allow_mtproto, u.allow_web, u.secret_key),
+                        (u.allow_mtproto, u.allow_web, Zeroizing::new(u.secret_key)),
                     )
                 })
                 .collect();
@@ -869,14 +925,14 @@ impl TelegramProxyServer {
             for new_u in &config.users {
                 let cid = normalize_client_id(&new_u.id);
                 seen_new.insert(cid.clone());
-                if let Some(&(old_mt, old_web, old_key)) = old_by_id.get(&cid) {
+                if let Some((old_mt, old_web, old_key)) = old_by_id.get(&cid) {
                     if !bool::from(old_key.ct_eq(&new_u.secret_key)) {
                         rotated.push(cid);
                     } else {
-                        if old_mt && !new_u.allow_mtproto {
+                        if *old_mt && !new_u.allow_mtproto {
                             revoked_mt.push(cid.clone());
                         }
-                        if old_web && !new_u.allow_web {
+                        if *old_web && !new_u.allow_web {
                             revoked_web.push(cid);
                         }
                     }
@@ -1277,6 +1333,7 @@ impl TelegramProxyServer {
         if !self.is_user_authorized(&user_id, &secret_key, ConnKind::Web) {
             return Ok(());
         }
+        drop(secret_key);
         drop(user_id);
         drop(preauth_permit);
 
@@ -1381,6 +1438,8 @@ impl TelegramProxyServer {
         if stop.is_cancelled() || !self.is_user_authorized(&user_id, &secret_key, ConnKind::Web) {
             return Ok(());
         }
+        drop(secret_key);
+        drop(user_id);
 
         relay_raw_obfuscated2(
             client,
@@ -2324,5 +2383,67 @@ mod tests {
         drop(lease2);
 
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn mtproto_secret_redaction_session_id_cap_and_streaming_fake_tls_reader() {
+        let secret = [0x42u8; 16];
+        let spec = TelegramUserSpec {
+            id: "alice".to_string(),
+            secret_key: secret,
+            allow_mtproto: true,
+            allow_web: true,
+            max_ips: 2,
+        };
+        let dbg_spec = format!("{spec:?}");
+        assert!(dbg_spec.contains("[REDACTED]"), "spec debug: {dbg_spec}");
+        assert!(
+            !dbg_spec.contains("66, 66, 66"),
+            "spec debug must not leak raw secret bytes: {dbg_spec}"
+        );
+
+        let oversized_hello = ParsedFakeTlsHello {
+            user_id: "alice".to_string(),
+            secret_key: secret,
+            client_random: [0x11u8; 32],
+            replay_key: [0x22u8; 28],
+            session_id: vec![0x33u8; 33],
+        };
+        let dbg_hello = format!("{oversized_hello:?}");
+        assert!(dbg_hello.contains("[REDACTED]"), "hello debug: {dbg_hello}");
+        assert!(
+            !dbg_hello.contains("66, 66, 66"),
+            "hello debug must not leak raw secret bytes: {dbg_hello}"
+        );
+        assert!(
+            build_fake_tls_server_response(&oversized_hello).is_err(),
+            "session_id > 32 bytes must be rejected"
+        );
+
+        // Streaming FakeTlsReader reads partial chunks directly into caller buffer without
+        // waiting for the full declared 16 KiB record and reports UnexpectedEof on truncation.
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let mut reader = FakeTlsReader::new(rx);
+        tx.write_all(&[
+            TLS_TYPE_APPLICATION_DATA,
+            0x03,
+            0x03,
+            0x40,
+            0x00,
+            0xAA,
+            0xBB,
+            0xCC,
+        ])
+        .await
+        .unwrap();
+        let mut out = [0u8; 16];
+        let n = timeout(Duration::from_secs(1), reader.read_app_data(&mut out))
+            .await
+            .expect("streaming reader must return available bytes without waiting for full 16 KiB")
+            .unwrap();
+        assert_eq!(&out[..n], &[0xAA, 0xBB, 0xCC]);
+        drop(tx);
+        let err = reader.read_app_data(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

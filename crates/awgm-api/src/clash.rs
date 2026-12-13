@@ -2183,19 +2183,21 @@ async fn stream_http_scout_sse(
 }
 
 async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> Result<()> {
-    let resp = format!(
+    let head = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{}",
-        body.len(),
-        body
+         Connection: close\r\n\r\n",
+        body.len()
     );
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
-        stream.write_all(resp.as_bytes()).await?;
+        stream.write_all(head.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body.as_bytes()).await?;
+        }
         stream.flush().await
     })
     .await

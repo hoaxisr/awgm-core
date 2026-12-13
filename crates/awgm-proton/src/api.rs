@@ -9,7 +9,7 @@
 //! - Per-tunnel Ed25519/X25519 certificate issuance (`POST /vpn/v1/certificate`)
 
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -76,6 +76,8 @@ pub struct ProtonSession {
     refresh_token: Zeroizing<String>,
     pub is_guest: bool,
     pub two_factor_required: bool,
+    /// Raw Proton `2FA.Enabled` bitmask (`1` = TOTP, `2` = FIDO2/WebAuthn, `3` = both).
+    pub two_factor_enabled_mask: u64,
     pub scopes: Vec<String>,
 }
 
@@ -85,6 +87,7 @@ impl std::fmt::Debug for ProtonSession {
             .field("uid", &self.uid)
             .field("is_guest", &self.is_guest)
             .field("two_factor_required", &self.two_factor_required)
+            .field("two_factor_enabled_mask", &self.two_factor_enabled_mask)
             .field("scopes", &self.scopes)
             .field("tokens", &"<redacted>")
             .finish()
@@ -108,6 +111,7 @@ impl ProtonSession {
             refresh_token: Zeroizing::new("test-refresh".to_string()),
             is_guest,
             two_factor_required: false,
+            two_factor_enabled_mask: 0,
             scopes: vec!["full".to_string()],
         }
     }
@@ -377,6 +381,7 @@ impl ProtonApiClient {
             refresh_token: Zeroizing::new(init_refresh),
             is_guest: true,
             two_factor_required: false,
+            two_factor_enabled_mask: 0,
             scopes: parse_scopes(&init_val),
         };
 
@@ -403,6 +408,7 @@ impl ProtonApiClient {
             refresh_token: Zeroizing::new(refresh_token),
             is_guest: true,
             two_factor_required: false,
+            two_factor_enabled_mask: 0,
             scopes,
         })
     }
@@ -474,7 +480,8 @@ impl ProtonApiClient {
             .and_then(|v| v.get("Enabled"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let two_factor_required = (two_fa_enabled & 1) != 0;
+        // Any non-zero bit (bit 0 = TOTP, bit 1 = FIDO2/WebAuthn) means 2FA is required before full auth.
+        let two_factor_required = two_fa_enabled != 0;
 
         Ok(ProtonSession {
             uid,
@@ -482,6 +489,7 @@ impl ProtonApiClient {
             refresh_token: Zeroizing::new(refresh_token),
             is_guest: false,
             two_factor_required,
+            two_factor_enabled_mask: two_fa_enabled,
             scopes,
         })
     }
@@ -492,6 +500,13 @@ impl ProtonApiClient {
         session: &ProtonSession,
         totp_code: &str,
     ) -> Result<ProtonSession, ProtonError> {
+        if session.two_factor_enabled_mask != 0 && (session.two_factor_enabled_mask & 1) == 0 {
+            return Err(ProtonError::Api {
+                http_status: 400,
+                code: 0,
+                message: "account requires FIDO2/WebAuthn 2FA; TOTP is not enabled".to_string(),
+            });
+        }
         let code = totp_code.trim();
         if code.is_empty() {
             return Err(ProtonError::InvalidResponse(
@@ -509,6 +524,7 @@ impl ProtonApiClient {
             .await?;
         let mut updated = session.clone();
         updated.two_factor_required = false;
+        updated.two_factor_enabled_mask = 0;
         let new_scopes = parse_scopes(&val);
         if !new_scopes.is_empty() {
             updated.scopes = new_scopes;
@@ -558,6 +574,7 @@ impl ProtonApiClient {
             refresh_token: Zeroizing::new(refresh_token),
             is_guest: session.is_guest,
             two_factor_required: session.two_factor_required,
+            two_factor_enabled_mask: session.two_factor_enabled_mask,
             scopes,
         })
     }
@@ -722,7 +739,7 @@ struct WireWgUdpEntry {
     #[serde(rename = "IPv4", default)]
     ipv4: Option<String>,
     #[serde(rename = "Ports", default)]
-    ports: Vec<u64>,
+    ports: Option<Vec<u64>>,
 }
 
 #[derive(Deserialize)]
@@ -742,7 +759,7 @@ struct WirePhysicalServer {
     #[serde(rename = "Domain", default)]
     domain: Option<String>,
     #[serde(rename = "Status", default)]
-    status: u64,
+    status: Option<u64>,
     #[serde(rename = "Label", default)]
     label: Option<String>,
     #[serde(rename = "X25519PublicKey", default)]
@@ -766,59 +783,62 @@ struct WireLogicalServer {
     #[serde(rename = "City", default)]
     city: Option<String>,
     #[serde(rename = "Tier", default)]
-    tier: u64,
-    #[serde(rename = "Load", default = "default_wire_load")]
-    load: u64,
-    #[serde(rename = "Score", default = "default_wire_score")]
-    score: f64,
+    tier: Option<u64>,
+    #[serde(rename = "Load", default)]
+    load: Option<u64>,
+    #[serde(rename = "Score", default)]
+    score: Option<f64>,
     #[serde(rename = "Features", default)]
-    features: u64,
+    features: Option<u64>,
     #[serde(rename = "Status", default)]
-    status: u64,
+    status: Option<u64>,
     #[serde(rename = "Servers", default)]
-    servers: Vec<WirePhysicalServer>,
+    servers: Option<Vec<WirePhysicalServer>>,
 }
 
-const fn default_wire_load() -> u64 {
-    100
-}
-
-const fn default_wire_score() -> f64 {
-    100.0
-}
+/// Deduplication key preserving distinct tiers and exit countries that share a physical WireGuard host.
+type LogicalsDedupKey = (String, String, u8, String);
 
 struct LogicalServerListSeed<'a> {
     filter: &'a ProtonServerFilter,
     country_filter: Option<&'a str>,
-    dedup: &'a mut HashMap<(String, String), ProtonServerNode>,
+    dedup: &'a mut HashMap<LogicalsDedupKey, ProtonServerNode>,
 }
 
 impl<'de> DeserializeSeed<'de> for LogicalServerListSeed<'_> {
-    type Value = ();
+    type Value = bool;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         struct SeqVisitor<'a> {
             filter: &'a ProtonServerFilter,
             country_filter: Option<&'a str>,
-            dedup: &'a mut HashMap<(String, String), ProtonServerNode>,
+            dedup: &'a mut HashMap<LogicalsDedupKey, ProtonServerNode>,
         }
 
         impl<'de> Visitor<'de> for SeqVisitor<'_> {
-            type Value = ();
+            type Value = bool;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("LogicalServers array")
+                f.write_str("LogicalServers array or null")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(false)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while let Some(logical) = seq.next_element::<WireLogicalServer>()? {
                     ingest_wire_logical(logical, self.filter, self.country_filter, self.dedup);
                 }
-                Ok(())
+                Ok(true)
             }
         }
 
-        deserializer.deserialize_seq(SeqVisitor {
+        deserializer.deserialize_any(SeqVisitor {
             filter: self.filter,
             country_filter: self.country_filter,
             dedup: self.dedup,
@@ -831,7 +851,7 @@ struct LogicalsEnvelope {
     error: Option<String>,
     details: Option<Value>,
     saw_logical_servers: bool,
-    dedup: HashMap<(String, String), ProtonServerNode>,
+    dedup: HashMap<LogicalsDedupKey, ProtonServerNode>,
 }
 
 struct LogicalsEnvelopeSeed<'a> {
@@ -874,8 +894,7 @@ impl<'de> DeserializeSeed<'de> for LogicalsEnvelopeSeed<'_> {
                             details = map.next_value::<Option<Value>>()?;
                         }
                         "LogicalServers" => {
-                            saw_logical_servers = true;
-                            map.next_value_seed(LogicalServerListSeed {
+                            saw_logical_servers = map.next_value_seed(LogicalServerListSeed {
                                 filter: self.filter,
                                 country_filter: self.country_filter,
                                 dedup: &mut dedup,
@@ -923,19 +942,19 @@ fn ingest_wire_logical(
     logical: WireLogicalServer,
     filter: &ProtonServerFilter,
     country_filter: Option<&str>,
-    dedup: &mut HashMap<(String, String), ProtonServerNode>,
+    dedup: &mut HashMap<LogicalsDedupKey, ProtonServerNode>,
 ) {
-    let logical_status = clamp_u8(logical.status);
+    let logical_status = clamp_u8(logical.status.unwrap_or(0));
     if filter.online_only && logical_status == 0 {
         return;
     }
-    let tier = clamp_u8(logical.tier);
+    let tier = clamp_u8(logical.tier.unwrap_or(0));
     if let Some(max_tier) = filter.max_tier
         && tier > max_tier
     {
         return;
     }
-    let load = clamp_u8(logical.load);
+    let load = clamp_u8(logical.load.unwrap_or(100));
     if let Some(max_load) = filter.max_load
         && load > max_load
     {
@@ -954,15 +973,11 @@ fn ingest_wire_logical(
     let name = clean_opt_str(logical.name).unwrap_or_default();
     let logical_domain = clean_opt_str(logical.domain).unwrap_or_default();
     let city = clean_opt_str(logical.city);
-    let score = if logical.score.is_finite() {
-        logical.score
-    } else {
-        100.0
-    };
-    let features = logical.features;
+    let score = logical.score.filter(|s| s.is_finite()).unwrap_or(100.0);
+    let features = logical.features.unwrap_or(0);
 
-    for srv in logical.servers {
-        let srv_status = clamp_u8(srv.status);
+    for srv in logical.servers.unwrap_or_default() {
+        let srv_status = clamp_u8(srv.status.unwrap_or(0));
         if filter.online_only && srv_status == 0 {
             continue;
         }
@@ -977,6 +992,7 @@ fn ingest_wire_logical(
                 let ip = clean_opt_str(wg.ipv4).or_else(|| clean_opt_str(srv.entry_ip));
                 let port = wg
                     .ports
+                    .unwrap_or_default()
                     .into_iter()
                     .find_map(|p| u16::try_from(p).ok().filter(|&v| v > 0))
                     .unwrap_or(DEFAULT_PROTON_WG_PORT);
@@ -1015,9 +1031,9 @@ fn ingest_wire_logical(
             status: srv_status.min(logical_status),
         };
 
-        let key = (entry_ip, pubkey);
+        let key = (entry_ip, pubkey, tier, exit_country.to_ascii_uppercase());
         match dedup.get(&key) {
-            Some(existing) if !is_better_node(&candidate, existing) => {}
+            Some(existing) if !is_better_server_node(&candidate, existing) => {}
             _ => {
                 dedup.insert(key, candidate);
             }
@@ -1047,7 +1063,9 @@ fn stream_parse_logicals(
             read_so_far: 0,
             limit: raw.max_decompressed_bytes,
         };
-        let mut de = serde_json::Deserializer::from_reader(reader);
+        // Buffer 8 KiB chunks so serde_json's IoRead doesn't call GzDecoder::read() 1 byte at a time.
+        let buffered = BufReader::with_capacity(8192, reader);
+        let mut de = serde_json::Deserializer::from_reader(buffered);
         seed.deserialize(&mut de)
     } else {
         let mut de = serde_json::Deserializer::from_slice(&raw.raw_body);
@@ -1100,7 +1118,8 @@ fn stream_parse_logicals(
     Ok(out)
 }
 
-fn is_better_node(candidate: &ProtonServerNode, existing: &ProtonServerNode) -> bool {
+/// Canonical preference order when deduplicating multiple logicals sharing a WireGuard host.
+pub fn is_better_server_node(candidate: &ProtonServerNode, existing: &ProtonServerNode) -> bool {
     std::cmp::Reverse(candidate.status)
         .cmp(&std::cmp::Reverse(existing.status))
         .then_with(|| candidate.load.cmp(&existing.load))
@@ -1676,11 +1695,25 @@ mod tests {
             refresh_token: Zeroizing::new("ref-old".to_string()),
             is_guest: false,
             two_factor_required: true,
+            two_factor_enabled_mask: 1,
             scopes: vec![],
         };
         let verified = client.submit_2fa(&pending, "123456").await.unwrap();
         assert!(!verified.two_factor_required);
         assert_eq!(verified.scopes, vec!["full"]);
+
+        // FIDO2-only 2FA session (mask == 2) must be flagged two_factor_required and rejected by TOTP submit_2fa.
+        let fido_only = ProtonSession {
+            uid: "u-fido".to_string(),
+            access_token: Zeroizing::new("tok-fido".to_string()),
+            refresh_token: Zeroizing::new("ref-fido".to_string()),
+            is_guest: false,
+            two_factor_required: true,
+            two_factor_enabled_mask: 2,
+            scopes: vec![],
+        };
+        let fido_err = client.submit_2fa(&fido_only, "123456").await.unwrap_err();
+        assert!(fido_err.to_string().contains("FIDO2"));
 
         let refreshed = client.refresh_session(&verified).await.unwrap();
         assert_eq!(refreshed.access_token(), "tok-new");
@@ -1781,5 +1814,103 @@ mod tests {
         assert_eq!(overflow.tier, 255);
         assert_eq!(overflow.load, 255);
         assert_eq!(overflow.status, 255);
+    }
+
+    #[test]
+    fn stream_parse_logicals_handles_explicit_nulls_and_preserves_multi_tier_entries() {
+        let pk = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        // Explicit JSON nulls in Load/Score/Ports/Servers must not abort parsing, and Tier 0 + Tier 2
+        // logicals sharing the same (entry_ip, pubkey) must both survive unfiltered caching.
+        let payload = json!({
+            "Code": 1000,
+            "LogicalServers": [
+                {
+                    "ID": "paid",
+                    "Name": "NL#5",
+                    "EntryCountry": "NL",
+                    "ExitCountry": "NL",
+                    "Domain": "node-nl-01.protonvpn.net",
+                    "Tier": 2,
+                    "Load": 10,
+                    "Score": 0.5,
+                    "Status": 1,
+                    "Servers": [{
+                        "ID": "s-paid",
+                        "EntryIP": "185.159.157.50",
+                        "Status": 1,
+                        "X25519PublicKey": pk,
+                        "EntryPerProtocol": {
+                            "WireGuardUDP": { "IPv4": "185.159.157.50", "Ports": null }
+                        }
+                    }]
+                },
+                {
+                    "ID": "free",
+                    "Name": "NL-FREE#10",
+                    "EntryCountry": "NL",
+                    "ExitCountry": "NL",
+                    "Domain": "node-nl-01.protonvpn.net",
+                    "Tier": 0,
+                    "Load": null,
+                    "Score": null,
+                    "Features": null,
+                    "Status": 1,
+                    "Servers": [{
+                        "ID": "s-free",
+                        "EntryIP": "185.159.157.50",
+                        "Status": 1,
+                        "X25519PublicKey": pk
+                    }]
+                },
+                {
+                    "ID": "null-servers",
+                    "Name": "US#1",
+                    "Status": 1,
+                    "Servers": null
+                }
+            ]
+        });
+        let raw = RawHttpResponse {
+            status: 200,
+            headers: HashMap::new(),
+            raw_body: Zeroizing::new(serde_json::to_vec(&payload).unwrap()),
+            is_gzip: false,
+            max_decompressed_bytes: 1024 * 1024,
+        };
+        let nodes = stream_parse_logicals(raw, &ProtonServerFilter::default()).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.name == "NL#5" && n.tier == 2 && n.port == 51820)
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.name == "NL-FREE#10" && n.tier == 0 && n.load == 100)
+        );
+
+        // Explicit `"LogicalServers": null` on a Code 9001 error envelope must report HumanVerification,
+        // NOT a serde deserialization error.
+        let err_payload = json!({
+            "Code": 9001,
+            "Error": "Human verification required",
+            "Details": {
+                "HumanVerificationToken": "tok-null",
+                "HumanVerificationMethods": ["captcha"]
+            },
+            "LogicalServers": null
+        });
+        let raw_err = RawHttpResponse {
+            status: 422,
+            headers: HashMap::new(),
+            raw_body: Zeroizing::new(serde_json::to_vec(&err_payload).unwrap()),
+            is_gzip: false,
+            max_decompressed_bytes: 1024 * 1024,
+        };
+        assert!(matches!(
+            stream_parse_logicals(raw_err, &ProtonServerFilter::default()),
+            Err(ProtonError::HumanVerification(_))
+        ));
     }
 }

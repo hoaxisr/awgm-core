@@ -21,7 +21,7 @@ pub use api::{
     DEFAULT_PROTON_API_BASE_URL, DEFAULT_PROTON_LOCAL_IPV4, DEFAULT_PROTON_WG_PORT,
     HumanVerificationChallenge, HumanVerificationHeaders, ProtonApiClient,
     ProtonCertificateResponse, ProtonError, ProtonServerFilter, ProtonServerNode, ProtonSession,
-    ProtonTunnelBundle,
+    ProtonTunnelBundle, is_better_server_node,
 };
 pub use keys::ProtonKeyPair;
 pub use local_agent::{
@@ -88,6 +88,7 @@ impl StoredProtonTunnel {
 
 #[derive(Default)]
 struct ProtonState {
+    generation: u64,
     session: Option<ProtonSession>,
     cached_servers: Vec<ProtonServerNode>,
     cached_servers_fetched_at: Option<u64>,
@@ -103,6 +104,11 @@ pub struct ProtonManager {
 impl ProtonManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the current session generation counter (incremented on logout or account switch).
+    pub async fn generation(&self) -> u64 {
+        self.state.read().await.generation
     }
 
     pub async fn status(&self) -> ProtonStatusSnapshot {
@@ -137,10 +143,41 @@ impl ProtonManager {
 
     pub async fn set_session(&self, session: ProtonSession) {
         let mut st = self.state.write().await;
-        if let Some(prev) = st.session.as_ref()
-            && prev.uid != session.uid
-        {
-            // Switching accounts/sessions invalidates cached server list and per-tunnel credentials.
+        Self::apply_session(&mut st, session);
+    }
+
+    /// Installs a new login/guest session only if `generation` still equals `expected_gen`
+    /// (preventing a concurrent `clear_all()` / logout or newer login from being clobbered).
+    pub async fn set_session_if_gen(&self, expected_gen: u64, session: ProtonSession) -> bool {
+        let mut st = self.state.write().await;
+        if st.generation != expected_gen {
+            return false;
+        }
+        Self::apply_session(&mut st, session);
+        true
+    }
+
+    /// Updates an existing session (e.g. after 2FA or token refresh) only if `generation`
+    /// matches and the active UID is unchanged.
+    pub async fn update_session_if_gen(&self, expected_gen: u64, updated: ProtonSession) -> bool {
+        let mut st = self.state.write().await;
+        if st.generation != expected_gen {
+            return false;
+        }
+        if st.session.as_ref().is_none_or(|cur| cur.uid != updated.uid) {
+            return false;
+        }
+        st.session = Some(updated);
+        true
+    }
+
+    fn apply_session(st: &mut ProtonState, session: ProtonSession) {
+        let uid_changed = st
+            .session
+            .as_ref()
+            .is_none_or(|prev| prev.uid != session.uid);
+        if uid_changed {
+            st.generation = st.generation.wrapping_add(1);
             st.cached_servers.clear();
             st.cached_servers_fetched_at = None;
             st.tunnels.clear();
@@ -152,9 +189,15 @@ impl ProtonManager {
         self.state.read().await.session.clone()
     }
 
+    pub async fn session_with_generation(&self) -> Option<(u64, ProtonSession)> {
+        let st = self.state.read().await;
+        st.session.clone().map(|s| (st.generation, s))
+    }
+
     /// Clears the active session, cached server list, and stored per-tunnel keys (zeroized on drop).
     pub async fn clear_all(&self) {
         let mut st = self.state.write().await;
+        st.generation = st.generation.wrapping_add(1);
         st.session = None;
         st.cached_servers.clear();
         st.cached_servers_fetched_at = None;
@@ -167,6 +210,20 @@ impl ProtonManager {
         st.cached_servers_fetched_at = Some(now_unix_secs());
     }
 
+    pub async fn set_cached_servers_if_gen(
+        &self,
+        expected_gen: u64,
+        servers: Vec<ProtonServerNode>,
+    ) -> bool {
+        let mut st = self.state.write().await;
+        if st.generation != expected_gen || st.session.is_none() {
+            return false;
+        }
+        st.cached_servers = servers;
+        st.cached_servers_fetched_at = Some(now_unix_secs());
+        true
+    }
+
     pub async fn cached_servers(&self) -> Vec<ProtonServerNode> {
         self.state.read().await.cached_servers.clone()
     }
@@ -177,6 +234,27 @@ impl ProtonManager {
         bundle: ProtonTunnelBundle,
     ) -> StoredProtonTunnel {
         let mut st = self.state.write().await;
+        Self::insert_tunnel(&mut st, tunnel_id, bundle)
+    }
+
+    pub async fn store_tunnel_if_gen(
+        &self,
+        expected_gen: u64,
+        tunnel_id: String,
+        bundle: ProtonTunnelBundle,
+    ) -> Option<StoredProtonTunnel> {
+        let mut st = self.state.write().await;
+        if st.generation != expected_gen || st.session.is_none() {
+            return None;
+        }
+        Some(Self::insert_tunnel(&mut st, tunnel_id, bundle))
+    }
+
+    fn insert_tunnel(
+        st: &mut ProtonState,
+        tunnel_id: String,
+        bundle: ProtonTunnelBundle,
+    ) -> StoredProtonTunnel {
         if !st.tunnels.contains_key(&tunnel_id) && st.tunnels.len() >= MAX_STORED_TUNNELS {
             // Evict oldest stored tunnel to enforce bounded memory on Keenetic routers.
             if let Some(oldest_key) = st
@@ -270,5 +348,26 @@ mod tests {
             .await;
         assert!(mgr.cached_servers().await.is_empty());
         assert!(mgr.get_tunnel("t1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_guards_reject_stale_writes_after_logout() {
+        let mgr = ProtonManager::new();
+        let start_gen = mgr.generation().await;
+        assert!(
+            mgr.set_session_if_gen(start_gen, ProtonSession::new_for_test("uid-1", false))
+                .await
+        );
+        let (active_gen, sess) = mgr.session_with_generation().await.unwrap();
+
+        // Logout invalidates the active generation.
+        mgr.clear_all().await;
+        assert!(!mgr.update_session_if_gen(active_gen, sess).await);
+        assert!(!mgr.set_cached_servers_if_gen(active_gen, Vec::new()).await);
+        assert!(
+            !mgr.set_session_if_gen(start_gen, ProtonSession::new_for_test("uid-stale", true))
+                .await
+        );
+        assert!(mgr.session().await.is_none());
     }
 }

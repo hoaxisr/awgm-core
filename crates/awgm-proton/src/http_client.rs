@@ -95,10 +95,10 @@ impl OutboundHttpsClient {
         let body = if raw.is_gzip && !raw.raw_body.is_empty() {
             let mut decoder = GzDecoder::new(raw.raw_body.as_slice());
             let mut out = Vec::with_capacity(raw.raw_body.len().min(max_body));
-            let mut chunk = [0u8; 8192];
+            let mut chunk = Zeroizing::new([0u8; 8192]);
             loop {
                 let n = decoder
-                    .read(&mut chunk)
+                    .read(&mut *chunk)
                     .context("gzip decode HTTP response body")?;
                 if n == 0 {
                     break;
@@ -127,6 +127,9 @@ impl OutboundHttpsClient {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<RawHttpResponse> {
+        if !is_http_token(method) {
+            bail!("invalid HTTP request method '{method}'");
+        }
         let (is_https, host, port, base_prefix) = parse_base_url(base_url)?;
         if !is_https && !self.cfg.allow_plaintext_http {
             bail!("plaintext http:// is disabled for Proton API requests");
@@ -224,8 +227,47 @@ fn parse_base_url(raw: &str) -> Result<(bool, String, u16, String)> {
         None => (rest, String::new()),
     };
     let default_port = if is_https { 443 } else { 80 };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        bail!("invalid HTTP authority in base URL '{raw}'");
+    }
     let (host, port) = awgm_proto::config::split_host_port_default(authority, default_port)?;
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\' || b == b'@')
+    {
+        bail!("invalid HTTP host '{host}' in base URL");
+    }
     Ok((is_https, host, port, prefix))
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 fn join_url_path(prefix: &str, path: &str) -> String {
@@ -393,21 +435,41 @@ async fn read_chunked_response_body<R: AsyncRead + Unpin>(
         if out.len().saturating_add(chunk_len) > max_body {
             bail!("chunked HTTP response body exceeds limit ({max_body} bytes)");
         }
-        let needed = chunk_len
-            .checked_add(2)
-            .ok_or_else(|| anyhow::anyhow!("chunked length overflow"))?;
-        while raw.len() - pos < needed {
+        // Stream chunk payload directly into `out` as bytes arrive to avoid holding 2x chunk size
+        // in RAM simultaneously on 64 MiB MIPS routers.
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            let avail = raw.len() - pos;
+            if avail > 0 {
+                let take = avail.min(remaining);
+                out.extend_from_slice(&raw[pos..pos + take]);
+                pos += take;
+                remaining -= take;
+                if pos == raw.len() {
+                    raw.clear();
+                    pos = 0;
+                }
+            } else {
+                let want = remaining.min(tmp.len());
+                let n = stream.read(&mut tmp[..want]).await?;
+                if n == 0 {
+                    bail!("unexpected EOF inside chunked response payload");
+                }
+                out.extend_from_slice(&tmp[..n]);
+                remaining -= n;
+            }
+        }
+        while raw.len() - pos < 2 {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                bail!("unexpected EOF inside chunked response payload");
+                bail!("unexpected EOF reading CRLF after chunked payload");
             }
             raw.extend_from_slice(&tmp[..n]);
         }
-        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+        if &raw[pos..pos + 2] != b"\r\n" {
             bail!("missing CRLF after chunked payload");
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        pos += 2;
         if pos >= 8192 {
             raw.drain(..pos);
             pos = 0;

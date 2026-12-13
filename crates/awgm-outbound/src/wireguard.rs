@@ -4079,7 +4079,7 @@ fn handle_detour_closed(
     tag: &str,
     transport: &mut WgTransport,
     detour_ctrl: &mut DetourCtrlState,
-    peers: &[PeerState],
+    peers: &mut [PeerState],
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
     obf: &AwgObfConfig,
     stream_id: u64,
@@ -4095,6 +4095,13 @@ fn handle_detour_closed(
     };
     if !closed {
         return;
+    }
+    // Any peer whose handshake initiation failed or was in flight on the dead detour stream
+    // must re-initiate immediately once the replacement detour stream connects (no 5s stall).
+    for peer in peers.iter_mut() {
+        if peer.pending_hs.is_some() {
+            peer.rehandshake_on_transport = true;
+        }
     }
     if detour_ctrl
         .connected_at
@@ -4116,7 +4123,7 @@ async fn send_control_packet(
     tag: &str,
     transport: &mut WgTransport,
     detour_ctrl: &mut DetourCtrlState,
-    peers: &[PeerState],
+    peers: &mut [PeerState],
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
     obf: &AwgObfConfig,
     data: &[u8],
@@ -4179,7 +4186,7 @@ async fn run_wg_control(
                     &tag,
                     &mut transport,
                     &mut detour_ctrl,
-                    &peers,
+                    &mut peers,
                     &snap_tx,
                     &obf,
                     failed_sid,
@@ -4418,7 +4425,7 @@ async fn run_wg_control(
                         &tag,
                         &mut transport,
                         &mut detour_ctrl,
-                        &peers,
+                        &mut peers,
                         &snap_tx,
                         &obf,
                         failed_sid,
@@ -4512,7 +4519,7 @@ async fn run_wg_control(
                                                     &tag,
                                                     &mut transport,
                                                     &mut detour_ctrl,
-                                                    &peers,
+                                                    &mut peers,
                                                     &snap_tx,
                                                     &obf,
                                                     &wire,
@@ -4646,7 +4653,7 @@ async fn run_wg_control(
                             &tag,
                             &mut transport,
                             &mut detour_ctrl,
-                            &peers,
+                            &mut peers,
                             &snap_tx,
                             &obf,
                             stream_id,
@@ -4750,7 +4757,7 @@ async fn run_wg_control(
                                                         &tag,
                                                         &mut transport,
                                                         &mut detour_ctrl,
-                                                        &peers,
+                                                        &mut peers,
                                                         &snap_tx,
                                                         &obf,
                                                         &wire,
@@ -4986,7 +4993,7 @@ async fn run_wg_control(
                             &tag,
                             &mut transport,
                             &mut detour_ctrl,
-                            &peers,
+                            &mut peers,
                             &snap_tx,
                             &obf,
                             &ka,
@@ -5057,7 +5064,7 @@ async fn run_wg_control(
                                         &tag,
                                         &mut transport,
                                         &mut detour_ctrl,
-                                        &peers,
+                                        &mut peers,
                                         &snap_tx,
                                         &obf,
                                         &ka,

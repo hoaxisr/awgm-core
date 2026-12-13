@@ -9,15 +9,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::OutboundRef;
+use awgm_proto::config::EndpointConfig;
 use awgm_proton::{
-    HumanVerificationHeaders, LocalAgentClient, LocalAgentFeatures, ProtonApiClient, ProtonError,
-    ProtonManager, ProtonServerFilter, ProtonServerNode,
+    HumanVerificationHeaders, LocalAgentClient, LocalAgentFeatures, ProtonApiClient,
+    ProtonCertificateResponse, ProtonError, ProtonManager, ProtonServerFilter, ProtonServerNode,
+    ProtonTunnelSummary, is_better_server_node,
 };
 
 const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
@@ -217,6 +219,7 @@ impl ProtonController {
             Ok(ob) => ob,
             Err(reply) => return reply,
         };
+        let start_gen = self.manager.generation().await;
         let timeout = clamp_timeout(req.timeout_ms);
         let client = match ProtonApiClient::new(outbound, None, timeout) {
             Ok(c) => c,
@@ -227,7 +230,13 @@ impl ProtonController {
             .await
         {
             Ok(sess) => {
-                self.manager.set_session(sess).await;
+                if !self.manager.set_session_if_gen(start_gen, sess).await {
+                    return ProtonApiReply::err(
+                        409,
+                        "Conflict",
+                        "Proton session changed or logged out during guest setup",
+                    );
+                }
                 self.handle_status().await
             }
             Err(e) => ProtonApiReply::from_proton_err(e),
@@ -251,6 +260,7 @@ impl ProtonController {
             Ok(ob) => ob,
             Err(reply) => return reply,
         };
+        let start_gen = self.manager.generation().await;
         let timeout = clamp_timeout(req.timeout_ms);
         let client = match ProtonApiClient::new(outbound, None, timeout) {
             Ok(c) => c,
@@ -266,7 +276,13 @@ impl ProtonController {
         drop(req);
         match res {
             Ok(sess) => {
-                self.manager.set_session(sess).await;
+                if !self.manager.set_session_if_gen(start_gen, sess).await {
+                    return ProtonApiReply::err(
+                        409,
+                        "Conflict",
+                        "Proton session changed or logged out during login",
+                    );
+                }
                 self.handle_status().await
             }
             Err(e) => ProtonApiReply::from_proton_err(e),
@@ -283,7 +299,7 @@ impl ProtonController {
             Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
         };
         drop(body);
-        let Some(sess) = self.manager.session().await else {
+        let Some((sess_gen, sess)) = self.manager.session_with_generation().await else {
             return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
         };
         let outbound = match resolve_detour_outbound(outbounds, req.detour.as_deref()) {
@@ -299,7 +315,13 @@ impl ProtonController {
         drop(req);
         match res {
             Ok(updated) => {
-                self.manager.set_session(updated).await;
+                if !self.manager.update_session_if_gen(sess_gen, updated).await {
+                    return ProtonApiReply::err(
+                        409,
+                        "Conflict",
+                        "Proton session changed or logged out during 2FA verification",
+                    );
+                }
                 self.handle_status().await
             }
             Err(e) => ProtonApiReply::from_proton_err(e),
@@ -311,7 +333,7 @@ impl ProtonController {
         query: &HashMap<String, String>,
         outbounds: &OutboundRegistry,
     ) -> ProtonApiReply {
-        let Some(sess) = self.manager.session().await else {
+        let Some((sess_gen, sess)) = self.manager.session_with_generation().await else {
             return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
         };
         if sess.two_factor_required {
@@ -364,7 +386,17 @@ impl ProtonController {
             };
             match client.fetch_logicals(&sess, &fetch_all).await {
                 Ok(nodes) => {
-                    self.manager.set_cached_servers(nodes.clone()).await;
+                    if !self
+                        .manager
+                        .set_cached_servers_if_gen(sess_gen, nodes.clone())
+                        .await
+                    {
+                        return ProtonApiReply::err(
+                            409,
+                            "Conflict",
+                            "Proton session changed or logged out while fetching servers",
+                        );
+                    }
                     all_nodes = nodes;
                 }
                 Err(e) => return ProtonApiReply::from_proton_err(e),
@@ -396,7 +428,7 @@ impl ProtonController {
             }
         };
         drop(body);
-        let Some(sess) = self.manager.session().await else {
+        let Some((sess_gen, sess)) = self.manager.session_with_generation().await else {
             return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
         };
         if sess.two_factor_required {
@@ -427,7 +459,17 @@ impl ProtonController {
             };
             match client.fetch_logicals(&sess, &fetch_all).await {
                 Ok(nodes) => {
-                    self.manager.set_cached_servers(nodes.clone()).await;
+                    if !self
+                        .manager
+                        .set_cached_servers_if_gen(sess_gen, nodes.clone())
+                        .await
+                    {
+                        return ProtonApiReply::err(
+                            409,
+                            "Conflict",
+                            "Proton session changed or logged out while fetching servers",
+                        );
+                    }
                     servers = nodes;
                 }
                 Err(e) => return ProtonApiReply::from_proton_err(e),
@@ -461,10 +503,17 @@ impl ProtonController {
                 )
             });
 
-        let stored = self
+        let Some(stored) = self
             .manager
-            .store_tunnel(tunnel_id.clone(), bundle.clone())
-            .await;
+            .store_tunnel_if_gen(sess_gen, tunnel_id.clone(), bundle.clone())
+            .await
+        else {
+            return ProtonApiReply::err(
+                409,
+                "Conflict",
+                "Proton session changed or logged out during certificate provisioning",
+            );
+        };
 
         let wg_detour = req
             .wg_detour
@@ -472,22 +521,36 @@ impl ProtonController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let endpoint_cfg = bundle.to_wireguard_endpoint_config(
+        let mut endpoint_cfg = bundle.to_wireguard_endpoint_config(
             tunnel_id,
             wg_detour,
             req.mtu,
             req.include_private_key,
         );
 
-        ProtonApiReply::json(
-            200,
-            "OK",
-            &json!({
-                "tunnel": stored.summary(),
-                "certificate": bundle.certificate,
-                "endpoint_config": endpoint_cfg,
-            }),
-        )
+        #[derive(Serialize)]
+        struct CertificateReply<'a> {
+            tunnel: ProtonTunnelSummary,
+            certificate: &'a ProtonCertificateResponse,
+            endpoint_config: &'a EndpointConfig,
+        }
+
+        let serialized = serde_json::to_string(&CertificateReply {
+            tunnel: stored.summary(),
+            certificate: &bundle.certificate,
+            endpoint_config: &endpoint_cfg,
+        });
+        if let Some(ref mut pk) = endpoint_cfg.private_key {
+            pk.zeroize();
+        }
+        match serialized {
+            Ok(body) => ProtonApiReply {
+                status: 200,
+                reason: "OK",
+                body: Zeroizing::new(body),
+            },
+            Err(e) => ProtonApiReply::err(500, "Internal Server Error", e.to_string()),
+        }
     }
 
     pub(crate) async fn handle_local_agent(
@@ -594,32 +657,46 @@ fn filter_cached_nodes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_uppercase());
-    nodes
-        .iter()
-        .filter(|n| {
-            if filter.online_only && n.status == 0 {
-                return false;
+    // Apply caller's tier/country/load filters FIRST, then deduplicate by `(entry_ip, pubkey)`
+    // so a lower-load paid logical sharing a physical host never shadows a Free-tier logical.
+    let mut dedup: HashMap<(&str, &str), &ProtonServerNode> = HashMap::new();
+    for n in nodes {
+        if filter.online_only && n.status == 0 {
+            continue;
+        }
+        if let Some(max_tier) = filter.max_tier
+            && n.tier > max_tier
+        {
+            continue;
+        }
+        if let Some(max_load) = filter.max_load
+            && n.load > max_load
+        {
+            continue;
+        }
+        if let Some(ref cc) = want_cc
+            && !n.exit_country.eq_ignore_ascii_case(cc)
+            && !n.entry_country.eq_ignore_ascii_case(cc)
+        {
+            continue;
+        }
+        let key = (n.entry_ip.as_str(), n.x25519_public_key.as_str());
+        match dedup.get(&key) {
+            Some(existing) if !is_better_server_node(n, existing) => {}
+            _ => {
+                dedup.insert(key, n);
             }
-            if let Some(max_tier) = filter.max_tier
-                && n.tier > max_tier
-            {
-                return false;
-            }
-            if let Some(max_load) = filter.max_load
-                && n.load > max_load
-            {
-                return false;
-            }
-            if let Some(ref cc) = want_cc
-                && !n.exit_country.eq_ignore_ascii_case(cc)
-                && !n.entry_country.eq_ignore_ascii_case(cc)
-            {
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect()
+        }
+    }
+    let mut out: Vec<ProtonServerNode> = dedup.into_values().cloned().collect();
+    out.sort_by(|a, b| {
+        a.load
+            .cmp(&b.load)
+            .then_with(|| a.score.total_cmp(&b.score))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.entry_ip.cmp(&b.entry_ip))
+    });
+    out
 }
 
 fn select_server_node(
@@ -713,5 +790,67 @@ mod tests {
 
         let logout_rep = ctrl.handle_logout().await;
         assert_eq!(logout_rep.status, 200);
+    }
+
+    #[test]
+    fn filter_cached_nodes_keeps_free_tier_entry_when_paid_logical_shares_physical_host() {
+        let shared_pk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string();
+        let paid = ProtonServerNode {
+            logical_id: "paid".into(),
+            server_id: "s1".into(),
+            name: "NL#5".into(),
+            entry_country: "NL".into(),
+            exit_country: "NL".into(),
+            city: None,
+            domain: "node-nl-01.protonvpn.net".into(),
+            entry_ip: "185.159.157.50".into(),
+            exit_ip: None,
+            port: 51820,
+            x25519_public_key: shared_pk.clone(),
+            label: Some("1".into()),
+            tier: 2,
+            load: 10,
+            score: 0.5,
+            features: 0,
+            status: 1,
+        };
+        let free = ProtonServerNode {
+            logical_id: "free".into(),
+            server_id: "s2".into(),
+            name: "NL-FREE#10".into(),
+            entry_country: "NL".into(),
+            exit_country: "NL".into(),
+            city: None,
+            domain: "node-nl-01.protonvpn.net".into(),
+            entry_ip: "185.159.157.50".into(),
+            exit_ip: None,
+            port: 51820,
+            x25519_public_key: shared_pk,
+            label: Some("2".into()),
+            tier: 0,
+            load: 45,
+            score: 1.8,
+            features: 0,
+            status: 1,
+        };
+        let cache = vec![paid, free];
+
+        // max_tier=0 must return NL-FREE#10 despite NL#5 having lower load on same physical host
+        let free_res = filter_cached_nodes(
+            &cache,
+            &ProtonServerFilter {
+                country: Some("NL".into()),
+                max_tier: Some(0),
+                max_load: None,
+                online_only: true,
+            },
+        );
+        assert_eq!(free_res.len(), 1);
+        assert_eq!(free_res[0].name, "NL-FREE#10");
+
+        // Unfiltered deduplicates by (entry_ip, pubkey) choosing lowest load (NL#5)
+        let all_res = filter_cached_nodes(&cache, &ProtonServerFilter::default());
+        assert_eq!(all_res.len(), 1);
+        assert_eq!(all_res[0].name, "NL#5");
     }
 }

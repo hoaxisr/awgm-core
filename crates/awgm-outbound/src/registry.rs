@@ -345,35 +345,44 @@ impl OutboundRegistry {
         }
 
         // Validate that WireGuard/AWG detours reference an existing UDP-capable outbound.
+        // Release `map.read()` before invoking `target.supports_udp()` to avoid re-entrant RwLock
+        // reads on nested WireGuard detours or Selector/AutoGroup targets.
         {
-            let guard = map.read().unwrap_or_else(|e| e.into_inner());
-            let wg_detours = cfg
-                .endpoints
-                .iter()
-                .filter(|ep| matches!(ep.endpoint_type.as_str(), "wireguard" | "awg"))
-                .filter_map(|ep| {
-                    ep.detour
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|d| (ep.endpoint_type.as_str(), ep.tag.as_str(), d))
-                })
-                .chain(
-                    cfg.outbounds
-                        .iter()
-                        .filter(|ob| matches!(ob.outbound_type.as_str(), "wireguard" | "awg"))
-                        .filter_map(|ob| {
-                            ob.detour
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|d| (ob.outbound_type.as_str(), ob.tag.as_str(), d))
-                        }),
-                );
-            for (kind, tag, detour_tag) in wg_detours {
-                let Some(target) = guard.get(detour_tag) else {
-                    bail!("{kind} '{tag}' detour references unknown outbound '{detour_tag}'");
-                };
+            let resolved_targets: Vec<(&str, &str, &str, OutboundRef)> = {
+                let guard = map.read().unwrap_or_else(|e| e.into_inner());
+                let wg_detours = cfg
+                    .endpoints
+                    .iter()
+                    .filter(|ep| matches!(ep.endpoint_type.as_str(), "wireguard" | "awg"))
+                    .filter_map(|ep| {
+                        ep.detour
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|d| (ep.endpoint_type.as_str(), ep.tag.as_str(), d))
+                    })
+                    .chain(
+                        cfg.outbounds
+                            .iter()
+                            .filter(|ob| matches!(ob.outbound_type.as_str(), "wireguard" | "awg"))
+                            .filter_map(|ob| {
+                                ob.detour
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|d| (ob.outbound_type.as_str(), ob.tag.as_str(), d))
+                            }),
+                    );
+                let mut out = Vec::new();
+                for (kind, tag, detour_tag) in wg_detours {
+                    let Some(target) = guard.get(detour_tag) else {
+                        bail!("{kind} '{tag}' detour references unknown outbound '{detour_tag}'");
+                    };
+                    out.push((kind, tag, detour_tag, Arc::clone(target)));
+                }
+                out
+            };
+            for (kind, tag, detour_tag, target) in resolved_targets {
                 if !target.supports_udp() {
                     bail!(
                         "{kind} '{tag}' detour '{detour_tag}' ({}) does not support UDP",

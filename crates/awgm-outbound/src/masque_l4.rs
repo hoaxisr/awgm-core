@@ -1037,15 +1037,18 @@ impl<S: AsyncWrite + Unpin, R: Unpin> AsyncWrite for H3DataStream<S, R> {
 }
 
 struct MasqueL4Stream {
-    _lease: L4StreamLease,
+    // Declare `inner` before `_lease` so Rust drops the QUIC send/recv stream handles
+    // before `L4StreamLease::drop` decrements `active_streams` (and potentially triggers
+    // graceful GOAWAY drain completion or `H3L4Session::drop`).
     inner: H3DataStream<QuicSendStream, QuicRecvStream>,
+    _lease: L4StreamLease,
 }
 
 impl MasqueL4Stream {
     fn new(lease: L4StreamLease, send: QuicSendStream, recv: QuicRecvStream) -> Self {
         Self {
-            _lease: lease,
             inner: H3DataStream::new(send, recv),
+            _lease: lease,
         }
     }
 }

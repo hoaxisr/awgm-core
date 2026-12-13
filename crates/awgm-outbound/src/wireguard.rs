@@ -1250,15 +1250,45 @@ impl PeerState {
     }
 
     /// Prepare peer state for starting or re-issuing a handshake when a transport becomes ready.
-    /// Resets `hs_attempts` only when no handshake was already pending, so detour reconnects or
-    /// non-mux endpoint rotations mid-handshake do not reset the retry budget and multi-IP peers
-    /// still exhaust cleanly and trigger DNS refresh.
-    fn prepare_transport_handshake(&mut self, obf: &AwgObfConfig, rng: &mut FastCsprng) {
-        let starting_fresh = self.pending_hs.is_none();
+    /// Resets `hs_attempts` only when starting a brand-new handshake sequence (neither waiting
+    /// on a transport reconnect/dial via `want_rehs` nor carrying an in-flight `pending_hs`), so
+    /// detour dial retries and reconnects preserve the retry budget and still exhaust cleanly.
+    fn prepare_transport_handshake(
+        &mut self,
+        want_rehs: bool,
+        obf: &AwgObfConfig,
+        rng: &mut FastCsprng,
+    ) {
+        let starting_fresh = !want_rehs && self.pending_hs.is_none();
         self.pending_hs = None;
         if starting_fresh {
             self.hs_attempts = 0;
             self.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
+        }
+    }
+
+    /// Cleanly abandon an exhausted handshake sequence, dropping queued packets and clearing
+    /// cached DNS addresses for domain peers so the next traffic wave triggers a fresh lookup.
+    fn exhaust_handshake(&mut self, tag: &str) {
+        log::warn!(
+            "WG '{tag}': handshake attempts exhausted for peer {}",
+            self.cfg.endpoint_target
+        );
+        self.pending_hs = None;
+        self.rehandshake_on_transport = false;
+        self.staged.clear();
+        self.hs_attempts = 0;
+        if let Some(kp) = self.current.as_ref() {
+            kp.rekey_needed.store(false, Ordering::Relaxed);
+            kp.rekey_triggered.store(false, Ordering::Relaxed);
+            kp.rekey_notified.store(false, Ordering::Relaxed);
+            if kp.is_expired() {
+                self.current = None;
+            }
+        }
+        if matches!(self.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
+            self.resolved_addrs.clear();
+            self.addr_idx = 0;
         }
     }
 
@@ -4136,6 +4166,50 @@ fn schedule_detour_dial(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_detour_dial_failure(
+    tag: &str,
+    transport: &WgTransport,
+    detour_ctrl: &mut DetourCtrlState,
+    peers: &mut [PeerState],
+    dial_opts: &DialOptions,
+    dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
+    snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
+    obf: &AwgObfConfig,
+) {
+    let is_non_mux = matches!(transport, WgTransport::Detour(det) if !det.multiplexes);
+    let mut snap_dirty = false;
+    for (peer_idx, peer) in peers.iter_mut().enumerate() {
+        if !peer.rehandshake_on_transport {
+            continue;
+        }
+        if peer.hs_attempts >= peer.max_hs_attempts {
+            peer.exhaust_handshake(tag);
+            snap_dirty = true;
+        } else {
+            peer.hs_attempts += 1;
+            if is_non_mux {
+                peer.rotate_addr();
+                snap_dirty = true;
+                if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _))
+                    && peer.hs_attempts.is_multiple_of(3)
+                {
+                    schedule_peer_dns(peer_idx, peer, dial_opts, dns_tasks);
+                }
+            }
+        }
+    }
+    if snap_dirty {
+        publish_snapshot(snap_tx, transport, peers, obf);
+    }
+    if has_active_or_waiting_peer(peers) {
+        detour_ctrl.next_retry = Some(Instant::now() + detour_ctrl.backoff);
+        detour_ctrl.backoff = (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+    } else {
+        detour_ctrl.next_retry = None;
+    }
+}
+
 fn handle_detour_closed(
     tag: &str,
     transport: &mut WgTransport,
@@ -4145,23 +4219,33 @@ fn handle_detour_closed(
     obf: &AwgObfConfig,
     stream_id: u64,
 ) {
-    let closed = match transport {
+    let (closed, was_mux) = match transport {
         WgTransport::Detour(det) if det.stream.is_some() && det.stream_id == stream_id => {
+            let mux = det.multiplexes;
             det.stream = None;
             det.bound_target = None;
             det.stream_id = det.stream_id.wrapping_add(1);
-            true
+            (true, mux)
         }
-        _ => false,
+        _ => (false, true),
     };
     if !closed {
         return;
     }
     // Any peer whose handshake initiation failed or was in flight on the dead detour stream
-    // must re-initiate immediately once the replacement detour stream connects (no 5s stall).
+    // advances its retry budget and either re-initiates once the replacement stream connects
+    // (rotating non-mux endpoints) or exhausts cleanly without an infinite redial loop.
     for peer in peers.iter_mut() {
         if peer.pending_hs.is_some() {
-            peer.rehandshake_on_transport = true;
+            if peer.hs_attempts >= peer.max_hs_attempts {
+                peer.exhaust_handshake(tag);
+            } else {
+                peer.hs_attempts += 1;
+                peer.rehandshake_on_transport = true;
+                if !was_mux {
+                    peer.rotate_addr();
+                }
+            }
         }
     }
     if detour_ctrl
@@ -4176,6 +4260,8 @@ fn handle_detour_closed(
     if has_active_or_waiting_peer(peers) && !detour_ctrl.in_flight {
         detour_ctrl.next_retry = Some(Instant::now() + detour_ctrl.backoff);
         detour_ctrl.backoff = (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+    } else if !has_active_or_waiting_peer(peers) {
+        detour_ctrl.next_retry = None;
     }
 }
 
@@ -4326,7 +4412,7 @@ async fn run_wg_control(
                     let peer0_addr = peers.first().and_then(|p| p.current_addr(&transport));
                     if let WgTransport::Detour(det) = &mut transport
                         && !det.multiplexes
-                        && det.bound_target != peer0_addr
+                        && (det.bound_target != peer0_addr || detour_ctrl.in_flight)
                     {
                         det.stream = None;
                         det.bound_target = None;
@@ -4545,8 +4631,11 @@ async fn run_wg_control(
                                     }
                                     if want_rehs || (has_work && needs_hs) {
                                         if want_rehs || peers[peer_idx].pending_hs.is_none() {
-                                            peers[peer_idx]
-                                                .prepare_transport_handshake(&obf, &mut rng);
+                                            peers[peer_idx].prepare_transport_handshake(
+                                                want_rehs,
+                                                &obf,
+                                                &mut rng,
+                                            );
                                             let _ = initiate_peer_handshake(
                                                 &tag,
                                                 &mut transport,
@@ -4597,10 +4686,16 @@ async fn run_wg_control(
                             }
                             Err(e) => {
                                 log::warn!("WG '{tag}': detour UDP dial failed: {e:#}");
-                                detour_ctrl.next_retry =
-                                    Some(Instant::now() + detour_ctrl.backoff);
-                                detour_ctrl.backoff =
-                                    (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+                                record_detour_dial_failure(
+                                    &tag,
+                                    &transport,
+                                    &mut detour_ctrl,
+                                    &mut peers,
+                                    &dial_opts,
+                                    &mut dns_tasks,
+                                    &snap_tx,
+                                    &obf,
+                                );
                             }
                         }
                     }
@@ -4614,10 +4709,16 @@ async fn run_wg_control(
                             detour_ctrl.in_flight = false;
                             if !join_err.is_cancelled() {
                                 log::warn!("WG '{tag}': detour UDP dial task panicked: {join_err}");
-                                detour_ctrl.next_retry =
-                                    Some(Instant::now() + detour_ctrl.backoff);
-                                detour_ctrl.backoff =
-                                    (detour_ctrl.backoff * 2).min(DETOUR_MAX_BACKOFF);
+                                record_detour_dial_failure(
+                                    &tag,
+                                    &transport,
+                                    &mut detour_ctrl,
+                                    &mut peers,
+                                    &dial_opts,
+                                    &mut dns_tasks,
+                                    &snap_tx,
+                                    &obf,
+                                );
                             }
                         }
                     }
@@ -4782,7 +4883,9 @@ async fn run_wg_control(
                                     .await;
                                 } else if want_rehs || has_work {
                                     if want_rehs || needs_hs {
-                                        if peers[peer_idx].pending_hs.is_none() {
+                                        if peers[peer_idx].pending_hs.is_none()
+                                            && !peers[peer_idx].rehandshake_on_transport
+                                        {
                                             peers[peer_idx].hs_attempts = 0;
                                             peers[peer_idx].max_hs_attempts =
                                                 rng.pick_range(obf.max_handshake_attempts).max(1);
@@ -4895,24 +4998,7 @@ async fn run_wg_control(
                     let hs_action = peers[peer_idx].tick_hs_action(&transport, now);
                     match hs_action {
                         1 => {
-                            let peer = &mut peers[peer_idx];
-                            log::warn!("WG '{tag}': handshake attempts exhausted for peer {}", peer.cfg.endpoint_target);
-                            peer.pending_hs = None;
-                            peer.rehandshake_on_transport = false;
-                            peer.staged.clear();
-                            peer.hs_attempts = 0;
-                            if let Some(kp) = peer.current.as_ref() {
-                                kp.rekey_needed.store(false, Ordering::Relaxed);
-                                kp.rekey_triggered.store(false, Ordering::Relaxed);
-                                kp.rekey_notified.store(false, Ordering::Relaxed);
-                                if kp.is_expired() {
-                                    peer.current = None;
-                                }
-                            }
-                            if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
-                                peer.resolved_addrs.clear();
-                                peer.addr_idx = 0;
-                            }
+                            peers[peer_idx].exhaust_handshake(&tag);
                             snap_dirty = true;
                         }
                         2 => {
@@ -5070,7 +5156,9 @@ async fn run_wg_control(
                             peers[peer_idx].next_persistent_keepalive =
                                 Some(now + Duration::from_secs(rem));
                         } else if peers[peer_idx].needs_handshake() {
-                            if peers[peer_idx].pending_hs.is_none() {
+                            if peers[peer_idx].pending_hs.is_none()
+                                && !peers[peer_idx].rehandshake_on_transport
+                            {
                                 let _ = initiate_peer_handshake(
                                     &tag,
                                     &mut transport,
@@ -5473,7 +5561,7 @@ async fn handle_staged_outbound_packet(
             peer.staged.pop_front();
         }
         peer.staged.push_back(pkt);
-        if peer.pending_hs.is_none() {
+        if peer.pending_hs.is_none() && !peer.rehandshake_on_transport {
             peer.hs_attempts = 0;
             peer.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
             let _ = initiate_peer_handshake(
@@ -7869,13 +7957,19 @@ mod tests {
         peer.hs_attempts = 2;
         peer.max_hs_attempts = 4;
 
-        peer.prepare_transport_handshake(&obf, &mut rng);
+        peer.prepare_transport_handshake(true, &obf, &mut rng);
         assert!(peer.pending_hs.is_none());
         assert_eq!(peer.hs_attempts, 2);
         assert_eq!(peer.max_hs_attempts, 4);
 
-        // Once no handshake is pending, starting a fresh sequence resets `hs_attempts` to 0.
-        peer.prepare_transport_handshake(&obf, &mut rng);
+        // Even when `pending_hs` was never set (e.g., failed detour dials before first send),
+        // `want_rehs = true` preserves the accumulated `hs_attempts` budget.
+        peer.prepare_transport_handshake(true, &obf, &mut rng);
+        assert_eq!(peer.hs_attempts, 2);
+        assert_eq!(peer.max_hs_attempts, 4);
+
+        // Starting a fresh sequence (`want_rehs = false` and `pending_hs.is_none()`) resets `hs_attempts` to 0.
+        peer.prepare_transport_handshake(false, &obf, &mut rng);
         assert_eq!(peer.hs_attempts, 0);
         assert!(peer.max_hs_attempts >= 1);
     }
@@ -8073,5 +8167,204 @@ mod tests {
             .try_recv()
             .expect("staged packet must be flushed to bound_addr");
         assert_eq!(sent_target, TargetAddr::Ip(bound_addr));
+    }
+
+    #[tokio::test]
+    async fn detour_dial_failure_rotates_non_mux_addr_and_exhausts_without_idle_redial() {
+        let local_priv = [13u8; 32];
+        let srv_pub = PublicKey::from(&StaticSecret::from([24u8; 32])).to_bytes();
+        let ip1: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.22:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let transport = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Domain("vpn.example.test".to_string(), 51820),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer.resolved_addrs = vec![ip1, ip2];
+        peer.addr_idx = 0;
+        peer.rehandshake_on_transport = true;
+        peer.hs_attempts = 0;
+        peer.max_hs_attempts = 2;
+        peer.staged.push_back(vec![0x45; 40]);
+
+        let mut peers = vec![peer];
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let dial_opts = DialOptions::default();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+
+        // Dial fail #1 on ip1 -> increments hs_attempts to 1, rotates non-mux addr to ip2, schedules retry
+        record_detour_dial_failure(
+            "wg-nomux",
+            &transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+        );
+        assert_eq!(peers[0].hs_attempts, 1);
+        assert_eq!(peers[0].current_addr(&transport), Some(ip2));
+        assert!(peers[0].rehandshake_on_transport);
+        assert!(detour_ctrl.next_retry.is_some());
+
+        // Dial fail #2 on ip2 -> increments hs_attempts to 2, rotates back to ip1, schedules retry
+        record_detour_dial_failure(
+            "wg-nomux",
+            &transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+        );
+        assert_eq!(peers[0].hs_attempts, 2);
+        assert_eq!(peers[0].current_addr(&transport), Some(ip1));
+        assert!(peers[0].rehandshake_on_transport);
+        assert!(detour_ctrl.next_retry.is_some());
+
+        // Dial fail #3 hits max_hs_attempts -> exhausts cleanly, clears domain addrs & staged,
+        // and stops scheduling idle retries on the dead detour.
+        record_detour_dial_failure(
+            "wg-nomux",
+            &transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+        );
+        assert!(!peers[0].rehandshake_on_transport);
+        assert!(peers[0].pending_hs.is_none());
+        assert!(peers[0].staged.is_empty());
+        assert!(peers[0].resolved_addrs.is_empty());
+        assert_eq!(peers[0].hs_attempts, 0);
+        assert!(detour_ctrl.next_retry.is_none());
+    }
+
+    #[test]
+    fn handle_detour_closed_advances_pending_handshake_attempts_to_exhaustion() {
+        let local_priv = [15u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let srv_pub = PublicKey::from(&StaticSecret::from([26u8; 32])).to_bytes();
+        let ip1: SocketAddr = "198.51.100.31:51820".parse().unwrap();
+        let ip2: SocketAddr = "198.51.100.32:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let make_stream = || -> Arc<dyn PacketStream> {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_in_tx, in_rx) = mpsc::unbounded_channel();
+            Arc::new(MockDetourPacketStream {
+                peer_tx: tx,
+                inbound_rx: Mutex::new(in_rx),
+                closed: Arc::new(AtomicBool::new(false)),
+            })
+        };
+
+        let mut transport = WgTransport::Detour(DetourUdpState {
+            stream: Some(make_stream()),
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: Some(ip1),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip1),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer.resolved_addrs = vec![ip1, ip2];
+        peer.max_hs_attempts = 1;
+        peer.staged.push_back(vec![0x45; 40]);
+
+        let mut clock = Tai64nClock::new();
+        let _ = peer
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        let mut peers = vec![peer];
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: true,
+            peers: Vec::new(),
+        }));
+
+        // First fatal send/stream close mid-handshake increments hs_attempts to 1, rotates to ip2,
+        // and arms rehandshake_on_transport.
+        handle_detour_closed(
+            "wg-nomux",
+            &mut transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &snap_tx,
+            &obf,
+            1,
+        );
+        assert_eq!(peers[0].hs_attempts, 1);
+        assert!(peers[0].rehandshake_on_transport);
+        assert_eq!(peers[0].current_addr(&transport), Some(ip2));
+        assert!(detour_ctrl.next_retry.is_some());
+
+        // Simulate reconnect to ip2 followed by an immediate second fatal close mid-handshake:
+        // hs_attempts (1) >= max_hs_attempts (1) -> exhausts cleanly and stops idle redials.
+        if let WgTransport::Detour(det) = &mut transport {
+            det.stream = Some(make_stream());
+            det.bound_target = Some(ip2);
+        }
+        let sid2 = transport.detour_stream_id().unwrap();
+        peers[0].rehandshake_on_transport = false;
+        let _ = peers[0]
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        handle_detour_closed(
+            "wg-nomux",
+            &mut transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &snap_tx,
+            &obf,
+            sid2,
+        );
+        assert!(!peers[0].rehandshake_on_transport);
+        assert!(peers[0].pending_hs.is_none());
+        assert!(peers[0].staged.is_empty());
+        assert_eq!(peers[0].hs_attempts, 0);
+        assert!(detour_ctrl.next_retry.is_none());
     }
 }

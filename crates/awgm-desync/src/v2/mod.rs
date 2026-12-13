@@ -1,3 +1,4 @@
+pub mod adaptive;
 pub mod fake;
 pub mod flight;
 pub mod frame;

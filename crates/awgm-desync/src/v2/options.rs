@@ -1494,7 +1494,7 @@ pub fn profiles_json(list: &Option<Vec<Profile>>) -> J {
     }
 }
 
-fn socket_json(s: &Socket) -> J {
+pub fn socket_json(s: &Socket) -> J {
     let mut o = Vec::new();
     push(&mut o, s.observe_ttl, "observe_ttl", || J::Bool(true));
     push(&mut o, s.wsize != 0, "wsize", || J::int(s.wsize));

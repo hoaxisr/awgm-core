@@ -1,0 +1,277 @@
+{
+"catalogs": {
+"{\"preset\":\"auto\",\"adaptive\":{\"candidates\":[\"oob\",\"split\",\"fake-md5\",\"split\"]}}": [
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:fa62822d00e14c5f47b1cce794d343df",
+"v2:d0ba4c8fc720dc952a80cdf494830ca6"
+],
+"{\"preset\":\"auto\",\"adaptive\":{\"candidates\":[\"split\"],\"programs\":[{\"name\":\"p\",\"profiles\":[{\"network\":\"tcp\",\"stages\":[{\"kind\":\"split\",\"pos\":\"2\"}]}]},{\"profiles\":[]}]}}": [
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:62c2322fd0a61ba24880ff4b524922cc",
+"v2:4f53cda18c2baa0c0354bb5f9a3ecbe5"
+],
+"{\"preset\":\"auto\"}": [
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:235447887aaab250c5dd4c84f2cef799",
+"v2:d19ec2474b6c663044fbe3a02c8da678",
+"v2:b908fc70bcc7297fcc79894e089e5593",
+"v2:67d499230a19e8f63c2ca80d073779cd",
+"v2:d0ba4c8fc720dc952a80cdf494830ca6",
+"v2:aac0bf8c66c5749bbbe95a7be06e1d29",
+"v2:2bc9ad011d405dada1446cc0a0a34fd7",
+"v2:db049436ca4421e8ec5a919521f52d6f",
+"v2:c46267b114904fbe65f5664708cb79eb",
+"v2:3292f353546484015727dd132344402b",
+"v2:fa62822d00e14c5f47b1cce794d343df",
+"v2:fa354f39d16958f70a01dfd396133ff3",
+"v2:e60e84d8b9b2845572bb81a545ef6a69",
+"v2:17ab020d1a65bc6d4cda921be375cb02",
+"v2:5cdd9245a7c0854ffed6754b88fba4e2",
+"v2:83106148e76cd7f5f7b8d5351cb37bea",
+"v2:ce9f04372463d8a58e2c0eed617578f2",
+"v2:ea74bcf24f82c51b1b9676845499fbc0",
+"v2:dd04cefdd3c44512ae4c4449125dcc6e"
+],
+"{\"preset\":\"split\",\"auto_tune\":true}": [
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:235447887aaab250c5dd4c84f2cef799",
+"v2:d19ec2474b6c663044fbe3a02c8da678",
+"v2:b908fc70bcc7297fcc79894e089e5593",
+"v2:67d499230a19e8f63c2ca80d073779cd",
+"v2:d0ba4c8fc720dc952a80cdf494830ca6",
+"v2:aac0bf8c66c5749bbbe95a7be06e1d29",
+"v2:2bc9ad011d405dada1446cc0a0a34fd7",
+"v2:db049436ca4421e8ec5a919521f52d6f",
+"v2:c46267b114904fbe65f5664708cb79eb",
+"v2:3292f353546484015727dd132344402b",
+"v2:fa62822d00e14c5f47b1cce794d343df",
+"v2:fa354f39d16958f70a01dfd396133ff3",
+"v2:e60e84d8b9b2845572bb81a545ef6a69",
+"v2:17ab020d1a65bc6d4cda921be375cb02",
+"v2:5cdd9245a7c0854ffed6754b88fba4e2",
+"v2:83106148e76cd7f5f7b8d5351cb37bea",
+"v2:ce9f04372463d8a58e2c0eed617578f2",
+"v2:ea74bcf24f82c51b1b9676845499fbc0",
+"v2:dd04cefdd3c44512ae4c4449125dcc6e"
+],
+"{\"preset\":\"tlsrec\",\"auto_tune\":true,\"profiles\":[{\"network\":\"udp\",\"stages\":[{\"kind\":\"fake\",\"blob\":\"quic_google\",\"repeats\":2}]}]}": [
+"v2:3c67948108be55dab99495fdb0b85c10",
+"v2:40b2a4eccb7e50706bbfd0a2c9994a6f",
+"v2:8eee4cacbd205d257a5448b4ffeabe1a",
+"v2:9a35d95f0c8ea44bb256804f67aa5ee3",
+"v2:7ccad52d199d83f6cd850329db45e75c",
+"v2:07ab8e5838359c5cb819a8a950312e28",
+"v2:22fd7bcf1a746e85956efe4bc8767f39",
+"v2:f221ba95f6f84e9afae8afefe82c2eb7",
+"v2:6bdde7c465b43917f6cf8b2a63ff391f",
+"v2:482a46172e54b92331c5c0c5e9dca20a",
+"v2:09cee194f002bc86690717b7388af83e",
+"v2:4a928224db4aeae611803de65fdb3f90",
+"v2:7a421e83d44d27dd69cdf74ad533d3e5",
+"v2:3846b9613a0c57a18f8a6aad29098941",
+"v2:04fbc733be1cc6a70387437c3cbf7d39",
+"v2:e4c67c987846672c7da28211e5a7ad3f",
+"v2:460a4c3ae6f8d542f8e421ceacc554ac",
+"v2:5eaf92a061b03cc46a819850a24ca220",
+"v2:1816fda476c2e96fc1cb0ea55abdc0fc",
+"v2:e92674d30c6f7e1247546ce6a48b8635",
+"v2:121f035b0ecad4e969a2fa8341128fcc",
+"v2:da05c401904064df9b7ffd96734ace96"
+]
+},
+"global": [
+"v2:db049436ca4421e8ec5a919521f52d6f",
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:1d6c7085ca91aae0323ac644059ce916"
+],
+"hello": {
+"badlen": [
+true,
+false
+],
+"empty": [
+true,
+false
+],
+"hdr": [
+true,
+false
+],
+"hello": [
+true,
+true
+],
+"http": [
+false,
+false
+],
+"partial": [
+true,
+false
+],
+"split": [
+true,
+true
+],
+"trail": [
+false,
+false
+]
+},
+"hello_hex": "16030102a4010002",
+"keys": {
+"1.2.3.4:443": [
+"host:1.2.3.4:443|route:5",
+"subnet:1.2.3.0/24:443|route:5",
+"global|route:5"
+],
+"WWW.Example.co.uk.:443": [
+"host:www.example.co.uk.:443|route:5",
+"parent:example.co.uk:443|route:5",
+"global|route:5"
+],
+"[2001:db8::1]:443": [
+"host:[2001:db8::1]:443|route:5",
+"subnet:2001:db8::/56:443|route:5",
+"global|route:5"
+],
+"example.com:80": [
+"host:example.com:80|route:5",
+"global|route:5"
+],
+"localhost:80": [
+"host:localhost:80|route:5",
+"global|route:5"
+]
+},
+"parent": [
+"v2:aac0bf8c66c5749bbbe95a7be06e1d29",
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:1d6c7085ca91aae0323ac644059ce916"
+],
+"permits": [
+true,
+false,
+true
+],
+"steps": [
+{
+"current": "",
+"entries": 0,
+"hosts": null,
+"label": "empty",
+"last_switch": "",
+"ranked": [
+"v2:e8f32e168f3e4fe0b567f425aca65998",
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:235447887aaab250c5dd4c84f2cef799"
+],
+"reason": ""
+},
+{
+"current": "v2:e8f32e168f3e4fe0b567f425aca65998",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "fail0",
+"last_switch": "",
+"ranked": [
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:235447887aaab250c5dd4c84f2cef799",
+"v2:d19ec2474b6c663044fbe3a02c8da678"
+],
+"reason": "connect: x"
+},
+{
+"current": "v2:e8f32e168f3e4fe0b567f425aca65998",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "ban0",
+"last_switch": "",
+"ranked": [
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:235447887aaab250c5dd4c84f2cef799",
+"v2:d19ec2474b6c663044fbe3a02c8da678"
+],
+"reason": "connect: y"
+},
+{
+"current": "v2:235447887aaab250c5dd4c84f2cef799",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "hs2",
+"last_switch": "v2:e8f32e168f3e4fe0b567f425aca65998 -> v2:235447887aaab250c5dd4c84f2cef799: server response; transfer unverified",
+"ranked": [
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:d19ec2474b6c663044fbe3a02c8da678",
+"v2:b908fc70bcc7297fcc79894e089e5593"
+],
+"reason": "server response; transfer unverified"
+},
+{
+"current": "v2:b908fc70bcc7297fcc79894e089e5593",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "ok4",
+"last_switch": "v2:235447887aaab250c5dd4c84f2cef799 -> v2:b908fc70bcc7297fcc79894e089e5593: verified transfer",
+"ranked": [
+"v2:b908fc70bcc7297fcc79894e089e5593",
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:d19ec2474b6c663044fbe3a02c8da678"
+],
+"reason": "verified transfer"
+},
+{
+"current": "v2:b908fc70bcc7297fcc79894e089e5593",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "fail4",
+"last_switch": "v2:235447887aaab250c5dd4c84f2cef799 -> v2:b908fc70bcc7297fcc79894e089e5593: verified transfer",
+"ranked": [
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:d19ec2474b6c663044fbe3a02c8da678",
+"v2:67d499230a19e8f63c2ca80d073779cd"
+],
+"reason": "TLS alert"
+},
+{
+"current": "v2:67d499230a19e8f63c2ca80d073779cd",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "ok5",
+"last_switch": "v2:b908fc70bcc7297fcc79894e089e5593 -> v2:67d499230a19e8f63c2ca80d073779cd: verified transfer",
+"ranked": [
+"v2:67d499230a19e8f63c2ca80d073779cd",
+"v2:1d6c7085ca91aae0323ac644059ce916",
+"v2:d19ec2474b6c663044fbe3a02c8da678"
+],
+"reason": "verified transfer"
+},
+{
+"current": "v2:dd04cefdd3c44512ae4c4449125dcc6e",
+"entries": 3,
+"hosts": [
+"host:www.google.com:443|route:0"
+],
+"label": "allbanned",
+"last_switch": "v2:ea74bcf24f82c51b1b9676845499fbc0 -> v2:dd04cefdd3c44512ae4c4449125dcc6e: connect: z",
+"ranked": [
+"v2:e8f32e168f3e4fe0b567f425aca65998"
+],
+"reason": "connect: z"
+}
+]
+}

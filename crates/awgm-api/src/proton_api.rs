@@ -298,6 +298,9 @@ impl ProtonController {
             Err(e) => return ProtonApiReply::err(400, "Bad Request", e.to_string()),
         };
         drop(body);
+        if req.code.trim().is_empty() {
+            return ProtonApiReply::err(400, "Bad Request", "2FA code is required");
+        }
         let Some((sess_gen, sess)) = self.manager.session_with_generation().await else {
             return ProtonApiReply::err(401, "Unauthorized", "no active Proton session");
         };
@@ -755,6 +758,12 @@ mod tests {
             .handle_2fa(Zeroizing::new(br#"{"code":"123456"}"#.to_vec()), &reg)
             .await;
         assert_eq!(twofa_rep.status, 401);
+
+        // Blank 2FA code -> 400 Bad Request (not 502)
+        let blank_2fa = ctrl
+            .handle_2fa(Zeroizing::new(br#"{"code":"   "}"#.to_vec()), &reg)
+            .await;
+        assert_eq!(blank_2fa.status, 400);
 
         let cert_rep = ctrl
             .handle_certificate(Zeroizing::new(b"{}".to_vec()), &reg)

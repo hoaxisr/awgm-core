@@ -111,6 +111,32 @@ async fn await_drain_or_timeout(
     }
 }
 
+/// RAII lease counting an in-flight `CONNECT` handshake or active `MasqueL4Stream` against
+/// `H3L4Session::active_streams`. Acquired under `slot.lock()` so concurrent eviction /
+/// `spawn_graceful_drain` always observes `active_streams >= 1` and enforces `L4_GOAWAY_DRAIN_TIMEOUT`.
+struct L4StreamLease {
+    session: Arc<H3L4Session>,
+}
+
+impl L4StreamLease {
+    fn acquire(session: Arc<H3L4Session>) -> Self {
+        session.active_streams.fetch_add(1, Ordering::AcqRel);
+        Self { session }
+    }
+
+    fn session(&self) -> &Arc<H3L4Session> {
+        &self.session
+    }
+}
+
+impl Drop for L4StreamLease {
+    fn drop(&mut self) {
+        if self.session.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.session.drain_notify.notify_waiters();
+        }
+    }
+}
+
 /// Gracefully drains an evicted/GOAWAY L4 QUIC session for up to `drain_timeout`, keeping
 /// in-flight TCP streams alive until they finish or the timeout expires.
 fn spawn_graceful_drain(session: Arc<H3L4Session>, drain_timeout: Duration) {
@@ -175,14 +201,14 @@ impl MasqueL4Pool {
         }
     }
 
-    async fn acquire_session(&self, slot_idx: usize) -> Result<(Arc<H3L4Session>, bool)> {
+    async fn acquire_session(&self, slot_idx: usize) -> Result<(L4StreamLease, bool)> {
         let slot = &self.slots[slot_idx];
         let mut guard = slot.lock().await;
         for attempt in 0..2 {
             let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
             if let Some(existing) = guard.session.as_ref() {
                 if existing.is_usable(cur_epoch) {
-                    return Ok((Arc::clone(existing), true));
+                    return Ok((L4StreamLease::acquire(Arc::clone(existing)), true));
                 }
                 if let Some(old) = guard.session.take() {
                     spawn_graceful_drain(old, self.drain_timeout);
@@ -191,8 +217,9 @@ impl MasqueL4Pool {
             let target = self.cfg.current_target();
             let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
             if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
-                guard.session = Some(Arc::clone(&fresh));
-                return Ok((fresh, false));
+                let lease = L4StreamLease::acquire(Arc::clone(&fresh));
+                guard.session = Some(fresh);
+                return Ok((lease, false));
             }
             // Network/endpoint epoch changed mid-handshake: drop the zero-stream stale session
             // immediately and re-dial once on the updated epoch/target.
@@ -200,8 +227,9 @@ impl MasqueL4Pool {
                 drop(fresh);
                 continue;
             }
-            spawn_graceful_drain(Arc::clone(&fresh), self.drain_timeout);
-            return Ok((fresh, false));
+            let lease = L4StreamLease::acquire(Arc::clone(&fresh));
+            spawn_graceful_drain(fresh, self.drain_timeout);
+            return Ok((lease, false));
         }
         unreachable!()
     }
@@ -224,17 +252,18 @@ impl MasqueL4Pool {
         let slot_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
 
         for attempt in 0..2 {
-            let (session, reused) = self.acquire_session(slot_idx).await?;
-            match open_l4_connect_stream(&self.cfg, &session, &hdr_frame).await {
+            let (lease, reused) = self.acquire_session(slot_idx).await?;
+            let session_ref = Arc::clone(lease.session());
+            match open_l4_connect_stream(&self.cfg, lease, &hdr_frame).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
                     let is_http_rejected = matches!(err, L4ConnectErr::HttpRejected(_));
                     let conn_unhealthy =
-                        !session.is_usable(self.cfg.net_epoch.load(Ordering::Acquire));
+                        !session_ref.is_usable(self.cfg.net_epoch.load(Ordering::Acquire));
                     let (evict, retry) =
                         should_evict_and_retry(is_http_rejected, conn_unhealthy, reused, attempt);
                     if evict {
-                        self.evict_session_if_same(slot_idx, &session).await;
+                        self.evict_session_if_same(slot_idx, &session_ref).await;
                     }
                     if retry {
                         continue;
@@ -280,11 +309,12 @@ fn should_evict_and_retry(
 
 async fn open_l4_connect_stream(
     cfg: &MasqueInnerConfig,
-    session: &Arc<H3L4Session>,
+    lease: L4StreamLease,
     hdr_frame: &[u8],
 ) -> std::result::Result<ProxyStream, L4ConnectErr> {
     let (mut send, mut recv) = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
-        let (mut send, recv) = session
+        let (mut send, recv) = lease
+            .session()
             .conn
             .open_bi()
             .await
@@ -316,7 +346,7 @@ async fn open_l4_connect_stream(
         )));
     }
 
-    Ok(Box::new(MasqueL4Stream::new(Arc::clone(session), send, recv)) as ProxyStream)
+    Ok(Box::new(MasqueL4Stream::new(lease, send, recv)) as ProxyStream)
 }
 
 async fn connect_masque_h3_l4(
@@ -932,24 +962,15 @@ impl<S: AsyncWrite + Unpin, R: Unpin> AsyncWrite for H3DataStream<S, R> {
 }
 
 struct MasqueL4Stream {
-    session: Arc<H3L4Session>,
+    _lease: L4StreamLease,
     inner: H3DataStream<QuicSendStream, QuicRecvStream>,
 }
 
 impl MasqueL4Stream {
-    fn new(session: Arc<H3L4Session>, send: QuicSendStream, recv: QuicRecvStream) -> Self {
-        session.active_streams.fetch_add(1, Ordering::AcqRel);
+    fn new(lease: L4StreamLease, send: QuicSendStream, recv: QuicRecvStream) -> Self {
         Self {
-            session,
+            _lease: lease,
             inner: H3DataStream::new(send, recv),
-        }
-    }
-}
-
-impl Drop for MasqueL4Stream {
-    fn drop(&mut self) {
-        if self.session.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.session.drain_notify.notify_waiters();
         }
     }
 }
@@ -1253,5 +1274,36 @@ mod tests {
         let drained =
             await_drain_or_timeout(&stuck, &notify2, || false, Duration::from_millis(40)).await;
         assert!(!drained, "drain must return false on timeout");
+
+        // Case 3: RAII lease held across eviction guarantees active_streams >= 1 during CONNECT
+        // handshake so the drain watchdog is armed and wakes immediately when the lease drops.
+        struct MockLease {
+            active: Arc<AtomicUsize>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for MockLease {
+            fn drop(&mut self) {
+                if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.notify.notify_waiters();
+                }
+            }
+        }
+        let active3 = Arc::new(AtomicUsize::new(0));
+        let notify3 = Arc::new(Notify::new());
+        active3.fetch_add(1, Ordering::AcqRel);
+        let lease = MockLease {
+            active: Arc::clone(&active3),
+            notify: Arc::clone(&notify3),
+        };
+        assert_eq!(active3.load(Ordering::Acquire), 1);
+        let a3 = Arc::clone(&active3);
+        let n3 = Arc::clone(&notify3);
+        let drain_task = tokio::spawn(async move {
+            await_drain_or_timeout(&a3, &n3, || false, Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!drain_task.is_finished());
+        drop(lease);
+        assert!(drain_task.await.unwrap());
     }
 }

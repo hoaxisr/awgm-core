@@ -423,11 +423,11 @@ pub fn compute_srp_proofs(
         OsRng.fill_bytes(&mut *secret_bytes);
         let candidate = BigUint::from_be_bytes(&*secret_bytes);
         if candidate > one && candidate < n_minus_1 {
-            return compute_srp_proofs_with_secret(
+            return compute_srp_proofs_from_modulus(
                 srp_version,
                 password,
                 salt_b64,
-                modulus_pgp,
+                &modulus_le,
                 server_ephemeral_b64,
                 &*secret_bytes,
             );
@@ -437,6 +437,7 @@ pub fn compute_srp_proofs(
 }
 
 /// Deterministic SRP-6a proof computation given an explicit big-endian client secret `a` (for test vectors).
+#[cfg(test)]
 pub(crate) fn compute_srp_proofs_with_secret(
     srp_version: u8,
     password: &[u8],
@@ -449,6 +450,27 @@ pub(crate) fn compute_srp_proofs_with_secret(
         bail!("unsupported Proton SRP version {srp_version} (expected 3 or 4)");
     }
     let modulus_le = extract_clearsigned_modulus(modulus_pgp)?;
+    compute_srp_proofs_from_modulus(
+        srp_version,
+        password,
+        salt_b64,
+        &modulus_le,
+        server_ephemeral_b64,
+        client_secret_be,
+    )
+}
+
+fn compute_srp_proofs_from_modulus(
+    srp_version: u8,
+    password: &[u8],
+    salt_b64: &str,
+    modulus_le: &[u8],
+    server_ephemeral_b64: &str,
+    client_secret_be: &[u8],
+) -> Result<SrpProofs> {
+    if !matches!(srp_version, 3 | 4) {
+        bail!("unsupported Proton SRP version {srp_version} (expected 3 or 4)");
+    }
     let server_ephemeral_le = base64::engine::general_purpose::STANDARD
         .decode(server_ephemeral_b64.trim().as_bytes())
         .context("invalid base64 in Proton SRP ServerEphemeral")?;
@@ -459,7 +481,7 @@ pub(crate) fn compute_srp_proofs_with_secret(
         );
     }
 
-    let n = BigUint::from_le_bytes(&modulus_le);
+    let n = BigUint::from_le_bytes(modulus_le);
     if n.bit_len() != SRP_BYTE_LEN * 8 || !n.is_odd() {
         bail!("invalid Proton SRP 2048-bit modulus");
     }
@@ -484,7 +506,7 @@ pub(crate) fn compute_srp_proofs_with_secret(
     // k = expandHash(fromInt(g) || fromInt(N)) mod N
     let mut k_in = Vec::with_capacity(SRP_BYTE_LEN * 2);
     k_in.extend_from_slice(&g.to_le_bytes_fixed(SRP_BYTE_LEN));
-    k_in.extend_from_slice(&modulus_le);
+    k_in.extend_from_slice(modulus_le);
     let k = reducer_n.reduce(&BigUint::from_le_bytes(&expand_hash(&k_in)));
     if k <= one || k >= n_minus_1 {
         bail!("Proton SRP multiplier k out of bounds");
@@ -507,7 +529,7 @@ pub(crate) fn compute_srp_proofs_with_secret(
     }
 
     // x = toInt(hashPasswordVersion3(password, salt, modulus))
-    let hashed_pw_le = hash_password_v4(password, salt_b64, &modulus_le)?;
+    let hashed_pw_le = hash_password_v4(password, salt_b64, modulus_le)?;
     let x = BigUint::from_le_bytes(&hashed_pw_le);
 
     // base = (B - (k * g^x mod N)) mod N

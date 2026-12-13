@@ -360,6 +360,39 @@ impl ScoutController {
                     ),
                 ));
             }
+            if cfg.mode == ScoutMode::Masque
+                && let Some(masque) = cfg.masque.as_ref()
+                && !masque.candidates.is_empty()
+            {
+                if ob.kind() == "MASQUE-L4" {
+                    let has_h3_compat = masque
+                        .candidates
+                        .iter()
+                        .any(|c| !matches!(c.transport, awgm_scout::config::MasqueTransport::H2));
+                    if !has_h3_compat {
+                        return Err((
+                            400,
+                            format!(
+                                "auto_swap_tag outbound '{tag}' (MASQUE-L4) requires at least one HTTP/3 (h3 or h3-l4) scout candidate"
+                            ),
+                        ));
+                    }
+                } else {
+                    let has_l3_compat = masque
+                        .candidates
+                        .iter()
+                        .any(|c| !matches!(c.transport, awgm_scout::config::MasqueTransport::H3L4));
+                    if !has_l3_compat {
+                        return Err((
+                            400,
+                            format!(
+                                "auto_swap_tag outbound '{tag}' ({}) is incompatible with h3-l4-only scout candidates",
+                                ob.kind()
+                            ),
+                        ));
+                    }
+                }
+            }
         }
 
         let (target_meta, default_wg_meta) = if auto_swap_tag.is_some() {
@@ -1180,9 +1213,32 @@ mod tests {
             r#"{{"mode":"masque","auto_swap_tag":"warp-l4","timeout_ms":1000,"masque":{{"candidates":[{{"transport":"h3-l4","endpoint":"127.0.0.1","port":{port}}}]}}}}"#
         );
         let started = ctrl
-            .start(start_body.as_bytes(), false, outbounds)
+            .start(start_body.as_bytes(), false, Arc::clone(&outbounds))
             .expect("MASQUE-L4 must be accepted as auto_swap_tag for masque scout");
         assert_eq!(started.auto_swap_tag.as_deref(), Some("warp-l4"));
         let _ = ctrl.stop();
+
+        // MASQUE-L4 with h2-only candidates must be rejected upfront with 400.
+        let h2_only = format!(
+            r#"{{"mode":"masque","auto_swap_tag":"warp-l4","timeout_ms":1000,"masque":{{"candidates":[{{"transport":"h2","endpoint":"127.0.0.1","port":{port}}}]}}}}"#
+        );
+        let err_l4 = ctrl
+            .start(h2_only.as_bytes(), true, outbounds)
+            .expect_err("MASQUE-L4 + h2-only must be rejected");
+        assert_eq!(err_l4.0, 400);
+
+        // L3 MASQUE-H3 with h3-l4-only candidates must be rejected upfront with 400.
+        let cfg_l3 = awgm_proto::Config::from_json_str(
+            r#"{"endpoints":[{"type":"masque","tag":"warp-l3","endpoint_v4":"162.159.198.1","transport":"h3"}]}"#,
+        )
+        .unwrap();
+        let ob_l3 = OutboundRegistry::from_config(&cfg_l3).unwrap();
+        let l4_only = format!(
+            r#"{{"mode":"masque","auto_swap_tag":"warp-l3","timeout_ms":1000,"masque":{{"candidates":[{{"transport":"h3-l4","endpoint":"127.0.0.1","port":{port}}}]}}}}"#
+        );
+        let err_l3 = ctrl
+            .start(l4_only.as_bytes(), true, ob_l3)
+            .expect_err("MASQUE-H3 + h3-l4-only must be rejected");
+        assert_eq!(err_l3.0, 400);
     }
 }

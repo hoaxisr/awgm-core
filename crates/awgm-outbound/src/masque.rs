@@ -639,10 +639,17 @@ impl Outbound for MasqueOutbound {
             {
                 false
             }
-            Some(other) => bail!(
-                "masque '{}': invalid swap transport '{other}' (expected h3/http3 or h2/http2)",
-                self.cfg.tag
-            ),
+            Some(other) => {
+                let expected = if self.l4_pool.is_some() {
+                    "h3/http3 or h3-l4/l4"
+                } else {
+                    "h3/http3 or h2/http2"
+                };
+                bail!(
+                    "masque '{}': invalid swap transport '{other}' (expected {expected})",
+                    self.cfg.tag
+                );
+            }
             None => prev.use_h2,
         };
         if !new_use_h2 && self.cfg.dial_opts.detour.is_some() {

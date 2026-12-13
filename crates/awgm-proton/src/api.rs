@@ -401,7 +401,14 @@ impl ProtonApiClient {
             .unwrap_or_else(|| bootstrap_session.access_token.clone());
         let refresh_token = take_optional_secret(&mut guest_val, "RefreshToken")
             .unwrap_or_else(|| bootstrap_session.refresh_token.clone());
-        let scopes = parse_scopes(&guest_val);
+        let scopes = {
+            let s = parse_scopes(&guest_val);
+            if s.is_empty() {
+                bootstrap_session.scopes
+            } else {
+                s
+            }
+        };
 
         Ok(ProtonSession {
             uid,

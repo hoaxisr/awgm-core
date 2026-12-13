@@ -728,6 +728,8 @@ pub struct OutboundConfig {
     pub keepalive: Option<String>,
     #[serde(default)]
     pub initial_packet_size: Option<u16>,
+    #[serde(default, alias = "connections")]
+    pub masque_connections: Option<u8>,
     // Selector / URLTest / Fallback
     #[serde(default)]
     pub outbounds: Vec<String>,
@@ -903,6 +905,7 @@ impl OutboundConfig {
             ipv6: self.ipv6.clone(),
             keepalive: self.keepalive.clone(),
             initial_packet_size: self.initial_packet_size,
+            masque_connections: self.masque_connections,
             extra_headers: self.extra_headers.clone(),
             username: self.username.clone(),
             password: self.password.clone(),
@@ -1059,6 +1062,8 @@ pub struct EndpointConfig {
     pub keepalive: Option<String>,
     #[serde(default)]
     pub initial_packet_size: Option<u16>,
+    #[serde(default, alias = "connections")]
+    pub masque_connections: Option<u8>,
     #[serde(default, alias = "extra-headers")]
     pub extra_headers: HashMap<String, String>,
     #[serde(default)]
@@ -2006,6 +2011,14 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
             }
             validate_http_extra_headers(&ep.extra_headers)
                 .map_err(|e| anyhow::anyhow!("masque '{}': {e}", ep.tag))?;
+            if let Some(conns) = ep.masque_connections
+                && !(1..=8).contains(&conns)
+            {
+                bail!(
+                    "masque '{}' masque_connections={conns} out of range (expected 1..=8)",
+                    ep.tag
+                );
+            }
         }
         other => bail!("unsupported endpoint type '{}' (tag '{}')", other, ep.tag),
     }
@@ -3417,5 +3430,21 @@ mod tests {
         }}"#
         );
         assert!(Config::from_json_str(&wg_http).is_err());
+
+        // MASQUE masque_connections validation (1..=8 accepted, 0 and 9 rejected, alias "connections" works)
+        for ok_json in [
+            r#"{"endpoints":[{"type":"masque","tag":"m1","endpoint_v4":"162.159.198.1","masque_connections":1}]}"#,
+            r#"{"endpoints":[{"type":"masque","tag":"m4","endpoint_v4":"162.159.198.1","connections":4}]}"#,
+            r#"{"endpoints":[{"type":"masque","tag":"m8","endpoint_v4":"162.159.198.1","masque_connections":8}]}"#,
+        ] {
+            let c = Config::from_json_str(ok_json).unwrap();
+            assert!(c.endpoints[0].masque_connections.is_some());
+        }
+        for bad_json in [
+            r#"{"endpoints":[{"type":"masque","tag":"m0","endpoint_v4":"162.159.198.1","masque_connections":0}]}"#,
+            r#"{"endpoints":[{"type":"masque","tag":"m9","endpoint_v4":"162.159.198.1","masque_connections":9}]}"#,
+        ] {
+            assert!(Config::from_json_str(bad_json).is_err());
+        }
     }
 }

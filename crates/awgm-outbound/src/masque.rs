@@ -1,8 +1,9 @@
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -59,6 +60,15 @@ const H3_SETTING_H3_DATAGRAM_DRAFT00: u64 = 0x276;
 const CAPSULE_DATAGRAM: u64 = 0x00;
 const MAX_CAPSULE_PAYLOAD: usize = 65_535;
 const MAX_H3_CONNECT_ATTEMPTS: usize = 3;
+const MAX_MASQUE_CONNECTIONS: u8 = 8;
+const FRAG_TABLE_MAX_ENTRIES: usize = 1024;
+const FRAG_TABLE_TTL: Duration = Duration::from_secs(60);
+const MULTI_MEMBER_CHANNEL_CAP: usize = 256;
+const MASQUE_H3_TOTAL_DG_BUF_BYTES: usize = 2 * 1024 * 1024;
+const MASQUE_H3_MIN_DG_BUF_BYTES: usize = 256 * 1024;
+const MASQUE_H3_TOTAL_CONN_RECV_WIN: u32 = 4 * 1024 * 1024;
+const MASQUE_H3_TOTAL_STREAM_RECV_WIN: u32 = 2 * 1024 * 1024;
+const MASQUE_H3_MIN_RECV_WIN: u32 = 256 * 1024;
 
 struct MasqueTargetState {
     server: TargetAddr,
@@ -85,6 +95,7 @@ struct MasqueInnerConfig {
     keepalive: Duration,
     mtu: usize,
     initial_packet_size: u16,
+    masque_connections: u8,
     dial_opts: DialOptions,
     net_epoch: AtomicU32,
     net_change: Notify,
@@ -364,6 +375,15 @@ impl MasqueOutbound {
             raw_keepalive.clamp(Duration::from_secs(1), Duration::from_secs(3600))
         };
 
+        let masque_connections = match ep.masque_connections {
+            Some(c) if (1..=MAX_MASQUE_CONNECTIONS).contains(&c) => c,
+            Some(c) => bail!(
+                "masque '{}' masque_connections={c} out of range (expected 1..={MAX_MASQUE_CONNECTIONS})",
+                ep.tag
+            ),
+            None => 1,
+        };
+
         let initial_target = Arc::new(MasqueTargetState {
             server: TargetAddr::from_host_port(&host, port),
             sni,
@@ -390,6 +410,7 @@ impl MasqueOutbound {
                 keepalive,
                 mtu,
                 initial_packet_size,
+                masque_connections,
                 dial_opts,
                 net_epoch: AtomicU32::new(0),
                 net_change: Notify::new(),
@@ -416,9 +437,15 @@ impl MasqueOutbound {
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
 
         let cfg = Arc::clone(&self.cfg);
-        let handle = tokio::spawn(async move {
-            run_masque_supervisor(cfg, rx_from_stack, inbound_disp).await;
-        });
+        let handle = if cfg.masque_connections <= 1 {
+            tokio::spawn(async move {
+                run_masque_supervisor(cfg, rx_from_stack, inbound_disp, None, None, false).await;
+            })
+        } else {
+            tokio::spawn(async move {
+                run_masque_multi_supervisor(cfg, rx_from_stack, inbound_disp).await;
+            })
+        };
 
         let rt = Arc::new(MasqueRuntime {
             stack,
@@ -698,15 +725,409 @@ async fn wait_for_network_change(cfg: &MasqueInnerConfig, seen_epoch: u32) -> u3
     }
 }
 
-async fn run_masque_supervisor(
+struct HealthGuard<'a> {
+    flag: Option<&'a AtomicBool>,
+}
+
+impl<'a> HealthGuard<'a> {
+    fn new(flag: Option<&'a AtomicBool>) -> Self {
+        Self { flag }
+    }
+
+    fn mark_healthy(&self) {
+        if let Some(f) = self.flag {
+            f.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for HealthGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.flag {
+            f.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct AbortVecGuard(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortVecGuard {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+/// Scales QUIC datagram buffer and connection/stream receive windows across `N + 1` slots
+/// when parallel multiplexing (`masque_connections > 1`) is enabled, keeping router memory bounded
+/// while reserving headroom for a draining/reconnecting session.
+pub(crate) fn h3_connection_memory_budget(connections: u8) -> (usize, u32, u32) {
+    let n = connections.clamp(1, MAX_MASQUE_CONNECTIONS);
+    if n <= 1 {
+        return (
+            MASQUE_H3_TOTAL_DG_BUF_BYTES,
+            MASQUE_H3_TOTAL_CONN_RECV_WIN,
+            MASQUE_H3_TOTAL_STREAM_RECV_WIN,
+        );
+    }
+    let divisor = usize::from(n) + 1;
+    let dg_buf = (MASQUE_H3_TOTAL_DG_BUF_BYTES / divisor).max(MASQUE_H3_MIN_DG_BUF_BYTES);
+    let conn_win =
+        (MASQUE_H3_TOTAL_CONN_RECV_WIN / (divisor as u32)).max(MASQUE_H3_MIN_RECV_WIN * 2);
+    let stream_win =
+        (MASQUE_H3_TOTAL_STREAM_RECV_WIN / (divisor as u32)).max(MASQUE_H3_MIN_RECV_WIN);
+    (dg_buf, conn_win, stream_win)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FragKey {
+    V4 {
+        src: [u8; 4],
+        dst: [u8; 4],
+        proto: u8,
+        id: u16,
+    },
+    V6 {
+        src: [u8; 16],
+        dst: [u8; 16],
+        id: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FragEntry {
+    member: usize,
+    inserted_at: Instant,
+}
+
+/// Deterministic 5-tuple + ICMP Echo ID flow router with bounded IPv4/IPv6 fragment affinity
+/// (`max 1024` entries, `60s` TTL) so packets belonging to the same TCP/UDP/ICMP flow or
+/// fragmented datagram stay pinned to the same MASQUE session.
+struct MasqueFlowRouter {
+    seed: u64,
+    frags: HashMap<FragKey, FragEntry>,
+    frag_order: VecDeque<(FragKey, Instant)>,
+}
+
+impl MasqueFlowRouter {
+    fn new() -> Self {
+        let mut raw = [0u8; 8];
+        let _ = awgm_crypto::random_bytes(&mut raw);
+        Self::with_seed(u64::from_le_bytes(raw))
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        Self {
+            seed,
+            frags: HashMap::new(),
+            frag_order: VecDeque::new(),
+        }
+    }
+
+    fn evict_expired_and_enforce_cap(&mut self, now: Instant) {
+        while let Some(&(key, ts)) = self.frag_order.front() {
+            if now.duration_since(ts) > FRAG_TABLE_TTL {
+                self.frag_order.pop_front();
+                if self.frags.get(&key).is_some_and(|e| e.inserted_at == ts) {
+                    self.frags.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
+        while self.frags.len() >= FRAG_TABLE_MAX_ENTRIES {
+            let Some((key, ts)) = self.frag_order.pop_front() else {
+                self.frags.clear();
+                break;
+            };
+            if self.frags.get(&key).is_some_and(|e| e.inserted_at == ts) {
+                self.frags.remove(&key);
+            }
+        }
+        // Compact stale duplicate queue markers if the same fragment ID was reinserted repeatedly.
+        if self.frag_order.len() > FRAG_TABLE_MAX_ENTRIES * 2 {
+            let frags = &self.frags;
+            self.frag_order
+                .retain(|(k, ts)| frags.get(k).is_some_and(|e| e.inserted_at == *ts));
+        }
+    }
+
+    fn record_frag(&mut self, key: FragKey, member: usize, now: Instant) {
+        self.evict_expired_and_enforce_cap(now);
+        self.frags.insert(
+            key,
+            FragEntry {
+                member,
+                inserted_at: now,
+            },
+        );
+        self.frag_order.push_back((key, now));
+    }
+
+    fn lookup_frag(&mut self, key: FragKey, remove_on_hit: bool, now: Instant) -> Option<usize> {
+        let entry = *self.frags.get(&key)?;
+        if now.duration_since(entry.inserted_at) > FRAG_TABLE_TTL {
+            self.frags.remove(&key);
+            return None;
+        }
+        if remove_on_hit {
+            self.frags.remove(&key);
+        }
+        Some(entry.member)
+    }
+
+    fn hash_flow(&self, src: &[u8], dst: &[u8], proto: u8, l4_key: u32) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ self.seed;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        for &b in src.iter().chain(dst.iter()) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        h ^= u64::from(proto);
+        h = h.wrapping_mul(PRIME);
+        for b in l4_key.to_be_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+        // Finalizer avalanche (SplitMix64) so low bits distribute evenly across 2..=8 slots
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    /// Selects a member index in `0..member_count` for `pkt`, or returns `None` for orphan
+    /// non-initial IPv4/IPv6 fragments whose initial fragment was never observed or expired.
+    fn route_packet(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+        if member_count <= 1 {
+            return Some(0);
+        }
+        if pkt.is_empty() {
+            return Some(0);
+        }
+        match pkt[0] >> 4 {
+            4 => self.route_ipv4(pkt, member_count, now),
+            6 => self.route_ipv6(pkt, member_count, now),
+            _ => Some(0),
+        }
+    }
+
+    fn route_ipv4(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+        if pkt.len() < 20 {
+            return Some(0);
+        }
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return Some(0);
+        }
+        let src: [u8; 4] = pkt[12..16].try_into().unwrap();
+        let dst: [u8; 4] = pkt[16..20].try_into().unwrap();
+        let proto = pkt[9];
+        let id = u16::from_be_bytes([pkt[4], pkt[5]]);
+        let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
+        let more_frags = (frag_field & 0x2000) != 0;
+        let frag_offset = frag_field & 0x1fff;
+
+        if frag_offset > 0 {
+            let key = FragKey::V4 {
+                src,
+                dst,
+                proto,
+                id,
+            };
+            return self
+                .lookup_frag(key, !more_frags, now)
+                .map(|m| m % member_count);
+        }
+
+        let l4_key = extract_l4_discriminator(proto, &pkt[ihl..], false);
+        let slot = (self.hash_flow(&src, &dst, proto, l4_key) as usize) % member_count;
+        if more_frags {
+            self.record_frag(
+                FragKey::V4 {
+                    src,
+                    dst,
+                    proto,
+                    id,
+                },
+                slot,
+                now,
+            );
+        }
+        Some(slot)
+    }
+
+    fn route_ipv6(&mut self, pkt: &[u8], member_count: usize, now: Instant) -> Option<usize> {
+        if pkt.len() < 40 {
+            return Some(0);
+        }
+        let src: [u8; 16] = pkt[8..24].try_into().unwrap();
+        let dst: [u8; 16] = pkt[24..40].try_into().unwrap();
+        let mut next_hdr = pkt[6];
+        let mut offset = 40usize;
+        let mut initial_frag: Option<(u32, bool)> = None;
+
+        for _ in 0..8 {
+            match next_hdr {
+                0 | 43 | 60 => {
+                    if offset + 2 > pkt.len() {
+                        break;
+                    }
+                    let nh = pkt[offset];
+                    let ext_len = (usize::from(pkt[offset + 1]) + 1) * 8;
+                    if offset + ext_len > pkt.len() {
+                        break;
+                    }
+                    next_hdr = nh;
+                    offset += ext_len;
+                }
+                51 => {
+                    if offset + 2 > pkt.len() {
+                        break;
+                    }
+                    let nh = pkt[offset];
+                    let ext_len = (usize::from(pkt[offset + 1]) + 2) * 4;
+                    if offset + ext_len > pkt.len() {
+                        break;
+                    }
+                    next_hdr = nh;
+                    offset += ext_len;
+                }
+                44 => {
+                    if offset + 8 > pkt.len() {
+                        return None;
+                    }
+                    let nh = pkt[offset];
+                    let frag_off_m = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                    let frag_offset = frag_off_m >> 3;
+                    let more_frags = (frag_off_m & 0x0001) != 0;
+                    let id = u32::from_be_bytes([
+                        pkt[offset + 4],
+                        pkt[offset + 5],
+                        pkt[offset + 6],
+                        pkt[offset + 7],
+                    ]);
+                    if frag_offset > 0 {
+                        let key = FragKey::V6 { src, dst, id };
+                        return self
+                            .lookup_frag(key, !more_frags, now)
+                            .map(|m| m % member_count);
+                    }
+                    initial_frag = Some((id, more_frags));
+                    next_hdr = nh;
+                    offset += 8;
+                }
+                _ => break,
+            }
+        }
+
+        let payload = pkt.get(offset..).unwrap_or(&[]);
+        let l4_key = extract_l4_discriminator(next_hdr, payload, true);
+        let slot = (self.hash_flow(&src, &dst, next_hdr, l4_key) as usize) % member_count;
+        if let Some((id, true)) = initial_frag {
+            self.record_frag(FragKey::V6 { src, dst, id }, slot, now);
+        }
+        Some(slot)
+    }
+}
+
+fn extract_l4_discriminator(proto: u8, payload: &[u8], is_v6: bool) -> u32 {
+    match proto {
+        // TCP, UDP, DCCP, SCTP, UDP-Lite all carry (src_port, dst_port) in bytes 0..4
+        6 | 17 | 33 | 132 | 136 if payload.len() >= 4 => {
+            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+        }
+        // ICMPv4 Echo Request (8) / Echo Reply (0) -> Echo Identifier in bytes 4..6
+        1 if !is_v6 && payload.len() >= 6 && matches!(payload[0], 0 | 8) => {
+            u32::from(u16::from_be_bytes([payload[4], payload[5]]))
+        }
+        // ICMPv6 Echo Request (128) / Echo Reply (129) -> Echo Identifier in bytes 4..6
+        58 if is_v6 && payload.len() >= 6 && matches!(payload[0], 128 | 129) => {
+            u32::from(u16::from_be_bytes([payload[4], payload[5]]))
+        }
+        _ => 0,
+    }
+}
+
+struct MultiMemberSlot {
+    tx: mpsc::Sender<Vec<u8>>,
+    healthy: Arc<AtomicBool>,
+    _eff_mtu: Arc<AtomicU16>,
+}
+
+async fn run_masque_multi_supervisor(
     cfg: Arc<MasqueInnerConfig>,
     mut rx_from_stack: mpsc::Receiver<Vec<u8>>,
     inbound_disp: L3Dispatcher,
 ) {
+    // Lazy connect: open 0 upstream connections until the first outbound IP packet arrives.
+    let Some(first_pkt) = rx_from_stack.recv().await else {
+        return;
+    };
+
+    let n = usize::from(cfg.masque_connections.clamp(2, MAX_MASQUE_CONNECTIONS));
+    let mut members = Vec::with_capacity(n);
+    let mut handles = Vec::with_capacity(n);
+    for idx in 0..n {
+        let (mtx, mrx) = mpsc::channel::<Vec<u8>>(MULTI_MEMBER_CHANNEL_CAP);
+        let healthy = Arc::new(AtomicBool::new(false));
+        let eff_mtu = Arc::new(AtomicU16::new(cfg.mtu.min(u16::MAX as usize) as u16));
+        let cfg_c = Arc::clone(&cfg);
+        let disp_c = inbound_disp.clone();
+        let healthy_c = Arc::clone(&healthy);
+        let mtu_c = Arc::clone(&eff_mtu);
+        handles.push(tokio::spawn(async move {
+            log::debug!(
+                "masque '{}' starting parallel worker {}/{n}",
+                cfg_c.tag,
+                idx + 1
+            );
+            run_masque_supervisor(cfg_c, mrx, disp_c, Some(healthy_c), Some(mtu_c), true).await;
+        }));
+        members.push(MultiMemberSlot {
+            tx: mtx,
+            healthy,
+            _eff_mtu: eff_mtu,
+        });
+    }
+    let _worker_guard = AbortVecGuard(handles);
+    let mut router = MasqueFlowRouter::new();
+
+    let mut dispatch = |pkt: Vec<u8>| {
+        let Some(preferred) = router.route_packet(&pkt, n, Instant::now()) else {
+            return;
+        };
+        let chosen = if members[preferred].healthy.load(Ordering::Acquire) {
+            preferred
+        } else {
+            (1..n)
+                .map(|off| (preferred + off) % n)
+                .find(|&idx| members[idx].healthy.load(Ordering::Acquire))
+                .unwrap_or(preferred)
+        };
+        let _ = members[chosen].tx.try_send(pkt);
+    };
+
+    dispatch(first_pkt);
+    while let Some(pkt) = rx_from_stack.recv().await {
+        dispatch(pkt);
+    }
+}
+
+async fn run_masque_supervisor(
+    cfg: Arc<MasqueInnerConfig>,
+    mut rx_from_stack: mpsc::Receiver<Vec<u8>>,
+    inbound_disp: L3Dispatcher,
+    member_health: Option<Arc<AtomicBool>>,
+    member_mtu: Option<Arc<AtomicU16>>,
+    pre_activate: bool,
+) {
     let mut backoff = Duration::from_secs(1);
     let mut pending_first: Option<Vec<u8>> = None;
-    let mut reconnect_now = false;
-    let mut activated = false;
+    let mut reconnect_now = pre_activate;
+    let mut activated = pre_activate;
     let mut last_epoch = cfg.net_epoch.load(Ordering::Acquire);
 
     loop {
@@ -758,6 +1179,7 @@ async fn run_masque_supervisor(
                 &mut pending_first,
                 &mut rx_from_stack,
                 &inbound_disp,
+                member_health.as_deref(),
             )
             .await
         } else {
@@ -769,6 +1191,8 @@ async fn run_masque_supervisor(
                 &mut pending_first,
                 &mut rx_from_stack,
                 &inbound_disp,
+                member_health.as_deref(),
+                member_mtu.as_deref(),
             )
             .await
         };
@@ -918,8 +1342,13 @@ async fn connect_masque_h3_once(
     if !cfg.keepalive.is_zero() {
         transport.keep_alive_interval(Some(cfg.keepalive));
     }
-    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    transport.datagram_send_buffer_size(2 * 1024 * 1024);
+    let (dg_buf, conn_win, stream_win) = h3_connection_memory_budget(cfg.masque_connections);
+    transport.datagram_receive_buffer_size(Some(dg_buf));
+    transport.datagram_send_buffer_size(dg_buf);
+    if cfg.masque_connections > 1 {
+        transport.receive_window(quinn::VarInt::from_u32(conn_win));
+        transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
+    }
     if cfg.initial_packet_size > 0 {
         transport.initial_mtu(cfg.initial_packet_size.clamp(1200, 1500));
         transport.mtu_discovery_config(None);
@@ -1067,6 +1496,7 @@ async fn connect_masque_h3_once(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_masque_h3_session(
     cfg: &MasqueInnerConfig,
     target: &MasqueTargetState,
@@ -1075,6 +1505,8 @@ async fn run_masque_h3_session(
     pending_first: &mut Option<Vec<u8>>,
     rx_from_stack: &mut mpsc::Receiver<Vec<u8>>,
     inbound_disp: &L3Dispatcher,
+    member_health: Option<&AtomicBool>,
+    member_mtu: Option<&AtomicU16>,
 ) -> Result<MasqueSessionOutcome> {
     let mut h3 = tokio::select! {
         res = connect_masque_h3(cfg, target) => res?,
@@ -1083,7 +1515,18 @@ async fn run_masque_h3_session(
         }
     };
     *connected_ok = true;
+    let health_guard = HealthGuard::new(member_health);
+    health_guard.mark_healthy();
     let qsid = h3.quarter_stream_id;
+    if let Some(mtu_slot) = member_mtu
+        && let Some(max_dg) = h3.conn.max_datagram_size()
+    {
+        let mut qsid_hdr = Vec::with_capacity(9);
+        push_quic_varint(&mut qsid_hdr, qsid);
+        let overhead = qsid_hdr.len() + 1;
+        let eff = max_dg.saturating_sub(overhead).clamp(576, cfg.mtu) as u16;
+        mtu_slot.store(eff, Ordering::Release);
+    }
 
     if let Some(mut first) = pending_first.take() {
         send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first, inbound_disp)?;
@@ -1321,11 +1764,12 @@ async fn connect_masque_h2(
         )
         .await?;
 
+    let (_, h2_conn_win, h2_stream_win) = h3_connection_memory_budget(cfg.masque_connections);
     let (send_req, mut h2_conn) = tokio::time::timeout(
         cfg.dial_opts.connect_timeout,
         h2::client::Builder::new()
-            .initial_window_size(2 * 1024 * 1024)
-            .initial_connection_window_size(4 * 1024 * 1024)
+            .initial_window_size(h2_stream_win)
+            .initial_connection_window_size(h2_conn_win)
             .enable_push(false)
             .handshake(tls_stream),
     )
@@ -1415,6 +1859,7 @@ async fn connect_masque_h2(
     Ok((send_stream, resp.into_body(), ping_pong, driver_guard))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_masque_h2_session(
     cfg: &MasqueInnerConfig,
     target: &MasqueTargetState,
@@ -1423,6 +1868,7 @@ async fn run_masque_h2_session(
     pending_first: &mut Option<Vec<u8>>,
     rx_from_stack: &mut mpsc::Receiver<Vec<u8>>,
     inbound_disp: &L3Dispatcher,
+    member_health: Option<&AtomicBool>,
 ) -> Result<MasqueSessionOutcome> {
     let (mut h2_send, mut h2_recv, ping_pong, _driver_guard) = tokio::select! {
         res = connect_masque_h2(cfg, target) => res?,
@@ -1431,6 +1877,8 @@ async fn run_masque_h2_session(
         }
     };
     *connected_ok = true;
+    let health_guard = HealthGuard::new(member_health);
+    health_guard.mark_healthy();
     // Standard RFC 9484 CONNECT-IP carries Context ID = 0x00 inside Type-0 DATAGRAM capsules;
     // Cloudflare WARP H2 (`cf-connect-ip`) omits Context ID and wraps raw IP packets directly.
     let with_context_id = cfg.protocol != DEFAULT_CF_MASQUE_PROTO;
@@ -2912,6 +3360,324 @@ mod tests {
             .expect("PEM-framed invalid DER in tls.certificate_path must fail");
         assert!(err.to_string().contains("no usable X.509 CA certificates"));
         let _ = std::fs::remove_file(&bad_ca_path);
+    }
+
+    #[test]
+    fn masque_flow_router_pins_5tuple_icmp_and_bounded_v4_v6_fragments() {
+        let mut router = MasqueFlowRouter::with_seed(0x1234_5678_9abc_def0);
+        let t0 = Instant::now();
+
+        // 1. Same IPv4 TCP/UDP 5-tuple stays pinned across packets; different ports spread
+        let udp_a1 = build_ipv4_udp_packet(
+            Ipv4Addr::new(172, 16, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            b"pkt1",
+            1,
+        )
+        .unwrap();
+        let udp_a2 = build_ipv4_udp_packet(
+            Ipv4Addr::new(172, 16, 0, 2),
+            50000,
+            Ipv4Addr::new(1, 1, 1, 1),
+            443,
+            b"pkt2-longer",
+            2,
+        )
+        .unwrap();
+        let slot_a1 = router.route_packet(&udp_a1, 4, t0).unwrap();
+        let slot_a2 = router.route_packet(&udp_a2, 4, t0).unwrap();
+        assert_eq!(slot_a1, slot_a2);
+
+        let mut seen_slots = std::collections::HashSet::new();
+        for sport in 40_000u16..40_064u16 {
+            let p = build_ipv4_udp_packet(
+                Ipv4Addr::new(172, 16, 0, 2),
+                sport,
+                Ipv4Addr::new(1, 1, 1, 1),
+                443,
+                b"spread",
+                sport,
+            )
+            .unwrap();
+            seen_slots.insert(router.route_packet(&p, 4, t0).unwrap());
+        }
+        assert_eq!(
+            seen_slots.len(),
+            4,
+            "flows should distribute across all 4 slots"
+        );
+
+        // 2. ICMPv4 Echo ID pinning
+        let build_icmp4 = |echo_id: u16, seq: u16| -> Vec<u8> {
+            let mut p = vec![0u8; 28];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&28u16.to_be_bytes());
+            p[8] = 64;
+            p[9] = 1; // ICMP
+            p[12..16].copy_from_slice(&[172, 16, 0, 2]);
+            p[16..20].copy_from_slice(&[8, 8, 8, 8]);
+            p[20] = 8; // Echo Request
+            p[24..26].copy_from_slice(&echo_id.to_be_bytes());
+            p[26..28].copy_from_slice(&seq.to_be_bytes());
+            p
+        };
+        assert_eq!(
+            router.route_packet(&build_icmp4(0x4242, 1), 8, t0),
+            router.route_packet(&build_icmp4(0x4242, 2), 8, t0)
+        );
+
+        // 3. IPv4 fragment affinity, orphan drop, last-fragment cleanup, and 60s TTL expiry
+        let mut v4_frag0 = udp_a1.clone();
+        v4_frag0[4..6].copy_from_slice(&0x7777u16.to_be_bytes());
+        v4_frag0[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // MF=1, off=0
+        let mut v4_frag1 = v4_frag0.clone();
+        v4_frag1[6..8].copy_from_slice(&0x2001u16.to_be_bytes()); // MF=1, off=1 (8 bytes)
+        let mut v4_frag2 = v4_frag0.clone();
+        v4_frag2[6..8].copy_from_slice(&0x0002u16.to_be_bytes()); // MF=0, off=2 (last)
+
+        // Orphan non-initial fragment before initial fragment -> dropped (None)
+        assert_eq!(router.route_packet(&v4_frag1, 4, t0), None);
+        let fslot = router.route_packet(&v4_frag0, 4, t0).unwrap();
+        assert_eq!(fslot, slot_a1);
+        assert_eq!(router.route_packet(&v4_frag1, 4, t0), Some(fslot));
+        assert_eq!(router.route_packet(&v4_frag2, 4, t0), Some(fslot));
+        // Entry cleaned up after final fragment (MF=0)
+        assert_eq!(router.route_packet(&v4_frag1, 4, t0), None);
+
+        // TTL expiry (> 60s)
+        let fslot_ttl = router.route_packet(&v4_frag0, 4, t0).unwrap();
+        assert_eq!(
+            router.route_packet(&v4_frag1, 4, t0 + Duration::from_secs(30)),
+            Some(fslot_ttl)
+        );
+        assert_eq!(
+            router.route_packet(&v4_frag1, 4, t0 + Duration::from_secs(61)),
+            None
+        );
+
+        // 4. IPv6 fragment header affinity & orphan drop
+        let build_v6_frag = |id: u32, off_units: u16, more: bool, sport: u16| -> Vec<u8> {
+            let mut p = vec![0u8; 40 + 8 + 8];
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&16u16.to_be_bytes());
+            p[6] = 44; // Fragment Header
+            p[7] = 64;
+            p[8..24].copy_from_slice(&[0xfd, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+            p[24..40].copy_from_slice(&[
+                0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+            ]);
+            p[40] = 17; // Next Header: UDP
+            let off_m = (off_units << 3) | u16::from(more);
+            p[42..44].copy_from_slice(&off_m.to_be_bytes());
+            p[44..48].copy_from_slice(&id.to_be_bytes());
+            p[48..50].copy_from_slice(&sport.to_be_bytes());
+            p[50..52].copy_from_slice(&443u16.to_be_bytes());
+            p
+        };
+        let v6_f0 = build_v6_frag(0xdead_beef, 0, true, 51234);
+        let v6_f1 = build_v6_frag(0xdead_beef, 1, false, 0);
+        assert_eq!(router.route_packet(&v6_f1, 4, t0), None);
+        let v6_slot = router.route_packet(&v6_f0, 4, t0).unwrap();
+        assert_eq!(router.route_packet(&v6_f1, 4, t0), Some(v6_slot));
+        assert_eq!(router.route_packet(&v6_f1, 4, t0), None);
+
+        // 5. Fragment table strictly bounded to FRAG_TABLE_MAX_ENTRIES (1024)
+        for id in 0u16..1500u16 {
+            let mut f = v4_frag0.clone();
+            f[4..6].copy_from_slice(&id.to_be_bytes());
+            let _ = router.route_packet(&f, 4, t0);
+        }
+        assert!(router.frags.len() <= FRAG_TABLE_MAX_ENTRIES);
+        assert!(router.frag_order.len() <= FRAG_TABLE_MAX_ENTRIES * 2);
+    }
+
+    #[test]
+    fn masque_connections_memory_budget_and_validation() {
+        let (dg1, cw1, sw1) = h3_connection_memory_budget(1);
+        assert_eq!(dg1, MASQUE_H3_TOTAL_DG_BUF_BYTES);
+        assert_eq!(cw1, MASQUE_H3_TOTAL_CONN_RECV_WIN);
+        assert_eq!(sw1, MASQUE_H3_TOTAL_STREAM_RECV_WIN);
+
+        let (dg4, cw4, sw4) = h3_connection_memory_budget(4);
+        assert_eq!(dg4, MASQUE_H3_TOTAL_DG_BUF_BYTES / 5);
+        assert_eq!(cw4, MASQUE_H3_TOTAL_CONN_RECV_WIN / 5);
+        assert_eq!(sw4, MASQUE_H3_TOTAL_STREAM_RECV_WIN / 5);
+
+        // Clamped at minimums for max connections (8 -> divisor 9)
+        let (dg8, cw8, sw8) = h3_connection_memory_budget(8);
+        assert!(dg8 >= MASQUE_H3_MIN_DG_BUF_BYTES);
+        assert!(cw8 >= MASQUE_H3_MIN_RECV_WIN * 2);
+        assert!(sw8 >= MASQUE_H3_MIN_RECV_WIN);
+
+        // Direct from_endpoint validation rejects 0 and 9
+        let mut ep = EndpointConfig {
+            tag: "m-conn".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some("162.159.198.1".to_string()),
+            server_port: Some(443),
+            masque_connections: Some(0),
+            ..EndpointConfig::default()
+        };
+        assert!(MasqueOutbound::from_endpoint(&ep, DialOptions::default()).is_err());
+        ep.masque_connections = Some(9);
+        assert!(MasqueOutbound::from_endpoint(&ep, DialOptions::default()).is_err());
+        ep.masque_connections = Some(4);
+        let ob = MasqueOutbound::from_endpoint(&ep, DialOptions::default()).unwrap();
+        assert_eq!(ob.cfg.masque_connections, 4);
+    }
+
+    #[tokio::test]
+    async fn masque_h2_parallel_multiplexing_roundtrips_across_two_sessions() {
+        use tokio::net::TcpListener;
+
+        let mut srv_scalar = [0u8; 32];
+        srv_scalar[31] = 55;
+        let srv_sk = P256SigningKey::from_bytes((&srv_scalar).into()).unwrap();
+        let srv_cert = awgm_crypto::tls::generate_self_signed_p256_cert(&srv_sk).unwrap();
+        let sec1_body = {
+            let mut v = vec![0x02, 0x01, 0x01, 0x04, 0x20];
+            v.extend_from_slice(&srv_scalar);
+            let mut seq = vec![0x30, v.len() as u8];
+            seq.extend_from_slice(&v);
+            seq
+        };
+        let pkcs8_der = {
+            let alg = [
+                0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+                0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ];
+            let mut body = vec![0x02, 0x01, 0x00];
+            body.extend_from_slice(&alg);
+            body.push(0x04);
+            body.push(sec1_body.len() as u8);
+            body.extend_from_slice(&sec1_body);
+            let mut seq = vec![0x30, body.len() as u8];
+            seq.extend_from_slice(&body);
+            seq
+        };
+        let mut srv_tls_cfg =
+            rustls::ServerConfig::builder_with_provider(awgm_crypto::tls::pure_rust_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![srv_cert.clone()],
+                    PrivateKeyDer::Pkcs8(pkcs8_der.into()),
+                )
+                .unwrap();
+        srv_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_tls_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted_conns = Arc::new(AtomicU32::new(0));
+        let accepted_c = Arc::clone(&accepted_conns);
+
+        let srv_task = tokio::spawn(async move {
+            let mut conn_tasks = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                accepted_c.fetch_add(1, Ordering::AcqRel);
+                let acc = acceptor.clone();
+                conn_tasks.push(tokio::spawn(async move {
+                    let tls = acc.accept(tcp).await.unwrap();
+                    let mut h2_srv = h2::server::Builder::new()
+                        .enable_connect_protocol()
+                        .handshake(tls)
+                        .await
+                        .unwrap();
+                    let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("capsule-protocol", "?1")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    let mut recv = req.into_body();
+                    let srv_driver =
+                        tokio::spawn(async move { while h2_srv.accept().await.is_some() {} });
+                    let mut buf = BytesMut::new();
+                    while let Some(Ok(chunk)) = recv.data().await {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                        buf.extend_from_slice(&chunk);
+                        while let Some((CAPSULE_DATAGRAM, payload)) =
+                            try_pop_capsule(&mut buf).unwrap()
+                        {
+                            let ip = &payload[1..];
+                            let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                            let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+                            let src_port = u16::from_be_bytes([ip[20], ip[21]]);
+                            let dst_port = u16::from_be_bytes([ip[22], ip[23]]);
+                            let udp_len = u16::from_be_bytes([ip[24], ip[25]]) as usize;
+                            let msg = &ip[28..20 + udp_len];
+                            let reply =
+                                build_ipv4_udp_packet(dst_ip, dst_port, src_ip, src_port, msg, 19)
+                                    .unwrap();
+                            let cap = encode_h2_datagram_capsule(&reply, true);
+                            send.send_data(Bytes::from(cap), false).await_or_send_ok();
+                        }
+                    }
+                    srv_driver.abort();
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            for h in conn_tasks {
+                h.abort();
+            }
+        });
+
+        let cfg_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque",
+                "tag": "masque-multi-h2",
+                "server": "127.0.0.1",
+                "server_port": addr.port(),
+                "transport": "h2",
+                "masque_connections": 2,
+                "connect_uri": "https://multi.example.test/masque/ip",
+                "tls": { "enabled": true, "insecure": true },
+                "address": ["10.98.0.2/32"]
+            }]
+        })
+        .to_string();
+        let cfg = awgm_proto::Config::from_json_str(&cfg_json).unwrap();
+        let ob = MasqueOutbound::from_endpoint(&cfg.endpoints[0], DialOptions::default()).unwrap();
+
+        let target = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        let udp = ob.dial_udp(&target).await.unwrap();
+        udp.send_to(b"PING-MULTI-1", &target).await.unwrap();
+        let mut out = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut out))
+            .await
+            .expect("multi-MASQUE reply 1 timed out")
+            .unwrap();
+        assert_eq!(&out[..n], b"PING-MULTI-1");
+
+        // Wait briefly for both parallel H2 connections to complete handshake
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while accepted_conns.load(Ordering::Acquire) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both parallel MASQUE sessions must establish");
+        assert_eq!(accepted_conns.load(Ordering::Acquire), 2);
+
+        // Second flow (different destination port) also roundtrips cleanly
+        let target2 = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 5353));
+        udp.send_to(b"PING-MULTI-2", &target2).await.unwrap();
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut out))
+            .await
+            .expect("multi-MASQUE reply 2 timed out")
+            .unwrap();
+        assert_eq!(&out[..n2], b"PING-MULTI-2");
+        assert_eq!(from2, target2);
+
+        drop(udp);
+        drop(ob);
+        srv_task.await.unwrap();
     }
 
     trait SendDataHelper {

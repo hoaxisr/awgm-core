@@ -29,6 +29,7 @@ use crate::transport::{connect_quic_with_ech_retry, resolve_dynamic_quic_crypto}
 
 const H3_FRAME_DATA: u64 = 0x00;
 const H3_FRAME_GOAWAY: u64 = 0x07;
+const H3_REQUEST_CANCELLED: u32 = 0x010c;
 const L4_GOAWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const L4_DATA_CHUNK_MAX: usize = 16_384;
 const MAX_GOAWAY_PAYLOAD: u64 = 64;
@@ -414,7 +415,7 @@ async fn open_l4_connect_stream(
     .map_err(L4ConnectErr::Transport)?;
 
     if !(200..=299).contains(&status) {
-        let _ = send.reset(0u32.into());
+        let _ = send.reset(H3_REQUEST_CANCELLED.into());
         return Err(L4ConnectErr::HttpRejected(anyhow::anyhow!(
             "masque '{}' (L4) H3 CONNECT rejected with HTTP {status}",
             cfg.tag

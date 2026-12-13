@@ -15,7 +15,7 @@ lite = []
 servers = ["dep:awgm-servers"]
 scout = ["dep:awgm-scout", "awgm-api/scout"]
 desync = ["dep:awgm-desync", "awgm-outbound/desync", "awgm-api/desync"]
-proton = ["dep:awgm-proton", "awgm-api/proton"]
+proton = ["awgm-api/proton"]
 aws-lc = ["awgm-crypto/aws-lc"]
 
 [dependencies]
@@ -38,7 +38,6 @@ awgm-api = { workspace = true, default-features = false }
 awgm-servers = { workspace = true, optional = true }
 awgm-scout = { workspace = true, optional = true }
 awgm-desync = { workspace = true, optional = true }
-awgm-proton = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

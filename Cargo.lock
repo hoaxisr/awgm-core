@@ -158,7 +158,6 @@ dependencies = [
  "awgm-inbound",
  "awgm-outbound",
  "awgm-proto",
- "awgm-proton",
  "awgm-router",
  "awgm-scout",
  "awgm-servers",

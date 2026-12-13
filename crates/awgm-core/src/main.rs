@@ -415,16 +415,21 @@ fn load_config_from_args(args: &[String]) -> Result<Config> {
     load_config_files(&files)
 }
 
+fn build_profile_name_for(servers: bool, scout: bool, desync: bool, proton: bool) -> &'static str {
+    match (servers, scout, desync, proton) {
+        (true, true, true, true) => "full",
+        (false, false, false, false) => "lite",
+        _ => "custom",
+    }
+}
+
 fn build_profile_name() -> &'static str {
-    match (
+    build_profile_name_for(
         cfg!(feature = "servers"),
         cfg!(feature = "scout"),
         cfg!(feature = "desync"),
-    ) {
-        (true, true, true) => "full",
-        (false, false, false) => "lite",
-        _ => "custom",
-    }
+        cfg!(feature = "proton"),
+    )
 }
 
 fn cmd_version(args: &[String]) {
@@ -447,7 +452,14 @@ fn cmd_version(args: &[String]) {
             Vec::new()
         };
         let scout: Vec<&str> = if cfg!(feature = "scout") {
-            vec!["warp-wg", "warp-awg", "proton-wg", "masque-h3", "masque-h2"]
+            vec![
+                "warp-wg",
+                "warp-awg",
+                "proton-wg",
+                "masque-h3",
+                "masque-h3-l4",
+                "masque-h2",
+            ]
         } else {
             Vec::new()
         };
@@ -476,7 +488,10 @@ fn cmd_version(args: &[String]) {
             "trusttunnel-h2",
             "wireguard",
             "awg-3.1",
+            "wg-udp-detour",
             "masque-h3",
+            "masque-h3-l4",
+            "masque-multiplex",
             "masque-h2",
             "l3-bypass",
             "ipv6-tun",
@@ -513,6 +528,10 @@ fn cmd_version(args: &[String]) {
         if cfg!(feature = "scout") {
             features.push("native-scout");
             features.push("scout-api");
+        }
+        if cfg!(feature = "proton") {
+            features.push("native-proton");
+            features.push("proton-api");
         }
         let mut outbounds = vec![
             "direct",
@@ -1712,5 +1731,13 @@ mod tests {
         );
         let arr = base.get("http_clients").and_then(Value::as_array).unwrap();
         assert_eq!(arr.len(), 2);
+    }
+
+    #[test]
+    fn build_profile_name_tracks_proton_feature_flag() {
+        assert_eq!(build_profile_name_for(true, true, true, true), "full");
+        assert_eq!(build_profile_name_for(false, false, false, false), "lite");
+        assert_eq!(build_profile_name_for(false, false, false, true), "custom");
+        assert_eq!(build_profile_name_for(true, true, true, false), "custom");
     }
 }

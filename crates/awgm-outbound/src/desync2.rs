@@ -1625,4 +1625,310 @@ mod tests {
         );
         assert_eq!(cf(), 0);
     }
+
+    #[tokio::test]
+    async fn a_sniffed_domain_names_the_learning_key() {
+        let ob = adaptive(json!({}));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let target = TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port)));
+        let dial =
+            |id: &str| awgm_proto::with_learning_identity(Some(id.into()), ob.dial_tcp(&target));
+        assert!(dial("Example.COM.").await.is_err());
+        assert!(dial("1.2.3").await.is_err());
+        let s = ob.learner.as_ref().unwrap().learner.state.lock().unwrap();
+        assert!(
+            s.entries
+                .contains_key(&format!("host:example.com:{port}|route:0"))
+        );
+        assert!(
+            s.entries
+                .contains_key(&format!("host:127.0.0.1:{port}|route:0"))
+        );
+    }
+
+    async fn plain_server(
+        script: impl FnOnce(tokio::net::TcpStream) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+    ) -> TargetAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            script(s).await;
+        });
+        target
+    }
+
+    fn suspected(ob: &Desync2Outbound, target: &TargetAddr) -> (u64, String) {
+        let s = score(ob, target, 0);
+        (s.suspected, s.last_reason)
+    }
+
+    #[tokio::test]
+    async fn a_reset_after_a_partial_response_is_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 100]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                socket2::SockRef::from(&s)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = [0u8; 100];
+        c.read_exact(&mut got).await.unwrap();
+        let err = c.read(&mut got).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        let (n, reason) = suspected(&ob, &target);
+        assert_eq!(n, 1);
+        assert!(
+            reason.starts_with("unverified transport degradation: "),
+            "{reason}"
+        );
+        let _ = c.read(&mut got).await;
+        assert_eq!(suspected(&ob, &target).0, 1);
+    }
+
+    #[tokio::test]
+    async fn a_clean_close_after_a_partial_response_is_not_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 100]).await.unwrap();
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 100);
+        assert_eq!(suspected(&ob, &target).0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_silence_after_a_partial_transfer_is_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 15 * 1024]).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = vec![0u8; 15 * 1024];
+        c.read_exact(&mut got).await.unwrap();
+        let mut one = [0u8; 1];
+        let r = tokio::time::timeout(Duration::from_millis(14_990), c.read(&mut one)).await;
+        assert!(r.is_err());
+        assert_eq!(suspected(&ob, &target).0, 0);
+        let r = tokio::time::timeout(Duration::from_secs(16), c.read(&mut one)).await;
+        assert!(r.is_err());
+        assert_eq!(
+            suspected(&ob, &target),
+            (
+                1,
+                "suspected transfer degradation after partial response".into()
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_slow_answers_to_active_writes_are_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                for _ in 0..4 {
+                    if s.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2100)).await;
+                    s.write_all(b"ok").await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                socket2::SockRef::from(&s)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        let mut got = [0u8; 2];
+        for round in 1..=4u64 {
+            c.write_all(b"ping").await.unwrap();
+            c.read_exact(&mut got).await.unwrap();
+            let want = u64::from(round >= 3);
+            assert_eq!(suspected(&ob, &target).0, want, "round {round}");
+        }
+        assert_eq!(
+            suspected(&ob, &target).1,
+            "three active slow-read observations"
+        );
+        assert_eq!(
+            c.read(&mut got).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            suspected(&ob, &target),
+            (1, "three active slow-read observations".into())
+        );
+    }
+
+    async fn slow_rounds(reply: Vec<u8>, delay: u64, rounds: u64, write: bool) -> u64 {
+        let ob = adaptive(json!({}));
+        let len = reply.len();
+        let target = plain_server(move |mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if s.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    if write && s.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut got = vec![0u8; len];
+        for round in 0..rounds {
+            c.read_exact(&mut got).await.unwrap();
+            if write && round + 1 < rounds {
+                c.write_all(b"ping").await.unwrap();
+            }
+        }
+        suspected(&ob, &target).0
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_slow_small_answers_to_fresh_writes_count() {
+        assert_eq!(slow_rounds(b"ok".to_vec(), 2100, 3, true).await, 1);
+        assert_eq!(slow_rounds(b"ok".to_vec(), 1900, 3, true).await, 0);
+        assert_eq!(slow_rounds(vec![b'x'; 1024], 2100, 3, true).await, 0);
+        assert_eq!(slow_rounds(b"ok".to_vec(), 2100, 3, false).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_older_than_ten_seconds_are_not_active() {
+        assert_eq!(slow_rounds(b"ok".to_vec(), 10_500, 3, true).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_error_after_a_clean_eof_is_not_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 100]).await.unwrap();
+                socket2::SockRef::from(&s)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = s.shutdown().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut failed = false;
+        for _ in 0..20 {
+            if c.write_all(b"more").await.is_err() {
+                failed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(failed);
+        assert_eq!(suspected(&ob, &target).0, 0);
+    }
+
+    #[tokio::test]
+    async fn a_reset_seen_by_a_write_is_suspected_once() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 100]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                socket2::SockRef::from(&s)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = [0u8; 100];
+        c.read_exact(&mut got).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut failed = false;
+        for _ in 0..20 {
+            if c.write_all(b"more").await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        let (n, reason) = suspected(&ob, &target);
+        assert_eq!(n, 1);
+        assert!(
+            reason.starts_with("unverified transport degradation: "),
+            "{reason}"
+        );
+        let _ = c.read(&mut got).await;
+        let _ = c.write_all(b"again").await;
+        assert_eq!(suspected(&ob, &target).0, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_response_then_silence_is_not_suspected() {
+        let ob = adaptive(json!({}));
+        let target = plain_server(|mut s| {
+            Box::pin(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                s.write_all(&[b'x'; 14 * 1024 - 1]).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+        })
+        .await;
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut got = vec![0u8; 14 * 1024 - 1];
+        c.read_exact(&mut got).await.unwrap();
+        let mut one = [0u8; 1];
+        let r = tokio::time::timeout(Duration::from_secs(20), c.read(&mut one)).await;
+        assert!(r.is_err());
+        assert_eq!(suspected(&ob, &target).0, 0);
+    }
 }

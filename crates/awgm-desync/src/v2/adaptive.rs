@@ -98,6 +98,7 @@ pub struct Entry {
     pub strategies: HashMap<String, Score>,
     pub hosts: Vec<String>,
     pub pinned: String,
+    pub relearn_next: usize,
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +111,8 @@ pub struct State {
     pub last_switch: String,
     pub route_generation: u64,
     pub closed: bool,
+    pub relearning: HashMap<String, (SystemTime, bool)>,
+    pub relearn_active: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -745,8 +748,8 @@ impl Learner {
         outcome: Outcome,
         latency: Duration,
         now: SystemTime,
-    ) {
-        self.record_for(keys, id, reason, outcome, latency, now, "");
+    ) -> bool {
+        self.record_for(keys, id, reason, outcome, latency, now, "")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -759,10 +762,10 @@ impl Learner {
         latency: Duration,
         now: SystemTime,
         protocol: &str,
-    ) {
+    ) -> bool {
         let mut s = self.lock();
         if s.closed {
-            return;
+            return false;
         }
         for key in keys {
             let e = s.entries.entry(key.clone()).or_insert_with(|| Entry {
@@ -770,6 +773,7 @@ impl Learner {
                 strategies: HashMap::new(),
                 hosts: Vec::new(),
                 pinned: String::new(),
+                relearn_next: 0,
             });
             let sc = e.strategies.entry(id.into()).or_default();
             if !protocol.is_empty() {
@@ -797,6 +801,109 @@ impl Learner {
         s.current = id.into();
         s.reason = reason.into();
         self.prune(&mut s, now);
+        matches!(outcome, Outcome::Failure | Outcome::Suspected)
+            && keys
+                .first()
+                .and_then(|k| s.entries.get(k))
+                .is_some_and(|e| {
+                    e.pinned.is_empty()
+                        && (outcome == Outcome::Suspected
+                            || e.strategies
+                                .get(id)
+                                .is_some_and(|sc| sc.consecutive_failures >= 2))
+                })
+    }
+
+    pub fn relearn_begin(
+        &self,
+        key: &str,
+        force: bool,
+        now: SystemTime,
+    ) -> Result<Option<Vec<usize>>, String> {
+        let mut s = self.lock();
+        if s.closed {
+            return Err("use of closed network connection".into());
+        }
+        let since = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+        if let Some(&(at, running)) = s.relearning.get(key) {
+            if running {
+                return Ok(None);
+            }
+            if !force && since(at) < Duration::from_secs(45) {
+                return Ok(None);
+            }
+        }
+        let cap = self.limits.max_entries;
+        if s.relearning.len() >= cap {
+            s.relearning
+                .retain(|_, (at, running)| *running || since(*at) <= Duration::from_secs(60));
+        }
+        if s.relearning.len() >= cap || s.relearn_active >= self.limits.max_concurrent {
+            return Err("background verification limit reached".into());
+        }
+        self.prune(&mut s, now);
+        let (offset, pinned) = s
+            .entries
+            .get(key)
+            .map_or((0, ""), |e| (e.relearn_next, e.pinned.as_str()));
+        let n = self.ids.len();
+        let mut order: Vec<usize> = (0..n).map(|i| (i + offset) % n).collect();
+        if let Some(i) = self
+            .ids
+            .iter()
+            .position(|id| !pinned.is_empty() && id == pinned)
+        {
+            order = vec![i];
+        }
+        order.truncate(self.limits.max_attempts);
+        s.relearning.insert(key.into(), (now, true));
+        s.relearn_active += 1;
+        Ok(Some(order))
+    }
+
+    pub fn relearn_end(&self, key: &str) {
+        let mut s = self.lock();
+        s.relearn_active -= 1;
+        if let Some(r) = s.relearning.get_mut(key) {
+            r.1 = false;
+        }
+    }
+
+    pub fn pin_changed(&self, key: &str, idx: usize) -> bool {
+        let s = self.lock();
+        s.entries
+            .get(key)
+            .is_some_and(|e| !e.pinned.is_empty() && e.pinned != self.ids[idx])
+    }
+
+    pub fn relearn_attempt(&self, key: &str, idx: usize, now: SystemTime) -> bool {
+        let mut s = self.lock();
+        let pinned = s
+            .entries
+            .get(key)
+            .map(|e| e.pinned.clone())
+            .unwrap_or_default();
+        if s.closed || (!pinned.is_empty() && pinned != self.ids[idx]) {
+            return false;
+        }
+        if !pinned.is_empty() {
+            return true;
+        }
+        let next = (idx + 1) % self.ids.len();
+        if next == 0 && !s.entries.contains_key(key) {
+            return true;
+        }
+        let e = s.entries.entry(key.into()).or_insert_with(|| Entry {
+            updated: now,
+            strategies: HashMap::new(),
+            hosts: Vec::new(),
+            pinned: String::new(),
+            relearn_next: 0,
+        });
+        e.relearn_next = next;
+        e.updated = now;
+        self.prune(&mut s, now);
+        true
     }
 }
 

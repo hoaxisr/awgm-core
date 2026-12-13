@@ -337,3 +337,102 @@ fn an_early_data_offer_is_never_replayed() {
     assert!(replayable_client_hello(&renamed));
     assert!(!replayable_client_hello(&h));
 }
+
+fn fail(a: &Learner, k: &[String], i: usize, now: SystemTime) -> bool {
+    a.record(k, &a.ids[i], "x", Outcome::Failure, Duration::ZERO, now)
+}
+
+#[test]
+fn a_second_consecutive_failure_asks_for_relearn() {
+    let a = learner(r#"{"preset":"auto"}"#);
+    let k = host("example.com");
+    let now = SystemTime::now();
+    assert!(!fail(&a, &k, 0, now));
+    assert!(fail(&a, &k, 0, now));
+    assert!(!fail(&a, &k, 1, now));
+    assert!(!a.record(&k, &a.ids[2], "x", Outcome::Verified, Duration::ZERO, now));
+    assert!(a.record(&k, &a.ids[2], "x", Outcome::Suspected, Duration::ZERO, now));
+    a.state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut(&k[0])
+        .unwrap()
+        .pinned = a.ids[0].clone();
+    assert!(!fail(&a, &k, 0, now));
+}
+
+#[test]
+fn relearn_walks_the_catalogue_from_its_cursor() {
+    let a = learner(r#"{"preset":"auto","adaptive":{"max_attempts":3}}"#);
+    let n = a.ids.len();
+    assert!(n > 4);
+    let k = host("example.com");
+    let now = SystemTime::now();
+    assert_eq!(a.relearn_begin(&k[0], false, now), Ok(Some(vec![0, 1, 2])));
+    assert_eq!(a.relearn_begin(&k[0], true, now), Ok(None));
+    assert!(a.relearn_attempt(&k[0], 1, now));
+    assert_eq!(a.state.lock().unwrap().entries[&k[0]].relearn_next, 2);
+    a.relearn_end(&k[0]);
+    assert_eq!(
+        a.relearn_begin(&k[0], false, now + Duration::from_secs(44)),
+        Ok(None)
+    );
+    assert_eq!(
+        a.relearn_begin(&k[0], false, now + Duration::from_secs(45)),
+        Ok(Some(vec![2, 3, 4]))
+    );
+    a.relearn_end(&k[0]);
+    assert!(a.relearn_attempt(&k[0], n - 1, now));
+    assert_eq!(a.state.lock().unwrap().entries[&k[0]].relearn_next, 0);
+    assert_eq!(a.relearn_begin(&k[0], true, now), Ok(Some(vec![0, 1, 2])));
+}
+
+#[test]
+fn the_last_candidate_on_a_fresh_key_creates_no_entry() {
+    let a = learner(r#"{"preset":"auto"}"#);
+    let k = host("example.com");
+    let n = a.ids.len();
+    assert!(a.relearn_attempt(&k[0], n - 1, SystemTime::now()));
+    assert!(a.state.lock().unwrap().entries.is_empty());
+}
+
+#[test]
+fn a_pinned_key_relearns_only_its_pin() {
+    let a = learner(r#"{"preset":"auto"}"#);
+    let k = host("example.com");
+    let now = SystemTime::now();
+    fail(&a, &k, 0, now);
+    a.state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut(&k[0])
+        .unwrap()
+        .pinned = a.ids[3].clone();
+    assert_eq!(a.relearn_begin(&k[0], true, now), Ok(Some(vec![3])));
+    assert!(a.pin_changed(&k[0], 2));
+    assert!(!a.pin_changed(&k[0], 3));
+    assert!(!a.relearn_attempt(&k[0], 2, now));
+    assert!(a.relearn_attempt(&k[0], 3, now));
+    assert_eq!(a.state.lock().unwrap().entries[&k[0]].relearn_next, 0);
+}
+
+#[test]
+fn background_relearn_respects_the_concurrency_limit() {
+    let a = learner(r#"{"preset":"auto","adaptive":{"max_concurrent":1}}"#);
+    let now = SystemTime::now();
+    assert!(matches!(
+        a.relearn_begin("host:a.com:443|0", false, now),
+        Ok(Some(_))
+    ));
+    assert_eq!(
+        a.relearn_begin("host:b.com:443|0", false, now),
+        Err("background verification limit reached".into())
+    );
+    a.relearn_end("host:a.com:443|0");
+    assert!(matches!(
+        a.relearn_begin("host:b.com:443|0", false, now),
+        Ok(Some(_))
+    ));
+}

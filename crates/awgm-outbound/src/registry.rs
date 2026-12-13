@@ -506,6 +506,15 @@ pub fn build_leaf_outbound(
             "desync outbound '{}' is disabled in this 'lite' build of awgm-core",
             ob.tag
         ),
+        #[cfg(all(feature = "desync", target_os = "linux"))]
+        "desync2" => Ok(Some(Arc::new(
+            crate::desync2::Desync2Outbound::from_config(ob, dial_opts)?,
+        ))),
+        #[cfg(not(all(feature = "desync", target_os = "linux")))]
+        "desync2" => bail!(
+            "desync2 outbound '{}' is disabled in this build of awgm-core",
+            ob.tag
+        ),
         "selector" | "urltest" | "fallback" => Ok(None),
         other => bail!("unknown outbound type: {other}"),
     }

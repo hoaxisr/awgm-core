@@ -879,6 +879,8 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub quic_repeats: Option<u32>,
     #[serde(default)]
+    pub desync2: Option<serde_json::Value>,
+    #[serde(default)]
     pub quic_split_pos: Option<String>,
     #[serde(default)]
     pub quic_order: Option<String>,
@@ -2361,6 +2363,7 @@ impl OutboundConfig {
                 }
                 validate_endpoint_config(&ob.to_endpoint_config())?;
             }
+            "desync2" => {}
             "desync" => {
                 if let Some(ttl) = ob.ttl
                     && !(1..=255).contains(&ttl)

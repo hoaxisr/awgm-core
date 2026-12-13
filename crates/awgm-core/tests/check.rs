@@ -83,3 +83,32 @@ fn finalmask_with_tcp_fast_open_fails_check() {
         "{err}"
     );
 }
+
+#[cfg(feature = "desync")]
+#[test]
+fn desync2_strategy_errors_carry_the_decode_prefix() {
+    let out = check(
+        "d2-bad",
+        r#"{"outbounds":[{"type":"desync2","tag":"d","preset":"split","adaptive":{"bogus":1}}]}"#,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("00-base.json: outbounds[0]: json: unknown field \"bogus\""),
+        "{err}"
+    );
+}
+
+#[cfg(feature = "desync")]
+#[test]
+fn desync2_portable_strategy_passes_check() {
+    let out = check(
+        "d2-ok",
+        r#"{"outbounds":[{"type":"desync2","tag":"d","auto_tune":false,"profiles":[{"network":"tcp","stages":[{"kind":"oob","pos":"midsld"}]}]}]}"#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

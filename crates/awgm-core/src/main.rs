@@ -350,6 +350,10 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
                 path.display()
             );
         };
+        let mut obj = obj;
+        if let Some(Value::Array(obs)) = obj.get_mut("outbounds") {
+            obs.iter_mut().for_each(split_desync2_strategy);
+        }
         if let Some(Value::Array(obs)) = obj.get("outbounds") {
             for (i, v) in obs.iter().enumerate() {
                 decode_outbound(v).with_context(|| {
@@ -365,7 +369,35 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
     Ok(cfg)
 }
 
+fn split_desync2_strategy(v: &mut Value) {
+    let Value::Object(ob) = v else { return };
+    if ob.get("type").and_then(Value::as_str) != Some("desync2") {
+        return;
+    }
+    let keys: Vec<String> = ob
+        .keys()
+        .filter(|k| {
+            ["preset", "profiles", "auto_tune", "adaptive", "socket"]
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(k))
+        })
+        .cloned()
+        .collect();
+    let strategy: Map<String, Value> = keys
+        .into_iter()
+        .filter_map(|k| ob.remove(&k).map(|x| (k, x)))
+        .collect();
+    ob.insert("desync2".into(), Value::Object(strategy));
+}
+
 fn decode_outbound(v: &Value) -> Result<()> {
+    #[cfg(feature = "desync")]
+    if let Some(strategy) = v.get("desync2")
+        && v.get("type").and_then(Value::as_str) == Some("desync2")
+    {
+        awgm_desync::v2::options::decode_options(&strategy.into())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let ob: awgm_proto::config::OutboundConfig =
         serde_json::from_value(strip_null_object_fields(v.clone()))?;
     ob.validate()

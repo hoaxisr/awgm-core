@@ -669,13 +669,21 @@ async fn resolve_via_resolv_conf_udp(
 }
 
 pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Result<TcpStream> {
+    dial_tcp_with_hook(target, opts, &|_| Ok(())).await
+}
+
+pub(crate) async fn dial_tcp_with_hook(
+    target: &TargetAddr,
+    opts: &DialOptions,
+    hook: &(dyn Fn(&Socket) -> io::Result<()> + Sync),
+) -> Result<TcpStream> {
     let addrs = resolve_target_with_opts(target, opts).await?;
     // Linux `TCP_FASTOPEN_CONNECT` makes `connect()` return 0 immediately before transmitting SYN,
     // which would bypass multi-IP fallback; only apply TFO on single-endpoint dials.
     let allow_tfo = opts.tcp_fast_open && addrs.len() == 1;
     let mut last_err = None;
     for sa in addrs {
-        match connect_one_tcp(sa, opts, allow_tfo).await {
+        match connect_one_tcp(sa, opts, allow_tfo, hook).await {
             Ok(stream) => return Ok(stream),
             Err(e) => last_err = Some(e),
         }
@@ -764,7 +772,12 @@ fn apply_tcp_fast_open(sock: &Socket, allow_tfo: bool) {
 #[cfg(not(target_os = "linux"))]
 fn apply_tcp_fast_open(_sock: &Socket, _allow_tfo: bool) {}
 
-async fn connect_one_tcp(sa: SocketAddr, opts: &DialOptions, allow_tfo: bool) -> Result<TcpStream> {
+async fn connect_one_tcp(
+    sa: SocketAddr,
+    opts: &DialOptions,
+    allow_tfo: bool,
+    hook: &(dyn Fn(&Socket) -> io::Result<()> + Sync),
+) -> Result<TcpStream> {
     let domain = if sa.is_ipv6() {
         Domain::IPV6
     } else {
@@ -775,6 +788,7 @@ async fn connect_one_tcp(sa: SocketAddr, opts: &DialOptions, allow_tfo: bool) ->
     apply_socket_options(&sock, opts)?;
     apply_tcp_fast_open(&sock, allow_tfo);
     let _ = sock.set_nodelay(true);
+    hook(&sock)?;
 
     let std_sock: std::net::TcpStream = sock.into();
     let tokio_sock = TcpSocket::from_std_stream(std_sock);
@@ -877,33 +891,68 @@ impl Outbound for DirectOutbound {
             if self.opts.detour.is_some() {
                 return dial_udp_via_detour(target, &self.opts).await;
             }
-            // Bind both IPv4 and IPv6 sockets when supported so a multiplexed DirectPacketStream
-            // cleanly handles mixed IPv4, IPv6, and dual-stack domain UDP targets.
-            let v4_res = bind_udp_with_opts(false, &self.opts);
-            let v6_res = bind_udp_with_opts(true, &self.opts);
-            let (v4, v6) = match target {
-                TargetAddr::Ip(SocketAddr::V4(_)) => (Some(v4_res?), v6_res.ok()),
-                TargetAddr::Ip(SocketAddr::V6(_)) => (v4_res.ok(), Some(v6_res?)),
-                TargetAddr::Domain(_, _) => match (v4_res, v6_res) {
-                    (Ok(s4), Ok(s6)) => (Some(s4), Some(s6)),
-                    (Ok(s4), Err(_)) => (Some(s4), None),
-                    (Err(_), Ok(s6)) => (None, Some(s6)),
-                    (Err(e4), Err(_)) => return Err(e4),
-                },
-            };
-            Ok(Box::new(DirectPacketStream {
-                v4,
-                v6,
-                opts: self.opts.clone(),
-            }) as Box<dyn PacketStream>)
+            Ok(Box::new(bind_direct_udp(target, &self.opts)?) as Box<dyn PacketStream>)
         })
     }
 }
 
-struct DirectPacketStream {
+pub(crate) fn bind_direct_udp(
+    target: &TargetAddr,
+    opts: &DialOptions,
+) -> Result<DirectPacketStream> {
+    // Bind both IPv4 and IPv6 sockets when supported so a multiplexed DirectPacketStream
+    // cleanly handles mixed IPv4, IPv6, and dual-stack domain UDP targets.
+    let v4_res = bind_udp_with_opts(false, opts);
+    let v6_res = bind_udp_with_opts(true, opts);
+    let (v4, v6) = match target {
+        TargetAddr::Ip(SocketAddr::V4(_)) => (Some(v4_res?), v6_res.ok()),
+        TargetAddr::Ip(SocketAddr::V6(_)) => (v4_res.ok(), Some(v6_res?)),
+        TargetAddr::Domain(_, _) => match (v4_res, v6_res) {
+            (Ok(s4), Ok(s6)) => (Some(s4), Some(s6)),
+            (Ok(s4), Err(_)) => (Some(s4), None),
+            (Err(_), Ok(s6)) => (None, Some(s6)),
+            (Err(e4), Err(_)) => return Err(e4),
+        },
+    };
+    Ok(DirectPacketStream {
+        v4,
+        v6,
+        opts: opts.clone(),
+    })
+}
+
+pub(crate) struct DirectPacketStream {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     opts: DialOptions,
+}
+
+#[cfg(all(feature = "desync", target_os = "linux"))]
+impl DirectPacketStream {
+    pub(crate) fn socket(&self, sa: &SocketAddr) -> Option<&UdpSocket> {
+        match sa {
+            SocketAddr::V4(_) => self.v4.as_ref(),
+            SocketAddr::V6(_) => self.v6.as_ref(),
+        }
+    }
+
+    pub(crate) async fn resolve(&self, target: &TargetAddr) -> io::Result<SocketAddr> {
+        let addrs = match target {
+            TargetAddr::Ip(sa) => vec![*sa],
+            TargetAddr::Domain(_, _) => resolve_target_with_opts(target, &self.opts)
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?,
+        };
+        addrs
+            .into_iter()
+            .find(|sa| self.socket(sa).is_some())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no matching address family in DNS response",
+                )
+            })
+    }
 }
 
 impl PacketStream for DirectPacketStream {

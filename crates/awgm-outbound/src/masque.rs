@@ -401,10 +401,16 @@ impl MasqueOutbound {
                     name.as_str()
                 );
             }
-            if auth_header.is_some() && name == http::header::AUTHORIZATION {
+            let managed_auth = if l4_mode {
+                http::header::PROXY_AUTHORIZATION
+            } else {
+                http::header::AUTHORIZATION
+            };
+            if auth_header.is_some() && name == managed_auth {
                 bail!(
-                    "masque '{}' extra_headers cannot duplicate 'authorization' when username/password is configured",
-                    ep.tag
+                    "masque '{}' extra_headers cannot duplicate '{}' when username/password is configured",
+                    ep.tag,
+                    managed_auth.as_str()
                 );
             }
             if extra_headers.iter().any(|(existing, _)| existing == name) {

@@ -4616,18 +4616,18 @@ fn handle_detour_closed(
     if !closed {
         return;
     }
-    // Only advance retry budget for peers whose handshake was actually active on the closed
-    // stream (skip peers already awaiting reconnect or targeting a different non-mux peer).
+    // Abort any async `<wt N>` handshake emitters referencing the closed detour stream,
+    // and advance retry budget strictly for peers whose handshake was active on that stream.
     for peer in peers.iter_mut() {
+        if let Some(h) = peer.hs_emit_abort.take() {
+            h.abort();
+        }
         let active_hs_on_closed_stream = peer.pending_hs.is_some()
             && !peer.rehandshake_on_transport
             && (was_mux
                 || old_bound_target.is_none()
                 || peer.current_addr(transport) == old_bound_target);
         if active_hs_on_closed_stream {
-            if let Some(h) = peer.hs_emit_abort.take() {
-                h.abort();
-            }
             if peer.hs_attempts >= peer.max_hs_attempts {
                 peer.exhaust_handshake(tag);
             } else {
@@ -4843,6 +4843,11 @@ async fn run_wg_control(
                         }
                     }
                     if torn_down_bound_target.is_some() {
+                        for peer in peers.iter_mut() {
+                            if let Some(h) = peer.hs_emit_abort.take() {
+                                h.abort();
+                            }
+                        }
                         for peer in peers.iter_mut().skip(1) {
                             if peer.pending_hs.is_some()
                                 && peer.current_addr(&transport) == torn_down_bound_target
@@ -5130,10 +5135,13 @@ async fn run_wg_control(
                                         false
                                     };
                                 if replaced_live_stream {
-                                    // Any handshake that was sent on the replaced stream (and its
-                                    // proxy source port / bound target) must be re-emitted once its
+                                    // Abort any lingering `<wt N>` handshake emitters targeting the
+                                    // replaced stream, and re-emit any pending handshake once its
                                     // target is served by an active stream rather than waiting 5s.
                                     for peer in peers.iter_mut() {
+                                        if let Some(h) = peer.hs_emit_abort.take() {
+                                            h.abort();
+                                        }
                                         if peer.pending_hs.is_some() {
                                             peer.rehandshake_on_transport = true;
                                         }
@@ -6366,6 +6374,10 @@ async fn initiate_peer_handshake(
     hs_emit_tasks: &mut tokio::task::JoinSet<Option<u64>>,
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
 ) -> Result<()> {
+    if let Some(prev_h) = peers[peer_idx].hs_emit_abort.take() {
+        prev_h.abort();
+    }
+
     let Some(addr) = peers[peer_idx].current_addr(transport) else {
         schedule_peer_dns(peer_idx, &mut peers[peer_idx], dial_opts, dns_tasks);
         return Ok(());
@@ -6398,9 +6410,6 @@ async fn initiate_peer_handshake(
     // worker never misses a sub-millisecond loopback/LAN handshake response.
     publish_snapshot(snap_tx, transport, peers, obf);
 
-    if let Some(prev_h) = peers[peer_idx].hs_emit_abort.take() {
-        prev_h.abort();
-    }
     if !total_wait.is_zero() {
         let transport_c = transport.clone();
         let tag_c = tag.to_string();
@@ -11526,5 +11535,110 @@ mod tests {
         assert_eq!(pkt_dual.len(), MSG_INITIATION_SIZE);
         assert_eq!(dual_nomux_ob.dial_count.load(Ordering::Acquire), 1);
         ctrl2.abort();
+    }
+
+    #[tokio::test]
+    async fn detour_hs_emit_abort_cancelled_on_non_ready_initiate_and_detour_close() {
+        let local_priv = [61u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let pub0 = PublicKey::from(&StaticSecret::from([62u8; 32])).to_bytes();
+        let ip_a: SocketAddr = "198.51.100.170:51820".parse().unwrap();
+        let ip_b: SocketAddr = "198.51.100.171:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let mut transport = WgTransport::Detour(DetourUdpState {
+            stream: Some(stream),
+            stream_id: 7,
+            multiplexes: false,
+            bound_target: Some(ip_a),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_b),
+                public_key: pub0,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+
+        let mut hs_emit_tasks: tokio::task::JoinSet<Option<u64>> = tokio::task::JoinSet::new();
+        peer.hs_emit_abort = Some(hs_emit_tasks.spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            None
+        }));
+        let mut peers = vec![peer];
+        let mut detour_ctrl = DetourCtrlState::new();
+        let dial_opts = DialOptions::default();
+        let mut clock = Tai64nClock::new();
+        let cps_counter = AtomicU32::new(0);
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+
+        // 1. `initiate_peer_handshake` returning early on `!is_ready_for(ip_b)` MUST abort `hs_emit_abort`.
+        initiate_peer_handshake(
+            "wg-abort",
+            &mut transport,
+            &mut detour_ctrl,
+            0,
+            &mut peers,
+            &local_pub,
+            &obf,
+            &dial_opts,
+            &mut clock,
+            &cps_counter,
+            &mut dns_tasks,
+            &mut hs_emit_tasks,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
+        assert!(peers[0].hs_emit_abort.is_none());
+        let join1 = tokio::time::timeout(Duration::from_secs(1), hs_emit_tasks.join_next())
+            .await
+            .expect("aborted emitter must complete immediately")
+            .unwrap();
+        assert!(join1.unwrap_err().is_cancelled());
+
+        // 2. `handle_detour_closed` MUST abort `hs_emit_abort` even when `rehandshake_on_transport == true`
+        // and `current_addr != old_bound_target`.
+        peers[0].rehandshake_on_transport = true;
+        peers[0].hs_emit_abort = Some(hs_emit_tasks.spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            None
+        }));
+        handle_detour_closed(
+            "wg-abort",
+            &mut transport,
+            &mut detour_ctrl,
+            &mut peers,
+            &snap_tx,
+            &obf,
+            7,
+        );
+        assert!(peers[0].hs_emit_abort.is_none());
+        let join2 = tokio::time::timeout(Duration::from_secs(1), hs_emit_tasks.join_next())
+            .await
+            .expect("aborted emitter on detour close must complete immediately")
+            .unwrap();
+        assert!(join2.unwrap_err().is_cancelled());
     }
 }

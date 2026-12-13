@@ -13,7 +13,7 @@ use quinn::{
     TransportConfig,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc};
 use zeroize::Zeroizing;
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config_with_cid_len;
@@ -670,48 +670,86 @@ async fn await_l4_server_settings(
     drain_notify: Arc<Notify>,
     bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
-    for _ in 0..16 {
-        let mut uni = conn
-            .accept_uni()
-            .await
-            .context("masque L4 H3 connection closed before server SETTINGS")?;
-        let stype = read_quic_varint_async(&mut uni)
-            .await
-            .context("masque L4 failed reading server uni stream type")?;
-        if stype == H3_STREAM_TYPE_CONTROL {
-            let ftype = read_quic_varint_async(&mut uni)
-                .await
-                .context("masque L4 failed reading control frame type")?;
-            let flen = read_quic_varint_async(&mut uni)
-                .await
-                .context("masque L4 failed reading control frame length")?;
-            if ftype != H3_FRAME_SETTINGS {
-                bail!(
-                    "masque L4 server control stream first frame is 0x{ftype:x}, expected SETTINGS (0x04)"
-                );
-            }
-            if flen > 16_384 {
-                bail!("masque L4 server SETTINGS frame too large ({flen})");
-            }
-            let mut body = vec![0u8; flen as usize];
-            tokio::io::AsyncReadExt::read_exact(&mut uni, &mut body)
-                .await
-                .context("masque L4 server SETTINGS frame truncated")?;
-            let _ = parse_h3_server_settings(&body)?;
+    const MAX_INITIAL_UNI_STREAMS: usize = 16;
+    let (res_tx, mut res_rx) = mpsc::channel::<Option<Result<()>>>(MAX_INITIAL_UNI_STREAMS);
+    let mut accepted = 0usize;
+    let mut non_control_done = 0usize;
 
-            // Continue monitoring the server control stream for RFC 9114 GOAWAY (0x07).
-            let tag_owned = tag.to_string();
-            bg_tasks.push(tokio::spawn(async move {
-                monitor_h3_control_stream(&tag_owned, uni, draining, drain_notify).await;
-            }));
-            return Ok(());
+    loop {
+        if non_control_done >= MAX_INITIAL_UNI_STREAMS {
+            bail!(
+                "masque L4 server did not open control stream within {MAX_INITIAL_UNI_STREAMS} unidirectional streams"
+            );
         }
-        bg_tasks.push(tokio::spawn(async move {
-            let mut sink = [0u8; 512];
-            while let Ok(Some(_)) = uni.read(&mut sink).await {}
-        }));
+        tokio::select! {
+            msg = res_rx.recv() => match msg {
+                Some(Some(res)) => return res,
+                Some(None) => {
+                    non_control_done += 1;
+                }
+                None => {
+                    bail!("masque L4 server did not open control stream");
+                }
+            },
+            uni_res = conn.accept_uni(), if accepted < MAX_INITIAL_UNI_STREAMS => {
+                let mut uni = uni_res
+                    .context("masque L4 H3 connection closed before server SETTINGS")?;
+                accepted += 1;
+                let tx = res_tx.clone();
+                let tag_owned = tag.to_string();
+                let draining_c = Arc::clone(&draining);
+                let drain_notify_c = Arc::clone(&drain_notify);
+                bg_tasks.push(tokio::spawn(async move {
+                    // RFC 9114 §6.2: tolerate unidirectional streams closed/reset before stream type header.
+                    let Ok(stype) = read_quic_varint_async(&mut uni).await else {
+                        let _ = tx.send(None).await;
+                        return;
+                    };
+                    if stype == H3_STREAM_TYPE_CONTROL {
+                        let parsed = async {
+                            let ftype = read_quic_varint_async(&mut uni)
+                                .await
+                                .context("masque L4 failed reading control frame type")?;
+                            let flen = read_quic_varint_async(&mut uni)
+                                .await
+                                .context("masque L4 failed reading control frame length")?;
+                            if ftype != H3_FRAME_SETTINGS {
+                                bail!(
+                                    "masque L4 server control stream first frame is 0x{ftype:x}, expected SETTINGS (0x04)"
+                                );
+                            }
+                            if flen > 16_384 {
+                                bail!("masque L4 server SETTINGS frame too large ({flen})");
+                            }
+                            let mut body = vec![0u8; flen as usize];
+                            tokio::io::AsyncReadExt::read_exact(&mut uni, &mut body)
+                                .await
+                                .context("masque L4 server SETTINGS frame truncated")?;
+                            let _ = parse_h3_server_settings(&body)?;
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        let keep_monitoring = parsed.is_ok();
+                        let _ = tx.send(Some(parsed)).await;
+                        if keep_monitoring {
+                            // Continue monitoring the server control stream for RFC 9114 GOAWAY (0x07)
+                            // and keep the critical stream open for the connection lifetime (RFC 9114 §6.2.1).
+                            monitor_h3_control_stream(&tag_owned, uni, draining_c, drain_notify_c)
+                                .await;
+                        }
+                    } else {
+                        let _ = tx.send(None).await;
+                        // Drain QPACK encoder/decoder or GREASE unidirectional streams without blocking control setup.
+                        let mut sink = [0u8; 512];
+                        while let Ok(Some(_)) = uni.read(&mut sink).await {}
+                    }
+                }));
+            }
+            _ = conn.closed(), if accepted >= MAX_INITIAL_UNI_STREAMS => {
+                bail!("masque L4 H3 connection closed before server SETTINGS");
+            }
+        }
     }
-    bail!("masque L4 server did not open control stream within 16 unidirectional streams")
 }
 
 async fn monitor_h3_control_stream<R: AsyncRead + Unpin>(
@@ -835,8 +873,13 @@ pub(crate) fn build_h3_tcp_connect_headers(
     qpack.push(0xc0 | 15);
     // :authority = host:port
     qpack_push_literal_header(&mut qpack, ":authority", authority);
-    // user-agent: ""
-    qpack_push_literal_header(&mut qpack, "user-agent", "");
+    let has_custom_ua = cfg
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k == http::header::USER_AGENT);
+    if !has_custom_ua {
+        qpack_push_literal_header(&mut qpack, "user-agent", "");
+    }
 
     if let Some(auth) = &cfg.auth_header {
         // RFC 9110 §11.7.2: classic TCP CONNECT authenticates to the proxy via Proxy-Authorization.
@@ -963,6 +1006,20 @@ impl<S: Unpin, R: AsyncRead + Unpin> AsyncRead for H3DataStream<S, R> {
                                 this.rx_frame_type = decode_quic_varint(&vbuf[..*pos])
                                     .map(|(v, _)| v)
                                     .unwrap_or(0);
+                                // RFC 9114 §7.2: fail fast on control-only or reserved HTTP/2
+                                // frame types arriving on a request/CONNECT bidirectional stream.
+                                if matches!(
+                                    this.rx_frame_type,
+                                    0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d
+                                ) {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "masque L4 unexpected H3 frame type 0x{:x} on CONNECT stream",
+                                            this.rx_frame_type
+                                        ),
+                                    )));
+                                }
                                 this.rx_state = H3L4RxState::ReadLen {
                                     buf: [0u8; 8],
                                     pos: 0,
@@ -1612,5 +1669,94 @@ mod tests {
             err.to_string().contains("interrupted"),
             "expected interruption error on repeated epoch change, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn l4_headers_dedup_user_agent_and_reject_duplicate_proxy_authorization() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("User-Agent".to_string(), "CustomAgent/1.0".to_string());
+        extra.insert("Authorization".to_string(), "Bearer upstream".to_string());
+        let ep_ok = awgm_proto::config::EndpointConfig {
+            tag: "m-l4-ua".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some("162.159.198.1".to_string()),
+            server_port: Some(443),
+            masque_mode: Some("l4".to_string()),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            extra_headers: extra,
+            ..Default::default()
+        };
+        let ob = MasqueOutbound::from_endpoint(&ep_ok, DialOptions::default()).unwrap();
+        let frame = build_h3_tcp_connect_headers("example.com:443", ob.inner_cfg());
+        let as_str = String::from_utf8_lossy(&frame);
+        assert_eq!(
+            as_str.matches("user-agent").count(),
+            1,
+            "custom User-Agent must suppress empty default user-agent"
+        );
+        assert!(as_str.contains("CustomAgent/1.0"));
+        assert_eq!(as_str.matches("proxy-authorization").count(), 1);
+
+        let mut dup = std::collections::HashMap::new();
+        dup.insert("Proxy-Authorization".to_string(), "Basic ZHVw".to_string());
+        let ep_dup = awgm_proto::config::EndpointConfig {
+            tag: "m-l4-dup".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some("162.159.198.1".to_string()),
+            server_port: Some(443),
+            masque_mode: Some("l4".to_string()),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            extra_headers: dup,
+            ..Default::default()
+        };
+        let err = MasqueOutbound::from_endpoint(&ep_dup, DialOptions::default())
+            .err()
+            .expect("L4 mode must reject duplicate Proxy-Authorization when username/password set");
+        assert!(
+            err.to_string()
+                .to_ascii_lowercase()
+                .contains("proxy-authorization")
+        );
+    }
+
+    #[tokio::test]
+    async fn h3_data_stream_rejects_forbidden_rfc9114_control_frames_and_skips_grease() {
+        for forbidden in [0x02u64, 0x04, 0x07, 0x0d] {
+            let (mut srv, cli) = tokio::io::duplex(256);
+            let mut raw = Vec::new();
+            push_quic_varint(&mut raw, forbidden);
+            push_quic_varint(&mut raw, 0);
+            srv.write_all(&raw).await.unwrap();
+            drop(srv);
+
+            let (tx_unused, _rx_unused) = tokio::io::duplex(64);
+            let mut ds = H3DataStream::new(tx_unused, cli);
+            let mut out = [0u8; 32];
+            let err = ds
+                .read(&mut out)
+                .await
+                .expect_err("forbidden RFC 9114 frame on CONNECT stream must fail fast");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Unknown/GREASE frame (0x21) followed by DATA (0x00) must still succeed.
+        let (mut srv, cli) = tokio::io::duplex(256);
+        let mut raw = Vec::new();
+        push_quic_varint(&mut raw, 0x21);
+        push_quic_varint(&mut raw, 2);
+        raw.extend_from_slice(&[0xaa, 0xbb]);
+        push_quic_varint(&mut raw, H3_FRAME_DATA);
+        push_quic_varint(&mut raw, 4);
+        raw.extend_from_slice(b"pong");
+        srv.write_all(&raw).await.unwrap();
+        drop(srv);
+
+        let (tx_unused, _rx_unused) = tokio::io::duplex(64);
+        let mut ds = H3DataStream::new(tx_unused, cli);
+        let mut out = Vec::new();
+        ds.read_to_end(&mut out).await.unwrap();
+        assert_eq!(&out, b"pong");
     }
 }

@@ -79,6 +79,12 @@ impl DetourTarget {
             self.resolve().is_ok_and(|o| o.udp_multiplexes_targets())
         })
     }
+
+    pub fn udp_families(&self) -> (bool, bool) {
+        with_detour_cap_depth((false, false), || {
+            self.resolve().map_or((false, false), |o| o.udp_families())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -979,6 +985,13 @@ impl Outbound for DirectOutbound {
         true
     }
 
+    fn udp_families(&self) -> (bool, bool) {
+        if let Some(detour) = &self.opts.detour {
+            return detour.udp_families();
+        }
+        (true, true)
+    }
+
     fn detour_tag(&self) -> Option<&str> {
         self.opts.detour_tag()
     }
@@ -1029,6 +1042,10 @@ struct DirectPacketStream {
 }
 
 impl PacketStream for DirectPacketStream {
+    fn addr_families(&self) -> (bool, bool) {
+        (self.v4.is_some(), self.v6.is_some())
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],

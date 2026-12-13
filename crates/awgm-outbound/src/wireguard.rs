@@ -2677,11 +2677,7 @@ impl WgTransport {
             .as_ref()
             .and_then(|d| d.resolve().ok())
             .map(|ob| {
-                let (v4, v6) = if ob.supports_l3() {
-                    ob.l3_families()
-                } else {
-                    (true, true)
-                };
+                let (v4, v6) = ob.udp_families();
                 (ob.udp_multiplexes_targets(), v4, v6)
             })
             .unwrap_or((true, true, true));
@@ -2753,11 +2749,7 @@ impl WgTransport {
             return false;
         };
         let multiplexes = ob.udp_multiplexes_targets();
-        let (allow_v4, allow_v6) = if ob.supports_l3() {
-            ob.l3_families()
-        } else {
-            (true, true)
-        };
+        let (allow_v4, allow_v6) = ob.udp_families();
         let changed =
             det.multiplexes != multiplexes || det.allow_v4 != allow_v4 || det.allow_v6 != allow_v6;
         det.multiplexes = multiplexes;
@@ -4383,11 +4375,7 @@ fn schedule_detour_dial(
                 bail!("detour '{}' ({}) does not support UDP", ob.tag(), ob.kind());
             }
             let mux_before = ob.udp_multiplexes_targets();
-            let (v4_before, v6_before) = if ob.supports_l3() {
-                ob.l3_families()
-            } else {
-                (true, true)
-            };
+            let (v4_before, v6_before) = ob.udp_families();
             let fits_before = if dial_addr.is_ipv6() {
                 v6_before
             } else {
@@ -4400,17 +4388,15 @@ fn schedule_detour_dial(
                 );
             }
             let stream = dial_udp_via_detour(&dial_target, &opts).await?;
-            // Re-check dynamic group capabilities after dialing so a concurrent Selector/AutoGroup
-            // switch mid-dial cannot misclassify a non-mux or family-incompatible stream.
+            // Re-check dynamic group capabilities AND the returned stream's ground-truth address
+            // families after dialing so a concurrent Selector/AutoGroup switch or reactive UDP
+            // failover cannot misclassify or latch a family-incompatible stream.
             let ob_after = det.resolve()?;
             let multiplexes = mux_before && ob_after.udp_multiplexes_targets();
-            let (v4_after, v6_after) = if ob_after.supports_l3() {
-                ob_after.l3_families()
-            } else {
-                (true, true)
-            };
-            let allow_v4 = v4_before && v4_after;
-            let allow_v6 = v6_before && v6_after;
+            let (v4_after, v6_after) = ob_after.udp_families();
+            let (stream_v4, stream_v6) = stream.addr_families();
+            let allow_v4 = v4_before && v4_after && stream_v4;
+            let allow_v6 = v6_before && v6_after && stream_v6;
             let fits_after = if dial_addr.is_ipv6() {
                 allow_v6
             } else {
@@ -4418,7 +4404,7 @@ fn schedule_detour_dial(
             };
             if !fits_after {
                 bail!(
-                    "detour '{}' address family changed mid-dial for {dial_addr}",
+                    "detour '{}' returned stream incompatible with address family of {dial_addr}",
                     ob_after.tag()
                 );
             }
@@ -10807,5 +10793,302 @@ mod tests {
             Some(ip_v6),
             now,
         ));
+    }
+
+    #[tokio::test]
+    async fn detour_udp_families_handles_autogroup_direct_selector_and_reactive_failover() {
+        struct V4OnlyPacketStream;
+        impl PacketStream for V4OnlyPacketStream {
+            fn addr_families(&self) -> (bool, bool) {
+                (true, false)
+            }
+            fn send_to<'a>(
+                &'a self,
+                _data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, std::io::Result<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn recv_from<'a>(
+                &'a self,
+                _buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        struct TcpOnlyL4Stub(&'static str);
+        impl awgm_proto::Outbound for TcpOnlyL4Stub {
+            fn tag(&self) -> &str {
+                self.0
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-L4"
+            }
+            fn supports_udp(&self) -> bool {
+                false
+            }
+            fn dial_tcp<'a>(&'a self, _t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                Box::pin(async { bail!("stub tcp") })
+            }
+        }
+
+        struct V4OnlyL3Stub(&'static str);
+        impl awgm_proto::Outbound for V4OnlyL3Stub {
+            fn tag(&self) -> &str {
+                self.0
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (true, false)
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                true
+            }
+            fn dial_tcp<'a>(&'a self, _t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                Box::pin(async { bail!("stub tcp") })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                Box::pin(async { Ok(Box::new(V4OnlyPacketStream) as Box<dyn PacketStream>) })
+            }
+        }
+
+        struct FailingDualStackL3Stub(&'static str);
+        impl awgm_proto::Outbound for FailingDualStackL3Stub {
+            fn tag(&self) -> &str {
+                self.0
+            }
+            fn kind(&self) -> &'static str {
+                "MASQUE-H3"
+            }
+            fn supports_udp(&self) -> bool {
+                true
+            }
+            fn supports_l3(&self) -> bool {
+                true
+            }
+            fn l3_families(&self) -> (bool, bool) {
+                (true, true)
+            }
+            fn udp_multiplexes_targets(&self) -> bool {
+                true
+            }
+            fn dial_tcp<'a>(&'a self, _t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                Box::pin(async { bail!("stub tcp") })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _t: &'a TargetAddr,
+            ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+                Box::pin(async { bail!("transient dual-stack UDP dial failure") })
+            }
+        }
+
+        let reg: Arc<StdRwLock<std::collections::HashMap<String, awgm_proto::OutboundRef>>> =
+            Arc::new(StdRwLock::new(std::collections::HashMap::new()));
+        let history = Arc::new(StdRwLock::new(std::collections::HashMap::new()));
+        {
+            let mut m = reg.write().unwrap();
+            m.insert(
+                "warp-l4".to_string(),
+                Arc::new(TcpOnlyL4Stub("warp-l4")) as awgm_proto::OutboundRef,
+            );
+            m.insert(
+                "warp-h3-v4".to_string(),
+                Arc::new(V4OnlyL3Stub("warp-h3-v4")) as awgm_proto::OutboundRef,
+            );
+            m.insert(
+                "warp-h3-dual-fail".to_string(),
+                Arc::new(FailingDualStackL3Stub("warp-h3-dual-fail")) as awgm_proto::OutboundRef,
+            );
+        }
+
+        // 1. AutoGroupOutbound([MASQUE-L4, MASQUE-H3 v4-only]): supports_l3() is false while
+        // primary is TCP-only MASQUE-L4, yet udp_families() MUST report (true, false).
+        let fb_l4_v4 = Arc::new(
+            crate::group::AutoGroupOutbound::new(
+                "fb-l4-v4".to_string(),
+                crate::group::AutoGroupMode::Fallback,
+                vec!["warp-l4".to_string(), "warp-h3-v4".to_string()],
+                None,
+                Duration::from_secs(300),
+                1000,
+                Arc::clone(&reg),
+                Arc::clone(&history),
+            )
+            .unwrap(),
+        );
+        assert!(fb_l4_v4.supports_udp());
+        assert!(!fb_l4_v4.supports_l3());
+        assert_eq!(fb_l4_v4.udp_families(), (true, false));
+
+        // 2. DirectOutbound with detour to v4-only MASQUE-H3 MUST report (true, false), and
+        // SelectorOutbound switching between MASQUE-L4 and MASQUE-H3 v4-only reports (false, false) -> (true, false).
+        let direct_via_v4 = Arc::new(crate::direct::DirectOutbound::new(
+            "direct-v4".to_string(),
+            DialOptions {
+                detour: Some(crate::direct::DetourTarget {
+                    tag: "warp-h3-v4".to_string(),
+                    registry: Arc::clone(&reg),
+                }),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(direct_via_v4.udp_families(), (true, false));
+
+        let selector = Arc::new(
+            crate::group::SelectorOutbound::new(
+                "sel".to_string(),
+                "Selector",
+                vec!["warp-l4".to_string(), "warp-h3-v4".to_string()],
+                Some("warp-l4".to_string()),
+                Arc::clone(&reg),
+            )
+            .unwrap(),
+        );
+        assert_eq!(selector.udp_families(), (false, false));
+        selector.select("warp-h3-v4").unwrap();
+        assert_eq!(selector.udp_families(), (true, false));
+
+        // 3. Reactive UDP failover in AutoGroupOutbound([failing-dual-stack, warp-h3-v4]):
+        // `udp_families()` reports (true, true), yet `dial_udp` returns V4OnlyPacketStream.
+        // `schedule_detour_dial` MUST reject it for an IPv6 peer and classify it as `(true, false)`
+        // for an IPv4 peer.
+        let fb_reactive = Arc::new(
+            crate::group::AutoGroupOutbound::new(
+                "fb-reactive".to_string(),
+                crate::group::AutoGroupMode::Fallback,
+                vec!["warp-h3-dual-fail".to_string(), "warp-h3-v4".to_string()],
+                None,
+                Duration::from_secs(300),
+                1000,
+                Arc::clone(&reg),
+                Arc::clone(&history),
+            )
+            .unwrap(),
+        );
+        assert_eq!(fb_reactive.udp_families(), (true, true));
+        {
+            let mut m = reg.write().unwrap();
+            m.insert(
+                "fb-l4-v4".to_string(),
+                Arc::clone(&fb_l4_v4) as awgm_proto::OutboundRef,
+            );
+            m.insert(
+                "fb-reactive".to_string(),
+                Arc::clone(&fb_reactive) as awgm_proto::OutboundRef,
+            );
+        }
+
+        let local_priv = [56u8; 32];
+        let pub_k = PublicKey::from(&StaticSecret::from([57u8; 32])).to_bytes();
+        let obf = AwgObfConfig::default();
+        let ip_v6: SocketAddr = "[2001:db8::150]:51820".parse().unwrap();
+        let ip_v4: SocketAddr = "198.51.100.150:51820".parse().unwrap();
+
+        let dial_opts_l4 = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "fb-l4-v4".to_string(),
+                registry: Arc::clone(&reg),
+            }),
+            ..Default::default()
+        };
+        let mut tr_l4 = WgTransport::disconnected_detour(&dial_opts_l4);
+        assert!(tr_l4.supports_addr_family(ip_v4));
+        assert!(!tr_l4.supports_addr_family(ip_v6));
+        let mut peer_v6 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v6),
+                public_key: pub_k,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["::/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer_v6.staged.push_back(vec![0x60; 48]);
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        schedule_detour_dial(
+            &mut tr_l4,
+            &mut detour_ctrl,
+            std::slice::from_mut(&mut peer_v6),
+            &dial_opts_l4,
+            &mut dns_tasks,
+            true,
+        );
+        assert!(
+            !detour_ctrl.in_flight,
+            "IPv6 peer must not dial AutoGroup([MASQUE-L4, MASQUE-H3 v4-only])"
+        );
+
+        let dial_opts_reactive = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "fb-reactive".to_string(),
+                registry: Arc::clone(&reg),
+            }),
+            ..Default::default()
+        };
+        let mut tr_reactive = WgTransport::disconnected_detour(&dial_opts_reactive);
+        schedule_detour_dial(
+            &mut tr_reactive,
+            &mut detour_ctrl,
+            std::slice::from_mut(&mut peer_v6),
+            &dial_opts_reactive,
+            &mut dns_tasks,
+            true,
+        );
+        assert!(detour_ctrl.in_flight);
+        let res_v6 = detour_ctrl.dial_tasks.join_next().await.unwrap().unwrap();
+        assert!(
+            res_v6.outcome.is_err(),
+            "reactive failover to v4-only stream MUST be rejected for IPv6 dial"
+        );
+
+        let mut peer_v4 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip_v4),
+                public_key: pub_k,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        peer_v4.staged.push_back(vec![0x45; 40]);
+        detour_ctrl.in_flight = false;
+        schedule_detour_dial(
+            &mut tr_reactive,
+            &mut detour_ctrl,
+            std::slice::from_mut(&mut peer_v4),
+            &dial_opts_reactive,
+            &mut dns_tasks,
+            true,
+        );
+        let res_v4 = detour_ctrl.dial_tasks.join_next().await.unwrap().unwrap();
+        let (_, mux, allow_v4, allow_v6) = res_v4.outcome.expect("IPv4 dial must succeed");
+        assert!(mux);
+        assert!(allow_v4);
+        assert!(
+            !allow_v6,
+            "reactive failover to v4-only stream MUST record allow_v6 = false"
+        );
     }
 }

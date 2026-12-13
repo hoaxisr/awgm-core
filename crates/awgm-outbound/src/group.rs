@@ -189,6 +189,13 @@ impl Outbound for SelectorOutbound {
         })
     }
 
+    fn udp_families(&self) -> (bool, bool) {
+        with_cap_depth((false, false), || {
+            self.selected_member_sync()
+                .map_or((false, false), |m| m.udp_families())
+        })
+    }
+
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let next = self.resolve_next()?;
@@ -627,6 +634,27 @@ impl Outbound for AutoGroupOutbound {
                 }
             }
             any_udp
+        })
+    }
+
+    fn udp_families(&self) -> (bool, bool) {
+        with_cap_depth((false, false), || {
+            let sel = self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .selected
+                .clone();
+            if let Some(primary) = lookup_member_sync(&sel, &self.resolver)
+                && primary.supports_udp()
+            {
+                return primary.udp_families();
+            }
+            let Some(udp_primary) = self.pick_backup_candidate(&[&sel], true) else {
+                return (false, false);
+            };
+            lookup_member_sync(&udp_primary, &self.resolver)
+                .map_or((false, false), |ob| ob.udp_families())
         })
     }
 

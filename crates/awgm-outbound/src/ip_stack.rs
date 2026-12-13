@@ -474,6 +474,10 @@ impl Drop for VirtualUdpStream {
 }
 
 impl PacketStream for VirtualUdpStream {
+    fn addr_families(&self) -> (bool, bool) {
+        (self.local_v4.is_some(), self.local_v6.is_some())
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],

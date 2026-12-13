@@ -40,6 +40,13 @@ pub trait PacketStream: Send + Sync {
     ) -> BoxFuture<'a, io::Result<usize>>;
     fn recv_from<'a>(&'a self, buf: &'a mut [u8])
     -> BoxFuture<'a, io::Result<(usize, TargetAddr)>>;
+
+    /// Returns `(supports_ipv4, supports_ipv6)` for datagrams sent over this `PacketStream`.
+    /// Streams backed by single-family tunnels or sockets override this so callers (such as
+    /// WireGuard over UDP detour) never latch a family-incompatible stream.
+    fn addr_families(&self) -> (bool, bool) {
+        (true, true)
+    }
 }
 
 /// Metadata of a native L3 tunnel's inner IPv4/IPv6 addresses, MTU, and disjoint NAT port pool.
@@ -152,6 +159,20 @@ pub trait Outbound: Send + Sync {
     /// Protocols like VLESS fix the UDP destination in the stream header and must return `false`.
     fn udp_multiplexes_targets(&self) -> bool {
         true
+    }
+
+    /// Returns `(supports_ipv4, supports_ipv6)` for UDP datagrams dialed via [`Outbound::dial_udp`].
+    /// Defaults to `l3_families()` for L3 outbounds (`wireguard`, `awg`, `masque`) and `(true, true)`
+    /// for other UDP-capable outbounds; groups and delegating wrappers override this to report the
+    /// actual UDP next hop's supported families.
+    fn udp_families(&self) -> (bool, bool) {
+        if !self.supports_udp() {
+            (false, false)
+        } else if self.supports_l3() {
+            self.l3_families()
+        } else {
+            (true, true)
+        }
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>>;

@@ -4,6 +4,8 @@ pub mod block;
 pub mod desync;
 #[cfg(all(feature = "desync", target_os = "linux"))]
 pub mod desync2;
+#[cfg(all(feature = "desync", target_os = "linux"))]
+pub mod desync_v1;
 pub mod direct;
 pub mod download;
 pub mod finalmask;

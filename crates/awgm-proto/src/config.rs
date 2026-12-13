@@ -883,6 +883,8 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub desync2: Option<serde_json::Value>,
     #[serde(default)]
+    pub desync: Option<serde_json::Value>,
+    #[serde(default)]
     pub quic_split_pos: Option<String>,
     #[serde(default)]
     pub quic_order: Option<String>,

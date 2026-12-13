@@ -352,7 +352,7 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         };
         let mut obj = obj;
         if let Some(Value::Array(obs)) = obj.get_mut("outbounds") {
-            obs.iter_mut().for_each(split_desync2_strategy);
+            obs.iter_mut().for_each(split_desync_strategy);
         }
         if let Some(Value::Array(obs)) = obj.get("outbounds") {
             for (i, v) in obs.iter().enumerate() {
@@ -369,25 +369,34 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
     Ok(cfg)
 }
 
-fn split_desync2_strategy(v: &mut Value) {
+fn split_desync_strategy(v: &mut Value) {
     let Value::Object(ob) = v else { return };
-    if ob.get("type").and_then(Value::as_str) != Some("desync2") {
-        return;
-    }
+    let (field, names): (&str, Vec<&str>) = match ob.get("type").and_then(Value::as_str) {
+        Some("desync2") => (
+            "desync2",
+            vec!["preset", "profiles", "auto_tune", "adaptive", "socket"],
+        ),
+        #[cfg(feature = "desync")]
+        Some("desync") => (
+            "desync",
+            awgm_desync::v1::options::OPTIONS
+                .fields
+                .iter()
+                .map(|f| f.0)
+                .collect(),
+        ),
+        _ => return,
+    };
     let keys: Vec<String> = ob
         .keys()
-        .filter(|k| {
-            ["preset", "profiles", "auto_tune", "adaptive", "socket"]
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(k))
-        })
+        .filter(|k| names.iter().any(|f| f.eq_ignore_ascii_case(k)))
         .cloned()
         .collect();
     let strategy: Map<String, Value> = keys
         .into_iter()
         .filter_map(|k| ob.remove(&k).map(|x| (k, x)))
         .collect();
-    ob.insert("desync2".into(), Value::Object(strategy));
+    ob.insert(field.into(), Value::Object(strategy));
 }
 
 fn decode_outbound(v: &Value) -> Result<()> {
@@ -396,6 +405,13 @@ fn decode_outbound(v: &Value) -> Result<()> {
         && v.get("type").and_then(Value::as_str) == Some("desync2")
     {
         awgm_desync::v2::options::decode_options(&strategy.into())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    #[cfg(feature = "desync")]
+    if let Some(strategy) = v.get("desync")
+        && v.get("type").and_then(Value::as_str) == Some("desync")
+    {
+        awgm_desync::v1::options::decode_options(&strategy.into())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     let ob: awgm_proto::config::OutboundConfig =
@@ -1346,6 +1362,43 @@ mod tests {
         }
         let err = format!("{:#}", load_config_files(&paths).unwrap_err());
         (dir, err)
+    }
+
+    #[cfg(feature = "desync")]
+    #[test]
+    fn desync_strategy_keys_move_into_the_strategy_and_dial_keys_stay() {
+        let dir = std::env::temp_dir().join(format!("awgm-desync-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("00.json");
+        std::fs::write(
+            &path,
+            r#"{"outbounds":[{"type":"desync","tag":"d","Mode":"split","split_pos":"1","strategy":"delay=5ms","bind_interface":"eth0"}]}"#,
+        )
+        .unwrap();
+        let cfg = load_config_files(std::slice::from_ref(&path)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let ob = &cfg.outbounds[0];
+        assert_eq!(
+            ob.desync,
+            Some(serde_json::json!({"Mode": "split", "split_pos": "1", "strategy": "delay=5ms"}))
+        );
+        assert_eq!(ob.bind_interface.as_deref(), Some("eth0"));
+    }
+
+    #[cfg(feature = "desync")]
+    #[test]
+    fn a_malformed_desync_strategy_fails_the_config() {
+        let (dir, err) = load_err(
+            "desync",
+            &[(
+                "00-a.json",
+                r#"{"outbounds":[{"type":"desync","tag":"d","repeats":"x"}]}"#,
+            )],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("outbounds[0]"), "{err}");
+        assert!(err.contains("repeats"), "{err}");
     }
 
     #[test]

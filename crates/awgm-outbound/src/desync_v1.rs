@@ -1,0 +1,357 @@
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
+use awgm_desync::v1::engine;
+use awgm_desync::v1::options::{self, Rec, V};
+use awgm_desync::v2::fake::os_rng;
+use awgm_desync::v2::gojson::J;
+use awgm_desync::v2::raw::{self, Session};
+use awgm_proto::config::OutboundConfig;
+use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
+use base64::Engine;
+
+use crate::desync2::{FlightStream, Inner, Planner, observed_ttl};
+use crate::direct::{DialOptions, bind_direct_udp, dial_tcp_stream, dial_tcp_with_hook};
+
+pub struct DesyncV1Outbound {
+    tag: String,
+    opts: Arc<Rec>,
+    dial: DialOptions,
+}
+
+impl DesyncV1Outbound {
+    pub fn from_config(ob: &OutboundConfig, dial: DialOptions) -> Result<Self> {
+        let raw = ob
+            .desync
+            .clone()
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        let o = options::decode_options(&J::from(&raw)).map_err(|e| anyhow!("{e}"))?;
+        let o = awgm_desync::v1::normalize(o).map_err(|e| anyhow!(e))?;
+        options::validate_engine(&o).map_err(|e| anyhow!(e))?;
+        Ok(Self {
+            tag: ob.tag.clone(),
+            opts: Arc::new(o),
+            dial,
+        })
+    }
+}
+
+fn setopt(fd: RawFd, level: libc::c_int, name: libc::c_int, v: libc::c_int) -> io::Result<()> {
+    // SAFETY: fd is a live socket; the value is a c_int on the stack.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&v as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn getopt(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: fd is a live socket; v and len outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            (&mut v as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(v)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn os_text(e: io::Error) -> String {
+    let s = e.to_string();
+    s.split(" (os error").next().unwrap_or(&s).to_lowercase()
+}
+
+fn pre_syn(o: &Rec, fd: RawFd, dst: SocketAddr, saved: &Mutex<Option<i32>>) -> Result<(), String> {
+    let wscale = o.i("wscale");
+    if wscale != 0 || o.explicit("wscale") {
+        let clamp = (65535i64 << wscale) as libc::c_int;
+        setopt(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp).map_err(os_text)?;
+        if wscale > 0 {
+            let buffer = getopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF).map_err(os_text)?;
+            if buffer < clamp {
+                *saved.lock().unwrap_or_else(|e| e.into_inner()) = Some(buffer);
+                let raised = setopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, clamp)
+                    .and_then(|()| getopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF))
+                    .and_then(|b| {
+                        if b < clamp {
+                            setopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, clamp)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                if let Err(e) = raised {
+                    return Err(format!(
+                        "desync: wscale={wscale} needs more receive space (CAP_NET_ADMIN for SO_RCVBUFFORCE): {}",
+                        os_text(e)
+                    ));
+                }
+            }
+        }
+    }
+    if o.b("autottl") || engine::needs_ttl(o) {
+        raw::observe_syn_ack(dst)?;
+    }
+    let syndata = o.s("syndata");
+    if !syndata.is_empty() {
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(syndata)
+            .map_err(|e| e.to_string())?;
+        raw::inject_syn(fd, dst, None, &payload, o.i("ttl") as u8)?;
+    }
+    Ok(())
+}
+
+fn rcv_wscale(fd: RawFd) -> io::Result<i64> {
+    let mut info = [0u8; 256];
+    let mut len = info.len() as libc::socklen_t;
+    // SAFETY: fd is a live socket; info and len outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(i64::from(if cfg!(target_endian = "big") {
+        info[6] & 15
+    } else {
+        info[6] >> 4
+    }))
+}
+
+fn after_connect(o: &Rec, fd: RawFd, saved: &Mutex<Option<i32>>) -> Result<()> {
+    let want = o.i("wscale");
+    if want != 0 || o.explicit("wscale") {
+        let got = rcv_wscale(fd).map_err(|e| anyhow!(os_text(e)))?;
+        if got != want {
+            bail!(
+                "desync: requested wscale={want}, negotiated {got}; peer/kernel window scaling unavailable or pre-SYN hook was not installed"
+            );
+        }
+        if let Some(size) = saved.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            setopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size / 2)
+                .map_err(|e| anyhow!("desync: restore initial receive buffer: {}", os_text(e)))?;
+        }
+    }
+    Ok(())
+}
+
+fn autottl(incoming: i32) -> i64 {
+    let initial = match incoming {
+        ..=64 => 64,
+        65..=128 => 128,
+        _ => 255,
+    };
+    i64::from((initial - incoming - 1).clamp(1, 32))
+}
+
+async fn dial(dial: &DialOptions, target: &TargetAddr, opts: Arc<Rec>) -> Result<ProxyStream> {
+    let saved = Arc::new(Mutex::new(None));
+    let inner = if dial.detour.is_some() {
+        Inner::Other(dial_tcp_stream(target, dial).await?)
+    } else {
+        let (o, s) = (Arc::clone(&opts), Arc::clone(&saved));
+        let hook = move |sock: &socket2::Socket, dst: SocketAddr| -> io::Result<()> {
+            pre_syn(&o, sock.as_raw_fd(), dst, &s).map_err(io::Error::other)
+        };
+        Inner::Tcp(dial_tcp_with_hook(target, dial, &hook).await?)
+    };
+    let Inner::Tcp(t) = &inner else {
+        if opts.i("wscale") != 0 || opts.explicit("wscale") {
+            bail!("desync: wscale requires owned TCP socket");
+        }
+        if !engine::wraps(&opts) {
+            return Ok(inner.into_stream());
+        }
+        if engine::needs_raw(&opts) {
+            bail!("tls_spoof: underlying conn is not *net.TCPConn");
+        }
+        let o = Arc::clone(&opts);
+        let planner: Planner =
+            Box::new(move |b, transform| engine::plan(&o, b, transform, false, 0, &mut os_rng));
+        return Ok(Box::new(FlightStream::new(inner, None, planner)));
+    };
+    after_connect(&opts, t.as_raw_fd(), &saved)?;
+    if !engine::wraps(&opts) {
+        return Ok(inner.into_stream());
+    }
+    let (peer, local) = (t.peer_addr()?, t.local_addr()?);
+    let session = if engine::needs_raw(&opts) {
+        Some(Session::new(t.as_raw_fd(), local, peer).map_err(|e| anyhow!(e))?)
+    } else {
+        None
+    };
+    let incoming = if engine::needs_ttl(&opts) {
+        observed_ttl(peer, local).await
+    } else {
+        0
+    };
+    let mut o = (*opts).clone();
+    if o.b("autottl") {
+        match observed_ttl(peer, local).await {
+            0 if o.i("ttl") == 0 => {
+                bail!("desync: autottl has no route observation and no fallback TTL")
+            }
+            0 => {}
+            seen => o.set("ttl", V::Int(autottl(seen))),
+        }
+    }
+    let raw = session.is_some();
+    let planner: Planner =
+        Box::new(move |b, transform| engine::plan(&o, b, transform, raw, incoming, &mut os_rng));
+    Ok(Box::new(FlightStream::new(inner, session, planner)))
+}
+
+impl Outbound for DesyncV1Outbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "desync"
+    }
+
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
+    fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+        Box::pin(dial(&self.dial, target, Arc::clone(&self.opts)))
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+        Box::pin(async move {
+            if self.dial.detour.is_some() {
+                return crate::direct::dial_udp_via_detour(target, &self.dial).await;
+            }
+            Ok(Box::new(bind_direct_udp(target, &self.dial)?) as Box<dyn PacketStream>)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: www.example.org\r\n\r\n";
+
+    fn outbound(strategy: serde_json::Value) -> Result<DesyncV1Outbound> {
+        let ob = OutboundConfig {
+            outbound_type: "desync".into(),
+            tag: "d".into(),
+            desync: Some(strategy),
+            ..Default::default()
+        };
+        DesyncV1Outbound::from_config(&ob, DialOptions::default())
+    }
+
+    async fn reads(strategy: serde_json::Value, flight: &[u8]) -> Vec<Vec<u8>> {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(l.local_addr().unwrap());
+        let ob = outbound(strategy).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut parts = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return parts;
+                }
+                parts.push(buf[..n].to_vec());
+            }
+        });
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(flight).await.unwrap();
+        c.shutdown().await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn split_sends_the_cut_after_the_delay() {
+        let parts = reads(
+            json!({"mode": "split", "split_pos": "1", "delay": "300ms"}),
+            REQUEST,
+        )
+        .await;
+        assert_eq!(parts, [b"G".to_vec(), REQUEST[1..].to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn http_mod_rewrites_the_host_header() {
+        let parts = reads(json!({"http_mod": "hcsmix"}), REQUEST).await;
+        assert_eq!(
+            parts.concat(),
+            b"GET / HTTP/1.1\r\nhOsT: www.example.org\r\n\r\n".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn tlsrec_splits_the_hello_into_two_records() {
+        let hello = awgm_desync::v2::fake::embedded("tls_google")
+            .unwrap()
+            .to_vec();
+        let got = reads(json!({"mode": "tlsrec", "tlsrec_pos": "10"}), &hello)
+            .await
+            .concat();
+        assert_eq!(got.len(), hello.len() + 5);
+        assert_eq!(&got[..3], &hello[..3]);
+        assert_eq!(&got[3..5], &5u16.to_be_bytes());
+        assert_eq!(&got[5..10], &hello[5..10]);
+        assert_eq!(&got[10..13], &hello[..3]);
+        let rest = u16::from_be_bytes([hello[3], hello[4]]) - 5;
+        assert_eq!(&got[13..15], &rest.to_be_bytes());
+        assert_eq!(&got[15..], &hello[10..]);
+    }
+
+    #[test]
+    fn an_invalid_strategy_is_refused_with_the_reference_text() {
+        let err = outbound(json!({"mode": "split", "delay": "2s"}))
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "delay must be 0..1s");
+    }
+
+    #[test]
+    fn autottl_estimates_the_hops_to_the_server() {
+        assert_eq!(autottl(60), 3);
+        assert_eq!(autottl(64), 1);
+        assert_eq!(autottl(20), 32);
+        assert_eq!(autottl(120), 7);
+        assert_eq!(autottl(65), 32);
+        assert_eq!(autottl(250), 4);
+        assert_eq!(autottl(255), 1);
+    }
+}

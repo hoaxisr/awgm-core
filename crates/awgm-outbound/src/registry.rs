@@ -15,8 +15,6 @@ use awgm_proto::traits::{
 
 use crate::anytls::AnytlsOutbound;
 use crate::block::BlockOutbound;
-#[cfg(feature = "desync")]
-use crate::desync::DesyncOutbound;
 use crate::direct::{
     DetourTarget, DialOptions, DirectOutbound, DomainResolverSlot, parse_duration_opt,
 };
@@ -66,8 +64,6 @@ pub struct OutboundRegistry {
     order: Vec<String>,
     history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>>,
     auto_groups: Vec<Arc<AutoGroupOutbound>>,
-    #[cfg(feature = "desync")]
-    desync_outbounds: Vec<Arc<DesyncOutbound>>,
     domain_resolver: DomainResolverSlot,
 }
 
@@ -92,8 +88,6 @@ impl OutboundRegistry {
             order,
             history: Arc::new(RwLock::new(HashMap::new())),
             auto_groups: Vec::new(),
-            #[cfg(feature = "desync")]
-            desync_outbounds: Vec::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
         })
     }
@@ -117,8 +111,6 @@ impl OutboundRegistry {
         let domain_resolver: DomainResolverSlot = Arc::new(RwLock::new(None));
         let mut order = Vec::with_capacity(cfg.outbounds.len() + cfg.endpoints.len());
         let mut auto_groups = Vec::new();
-        #[cfg(feature = "desync")]
-        let mut desync_outbounds = Vec::new();
 
         // Pass 1a: instantiate top-level sing-box 1.11+ endpoints (`wireguard`, `awg`, `masque`)
         for ep in &cfg.endpoints {
@@ -202,26 +194,6 @@ impl OutboundRegistry {
                 domain_strategy,
                 finalmask: None,
             };
-            #[cfg(feature = "desync")]
-            if ob.outbound_type == "desync" {
-                let fb_target = ob
-                    .desync_fallback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|tag| DetourTarget {
-                        tag: tag.to_string(),
-                        registry: Arc::clone(&map),
-                    });
-                let dob = Arc::new(DesyncOutbound::from_config_with_fallback(
-                    ob, dial_opts, fb_target,
-                )?);
-                desync_outbounds.push(Arc::clone(&dob));
-                map.write()
-                    .unwrap()
-                    .insert(ob.tag.clone(), dob as OutboundRef);
-                continue;
-            }
             let built = build_leaf_outbound(ob, dial_opts)?;
             if let Some(b) = built {
                 map.write().unwrap().insert(ob.tag.clone(), b);
@@ -286,8 +258,6 @@ impl OutboundRegistry {
             order,
             history,
             auto_groups,
-            #[cfg(feature = "desync")]
-            desync_outbounds,
             domain_resolver,
         }))
     }
@@ -304,10 +274,6 @@ impl OutboundRegistry {
     /// Starts periodic health-check tasks for all `urltest` and `fallback` groups
     /// and boots any adaptive `desync` `BackgroundLearner` worker pools.
     pub fn start_background_tasks(&self) -> Vec<JoinHandle<()>> {
-        #[cfg(feature = "desync")]
-        for d in &self.desync_outbounds {
-            d.ensure_learner_started();
-        }
         self.auto_groups
             .iter()
             .map(|g| g.spawn_background())
@@ -565,9 +531,11 @@ pub fn build_leaf_outbound(
             &ob.to_endpoint_config(),
             dial_opts,
         )?)),
-        #[cfg(feature = "desync")]
-        "desync" => Ok(Some(Arc::new(DesyncOutbound::from_config(ob, dial_opts)?))),
-        #[cfg(not(feature = "desync"))]
+        #[cfg(all(feature = "desync", target_os = "linux"))]
+        "desync" => Ok(Some(Arc::new(
+            crate::desync_v1::DesyncV1Outbound::from_config(ob, dial_opts)?,
+        ))),
+        #[cfg(not(all(feature = "desync", target_os = "linux")))]
         "desync" => bail!(
             "desync outbound '{}' is disabled in this 'lite' build of awgm-core",
             ob.tag

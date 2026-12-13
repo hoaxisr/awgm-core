@@ -19,11 +19,11 @@ use super::{Dialed, dial_once};
 use crate::direct::DialOptions;
 
 pub(super) struct Learning {
-    pub(super) learner: Learner,
+    pub(super) learner: Arc<Learner>,
     pub(super) candidates: Vec<Arc<Options>>,
 }
 
-fn partition(generation: u64) -> u64 {
+pub(super) fn partition(generation: u64) -> u64 {
     if generation == 0 {
         return 0;
     }

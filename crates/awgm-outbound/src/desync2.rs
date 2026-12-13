@@ -18,6 +18,7 @@ use awgm_desync::v2::options::{self, Options};
 use awgm_desync::v2::raw::{self, Session};
 use awgm_desync::v2::tcp::{self, Step};
 use awgm_desync::v2::udp;
+use awgm_desync::v2::udp_learn::UdpLearning;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -39,6 +40,14 @@ pub struct Desync2Outbound {
     opts: Arc<Options>,
     dial: DialOptions,
     learner: Option<Arc<Learning>>,
+    udp: Option<Arc<Learning>>,
+}
+
+fn learning(learner: Learner) -> Arc<Learning> {
+    Arc::new(Learning {
+        candidates: learner.catalog.iter().cloned().map(Arc::new).collect(),
+        learner: Arc::new(learner),
+    })
 }
 
 impl Desync2Outbound {
@@ -54,18 +63,16 @@ impl Desync2Outbound {
         if let Some(what) = tcp::unsupported(&o) {
             bail!("desync2: {what} is not supported by this build yet");
         }
-        let learner = (o.auto_tune == Some(true)).then(|| {
-            let learner = Learner::new(&o);
-            Arc::new(Learning {
-                candidates: learner.catalog.iter().cloned().map(Arc::new).collect(),
-                learner,
-            })
-        });
+        let tune = o.auto_tune == Some(true);
+        let learner = tune.then(|| learning(Learner::new(&o)));
+        let udp_on = o.adaptive.as_ref().and_then(|a| a.udp) != Some(false);
+        let udp = (tune && udp_on).then(|| learning(Learner::new_udp(&o)));
         Ok(Self {
             tag: ob.tag.clone(),
             opts: Arc::new(o),
             dial,
             learner,
+            udp,
         })
     }
 }
@@ -95,7 +102,7 @@ impl Outbound for Desync2Outbound {
     }
 
     fn on_network_change(&self) {
-        if let Some(l) = &self.learner {
+        for l in [&self.learner, &self.udp].into_iter().flatten() {
             l.learner.interface_updated();
         }
     }
@@ -109,10 +116,31 @@ impl Outbound for Desync2Outbound {
                 return crate::direct::dial_udp_via_detour(target, &self.dial).await;
             }
             let inner = bind_direct_udp(target, &self.dial)?;
+            let learning = match &self.udp {
+                Some(u) => {
+                    let logical = match target {
+                        TargetAddr::Domain(h, _) => Some((h.clone(), inner.resolve(target).await?)),
+                        TargetAddr::Ip(_) => None,
+                    };
+                    let generation = self
+                        .learner
+                        .as_ref()
+                        .map_or(0, |l| learn::partition(l.learner.route_generation()));
+                    let state = UdpLearning::new(
+                        Arc::clone(&u.learner),
+                        generation,
+                        logical,
+                        std::time::Instant::now(),
+                    );
+                    Some((Arc::clone(u), std::sync::Mutex::new(state)))
+                }
+                None => None,
+            };
             Ok(Box::new(Desync2Packets {
                 inner,
                 opts: Arc::clone(&self.opts),
                 counts: tokio::sync::Mutex::new(HashMap::new()),
+                learning,
             }) as Box<dyn PacketStream>)
         })
     }
@@ -539,6 +567,79 @@ struct Desync2Packets {
     inner: DirectPacketStream,
     opts: Arc<Options>,
     counts: tokio::sync::Mutex<HashMap<SocketAddr, u64>>,
+    learning: Option<(Arc<Learning>, std::sync::Mutex<UdpLearning>)>,
+}
+
+impl Desync2Packets {
+    fn learn(&self) -> Option<std::sync::MutexGuard<'_, UdpLearning>> {
+        self.learning
+            .as_ref()
+            .map(|(_, m)| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn send(&self, data: &[u8], sa: SocketAddr, opts: &Options) -> io::Result<usize> {
+        let sock = self
+            .inner
+            .socket(&sa)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+        let profiles = opts.profiles.as_deref().unwrap_or(&[]);
+        let mut counts = self.counts.lock().await;
+        if select_profile(profiles, "udp", sa.port(), "").is_none() {
+            return sock.send_to(data, sa).await;
+        }
+        if !counts.contains_key(&sa) && counts.len() >= MAX_DESTINATIONS {
+            return Err(io::Error::other(format!(
+                "desync: UDP destination limit ({MAX_DESTINATIONS}) reached"
+            )));
+        }
+        let count = counts.entry(sa).or_default();
+        *count += 1;
+        let count = *count;
+        let kind = udp::udp_payload_type(data);
+        let Some(p) = select_profile(profiles, "udp", sa.port(), kind) else {
+            return sock.send_to(data, sa).await;
+        };
+        let (first, last) = options::parse_out_range(&p.out_range).unwrap_or((1, 1));
+        if (count as i64) < first || (count as i64) > last {
+            return sock.send_to(data, sa).await;
+        }
+        let stages = matching_stages(p.stages.as_deref().unwrap_or(&[]), kind);
+        let (fakes, wire) = udp::plan(data, &stages).map_err(io::Error::other)?;
+        let v6 = sa.is_ipv6();
+        for fake in &fakes {
+            if let Some(mut l) = self.learn() {
+                l.fake(&fake.data, sa);
+            }
+            if fake.ttl == 0 {
+                send_fake(sock, sa, fake).await?;
+                continue;
+            }
+            let original = ttl_get(sock, v6)
+                .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
+            ttl_set(sock, v6, u32::from(fake.ttl))
+                .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
+            let sent = send_fake(sock, sa, fake).await;
+            let restored = ttl_set(sock, v6, original);
+            sent?;
+            restored.map_err(|e| io::Error::other(format!("desync: restore UDP TTL: {e}")))?;
+        }
+        if sock.send_to(&wire, sa).await? != wire.len() {
+            return Err(io::Error::other("desync: partial UDP datagram"));
+        }
+        Ok(data.len())
+    }
+}
+
+struct ReadGuard<'a>(&'a Desync2Packets, bool);
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if self.1
+            && let Some(mut l) = self.0.learn()
+        {
+            l.end_read(None, true, std::time::Instant::now());
+        }
+    }
 }
 
 fn ttl_get(sock: &UdpSocket, v6: bool) -> io::Result<u32> {
@@ -573,52 +674,20 @@ impl PacketStream for Desync2Packets {
         Box::pin(async move {
             let sa = self.inner.resolve(target).await?;
             let sa = SocketAddr::new(sa.ip().to_canonical(), sa.port());
-            let sock = self
-                .inner
-                .socket(&sa)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
-            let profiles = self.opts.profiles.as_deref().unwrap_or(&[]);
-            let mut counts = self.counts.lock().await;
-            if select_profile(profiles, "udp", sa.port(), "").is_none() {
-                return sock.send_to(data, sa).await;
-            }
-            if !counts.contains_key(&sa) && counts.len() >= MAX_DESTINATIONS {
-                return Err(io::Error::other(format!(
-                    "desync: UDP destination limit ({MAX_DESTINATIONS}) reached"
-                )));
-            }
-            let count = counts.entry(sa).or_default();
-            *count += 1;
-            let count = *count;
-            let kind = udp::udp_payload_type(data);
-            let Some(p) = select_profile(profiles, "udp", sa.port(), kind) else {
-                return sock.send_to(data, sa).await;
+            let Some((shared, _)) = &self.learning else {
+                return self.send(data, sa, &self.opts).await;
             };
-            let (first, last) = options::parse_out_range(&p.out_range).unwrap_or((1, 1));
-            if (count as i64) < first || (count as i64) > last {
-                return sock.send_to(data, sa).await;
+            let picked = self
+                .learn()
+                .map(|mut l| l.select(data, sa, std::time::Instant::now()));
+            let idx = picked.unwrap_or(Ok(0)).map_err(io::Error::other)?;
+            let opts = Arc::clone(&shared.candidates[idx]);
+            let res = self.send(data, sa, &opts).await;
+            if let Some(mut l) = self.learn() {
+                let ok = res.as_ref().is_ok_and(|n| *n == data.len());
+                l.sent(data, sa, ok, std::time::Instant::now());
             }
-            let stages = matching_stages(p.stages.as_deref().unwrap_or(&[]), kind);
-            let (fakes, wire) = udp::plan(data, &stages).map_err(io::Error::other)?;
-            let v6 = sa.is_ipv6();
-            for fake in &fakes {
-                if fake.ttl == 0 {
-                    send_fake(sock, sa, fake).await?;
-                    continue;
-                }
-                let original = ttl_get(sock, v6)
-                    .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
-                ttl_set(sock, v6, u32::from(fake.ttl))
-                    .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
-                let sent = send_fake(sock, sa, fake).await;
-                let restored = ttl_set(sock, v6, original);
-                sent?;
-                restored.map_err(|e| io::Error::other(format!("desync: restore UDP TTL: {e}")))?;
-            }
-            if sock.send_to(&wire, sa).await? != wire.len() {
-                return Err(io::Error::other("desync: partial UDP datagram"));
-            }
-            Ok(data.len())
+            res
         })
     }
 
@@ -626,7 +695,43 @@ impl PacketStream for Desync2Packets {
         &'a self,
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
-        self.inner.recv_from(buf)
+        Box::pin(async move {
+            if self.learning.is_none() {
+                return self.inner.recv_from(buf).await;
+            }
+            if let Some(mut l) = self.learn() {
+                l.begin_read(std::time::Instant::now());
+            }
+            let mut guard = ReadGuard(self, true);
+            let res = {
+                let recv = self.inner.recv_from(buf);
+                tokio::pin!(recv);
+                loop {
+                    let next = self.learn().and_then(|l| l.next_deadline());
+                    let Some(at) = next else { break recv.await };
+                    tokio::select! {
+                        r = &mut recv => break r,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                            if let Some(mut l) = self.learn() {
+                                l.tick(std::time::Instant::now());
+                            }
+                        }
+                    }
+                }
+            };
+            guard.1 = false;
+            if let Some(mut l) = self.learn() {
+                let now = std::time::Instant::now();
+                match &res {
+                    Ok((n, TargetAddr::Ip(from))) => {
+                        l.end_read(Some((&buf[..*n], *from)), false, now)
+                    }
+                    Ok(_) => l.end_read(None, false, now),
+                    Err(_) => l.end_read(None, true, now),
+                }
+            }
+            res
+        })
     }
 }
 
@@ -1111,5 +1216,111 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!server.is_finished());
         assert_eq!(score(&ob, &target, 1), Default::default());
+    }
+
+    fn udp_score(ob: &Desync2Outbound, target: &TargetAddr) -> (u64, u64, u64, String) {
+        let l = ob.udp.as_ref().unwrap();
+        let key = learn::keys_for_test(target);
+        let s = l.learner.state.lock().unwrap();
+        s.entries
+            .get(&key)
+            .and_then(|e| e.strategies.get(&l.learner.ids[0]))
+            .map_or((0, 0, 0, String::new()), |s| {
+                (s.success, s.verified, s.failure, s.last_reason.clone())
+            })
+    }
+
+    fn stun() -> Vec<u8> {
+        let mut p = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+        p.extend(1..=12u8);
+        p
+    }
+
+    async fn udp_server(reply: bool) -> SocketAddr {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = s.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = s.recv_from(&mut b).await else {
+                    return;
+                };
+                if reply && n == 20 && b[0..2] == [0, 1] {
+                    let mut r = b[..20].to_vec();
+                    r[0] = 1;
+                    r[1] = 1;
+                    let _ = s.send_to(&r, from).await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_stun_reply_verifies_the_udp_strategy() {
+        let ob = adaptive(json!({}));
+        let target = TargetAddr::Ip(udp_server(true).await);
+        let p = ob.dial_udp(&target).await.unwrap();
+        p.send_to(&stun(), &target).await.unwrap();
+        let mut b = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), p.recv_from(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 20);
+        assert_eq!(
+            udp_score(&ob, &target),
+            (1, 1, 0, "verified UDP transfer".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_udp_server_fails_the_strategy_after_the_timeout() {
+        let ob = adaptive(json!({"timeout": "1s"}));
+        let target = TargetAddr::Ip(udp_server(false).await);
+        let p = ob.dial_udp(&target).await.unwrap();
+        p.send_to(&stun(), &target).await.unwrap();
+        let mut b = [0u8; 64];
+        let r = tokio::time::timeout(Duration::from_millis(700), p.recv_from(&mut b)).await;
+        assert!(r.is_err());
+        assert_eq!(udp_score(&ob, &target), (0, 0, 0, String::new()));
+        p.send_to(&stun(), &target).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_millis(700), p.recv_from(&mut b)).await;
+        assert!(r.is_err());
+        assert_eq!(udp_score(&ob, &target).3, "");
+        let mut fresh = stun();
+        fresh[19] = 99;
+        p.send_to(&fresh, &target).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_millis(1500), p.recv_from(&mut b)).await;
+        assert!(r.is_err());
+        assert_eq!(
+            udp_score(&ob, &target),
+            (0, 0, 1, "UDP response timeout".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_request_shaped_fake_teaches_nothing() {
+        let ob = outbound(json!({"auto_tune": true, "profiles": [
+            {"network": "udp", "stages": [{"kind": "fake", "blob": "reasm_data"}]}
+        ]}))
+        .unwrap();
+        let target = TargetAddr::Ip(udp_server(true).await);
+        let p = ob.dial_udp(&target).await.unwrap();
+        p.send_to(&stun(), &target).await.unwrap();
+        let mut b = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), p.recv_from(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(udp_score(&ob, &target), (0, 0, 0, String::new()));
+    }
+
+    #[test]
+    fn udp_learning_follows_the_udp_switch() {
+        assert!(adaptive(json!({})).udp.is_some());
+        assert!(adaptive(json!({"udp": false})).udp.is_none());
+        let plain = outbound(json!({"preset": "split", "auto_tune": false})).unwrap();
+        assert!(plain.udp.is_none());
     }
 }

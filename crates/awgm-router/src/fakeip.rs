@@ -93,7 +93,7 @@ impl FakeIpPool {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match ip {
+        match crate::autolist::unwrap_v4_mapped(ip) {
             IpAddr::V4(v4) => self.v4_net.contains(&v4),
             IpAddr::V6(v6) => self.v6_net.contains(&v6),
         }
@@ -206,6 +206,7 @@ impl FakeIpPool {
     }
 
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
+        let ip = crate::autolist::unwrap_v4_mapped(ip);
         if !self.contains(ip) {
             return None;
         }
@@ -249,6 +250,9 @@ mod tests {
             pool.lookup_domain(IpAddr::V4(ip1)).as_deref(),
             Some("example.com")
         );
+        let mapped = IpAddr::V6(ip1.to_ipv6_mapped());
+        assert!(pool.contains(mapped));
+        assert_eq!(pool.lookup_domain(mapped).as_deref(), Some("example.com"));
 
         let ip6 = pool.allocate_v6("ipv6.test");
         assert!(pool.contains(IpAddr::V6(ip6)));

@@ -17,6 +17,7 @@ use quinn::{
     TransportConfig,
 };
 use tokio::sync::{Mutex, Notify, mpsc};
+use zeroize::Zeroizing;
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config_with_cid_len;
 use awgm_crypto::tls::{parse_ec_p256_private_key, parse_ec_p256_spki_pem, parse_pem_certificates};
@@ -44,6 +45,35 @@ use crate::transport::{
 const DEFAULT_CF_MASQUE_URI: &str = "https://cloudflareaccess.com";
 const DEFAULT_CF_MASQUE_SNI: &str = "consumer-masque.cloudflareclient.com";
 const DEFAULT_CF_MASQUE_PROTO: &str = "cf-connect-ip";
+const MAX_INBOUND_IP_PACKET_BYTES: usize = 9_216;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_TUNNEL_CHAN_CAP: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_TUNNEL_CHAN_CAP: usize = 256;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H3_STREAM_RECV_WINDOW: u32 = 256 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_STREAM_RECV_WINDOW: u32 = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H3_CONN_RECV_WINDOW: u32 = 512 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_CONN_RECV_WINDOW: u32 = 256 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H3_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_SEND_WINDOW: u64 = 512 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H3_DGRAM_BUF_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_DGRAM_BUF_BYTES: usize = 512 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H2_STREAM_WINDOW: u32 = 512 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H2_CONN_WINDOW: u32 = 1024 * 1024;
 const DEFAULT_MASQUE_IPV4: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 2);
 const DEFAULT_MASQUE_MTU: usize = 1280;
 pub(crate) const CF_QUIC_CID_LEN: usize = 20;
@@ -64,11 +94,17 @@ const MAX_MASQUE_CONNECTIONS: u8 = 8;
 const FRAG_TABLE_MAX_ENTRIES: usize = 1024;
 const FRAG_TABLE_TTL: Duration = Duration::from_secs(60);
 const MULTI_MEMBER_CHANNEL_CAP: usize = 256;
-const MASQUE_H3_TOTAL_DG_BUF_BYTES: usize = 2 * 1024 * 1024;
+const MASQUE_H3_TOTAL_DG_BUF_BYTES: usize = MASQUE_H3_DGRAM_BUF_BYTES;
+#[cfg(target_pointer_width = "64")]
 const MASQUE_H3_MIN_DG_BUF_BYTES: usize = 256 * 1024;
-const MASQUE_H3_TOTAL_CONN_RECV_WIN: u32 = 4 * 1024 * 1024;
-const MASQUE_H3_TOTAL_STREAM_RECV_WIN: u32 = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_MIN_DG_BUF_BYTES: usize = 64 * 1024;
+const MASQUE_H3_TOTAL_CONN_RECV_WIN: u32 = MASQUE_H2_CONN_WINDOW;
+const MASQUE_H3_TOTAL_STREAM_RECV_WIN: u32 = MASQUE_H2_STREAM_WINDOW;
+#[cfg(target_pointer_width = "64")]
 const MASQUE_H3_MIN_RECV_WIN: u32 = 256 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_H3_MIN_RECV_WIN: u32 = 64 * 1024;
 
 pub(crate) struct MasqueTargetState {
     pub(crate) server: TargetAddr,
@@ -90,7 +126,7 @@ pub(crate) struct MasqueInnerConfig {
     pub(crate) uri_port: u16,
     pub(crate) uri_path: String,
     pub(crate) protocol: String,
-    pub(crate) auth_header: Option<String>,
+    pub(crate) auth_header: Option<Zeroizing<String>>,
     pub(crate) extra_headers: Vec<(HeaderName, HeaderValue)>,
     pub(crate) keepalive: Duration,
     pub(crate) mtu: usize,
@@ -197,6 +233,7 @@ impl MasqueOutbound {
                     "connect-ip".to_string()
                 }
             });
+        validate_masque_protocol(&ep.tag, &protocol)?;
 
         let tls_sni = ep
             .tls
@@ -222,12 +259,8 @@ impl MasqueOutbound {
                     host.clone()
                 }
             });
-        // Strip IPv6 brackets once so both QUIC H3 (`connect_with`) and TLS H2 (`ServerName`)
-        // receive a valid DNS name or bare IP literal.
-        let sni = raw_sni
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
+        // Strip IPv6 brackets and validate once so both QUIC H3 and TLS H2 receive a valid SNI.
+        let sni = normalize_and_validate_sni(&ep.tag, &raw_sni, "SNI")?;
 
         let client_key: Option<P256SigningKey> = match ep
             .private_key
@@ -337,29 +370,55 @@ impl MasqueOutbound {
             pinned_spki,
         )?;
 
-        validate_http_extra_headers(&ep.extra_headers)
-            .map_err(|e| anyhow::anyhow!("masque '{}': {e}", ep.tag))?;
-        let mut extra_headers = Vec::new();
-        for (k, v) in &ep.extra_headers {
-            let k_ows = k.trim_matches(|c| c == ' ' || c == '\t');
-            let v_ows = v.trim_matches(|c| c == ' ' || c == '\t');
-            let name = HeaderName::from_bytes(k_ows.as_bytes())
-                .with_context(|| format!("masque '{}' invalid extra header '{k}'", ep.tag))?;
-            let val = HeaderValue::from_str(v_ows).with_context(|| {
-                format!("masque '{}' invalid extra header value for '{k}'", ep.tag)
-            })?;
-            extra_headers.push((name, val));
-        }
         let auth_header = match (
             ep.username.as_deref().unwrap_or(""),
             ep.password.as_deref().unwrap_or(""),
         ) {
             ("", "") => None,
             (u, p) => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-                Some(format!("Basic {encoded}"))
+                let creds = Zeroizing::new(format!("{u}:{p}"));
+                let encoded = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD.encode(creds.as_bytes()),
+                );
+                Some(Zeroizing::new(format!("Basic {}", encoded.as_str())))
             }
         };
+        validate_http_extra_headers(&ep.extra_headers)
+            .map_err(|e| anyhow::anyhow!("masque '{}': {e}", ep.tag))?;
+        let mut extra_headers = Vec::new();
+        for (k, v) in &ep.extra_headers {
+            let k_ows = k.trim_matches([' ', '\t']);
+            let v_ows = v.trim_matches([' ', '\t']);
+            let name = HeaderName::from_bytes(k_ows.as_bytes())
+                .with_context(|| format!("masque '{}' invalid extra header '{k}'", ep.tag))?;
+            if matches!(
+                name.as_str(),
+                "capsule-protocol" | "cf-connect-proto" | "pq-enabled"
+            ) {
+                bail!(
+                    "masque '{}' extra_headers cannot override protocol-managed header '{}'",
+                    ep.tag,
+                    name.as_str()
+                );
+            }
+            if auth_header.is_some() && name == http::header::AUTHORIZATION {
+                bail!(
+                    "masque '{}' extra_headers cannot duplicate 'authorization' when username/password is configured",
+                    ep.tag
+                );
+            }
+            if extra_headers.iter().any(|(existing, _)| existing == name) {
+                bail!(
+                    "masque '{}' extra_headers contains duplicate header '{}'",
+                    ep.tag,
+                    name.as_str()
+                );
+            }
+            let val = HeaderValue::from_str(v_ows).with_context(|| {
+                format!("masque '{}' invalid extra header value for '{k}'", ep.tag)
+            })?;
+            extra_headers.push((name, val));
+        }
 
         let mut local_v4 = None;
         let mut local_v6 = None;
@@ -388,25 +447,24 @@ impl MasqueOutbound {
         }
 
         let initial_packet_size = ep.initial_packet_size.unwrap_or(0);
-        // Apply `initial_packet_size` MTU clamp whenever H3 is possible (including H2 -> H3
-        // live `swap_endpoint` when no detour is configured) so `VirtualIpStack` never emits
-        // packets exceeding QUIC `max_datagram_size`.
+        // Always clamp tunnel MTU to QUIC's effective max datagram payload whenever H3 is possible
+        // (including H2 -> H3 live `swap_endpoint` when no detour is configured) so `VirtualIpStack`
+        // never emits full-MSS TCP segments exceeding QUIC `max_datagram_size` (smoltcp lacks TCP PMTUD).
         let h3_possible = !use_h2 || dial_opts.detour.is_none();
+        let h3_quic_udp_cap = if initial_packet_size > 0 {
+            initial_packet_size.clamp(1200, 1500) as usize
+        } else {
+            1452
+        };
+        let h3_max_fit = h3_quic_udp_cap.saturating_sub(80).clamp(576, 1440);
         let default_mtu = if h3_possible && initial_packet_size > 0 {
-            (initial_packet_size as usize)
-                .saturating_sub(80)
-                .clamp(576, 1440) as u32
+            h3_max_fit as u32
         } else {
             DEFAULT_MASQUE_MTU as u32
         };
         let mut mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
-        if h3_possible && initial_packet_size > 0 {
-            let max_fit = (initial_packet_size as usize)
-                .saturating_sub(80)
-                .clamp(576, 1440);
-            if mtu > max_fit {
-                mtu = max_fit;
-            }
+        if h3_possible && mtu > h3_max_fit {
+            mtu = h3_max_fit;
         }
         let raw_keepalive = parse_duration_opt(ep.keepalive.as_deref(), Duration::from_secs(30));
         let keepalive = if raw_keepalive.is_zero() {
@@ -480,8 +538,8 @@ impl MasqueOutbound {
             return Ok(Arc::clone(rt));
         }
 
-        let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
-        let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(1024);
+        let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(MASQUE_TUNNEL_CHAN_CAP);
+        let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(MASQUE_TUNNEL_CHAN_CAP);
         let l3_hub = L3Hub::new(self.ip_cfg.clone(), tx_to_tunnel.clone());
         let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub));
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
@@ -601,14 +659,7 @@ impl Outbound for MasqueOutbound {
             bail!("masque '{}': swap endpoint is required", self.cfg.tag);
         }
         let (host, port) = split_host_port_default(ep_raw, 0)?;
-        if host.is_empty()
-            || host.len() > 255
-            || host.bytes().any(|b| {
-                b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\' || b == b'[' || b == b']'
-            })
-        {
-            bail!("masque '{}': invalid swap endpoint host", self.cfg.tag);
-        }
+        validate_masque_host(&self.cfg.tag, &host, "swap endpoint host")?;
         if port == 0 {
             bail!(
                 "masque '{}': swap endpoint '{ep_raw}' requires port 1..65535",
@@ -660,19 +711,7 @@ impl Outbound for MasqueOutbound {
         }
 
         let new_sni = match spec.sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => {
-                let clean = s.trim_start_matches('[').trim_end_matches(']');
-                if clean.is_empty()
-                    || clean.len() > 255
-                    || clean
-                        .bytes()
-                        .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
-                    || rustls::pki_types::ServerName::try_from(clean.to_string()).is_err()
-                {
-                    bail!("masque '{}': invalid swap SNI '{s}'", self.cfg.tag);
-                }
-                clean.to_string()
-            }
+            Some(s) => normalize_and_validate_sni(&self.cfg.tag, s, "swap SNI")?,
             None => prev.sni.clone(),
         };
 
@@ -740,41 +779,108 @@ impl Outbound for MasqueOutbound {
     }
 }
 
+fn validate_masque_host(tag: &str, host: &str, label: &str) -> Result<()> {
+    if host.is_empty()
+        || host.len() > 255
+        || host
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'/' || b == b'\\' || b == b'[' || b == b']')
+    {
+        bail!("masque '{tag}': invalid {label}");
+    }
+    Ok(())
+}
+
 fn resolve_masque_server(ep: &EndpointConfig, use_h2: bool) -> Result<(String, u16)> {
     let default_port = ep.server_port.unwrap_or(443);
-    if let Some(s) = ep
+    let (host, port) = if let Some(s) = ep
         .server
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return split_host_port_default(s, default_port);
-    }
-    if let Some(raw) = ep
+        split_host_port_default(s, default_port)?
+    } else if let Some(raw) = ep
         .endpoint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return split_host_port_default(raw, default_port);
-    }
-    let candidates: &[Option<&str>] = if use_h2 {
-        &[
-            ep.endpoint_h2_v4.as_deref(),
-            ep.endpoint_h2_v6.as_deref(),
-            ep.endpoint_v4.as_deref(),
-            ep.endpoint_v6.as_deref(),
-        ]
+        split_host_port_default(raw, default_port)?
     } else {
-        &[ep.endpoint_v4.as_deref(), ep.endpoint_v6.as_deref()]
-    };
-    for cand in candidates.iter().flatten() {
-        let t = cand.trim();
-        if !t.is_empty() {
-            return split_host_port_default(t, default_port);
+        let candidates: &[Option<&str>] = if use_h2 {
+            &[
+                ep.endpoint_h2_v4.as_deref(),
+                ep.endpoint_h2_v6.as_deref(),
+                ep.endpoint_v4.as_deref(),
+                ep.endpoint_v6.as_deref(),
+            ]
+        } else {
+            &[ep.endpoint_v4.as_deref(), ep.endpoint_v6.as_deref()]
+        };
+        let mut found = None;
+        for cand in candidates.iter().flatten() {
+            let t = cand.trim();
+            if !t.is_empty() {
+                found = Some(split_host_port_default(t, default_port)?);
+                break;
+            }
         }
+        found.ok_or_else(|| anyhow::anyhow!("masque '{}' missing server / endpoint", ep.tag))?
+    };
+    validate_masque_host(&ep.tag, &host, "server host")?;
+    Ok((host, port))
+}
+
+fn validate_masque_protocol(tag: &str, protocol: &str) -> Result<()> {
+    let is_http_tchar = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    };
+    if protocol.is_empty() || protocol.len() > 128 || !protocol.bytes().all(is_http_tchar) {
+        bail!("masque '{tag}': invalid protocol token '{protocol}'");
     }
-    bail!("masque '{}' missing server / endpoint", ep.tag)
+    Ok(())
+}
+
+fn normalize_and_validate_sni(tag: &str, raw: &str, label: &str) -> Result<String> {
+    let clean = if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("masque '{tag}': invalid {label} '{raw}'");
+        }
+        inner
+    } else {
+        if raw.contains(['[', ']']) {
+            bail!("masque '{tag}': invalid {label} '{raw}'");
+        }
+        raw
+    };
+    if clean.is_empty()
+        || clean.len() > 255
+        || clean
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'/' || b == b'\\')
+        || rustls::pki_types::ServerName::try_from(clean.to_string()).is_err()
+    {
+        bail!("masque '{tag}': invalid {label} '{raw}'");
+    }
+    Ok(clean.to_string())
 }
 
 fn format_authority_host(host: &str) -> String {
@@ -804,7 +910,14 @@ fn parse_https_uri(raw: &str) -> Result<(String, u16, String)> {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
+    if authority.contains('@') {
+        bail!("MASQUE connect_uri must not contain userinfo '@'");
+    }
     let (host, port) = split_host_port_default(authority, 443)?;
+    if host.contains(['[', ']']) {
+        bail!("MASQUE connect_uri contains malformed brackets in host '{host}'");
+    }
+    let _ = build_normalized_masque_h2_uri(&host, port, &path)?;
     Ok((host, port, path))
 }
 
@@ -865,6 +978,14 @@ impl Drop for AbortVecGuard {
 /// Scales QUIC datagram buffer and connection/stream receive windows across `N + 1` slots
 /// when parallel multiplexing (`masque_connections > 1`) is enabled, keeping router memory bounded
 /// while reserving headroom for a draining/reconnecting session.
+pub(crate) fn h3_connection_send_window(connections: u8) -> u64 {
+    let n = u64::from(connections.clamp(1, MAX_MASQUE_CONNECTIONS));
+    if n <= 1 {
+        return MASQUE_H3_SEND_WINDOW;
+    }
+    (MASQUE_H3_SEND_WINDOW / (n + 1)).max(u64::from(MASQUE_H3_MIN_RECV_WIN))
+}
+
 pub(crate) fn h3_connection_memory_budget(connections: u8) -> (usize, u32, u32) {
     let n = connections.clamp(1, MAX_MASQUE_CONNECTIONS);
     if n <= 1 {
@@ -1488,13 +1609,15 @@ async fn connect_masque_h3_once(
     if !cfg.keepalive.is_zero() {
         transport.keep_alive_interval(Some(cfg.keepalive));
     }
-    let (dg_buf, conn_win, stream_win) = h3_connection_memory_budget(cfg.masque_connections);
+    let (dg_buf, _, _) = h3_connection_memory_budget(cfg.masque_connections);
+    let send_win = h3_connection_send_window(cfg.masque_connections);
+    transport.max_concurrent_bidi_streams(0u32.into());
+    transport.max_concurrent_uni_streams(16u32.into());
+    transport.stream_receive_window(MASQUE_H3_STREAM_RECV_WINDOW.into());
+    transport.receive_window(MASQUE_H3_CONN_RECV_WINDOW.into());
+    transport.send_window(send_win);
     transport.datagram_receive_buffer_size(Some(dg_buf));
     transport.datagram_send_buffer_size(dg_buf);
-    if cfg.masque_connections > 1 {
-        transport.receive_window(quinn::VarInt::from_u32(conn_win));
-        transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
-    }
     if cfg.initial_packet_size > 0 {
         transport.initial_mtu(cfg.initial_packet_size.clamp(1200, 1500));
         transport.mtu_discovery_config(None);
@@ -1549,6 +1672,12 @@ async fn connect_masque_h3_once(
     )
     .await
     .context("masque H3 server SETTINGS timeout")??;
+    if conn.max_datagram_size().is_none() {
+        bail!(
+            "masque '{}' H3 server did not negotiate QUIC max_datagram_frame_size (RFC 9297)",
+            cfg.tag
+        );
+    }
     if !srv_settings.h3_datagram {
         bail!(
             "masque '{}' H3 server did not advertise SETTINGS_H3_DATAGRAM=1 (RFC 9297)",
@@ -1671,7 +1800,8 @@ async fn run_masque_h3_session(
     // Hoist network-change waiter outside the hot per-packet loop (zero Notify mutex churn per packet).
     let net_wait = wait_for_network_change(cfg, seen_epoch);
     tokio::pin!(net_wait);
-    let mut ctrl_buf = [0u8; 1024];
+    let mut ctrl_buf = [0u8; 2048];
+    let mut req_parser = H3ReqStreamCapsuleParser::default();
     loop {
         tokio::select! {
             _ = &mut net_wait => {
@@ -1692,13 +1822,98 @@ async fn run_masque_h3_session(
             ctrl_res = h3.req_recv.read(&mut ctrl_buf) => {
                 match ctrl_res {
                     Ok(Some(0)) | Ok(None) => bail!("masque H3 CONNECT-IP stream closed by server"),
-                    Ok(Some(_)) => {
-                        // Control capsules (ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT) drained cleanly
+                    Ok(Some(n)) => {
+                        req_parser.feed(&ctrl_buf[..n], |ip_pkt| {
+                            inbound_disp.dispatch(ip_pkt);
+                        })?;
                     }
                     Err(e) => return Err(e).context("masque H3 CONNECT-IP stream read error"),
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct H3ReqStreamCapsuleParser {
+    hdr_buf: BytesMut,
+    active_frame: Option<(bool, u64)>,
+    capsule_buf: BytesMut,
+}
+
+impl H3ReqStreamCapsuleParser {
+    fn feed(&mut self, mut chunk: &[u8], mut on_ip: impl FnMut(Vec<u8>)) -> Result<()> {
+        while !chunk.is_empty() {
+            if let Some((is_data, rem)) = self.active_frame.as_mut() {
+                let take = (*rem).min(chunk.len() as u64) as usize;
+                if *is_data {
+                    self.capsule_buf.extend_from_slice(&chunk[..take]);
+                    while let Some((ctype, payload)) = try_pop_capsule(&mut self.capsule_buf)? {
+                        if ctype == CAPSULE_DATAGRAM
+                            && let Some(ip_pkt) = decode_h2_datagram_capsule_payload(&payload, true)
+                        {
+                            on_ip(ip_pkt);
+                        }
+                    }
+                    if self.capsule_buf.len() > MAX_CAPSULE_PAYLOAD + 32 {
+                        bail!("masque H3 capsule buffer overflow");
+                    }
+                }
+                *rem -= take as u64;
+                chunk = &chunk[take..];
+                if *rem == 0 {
+                    self.active_frame = None;
+                }
+                continue;
+            }
+            if self.hdr_buf.is_empty() {
+                self.hdr_buf.extend_from_slice(&chunk[..1]);
+                chunk = &chunk[1..];
+            }
+            let n1 = 1usize << (self.hdr_buf[0] >> 6);
+            if self.hdr_buf.len() < n1 {
+                let need = (n1 - self.hdr_buf.len()).min(chunk.len());
+                self.hdr_buf.extend_from_slice(&chunk[..need]);
+                chunk = &chunk[need..];
+                if self.hdr_buf.len() < n1 {
+                    break;
+                }
+            }
+            if self.hdr_buf.len() == n1 {
+                if chunk.is_empty() {
+                    break;
+                }
+                self.hdr_buf.extend_from_slice(&chunk[..1]);
+                chunk = &chunk[1..];
+            }
+            let n2 = 1usize << (self.hdr_buf[n1] >> 6);
+            let hdr_total = n1 + n2;
+            if self.hdr_buf.len() < hdr_total {
+                let need = (hdr_total - self.hdr_buf.len()).min(chunk.len());
+                self.hdr_buf.extend_from_slice(&chunk[..need]);
+                chunk = &chunk[need..];
+                if self.hdr_buf.len() < hdr_total {
+                    break;
+                }
+            }
+            let Some((ftype, got_n1)) = decode_quic_varint(&self.hdr_buf) else {
+                bail!("malformed H3 frame type varint on CONNECT-IP stream");
+            };
+            let Some((flen, _)) = decode_quic_varint(&self.hdr_buf[got_n1..]) else {
+                bail!("malformed H3 frame length varint on CONNECT-IP stream");
+            };
+            self.hdr_buf.clear();
+            if matches!(
+                ftype,
+                0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d
+            ) {
+                bail!("masque H3 unexpected frame type 0x{ftype:x} on CONNECT-IP stream");
+            }
+            if flen > 0 {
+                self.active_frame = Some((ftype == 0x00, flen));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1764,7 +1979,12 @@ fn build_pmtud_icmp_for_oversized(orig_pkt: &[u8], next_hop_mtu: u16) -> Option<
                 return None;
             }
             let ihl = ((orig_pkt[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || orig_pkt.len() < ihl + 8 || orig_pkt[9] == 1 {
+            let frag_offset = u16::from_be_bytes([orig_pkt[6], orig_pkt[7]]) & 0x1fff;
+            if ihl < 20
+                || orig_pkt.len() < ihl + 8
+                || frag_offset != 0
+                || (orig_pkt[9] == 1 && matches!(orig_pkt[ihl], 3 | 4 | 5 | 11 | 12))
+            {
                 return None;
             }
             let quoted_len = (ihl + 8).min(orig_pkt.len());
@@ -1790,7 +2010,7 @@ fn build_pmtud_icmp_for_oversized(orig_pkt: &[u8], next_hop_mtu: u16) -> Option<
             Some(out)
         }
         6 => {
-            if orig_pkt.len() < 48 || orig_pkt[6] == 58 {
+            if orig_pkt.len() < 48 || (orig_pkt[6] == 58 && orig_pkt[40] < 128) {
                 return None;
             }
             let quoted_len = orig_pkt.len().min(1280 - 40 - 8);
@@ -1851,7 +2071,7 @@ fn decode_h3_ip_datagram(dg: &[u8], expected_qsid: u64) -> Option<Vec<u8>> {
         return None;
     }
     let ip = &dg[n1 + n2..];
-    if is_plausible_ip_packet(ip) {
+    if ip.len() <= MAX_INBOUND_IP_PACKET_BYTES && is_plausible_ip_packet(ip) {
         Some(ip.to_vec())
     } else {
         None
@@ -1943,6 +2163,10 @@ async fn connect_masque_h2(
             );
         }
     }
+    let has_custom_ua = cfg
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k == http::header::USER_AGENT);
     let mut req_builder = if is_cf_h2 {
         // Cloudflare WARP H2 mode (`usque` / `connectip/client_h2.go`):
         // authority-form CONNECT with `cf-connect-proto: cf-connect-ip`, `pq-enabled: false`
@@ -1956,7 +2180,6 @@ async fn connect_masque_h2(
             .uri(uri)
             .header("cf-connect-proto", DEFAULT_CF_MASQUE_PROTO)
             .header("pq-enabled", "false")
-            .header("user-agent", "")
     } else {
         // Standard RFC 9484 Extended CONNECT over HTTP/2 using normalized lowercase scheme & bracketed IPv6
         let uri = build_normalized_masque_h2_uri(&cfg.uri_host, cfg.uri_port, &cfg.uri_path)?;
@@ -1965,8 +2188,10 @@ async fn connect_masque_h2(
             .uri(uri)
             .extension(h2::ext::Protocol::from(cfg.protocol.as_str()))
             .header("capsule-protocol", "?1")
-            .header("user-agent", "")
     };
+    if !has_custom_ua {
+        req_builder = req_builder.header("user-agent", "");
+    }
 
     if let Some(auth) = &cfg.auth_header {
         req_builder = req_builder.header("authorization", auth.as_str());
@@ -2135,7 +2360,7 @@ fn decode_h2_datagram_capsule_payload(payload: &[u8], with_context_id: bool) -> 
     } else {
         payload
     };
-    is_plausible_ip_packet(ip).then(|| ip.to_vec())
+    (ip.len() <= MAX_INBOUND_IP_PACKET_BYTES && is_plausible_ip_packet(ip)).then(|| ip.to_vec())
 }
 
 /// Pops one complete RFC 9297 Capsule `(type, payload)` from `buf`, returning `Ok(None)` if
@@ -2238,9 +2463,22 @@ pub(crate) fn parse_h3_server_settings(payload: &[u8]) -> Result<H3ServerSetting
         };
         pos += n2;
         match id {
-            H3_SETTING_ENABLE_CONNECT_PROTOCOL => out.enable_connect_protocol = val == 1,
-            H3_SETTING_H3_DATAGRAM | H3_SETTING_H3_DATAGRAM_DRAFT00 if val == 1 => {
-                out.h3_datagram = true;
+            0x00 | 0x02..=0x05 => {
+                bail!("masque H3 server sent reserved HTTP/2 SETTINGS identifier 0x{id:x}");
+            }
+            H3_SETTING_ENABLE_CONNECT_PROTOCOL => {
+                if val > 1 {
+                    bail!("masque H3 invalid SETTINGS_ENABLE_CONNECT_PROTOCOL value {val}");
+                }
+                out.enable_connect_protocol = val == 1;
+            }
+            H3_SETTING_H3_DATAGRAM | H3_SETTING_H3_DATAGRAM_DRAFT00 => {
+                if val > 1 {
+                    bail!("masque H3 invalid SETTINGS_H3_DATAGRAM value {val}");
+                }
+                if val == 1 {
+                    out.h3_datagram = true;
+                }
             }
             _ => {}
         }
@@ -2252,48 +2490,82 @@ async fn await_h3_server_settings(
     conn: &Connection,
     bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<H3ServerSettings> {
-    for _ in 0..16 {
-        let mut uni = conn
-            .accept_uni()
-            .await
-            .context("masque H3 connection closed before server SETTINGS")?;
-        let stype = read_quic_varint_async(&mut uni)
-            .await
-            .context("masque H3 failed reading server uni stream type")?;
-        if stype == H3_STREAM_TYPE_CONTROL {
-            let ftype = read_quic_varint_async(&mut uni)
-                .await
-                .context("masque H3 failed reading control frame type")?;
-            let flen = read_quic_varint_async(&mut uni)
-                .await
-                .context("masque H3 failed reading control frame length")?;
-            if ftype != H3_FRAME_SETTINGS {
-                bail!(
-                    "masque H3 server control stream first frame is 0x{ftype:x}, expected SETTINGS (0x04)"
-                );
-            }
-            if flen > 16_384 {
-                bail!("masque H3 server SETTINGS frame too large ({flen})");
-            }
-            let mut body = vec![0u8; flen as usize];
-            tokio::io::AsyncReadExt::read_exact(&mut uni, &mut body)
-                .await
-                .context("masque H3 server SETTINGS frame truncated")?;
-            let settings = parse_h3_server_settings(&body)?;
-            // Keep the server control stream open & draining for the connection lifetime (RFC 9114 §6.2.1).
-            bg_tasks.push(tokio::spawn(async move {
-                let mut sink = [0u8; 512];
-                while let Ok(Some(_)) = uni.read(&mut sink).await {}
-            }));
-            return Ok(settings);
+    const MAX_INITIAL_UNI_STREAMS: usize = 16;
+    let (res_tx, mut res_rx) =
+        mpsc::channel::<Option<Result<H3ServerSettings>>>(MAX_INITIAL_UNI_STREAMS);
+    let mut accepted = 0usize;
+    let mut non_control_done = 0usize;
+
+    loop {
+        if non_control_done >= MAX_INITIAL_UNI_STREAMS {
+            bail!(
+                "masque H3 server did not open control stream within {MAX_INITIAL_UNI_STREAMS} unidirectional streams"
+            );
         }
-        // Drain QPACK encoder/decoder or GREASE unidirectional streams without blocking control setup.
-        bg_tasks.push(tokio::spawn(async move {
-            let mut sink = [0u8; 512];
-            while let Ok(Some(_)) = uni.read(&mut sink).await {}
-        }));
+        tokio::select! {
+            msg = res_rx.recv() => match msg {
+                Some(Some(res)) => return res,
+                Some(None) => {
+                    non_control_done += 1;
+                }
+                None => {
+                    bail!("masque H3 server did not open control stream");
+                }
+            },
+            uni_res = conn.accept_uni(), if accepted < MAX_INITIAL_UNI_STREAMS => {
+                let mut uni = uni_res
+                    .context("masque H3 connection closed before server SETTINGS")?;
+                accepted += 1;
+                let tx = res_tx.clone();
+                bg_tasks.push(tokio::spawn(async move {
+                    // RFC 9114 §6.2: tolerate unidirectional streams closed/reset before stream type header.
+                    let Ok(stype) = read_quic_varint_async(&mut uni).await else {
+                        let _ = tx.send(None).await;
+                        return;
+                    };
+                    if stype == H3_STREAM_TYPE_CONTROL {
+                        let parsed = async {
+                            let ftype = read_quic_varint_async(&mut uni)
+                                .await
+                                .context("masque H3 failed reading control frame type")?;
+                            let flen = read_quic_varint_async(&mut uni)
+                                .await
+                                .context("masque H3 failed reading control frame length")?;
+                            if ftype != H3_FRAME_SETTINGS {
+                                bail!(
+                                    "masque H3 server control stream first frame is 0x{ftype:x}, expected SETTINGS (0x04)"
+                                );
+                            }
+                            if flen > 16_384 {
+                                bail!("masque H3 server SETTINGS frame too large ({flen})");
+                            }
+                            let mut body = vec![0u8; flen as usize];
+                            tokio::io::AsyncReadExt::read_exact(&mut uni, &mut body)
+                                .await
+                                .context("masque H3 server SETTINGS frame truncated")?;
+                            parse_h3_server_settings(&body)
+                        }
+                        .await;
+                        let keep_draining = parsed.is_ok();
+                        let _ = tx.send(Some(parsed)).await;
+                        if keep_draining {
+                            // Keep the server control stream open & draining for the connection lifetime (RFC 9114 §6.2.1).
+                            let mut sink = [0u8; 512];
+                            while let Ok(Some(_)) = uni.read(&mut sink).await {}
+                        }
+                    } else {
+                        let _ = tx.send(None).await;
+                        // Drain QPACK encoder/decoder or GREASE unidirectional streams without blocking control setup.
+                        let mut sink = [0u8; 512];
+                        while let Ok(Some(_)) = uni.read(&mut sink).await {}
+                    }
+                }));
+            }
+            _ = conn.closed(), if accepted >= MAX_INITIAL_UNI_STREAMS => {
+                bail!("masque H3 connection closed before server SETTINGS");
+            }
+        }
     }
-    bail!("masque H3 server did not open control stream within 16 unidirectional streams")
 }
 
 fn build_h3_masque_settings() -> Vec<u8> {
@@ -2340,8 +2612,8 @@ pub(crate) fn qpack_push_literal_header(out: &mut Vec<u8>, name_lower: &str, val
     out.extend_from_slice(value.as_bytes());
 }
 
-fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
-    let mut qpack = Vec::with_capacity(192);
+fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Zeroizing<Vec<u8>> {
+    let mut qpack = Zeroizing::new(Vec::with_capacity(192));
     // QPACK Encoded Field Section Prefix: Required Insert Count = 0, Delta Base = 0
     qpack.push(0x00);
     qpack.push(0x00);
@@ -2368,11 +2640,17 @@ fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
     qpack_push_literal_header(&mut qpack, ":protocol", &cfg.protocol);
     // capsule-protocol: ?1 (RFC 9297 §3.4)
     qpack_push_literal_header(&mut qpack, "capsule-protocol", "?1");
-    // user-agent: "" (matching usque)
-    qpack_push_literal_header(&mut qpack, "user-agent", "");
+    // user-agent: "" (matching usque), unless explicitly provided in extra_headers
+    if !cfg
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k == http::header::USER_AGENT)
+    {
+        qpack_push_literal_header(&mut qpack, "user-agent", "");
+    }
 
     if let Some(auth) = &cfg.auth_header {
-        qpack_push_literal_header(&mut qpack, "authorization", auth);
+        qpack_push_literal_header(&mut qpack, "authorization", auth.as_str());
     }
     for (k, v) in &cfg.extra_headers {
         if let Ok(vs) = v.to_str() {
@@ -2380,7 +2658,7 @@ fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
         }
     }
 
-    let mut frame = Vec::with_capacity(qpack.len() + 8);
+    let mut frame = Zeroizing::new(Vec::with_capacity(qpack.len() + 8));
     push_quic_varint(&mut frame, H3_FRAME_HEADERS);
     push_quic_varint(&mut frame, qpack.len() as u64);
     frame.extend_from_slice(&qpack);
@@ -2390,10 +2668,22 @@ fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
 pub(crate) async fn read_h3_response_status<R: tokio::io::AsyncRead + Unpin>(
     recv: &mut R,
 ) -> Result<u16> {
+    const MAX_H3_RESPONSE_FRAMES: usize = 32;
     let mut interim_count = 0usize;
+    let mut total_frames = 0usize;
     loop {
         let ftype = read_quic_varint_async(recv).await?;
         let flen = read_quic_varint_async(recv).await?;
+        total_frames += 1;
+        if total_frames > MAX_H3_RESPONSE_FRAMES {
+            bail!("masque H3 too many frames before response HEADERS");
+        }
+        if matches!(
+            ftype,
+            0x00 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d
+        ) {
+            bail!("masque H3 unexpected frame type 0x{ftype:x} before response HEADERS");
+        }
         if flen > 32_768 {
             bail!("masque H3 response frame too large ({flen})");
         }

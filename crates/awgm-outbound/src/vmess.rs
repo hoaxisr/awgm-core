@@ -268,10 +268,19 @@ fn decode_vmess_addr_slice(buf: &[u8]) -> Result<(TargetAddr, usize)> {
                 bail!("VMess domain length truncated");
             }
             let dlen = buf[3] as usize;
+            if dlen == 0 {
+                bail!("VMess domain is empty");
+            }
             if buf.len() < 4 + dlen {
                 bail!("VMess domain bytes truncated");
             }
-            let host = std::str::from_utf8(&buf[4..4 + dlen])
+            let raw_host = &buf[4..4 + dlen];
+            if raw_host.iter().any(|&b| {
+                b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'%')
+            }) {
+                bail!("VMess domain contains invalid characters");
+            }
+            let host = std::str::from_utf8(raw_host)
                 .context("VMess domain invalid UTF-8")?
                 .to_string();
             Ok((TargetAddr::Domain(host, port), 4 + dlen))
@@ -666,6 +675,17 @@ impl ChunkEncoder {
         }
     }
 
+    fn max_plaintext_len(&self) -> usize {
+        let overhead = if self.cipher.is_some() {
+            AEAD_TAG_LEN
+        } else {
+            0
+        };
+        VMESS_MAX_WIRE_CHUNK
+            .saturating_sub(overhead)
+            .saturating_sub(self.size_codec.max_padding_len())
+    }
+
     fn encode_chunk(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
         if self.cipher.is_some() && self.count > u32::from(u16::MAX) {
             bail!("VMess AEAD TX chunk nonce counter exhausted (65536 chunks)");
@@ -805,6 +825,7 @@ enum VmessReadPhase {
     },
     RawPassthrough,
     Eof,
+    Failed,
 }
 
 struct VmessTcpStream {
@@ -823,6 +844,7 @@ struct VmessTcpStream {
     write_buf: Vec<u8>,
     write_pos: usize,
     eof_sent: bool,
+    write_failed: bool,
 }
 
 impl VmessTcpStream {
@@ -867,7 +889,14 @@ impl VmessTcpStream {
             write_buf: req_prefix,
             write_pos: 0,
             eof_sent: false,
+            write_failed: false,
         }
+    }
+
+    fn mark_write_failed(&mut self) {
+        self.write_failed = true;
+        self.write_buf = Vec::new();
+        self.write_pos = 0;
     }
 }
 
@@ -887,8 +916,10 @@ impl AsyncRead for VmessTcpStream {
         macro_rules! fail_or_defer {
             ($err:expr) => {{
                 let err: io::Error = $err;
-                this.chunk_buf.clear();
-                this.read_phase = VmessReadPhase::Eof;
+                this.chunk_buf = Vec::new();
+                this.resp_key.zeroize();
+                this.resp_iv.zeroize();
+                this.read_phase = VmessReadPhase::Failed;
                 if buf.filled().len() > start_filled {
                     this.pending_err = Some(err);
                     return Poll::Ready(Ok(()));
@@ -925,6 +956,12 @@ impl AsyncRead for VmessTcpStream {
             }
             match &mut this.read_phase {
                 VmessReadPhase::Eof => return Poll::Ready(Ok(())),
+                VmessReadPhase::Failed => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "VMess TCP read stream failed",
+                    )));
+                }
                 VmessReadPhase::RawPassthrough => {
                     if buf.filled().len() > start_filled {
                         return Poll::Ready(Ok(()));
@@ -936,29 +973,40 @@ impl AsyncRead for VmessTcpStream {
                         let mut rb = ReadBuf::new(&mut rbuf[*pos..]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Poll::Ready(Err(e)) => fail_or_defer!(e),
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
                                 if n == 0 {
-                                    return Poll::Ready(Err(io::Error::new(
+                                    fail_or_defer!(io::Error::new(
                                         io::ErrorKind::UnexpectedEof,
                                         "EOF reading VMess AEAD response header length",
-                                    )));
+                                    ));
                                 }
                                 *pos += n;
                             }
                         }
                     }
-                    let hdr_len =
-                        decrypt_vmess_aead_response_len(&this.resp_key, &this.resp_iv, rbuf)
-                            .map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                            })?;
+                    let hdr_len = match decrypt_vmess_aead_response_len(
+                        &this.resp_key,
+                        &this.resp_iv,
+                        rbuf,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            fail_or_defer!(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            ))
+                        }
+                    };
                     if hdr_len > 4096 {
-                        return Poll::Ready(Err(io::Error::new(
+                        fail_or_defer!(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("VMess AEAD response header too large ({hdr_len})"),
-                        )));
+                        ));
                     }
                     this.read_phase = VmessReadPhase::RespBody {
                         buf: vec![0u8; hdr_len + AEAD_TAG_LEN],
@@ -970,27 +1018,31 @@ impl AsyncRead for VmessTcpStream {
                         let mut rb = ReadBuf::new(&mut rbuf[*pos..]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Poll::Ready(Err(e)) => fail_or_defer!(e),
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
                                 if n == 0 {
-                                    return Poll::Ready(Err(io::Error::new(
+                                    fail_or_defer!(io::Error::new(
                                         io::ErrorKind::UnexpectedEof,
                                         "EOF reading VMess AEAD response header body",
-                                    )));
+                                    ));
                                 }
                                 *pos += n;
                             }
                         }
                     }
                     let mut body = std::mem::take(rbuf);
-                    decrypt_vmess_aead_response_body(
+                    if let Err(e) = decrypt_vmess_aead_response_body(
                         &this.resp_key,
                         &this.resp_iv,
                         this.response_v,
                         &mut body,
-                    )
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    ) {
+                        fail_or_defer!(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                    }
                     this.resp_key.zeroize();
                     this.resp_iv.zeroize();
                     if this.security == VmessSecurity::Zero {
@@ -1018,6 +1070,9 @@ impl AsyncRead for VmessTcpStream {
                                     return Poll::Ready(Ok(()));
                                 }
                                 return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                                continue;
                             }
                             Poll::Ready(Err(e)) => fail_or_defer!(e),
                             Poll::Ready(Ok(())) => {
@@ -1093,6 +1148,9 @@ impl AsyncRead for VmessTcpStream {
                                     return Poll::Ready(Ok(()));
                                 }
                                 return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                                continue;
                             }
                             Poll::Ready(Err(e)) => fail_or_defer!(e),
                             Poll::Ready(Ok(())) => {
@@ -1171,11 +1229,24 @@ impl AsyncWrite for VmessTcpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "VMess TCP write stream closed after fatal error",
+            )));
+        }
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "VMess write zero",
@@ -1196,15 +1267,21 @@ impl AsyncWrite for VmessTcpStream {
         }
 
         let n = buf.len().min(VMESS_MAX_CHUNK_PLAINTEXT);
-        this.encoder
-            .encode_chunk(&buf[..n], &mut this.write_buf)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Err(e) = this.encoder.encode_chunk(&buf[..n], &mut this.write_buf) {
+            this.mark_write_failed();
+            return Poll::Ready(Err(io::Error::other(e.to_string())));
+        }
 
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "VMess write zero",
@@ -1222,11 +1299,24 @@ impl AsyncWrite for VmessTcpStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "VMess TCP write stream closed after fatal error",
+            )));
+        }
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "VMess flush zero",
@@ -1242,11 +1332,18 @@ impl AsyncWrite for VmessTcpStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "VMess TCP write stream closed after fatal error",
+            )));
+        }
         if !this.eof_sent && this.security != VmessSecurity::Zero {
+            if let Err(e) = this.encoder.encode_chunk(&[], &mut this.write_buf) {
+                this.mark_write_failed();
+                return Poll::Ready(Err(io::Error::other(e.to_string())));
+            }
             this.eof_sent = true;
-            this.encoder
-                .encode_chunk(&[], &mut this.write_buf)
-                .map_err(|e| io::Error::other(e.to_string()))?;
         }
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
@@ -1262,6 +1359,7 @@ impl AsyncWrite for VmessTcpStream {
 struct VmessUdpReadState {
     rd: ReplayReader<tokio::io::ReadHalf<ProxyStream>>,
     resp_verified: bool,
+    failed: bool,
     pending_chunk: Option<(usize, usize)>,
     resp_key: Zeroizing<[u8; 16]>,
     resp_iv: Zeroizing<[u8; 16]>,
@@ -1273,6 +1371,7 @@ struct VmessUdpWriteState {
     wr: tokio::io::WriteHalf<ProxyStream>,
     pending_header: Option<Vec<u8>>,
     encoder: ChunkEncoder,
+    failed: bool,
 }
 
 struct VmessUdpStream {
@@ -1293,6 +1392,25 @@ impl PacketStream for VmessUdpStream {
                 return Ok(0);
             }
             let mut st = self.wr.lock().await;
+            if st.failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "VMess UDP write stream closed after fatal error",
+                ));
+            }
+            let max_plain = st.encoder.max_plaintext_len();
+            if data.len() > max_plain {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "VMess UDP datagram length {} exceeds max chunk payload {max_plain}",
+                        data.len()
+                    ),
+                ));
+            }
+            // Pre-latch `failed = true` before mutating encoder / writing on the underlay so any
+            // I/O error or mid-flight future cancellation fails closed instead of desyncing chunks.
+            st.failed = true;
             let mut chunk_wire = Vec::with_capacity(data.len() + 96);
             st.encoder
                 .encode_chunk(data, &mut chunk_wire)
@@ -1306,6 +1424,7 @@ impl PacketStream for VmessUdpStream {
                 st.wr.write_all(&chunk_wire).await?;
             }
             st.wr.flush().await?;
+            st.failed = false;
             Ok(data.len())
         })
     }
@@ -1315,30 +1434,67 @@ impl PacketStream for VmessUdpStream {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
+            async fn read_udp_exact(st: &mut VmessUdpReadState, dst: &mut [u8]) -> io::Result<()> {
+                match st.rd.read_exact(dst).await {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+                    Err(e) => {
+                        st.failed = true;
+                        st.pending_chunk = None;
+                        st.rd.commit();
+                        st.resp_key.zeroize();
+                        st.resp_iv.zeroize();
+                        Err(e)
+                    }
+                }
+            }
+
             let mut st = self.rd.lock().await;
+            if st.failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "VMess UDP read stream closed after fatal error",
+                ));
+            }
             if !st.resp_verified {
                 st.rd.begin();
                 let mut l18 = [0u8; 18];
-                st.rd.read_exact(&mut l18).await?;
-                let hdr_len = decrypt_vmess_aead_response_len(&st.resp_key, &st.resp_iv, &l18)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                read_udp_exact(&mut st, &mut l18).await?;
+                let hdr_len = match decrypt_vmess_aead_response_len(&st.resp_key, &st.resp_iv, &l18)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st.failed = true;
+                        st.rd.commit();
+                        st.resp_key.zeroize();
+                        st.resp_iv.zeroize();
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                    }
+                };
                 if hdr_len > 4096 {
+                    st.failed = true;
                     st.rd.commit();
+                    st.resp_key.zeroize();
+                    st.resp_iv.zeroize();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("VMess UDP AEAD response header too large ({hdr_len})"),
                     ));
                 }
                 let mut body = vec![0u8; hdr_len + AEAD_TAG_LEN];
-                st.rd.read_exact(&mut body).await?;
+                read_udp_exact(&mut st, &mut body).await?;
                 st.rd.commit();
-                decrypt_vmess_aead_response_body(
+                if let Err(e) = decrypt_vmess_aead_response_body(
                     &st.resp_key,
                     &st.resp_iv,
                     st.response_v,
                     &mut body,
-                )
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                ) {
+                    st.failed = true;
+                    st.resp_key.zeroize();
+                    st.resp_iv.zeroize();
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                }
                 st.resp_key.zeroize();
                 st.resp_iv.zeroize();
                 st.resp_verified = true;
@@ -1352,21 +1508,25 @@ impl PacketStream for VmessUdpStream {
                 st.rd.begin();
                 let need = st.decoder.size_codec.size_bytes();
                 let mut lbuf = [0u8; 18];
-                st.rd.read_exact(&mut lbuf[..need]).await?;
+                read_udp_exact(&mut st, &mut lbuf[..need]).await?;
                 st.rd.commit();
                 let pad_len = st.decoder.size_codec.next_padding_len();
-                let body_len = st
-                    .decoder
-                    .size_codec
-                    .decode_len(&lbuf[..need], overhead)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let body_len = match st.decoder.size_codec.decode_len(&lbuf[..need], overhead) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st.failed = true;
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                    }
+                };
                 if body_len < pad_len + overhead {
+                    st.failed = true;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "VMess UDP chunk length smaller than padding + AEAD tag",
                     ));
                 }
                 if overhead == 0 && body_len == pad_len {
+                    st.failed = true;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "VMess UDP stream closed by remote",
@@ -1378,15 +1538,19 @@ impl PacketStream for VmessUdpStream {
             let mut cbuf = vec![0u8; body_len];
             if body_len > 0 {
                 st.rd.begin();
-                st.rd.read_exact(&mut cbuf).await?;
+                read_udp_exact(&mut st, &mut cbuf).await?;
                 st.rd.commit();
             }
             st.pending_chunk = None;
-            let is_eof = st
-                .decoder
-                .decrypt_body(&mut cbuf, pad_len)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let is_eof = match st.decoder.decrypt_body(&mut cbuf, pad_len) {
+                Ok(v) => v,
+                Err(e) => {
+                    st.failed = true;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                }
+            };
             if is_eof {
+                st.failed = true;
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "VMess UDP stream closed by remote",
@@ -1401,14 +1565,20 @@ impl PacketStream for VmessUdpStream {
 
 // ---- VMess XUDP (`cmd = 0x03`, `mux.cool` UDP framing matching `sing-vmess/xudp.go`) ----
 
+struct VmessXudpReadState {
+    rd: ReplayReader<tokio::io::ReadHalf<ProxyStream>>,
+    failed: bool,
+}
+
 struct VmessXudpWriteState {
     wr: tokio::io::WriteHalf<ProxyStream>,
     request_written: bool,
+    failed: bool,
 }
 
 pub(crate) struct VmessXudpStream {
     default_target: TargetAddr,
-    rd: Mutex<ReplayReader<tokio::io::ReadHalf<ProxyStream>>>,
+    rd: Mutex<VmessXudpReadState>,
     wr: Mutex<VmessXudpWriteState>,
 }
 
@@ -1417,10 +1587,14 @@ impl VmessXudpStream {
         let (rd, wr) = tokio::io::split(stream);
         Self {
             default_target,
-            rd: Mutex::new(ReplayReader::new(rd)),
+            rd: Mutex::new(VmessXudpReadState {
+                rd: ReplayReader::new(rd),
+                failed: false,
+            }),
             wr: Mutex::new(VmessXudpWriteState {
                 wr,
                 request_written: false,
+                failed: false,
             }),
         }
     }
@@ -1444,6 +1618,12 @@ impl PacketStream for VmessXudpStream {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let meta_len = (5 + addr_buf.len()) as u16;
             let mut st = self.wr.lock().await;
+            if st.failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "VMess XUDP write stream closed after fatal error",
+                ));
+            }
             let status = if !st.request_written {
                 VMESS_XUDP_STATUS_NEW
             } else {
@@ -1458,8 +1638,10 @@ impl PacketStream for VmessXudpStream {
             frame.extend_from_slice(&addr_buf);
             frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
             frame.extend_from_slice(data);
+            st.failed = true;
             st.wr.write_all(&frame).await?;
             st.wr.flush().await?;
+            st.failed = false;
             st.request_written = true;
             Ok(data.len())
         })
@@ -1470,14 +1652,37 @@ impl PacketStream for VmessXudpStream {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let mut rd = self.rd.lock().await;
+            async fn read_xudp_exact(
+                st: &mut VmessXudpReadState,
+                dst: &mut [u8],
+            ) -> io::Result<()> {
+                match st.rd.read_exact(dst).await {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+                    Err(e) => {
+                        st.failed = true;
+                        st.rd.commit();
+                        Err(e)
+                    }
+                }
+            }
+
+            let mut st = self.rd.lock().await;
+            if st.failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "VMess XUDP read stream closed after fatal error",
+                ));
+            }
             loop {
-                rd.begin();
+                st.rd.begin();
                 let mut hdr = [0u8; 6];
-                rd.read_exact(&mut hdr).await?;
+                read_xudp_exact(&mut st, &mut hdr).await?;
+                const MAX_XUDP_META_LEN: usize = 512;
                 let meta_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-                if meta_len < 4 {
-                    rd.commit();
+                if !(4..=MAX_XUDP_META_LEN).contains(&meta_len) {
+                    st.failed = true;
+                    st.rd.commit();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid VMess XUDP frame length {meta_len}"),
@@ -1490,23 +1695,26 @@ impl PacketStream for VmessXudpStream {
                     VMESS_XUDP_STATUS_KEEP => {
                         if meta_len > 4 {
                             let mut meta = vec![0u8; meta_len - 4];
-                            rd.read_exact(&mut meta).await?;
+                            read_xudp_exact(&mut st, &mut meta).await?;
                             if meta.len() < 4 {
-                                rd.commit();
+                                st.failed = true;
+                                st.rd.commit();
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "truncated VMess XUDP address metadata",
                                 ));
                             }
                             let (addr, _) = decode_vmess_addr_slice(&meta[1..]).map_err(|e| {
-                                rd.commit();
+                                st.failed = true;
+                                st.rd.commit();
                                 io::Error::new(io::ErrorKind::InvalidData, e.to_string())
                             })?;
                             dst = addr;
                         }
                     }
                     VMESS_XUDP_STATUS_END => {
-                        rd.commit();
+                        st.failed = true;
+                        st.rd.commit();
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "VMess XUDP stream ended",
@@ -1515,11 +1723,12 @@ impl PacketStream for VmessXudpStream {
                     VMESS_XUDP_STATUS_KEEPALIVE => {
                         if meta_len > 4 {
                             let mut skip = vec![0u8; meta_len - 4];
-                            rd.read_exact(&mut skip).await?;
+                            read_xudp_exact(&mut st, &mut skip).await?;
                         }
                     }
                     other => {
-                        rd.commit();
+                        st.failed = true;
+                        st.rd.commit();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("unexpected VMess XUDP frame status {other}"),
@@ -1527,7 +1736,8 @@ impl PacketStream for VmessXudpStream {
                     }
                 }
                 if (opt & VMESS_XUDP_OPT_ERROR) != 0 {
-                    rd.commit();
+                    st.failed = true;
+                    st.rd.commit();
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "VMess XUDP remote closed",
@@ -1535,13 +1745,13 @@ impl PacketStream for VmessXudpStream {
                 }
                 if (opt & VMESS_XUDP_OPT_DATA) != 0 {
                     let mut dlen_b = [0u8; 2];
-                    rd.read_exact(&mut dlen_b).await?;
+                    read_xudp_exact(&mut st, &mut dlen_b).await?;
                     let dlen = u16::from_be_bytes(dlen_b) as usize;
                     let mut payload = vec![0u8; dlen];
                     if dlen > 0 {
-                        rd.read_exact(&mut payload).await?;
+                        read_xudp_exact(&mut st, &mut payload).await?;
                     }
-                    rd.commit();
+                    st.rd.commit();
                     if status == VMESS_XUDP_STATUS_KEEPALIVE {
                         continue;
                     }
@@ -1549,7 +1759,7 @@ impl PacketStream for VmessXudpStream {
                     buf[..n].copy_from_slice(&payload[..n]);
                     return Ok((n, dst));
                 }
-                rd.commit();
+                st.rd.commit();
             }
         })
     }
@@ -1802,6 +2012,7 @@ impl VmessOutbound {
             rd: Mutex::new(VmessUdpReadState {
                 rd: ReplayReader::new(rd),
                 resp_verified: false,
+                failed: false,
                 pending_chunk: None,
                 resp_key: Zeroizing::new(secrets.resp_key),
                 resp_iv: Zeroizing::new(secrets.resp_iv),
@@ -1812,6 +2023,7 @@ impl VmessOutbound {
                 wr,
                 pending_header: remaining,
                 encoder,
+                failed: false,
             }),
         })
     }
@@ -2124,6 +2336,7 @@ mod tests {
                 rd: Mutex::new(VmessUdpReadState {
                     rd: ReplayReader::new(rd),
                     resp_verified: false,
+                    failed: false,
                     pending_chunk: None,
                     resp_key: Zeroizing::new(secrets.resp_key),
                     resp_iv: Zeroizing::new(secrets.resp_iv),
@@ -2134,6 +2347,7 @@ mod tests {
                     wr,
                     pending_header: Some(req_hdr),
                     encoder: enc,
+                    failed: false,
                 }),
             };
             udp.send_to(b"udp-vmess-echo", &dst).await.unwrap();

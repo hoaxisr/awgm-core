@@ -26,16 +26,30 @@ use crate::direct::{DialOptions, resolve_target_with_opts};
 const MAX_STACK_TCP_FLOWS: usize = 192;
 #[cfg(not(target_pointer_width = "64"))]
 const MAX_STACK_TCP_FLOWS: usize = 128;
-const MAX_STACK_UDP_PORTS: usize = 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_STACK_UDP_PORTS: usize = 512;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_STACK_UDP_PORTS: usize = 256;
+#[cfg(target_pointer_width = "64")]
+const UDP_PORT_CHANNEL_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const UDP_PORT_CHANNEL_CAP: usize = 32;
 #[cfg(target_pointer_width = "64")]
 const TCP_SOCKET_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const TCP_SOCKET_BUF_BYTES: usize = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
 const TCP_FLOW_CHANNEL_CAP: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const TCP_FLOW_CHANNEL_CAP: usize = 8;
 const TCP_SYN_TIMEOUT_SECS: u64 = 10;
 const TCP_ESTABLISHED_TIMEOUT_SECS: u64 = 60;
 const EPHEMERAL_PORT_MIN: u16 = 10_000;
 const EPHEMERAL_PORT_MAX: u16 = 39_999;
+#[cfg(target_pointer_width = "64")]
+const L3_HUB_SLOT_CHANNEL_CAP: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const L3_HUB_SLOT_CHANNEL_CAP: usize = 256;
 const L3_NAT_PORT_BASE: u16 = 40_000;
 const L3_NAT_SLOT_SIZE: u16 = 6_000;
 const L3_NAT_SLOTS: usize = 4;
@@ -97,7 +111,7 @@ impl L3Hub {
                 "maximum concurrent L3 TUN attachments ({L3_NAT_SLOTS}) reached for this endpoint"
             );
         };
-        let (tx, rx) = mpsc::channel(1024);
+        let (tx, rx) = mpsc::channel(L3_HUB_SLOT_CHANNEL_CAP);
         slots[slot_idx] = Some(tx);
         self.has_any.store(true, Ordering::Release);
         let nat_port_min = L3_NAT_PORT_BASE + (slot_idx as u16) * L3_NAT_SLOT_SIZE;
@@ -320,6 +334,16 @@ impl VirtualIpStack {
         if cfg.local_v4.is_none() && cfg.local_v6.is_none() {
             bail!("virtual IP stack requires at least one local IPv4 or IPv6 address");
         }
+        if let Some((_, pfx)) = cfg.local_v4
+            && pfx > 32
+        {
+            bail!("virtual IP stack invalid IPv4 prefix length /{pfx} (must be <= 32)");
+        }
+        if let Some((_, pfx)) = cfg.local_v6
+            && pfx > 128
+        {
+            bail!("virtual IP stack invalid IPv6 prefix length /{pfx} (must be <= 128)");
+        }
         cfg.mtu = cfg.mtu.clamp(576, 9000);
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (wake_tx, wake_rx) = mpsc::channel(128);
@@ -421,7 +445,7 @@ impl VirtualIpStack {
     /// Allocates an ephemeral UDP socket on the virtual IP stack capable of multiplexing
     /// arbitrary IPv4/IPv6 destinations.
     pub async fn dial_udp(&self, dial_opts: DialOptions) -> Result<Box<dyn PacketStream>> {
-        let (pkt_tx, pkt_rx) = mpsc::channel(256);
+        let (pkt_tx, pkt_rx) = mpsc::channel(UDP_PORT_CHANNEL_CAP);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(StackCommand::BindUdp {
@@ -971,10 +995,47 @@ async fn run_ip_stack_loop(
                 Duration::from_millis(50)
             };
             match iface.poll_delay(smol_now(start_instant), &sockets) {
-                Some(d) if d == SmolDuration::ZERO => {
+                Some(d) if d == SmolDuration::ZERO && !tx_to_tunnel.is_closed() => {
+                    let mut cmds_drained = false;
+                    for _ in 0..64 {
+                        match cmd_rx.try_recv() {
+                            Ok(cmd) => {
+                                if !cmds_drained {
+                                    reclaim_time_wait_ports(
+                                        &mut time_wait_ports,
+                                        &mut used_tcp_ports,
+                                    );
+                                    cmds_drained = true;
+                                }
+                                handle_stack_command(
+                                    cmd,
+                                    &cfg,
+                                    &mut iface,
+                                    &mut sockets,
+                                    &mut tcp_flows,
+                                    &mut used_tcp_ports,
+                                    &mut udp_ports,
+                                    &mut next_tcp_port,
+                                    &mut next_udp_port,
+                                );
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        }
+                    }
+                    for _ in 0..64 {
+                        match rx_from_tunnel.try_recv() {
+                            Ok(pkt) => {
+                                dispatch_inbound_ip_packet(pkt, &cfg, &mut device, &mut udp_ports);
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        }
+                    }
                     tokio::task::yield_now().await;
                     continue;
                 }
+                Some(d) if d == SmolDuration::ZERO => Duration::from_millis(1).min(max_wait),
                 Some(d) => Duration::from_micros(d.total_micros().max(250)).min(max_wait),
                 None => max_wait,
             }
@@ -1001,18 +1062,21 @@ async fn run_ip_stack_loop(
                     &mut next_tcp_port,
                     &mut next_udp_port,
                 );
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    handle_stack_command(
-                        cmd,
-                        &cfg,
-                        &mut iface,
-                        &mut sockets,
-                        &mut tcp_flows,
-                        &mut used_tcp_ports,
-                        &mut udp_ports,
-                        &mut next_tcp_port,
-                        &mut next_udp_port,
-                    );
+                for _ in 0..64 {
+                    match cmd_rx.try_recv() {
+                        Ok(cmd) => handle_stack_command(
+                            cmd,
+                            &cfg,
+                            &mut iface,
+                            &mut sockets,
+                            &mut tcp_flows,
+                            &mut used_tcp_ports,
+                            &mut udp_ports,
+                            &mut next_tcp_port,
+                            &mut next_udp_port,
+                        ),
+                        Err(_) => break,
+                    }
                 }
             }
             maybe_pkt = rx_from_tunnel.recv() => {
@@ -1045,6 +1109,9 @@ fn handle_stack_command(
 ) {
     match cmd {
         StackCommand::ConnectTcp { remote, reply } => {
+            if reply.is_closed() {
+                return;
+            }
             if tcp_flows.len() >= MAX_STACK_TCP_FLOWS {
                 let _ = reply.send(Err(anyhow::anyhow!(
                     "virtual IP stack TCP flow limit ({MAX_STACK_TCP_FLOWS}) reached"
@@ -1104,6 +1171,9 @@ fn handle_stack_command(
             });
         }
         StackCommand::BindUdp { tx, reply } => {
+            if reply.is_closed() || tx.is_closed() {
+                return;
+            }
             // Reclaim ports whose VirtualUdpStream was dropped while `cmd_tx` was full.
             udp_ports.retain(|_, existing| !existing.is_closed());
             if udp_ports.len() >= MAX_STACK_UDP_PORTS {

@@ -179,9 +179,11 @@ impl RealityServerConfig {
                 && host.len() <= 255
                 && !host.ends_with('.')
                 && host.parse::<IpAddr>().is_err()
-                && !host
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b':' | b'/' | b'[' | b']'))
+                && !host.bytes().any(|b| {
+                    b <= 0x20
+                        || b >= 0x7f
+                        || matches!(b, b':' | b'/' | b'[' | b']' | b'@' | b'?' | b'#' | b'\\')
+                })
         };
         let dest_target = if let Ok(ip) = dest_trimmed.parse::<IpAddr>() {
             TargetAddr::Ip(SocketAddr::new(ip, 443))
@@ -218,6 +220,8 @@ impl RealityServerConfig {
             bail!("reality dest port must be non-zero");
         }
         self.dest = dest_target.to_host_port();
+        TargetAddr::parse_host_port(&self.dest)
+            .with_context(|| format!("invalid reality dest '{}'", self.dest))?;
 
         if let (Some(min_v), Some(max_v)) = (self.min_client_ver, self.max_client_ver)
             && min_v > max_v
@@ -306,16 +310,16 @@ impl Tls13Suite {
     fn make_cipher(self, key: &[u8]) -> Result<AeadCipher> {
         match self {
             Self::Aes128GcmSha256 => {
-                let k: [u8; 16] = key.try_into().map_err(|_| anyhow!("bad aes128 key"))?;
-                Ok(AeadCipher::new_aes128_gcm(&k))
+                let k: &[u8; 16] = key.try_into().map_err(|_| anyhow!("bad aes128 key"))?;
+                Ok(AeadCipher::new_aes128_gcm(k))
             }
             Self::Aes256GcmSha384 => {
-                let k: [u8; 32] = key.try_into().map_err(|_| anyhow!("bad aes256 key"))?;
-                Ok(AeadCipher::new_aes256_gcm(&k))
+                let k: &[u8; 32] = key.try_into().map_err(|_| anyhow!("bad aes256 key"))?;
+                Ok(AeadCipher::new_aes256_gcm(k))
             }
             Self::ChaCha20Poly1305Sha256 => {
-                let k: [u8; 32] = key.try_into().map_err(|_| anyhow!("bad chacha key"))?;
-                Ok(AeadCipher::new_chacha20_poly1305(&k))
+                let k: &[u8; 32] = key.try_into().map_err(|_| anyhow!("bad chacha key"))?;
+                Ok(AeadCipher::new_chacha20_poly1305(k))
             }
         }
     }
@@ -1303,14 +1307,11 @@ impl Tls13ServerReadHalf {
 
                     match rec_type {
                         TLS_REC_CCS => {
-                            self.useless_records += 1;
-                            if self.useless_records > MAX_USELESS_RECORDS {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "too many TLS CCS records",
-                                ));
-                            }
-                            continue;
+                            // RFC 8446 §5: plaintext ChangeCipherSpec is illegal after handshake completion.
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected plaintext TLS CCS after handshake",
+                            ));
                         }
                         TLS_REC_ALERT => {
                             // RFC 8446 §5: post-handshake alerts MUST be encrypted inside 0x17.
@@ -2230,7 +2231,7 @@ async fn accept_reality_or_fallback(
     let expected_cli_fin = tls_hmac(suite, &cli_fin_key, &server_fin_transcript)?;
 
     let mut cli_hs_seq = 0u64;
-    let mut useless = 0usize;
+    let mut saw_ccs = false;
     let fin_deadline = TokioInstant::now() + HANDSHAKE_TIMEOUT;
     loop {
         let (hdr, body) = tokio::select! {
@@ -2242,10 +2243,10 @@ async fn accept_reality_or_fallback(
         };
         let rec_type = hdr[0];
         if rec_type == TLS_REC_CCS {
-            useless += 1;
-            if useless > MAX_USELESS_RECORDS {
-                bail!("too many client CCS records before Finished");
+            if saw_ccs || hdr[1..3] != [0x03, 0x03] || body.as_slice() != [0x01] {
+                bail!("invalid or duplicate client TLS CCS before Finished");
             }
+            saw_ccs = true;
             continue;
         }
         if rec_type != TLS_REC_APPDATA {
@@ -6430,5 +6431,72 @@ mod tests {
         tap_task.abort();
         srv_task.abort();
         dest_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reality_dest_validation_and_post_handshake_ccs_rejection() {
+        let priv_key = SecretKey32::new([0x22u8; 32]);
+        let base_cfg = |dest: &str| RealityServerConfig {
+            private_key: priv_key.clone(),
+            short_ids: vec![[0x01, 0x02, 0, 0, 0, 0, 0, 0]],
+            dest: dest.to_string(),
+            server_names: vec!["example.com".to_string()],
+            max_time_diff_secs: 60,
+            min_client_ver: None,
+            max_client_ver: None,
+            allow_vision: false,
+            reject_udp_443: false,
+            clients: vec![VlessClientSpec {
+                uuid: Uuid::from_bytes([0x11u8; 16]),
+                max_ips: 2,
+            }],
+            acl: DestinationAcl::default(),
+            skip_dns_acl: false,
+            resolve_opts: TargetResolveOptions::default(),
+            max_concurrent_conns: 64,
+        };
+
+        for bad_dest in [
+            "user@example.com:443",
+            "example.com?q=1:443",
+            "example.com#frag:443",
+            "example.com\\x:443",
+            "exämple.com:443",
+        ] {
+            assert!(
+                base_cfg(bad_dest).normalized().is_err(),
+                "normalized() must reject dest '{bad_dest}' that TargetAddr::parse_host_port rejects"
+            );
+        }
+        assert!(base_cfg("example.com:443").normalized().is_ok());
+
+        // Post-handshake plaintext CCS MUST immediately error per RFC 8446 §5.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        let (srv, _) = listener.accept().await.unwrap();
+        let (srv_rd, _srv_wr) = srv.into_split();
+        let mut reader = Tls13ServerReadHalf {
+            tcp: srv_rd,
+            suite: Tls13Suite::Aes128GcmSha256,
+            read_secret: Zeroizing::new(vec![0u8; 32]),
+            read_cipher: AeadCipher::new_aes128_gcm(&[0u8; 16]),
+            read_iv: [0u8; AEAD_NONCE_LEN],
+            read_seq: 0,
+            key_updates: 0,
+            useless_records: 0,
+            raw_in: Vec::new(),
+            raw_in_pos: 0,
+            read_direct: false,
+            write_direct_flag: Arc::new(AtomicBool::new(false)),
+            eof: false,
+        };
+        cli.write_all(&[TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01])
+            .await
+            .unwrap();
+        match reader.read_event().await {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidData),
+            Ok(_) => panic!("post-handshake plaintext CCS must error"),
+        }
     }
 }

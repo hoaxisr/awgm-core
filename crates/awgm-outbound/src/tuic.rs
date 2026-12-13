@@ -406,17 +406,21 @@ fn dispatch_tuic_packet(
         addr_opt.map(|a| (payload.to_vec(), a))
     } else {
         let now = Instant::now();
-        if rasm.len() >= MAX_TUIC_RASM_ENTRIES {
-            rasm.retain(|_, e| now.duration_since(e.created) < Duration::from_secs(5));
-            if rasm.len() >= MAX_TUIC_RASM_ENTRIES {
-                rasm.clear();
-            }
-        }
         let replace_stale = rasm.get(&(assoc, pkt_id)).is_some_and(|e| {
-            now.duration_since(e.created) >= Duration::from_secs(5) || e.total != frag_total
+            now.saturating_duration_since(e.created) >= Duration::from_secs(5)
+                || e.total != frag_total
         });
         if replace_stale {
             rasm.remove(&(assoc, pkt_id));
+        }
+        if !rasm.contains_key(&(assoc, pkt_id)) && rasm.len() >= MAX_TUIC_RASM_ENTRIES {
+            rasm.retain(|_, e| now.saturating_duration_since(e.created) < Duration::from_secs(5));
+            if rasm.len() >= MAX_TUIC_RASM_ENTRIES
+                && let Some(oldest_key) =
+                    rasm.iter().min_by_key(|(_, e)| e.created).map(|(k, _)| *k)
+            {
+                rasm.remove(&oldest_key);
+            }
         }
         let entry = rasm
             .entry((assoc, pkt_id))

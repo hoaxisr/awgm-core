@@ -30,7 +30,8 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{
-    AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    WriteHalf,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
@@ -40,7 +41,8 @@ use uuid::Uuid;
 
 use crate::acl::DestinationAcl;
 use crate::guard::{
-    ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id, parse_client_ip,
+    ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id, normalize_client_ip,
+    parse_client_ip,
 };
 use crate::util::{
     SecretKey32, TargetResolveOptions, cancel_or_timeout, is_http_token, link_cancellation,
@@ -96,19 +98,56 @@ const FP_MAX_QUERY_BYTES: usize = 4095;
 const FP_MAX_REQUEST_LINE_BYTES: usize = FP_MAX_PATH_BYTES + FP_MAX_QUERY_BYTES + 64;
 const FP_MAX_HEADERS: usize = 128;
 const FP_MAX_HEADER_BYTES: usize = 65_536;
+const FP_MAX_XFF_BYTES: usize = 4096;
 const FP_MAX_HTTP_BODY_BYTES: usize = FP_REQ_HEADER_SIZE + FP_MAX_REQ_PAYLOAD;
-const FP_MAX_CONCURRENT_PREAUTH_BODIES: usize = 24;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_CONCURRENT_PREAUTH_BODIES: usize = 64;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_CONCURRENT_PREAUTH_BODIES: usize = 256;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_PREAUTH_BODIES_PER_IP: usize = 2;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_PREAUTH_BODIES_PER_IP: usize = 4;
 const FP_MAX_HEADER_DATA_BYTES: usize = 65_536;
 const FP_MAX_CHUNK_LINE_BYTES: usize = 128;
 const FP_MAX_TRAILER_LINES: usize = 32;
 const FP_MAX_TRAILER_BYTES: usize = 4096;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_CONCURRENT_CONNS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
 const FP_MAX_CONCURRENT_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const FP_BUF_READER_CAP: usize = 4096;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_BUF_READER_CAP: usize = 8192;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_INFLIGHT_REQ_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_INFLIGHT_REQ_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_PREAUTH_REQ_BYTES_PER_IP: usize =
+    FP_MAX_PREAUTH_BODIES_PER_IP * FP_MAX_HTTP_BODY_BYTES + FP_MAX_XFF_BYTES;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_PREAUTH_REQ_BYTES_PER_IP: usize =
+    FP_MAX_PREAUTH_BODIES_PER_IP * FP_MAX_HTTP_BODY_BYTES + 16 * 1024;
+const FP_MAX_VERSION_HEADER_LEN: usize = 16;
+const FP_MAX_AUTH_HEADER_LEN: usize = 320;
+const FP_MAX_CF_IP_HEADER_LEN: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_UDP_SESSIONS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_UDP_SESSIONS: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const FP_TCP_READ_CHUNK: usize = 8 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_TCP_READ_CHUNK: usize = 16 * 1024;
 const FP_AUTH_SKEW_MS: i128 = 300_000;
 const FP_MAX_CLIENT_ID_LEN: usize = 63;
 const FP_MIN_NONCE_LEN: usize = 16;
 const FP_MAX_NONCE_LEN: usize = 128;
 
 pub const FP_IO_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const FP_PREAUTH_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const FP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const FP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -705,6 +744,206 @@ impl GlobalBufBudget {
     }
 }
 
+/// RAII lease over bytes reserved in a `GlobalBufBudget` (auto-releases on drop).
+struct BudgetLease {
+    budget: Arc<GlobalBufBudget>,
+    bytes: usize,
+}
+
+impl BudgetLease {
+    fn new(budget: Arc<GlobalBufBudget>) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    fn try_reserve(&mut self, n: usize) -> bool {
+        if self.budget.try_reserve(n) {
+            self.bytes = self.bytes.saturating_add(n);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn absorb_existing(&mut self, n: usize) {
+        self.bytes = self.bytes.saturating_add(n);
+    }
+
+    fn take_without_release(&mut self, n: usize) -> usize {
+        let take = n.min(self.bytes);
+        self.bytes -= take;
+        take
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// RAII guard for per-client-IP concurrent pre-auth body reads.
+struct PreauthIpGuard {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl PreauthIpGuard {
+    fn try_acquire(
+        map: &Arc<Mutex<HashMap<String, usize>>>,
+        key: String,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+        let cnt = g.get(&key).copied().unwrap_or(0);
+        if cnt >= limit {
+            return None;
+        }
+        g.insert(key.clone(), cnt + 1);
+        Some(Self {
+            map: Arc::clone(map),
+            key,
+        })
+    }
+}
+
+impl Drop for PreauthIpGuard {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = g.get_mut(&self.key) {
+            if *cnt <= 1 {
+                g.remove(&self.key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct PreauthIpByteCap {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+    cap: usize,
+    held: usize,
+}
+
+/// Request-scoped RAII byte lease tracking both global `req_budget` and (while unauthenticated
+/// from a direct non-proxy peer) per-IP pre-auth byte cap to prevent single-IP `req_budget`
+/// starvation.
+struct ReqBudgetLease {
+    global: BudgetLease,
+    preauth_ip: Option<PreauthIpByteCap>,
+}
+
+impl ReqBudgetLease {
+    fn new(req_budget: Arc<GlobalBufBudget>, preauth_ip: Option<PreauthIpByteCap>) -> Self {
+        Self {
+            global: BudgetLease::new(req_budget),
+            preauth_ip,
+        }
+    }
+
+    fn try_reserve(&mut self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        if let Some(ref mut ip) = self.preauth_ip {
+            let mut g = ip.map.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = g.get(&ip.key).copied().unwrap_or(0);
+            if cur.saturating_add(n) > ip.cap {
+                return false;
+            }
+            if !self.global.try_reserve(n) {
+                return false;
+            }
+            g.insert(ip.key.clone(), cur + n);
+            ip.held = ip.held.saturating_add(n);
+            true
+        } else {
+            self.global.try_reserve(n)
+        }
+    }
+
+    fn release_part(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let g_take = n.min(self.global.bytes);
+        if g_take > 0 {
+            self.global.bytes -= g_take;
+            self.global.budget.release(g_take);
+        }
+        if let Some(ref mut ip) = self.preauth_ip {
+            let ip_take = n.min(ip.held);
+            if ip_take > 0 {
+                ip.held -= ip_take;
+                let mut g = ip.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = g.get_mut(&ip.key) {
+                    if *cur <= ip_take {
+                        g.remove(&ip.key);
+                    } else {
+                        *cur -= ip_take;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attach a per-IP pre-auth byte cap once the effective client IP is resolved behind a
+    /// trusted proxy, charging already-reserved `self.global.bytes` against `cap`.
+    fn attach_preauth_ip(
+        &mut self,
+        map: Arc<Mutex<HashMap<String, usize>>>,
+        key: String,
+        cap: usize,
+    ) -> bool {
+        if self.preauth_ip.is_some() {
+            return true;
+        }
+        let held = self.global.bytes;
+        if held > 0 {
+            let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = g.get(&key).copied().unwrap_or(0);
+            if cur.saturating_add(held) > cap {
+                return false;
+            }
+            g.insert(key.clone(), cur + held);
+        }
+        self.preauth_ip = Some(PreauthIpByteCap {
+            map,
+            key,
+            cap,
+            held,
+        });
+        true
+    }
+
+    /// Lift the per-IP pre-auth cap once HMAC authentication succeeds while retaining the
+    /// global `req_budget` reservation until the request buffers are dropped.
+    fn release_preauth_ip(&mut self) {
+        if let Some(ip) = self.preauth_ip.take()
+            && ip.held > 0
+        {
+            let mut g = ip.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = g.get_mut(&ip.key) {
+                if *cur <= ip.held {
+                    g.remove(&ip.key);
+                } else {
+                    *cur -= ip.held;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReqBudgetLease {
+    fn drop(&mut self) {
+        self.release_preauth_ip();
+    }
+}
+
 enum FpUpstreamWriter {
     Tcp(WriteHalf<ProxyStream>),
     Udp {
@@ -943,10 +1182,16 @@ struct OpenIdKey {
     owner_id_lower: String,
     secret_digest: [u8; 32],
     open_id: [u8; 16],
+    vless_owner: Option<Uuid>,
 }
 
 impl OpenIdKey {
-    fn new(owner_id: &str, secret: &SecretKey32, open_id: [u8; 16]) -> Self {
+    fn new(
+        owner_id: &str,
+        secret: &SecretKey32,
+        open_id: [u8; 16],
+        vless_owner: Option<Uuid>,
+    ) -> Self {
         let d = Sha256::digest(secret.as_bytes());
         let mut secret_digest = [0u8; 32];
         secret_digest.copy_from_slice(&d);
@@ -954,6 +1199,7 @@ impl OpenIdKey {
             owner_id_lower: owner_id.to_ascii_lowercase(),
             secret_digest,
             open_id,
+            vless_owner,
         }
     }
 }
@@ -1177,8 +1423,12 @@ pub struct FpServer {
     table: Mutex<FpTable>,
     replay_cache: Mutex<FpReplayCache>,
     budget: Arc<GlobalBufBudget>,
+    req_budget: Arc<GlobalBufBudget>,
     conn_sem: Arc<Semaphore>,
     preauth_body_sem: Arc<Semaphore>,
+    preauth_ip_counts: Arc<Mutex<HashMap<String, usize>>>,
+    preauth_ip_bytes: Arc<Mutex<HashMap<String, usize>>>,
+    udp_session_sem: Arc<Semaphore>,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -1215,8 +1465,12 @@ impl FpServer {
             table: Mutex::new(FpTable::new()),
             replay_cache: Mutex::new(FpReplayCache::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
+            req_budget: Arc::new(GlobalBufBudget::new(FP_MAX_INFLIGHT_REQ_BYTES)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
+            preauth_ip_counts: Arc::new(Mutex::new(HashMap::new())),
+            preauth_ip_bytes: Arc::new(Mutex::new(HashMap::new())),
+            udp_session_sem: Arc::new(Semaphore::new(FP_MAX_UDP_SESSIONS)),
             clock_ms: Arc::new(current_epoch_ms),
         }))
     }
@@ -1239,8 +1493,12 @@ impl FpServer {
             table: Mutex::new(FpTable::new()),
             replay_cache: Mutex::new(FpReplayCache::new()),
             budget: Arc::new(GlobalBufBudget::new(max_global)),
+            req_budget: Arc::new(GlobalBufBudget::new(FP_MAX_INFLIGHT_REQ_BYTES)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
+            preauth_ip_counts: Arc::new(Mutex::new(HashMap::new())),
+            preauth_ip_bytes: Arc::new(Mutex::new(HashMap::new())),
+            udp_session_sem: Arc::new(Semaphore::new(FP_MAX_UDP_SESSIONS)),
             clock_ms,
         }))
     }
@@ -1314,8 +1572,12 @@ impl FpServer {
             let mut evicted = Vec::with_capacity(to_remove.len());
             for sid in to_remove {
                 if let Some(sess) = tbl.sessions.remove(&sid) {
-                    let okey =
-                        OpenIdKey::new(&sess.owner_id_lower, &sess.owner_secret, sess.open_id);
+                    let okey = OpenIdKey::new(
+                        &sess.owner_id_lower,
+                        &sess.owner_secret,
+                        sess.open_id,
+                        sess.vless_owner,
+                    );
                     if tbl.open_index.get(&okey) == Some(&sid) {
                         tbl.open_index.remove(&okey);
                     }
@@ -1361,10 +1623,13 @@ impl FpServer {
                     expired_sids.push(sid);
                     continue;
                 }
+                let idle = now.saturating_duration_since(st.last_active);
                 if st.dialing {
+                    if idle > FP_DIAL_TIMEOUT + FP_WRITE_TIMEOUT + Duration::from_secs(5) {
+                        expired_sids.push(sid);
+                    }
                     continue;
                 }
-                let idle = now.saturating_duration_since(st.last_active);
                 let mut limit = sess.idle_timeout;
                 if (st.target_reset || (st.target_eof && st.unacked_down.is_empty()))
                     && limit > FP_DRAINED_TIMEOUT
@@ -1378,8 +1643,12 @@ impl FpServer {
             let mut out = Vec::with_capacity(expired_sids.len());
             for sid in expired_sids {
                 if let Some(sess) = tbl.sessions.remove(&sid) {
-                    let okey =
-                        OpenIdKey::new(&sess.owner_id_lower, &sess.owner_secret, sess.open_id);
+                    let okey = OpenIdKey::new(
+                        &sess.owner_id_lower,
+                        &sess.owner_secret,
+                        sess.open_id,
+                        sess.vless_owner,
+                    );
                     if tbl.open_index.get(&okey) == Some(&sid) {
                         tbl.open_index.remove(&okey);
                     }
@@ -1404,7 +1673,12 @@ impl FpServer {
                 .is_some_and(|cur| Arc::ptr_eq(cur, sess));
             if same {
                 let s = tbl.sessions.remove(&sess.sid);
-                let okey = OpenIdKey::new(&sess.owner_id_lower, &sess.owner_secret, sess.open_id);
+                let okey = OpenIdKey::new(
+                    &sess.owner_id_lower,
+                    &sess.owner_secret,
+                    sess.open_id,
+                    sess.vless_owner,
+                );
                 if tbl.open_index.get(&okey) == Some(&sess.sid) {
                     tbl.open_index.remove(&okey);
                 }
@@ -1484,7 +1758,7 @@ impl FpServer {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut reader = BufReader::with_capacity(8192, stream);
+        let mut reader = BufReader::with_capacity(FP_BUF_READER_CAP, stream);
         let mut first_req = true;
 
         loop {
@@ -1517,21 +1791,75 @@ impl FpServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        // Wait for the first byte of the next request with `read_timeout` (up to 60s on keep-alive),
+        // then bound reading the entire request head strictly to remaining time on first-request
+        // connections (never doubling `FP_IO_HEADER_TIMEOUT`), or a fresh `FP_IO_HEADER_TIMEOUT`
+        // once a keep-alive peer sends the first byte of a subsequent request.
+        let wait_start = TokioInstant::now();
+        let first_ok = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return false,
+            res = timeout(read_timeout, reader.fill_buf()) => match res {
+                Ok(Ok(buf)) => !buf.is_empty(),
+                _ => false,
+            },
+        };
+        if !first_ok {
+            return false;
+        }
+        let head_timeout = if read_timeout <= FP_IO_HEADER_TIMEOUT {
+            let rem = read_timeout.saturating_sub(wait_start.elapsed());
+            if rem.is_zero() {
+                return false;
+            }
+            rem
+        } else {
+            FP_IO_HEADER_TIMEOUT
+        };
+        let preauth_ip_spec = {
+            let cfg_snap = self.config.read().unwrap_or_else(|e| e.into_inner());
+            let peer_ip = match peer.ip() {
+                IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(v6)),
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+            };
+            if is_trusted_proxy_ip(peer_ip, &cfg_snap.trusted_proxies) {
+                None
+            } else {
+                Some(PreauthIpByteCap {
+                    map: Arc::clone(&self.preauth_ip_bytes),
+                    key: normalize_client_ip(&peer_ip.to_string()),
+                    cap: FP_MAX_PREAUTH_REQ_BYTES_PER_IP,
+                    held: 0,
+                })
+            }
+        };
+        let mut req_lease = ReqBudgetLease::new(Arc::clone(&self.req_budget), preauth_ip_spec);
         let head = tokio::select! {
             biased;
             _ = stop.cancelled() => return false,
-            res = timeout(read_timeout, read_http_head(reader)) => match res {
+            res = timeout(head_timeout, read_http_head(reader, &mut req_lease)) => match res {
                 Ok(Ok(Some(head))) => head,
                 Ok(Ok(None)) => return false, // clean EOF
+                Ok(Err(HttpParseError::Busy)) => {
+                    drop(req_lease);
+                    let _ = write_plain_http(reader.get_mut(), 503, "Service Unavailable", "busy\n", false, false, stop).await;
+                    return false;
+                }
                 Ok(Err(HttpParseError::UriTooLong)) => {
+                    drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 414, "URI Too Long", "uri too long\n", false, false, stop).await;
                     return false;
                 }
                 Ok(Err(HttpParseError::PayloadTooLarge)) => {
+                    drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 413, "Payload Too Large", "payload too large\n", false, false, stop).await;
                     return false;
                 }
                 Ok(Err(HttpParseError::BadRequest)) => {
+                    drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 400, "Bad Request", "bad request\n", false, false, stop).await;
                     return false;
                 }
@@ -1539,7 +1867,8 @@ impl FpServer {
             },
         };
 
-        self.dispatch_request(reader, head, peer, stop).await
+        self.dispatch_request(reader, head, req_lease, peer, stop)
+            .await
     }
 
     /// Handle one parsed HTTP request head (pre-validating path/version/auth BEFORE reading body
@@ -1548,7 +1877,8 @@ impl FpServer {
     async fn dispatch_request<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         reader: &mut BufReader<S>,
-        head: ParsedHttpHead,
+        mut head: ParsedHttpHead,
+        mut req_lease: ReqBudgetLease,
         peer: SocketAddr,
         stop: &CancellationToken,
     ) -> bool {
@@ -1561,6 +1891,8 @@ impl FpServer {
         let early_ka = head.keep_alive && !head.has_body_carrier;
 
         if !is_supported_fp_method(&head.method) {
+            drop(head);
+            drop(req_lease);
             let _ = write_plain_http(
                 reader.get_mut(),
                 405,
@@ -1575,6 +1907,8 @@ impl FpServer {
         }
 
         if best_matching_prefix(&head.path, &cfg.path_prefixes).is_none() {
+            drop(head);
+            drop(req_lease);
             return write_plain_http(
                 reader.get_mut(),
                 404,
@@ -1590,6 +1924,8 @@ impl FpServer {
         }
 
         if head.fp_version.is_none() && head.fp_auth.is_none() {
+            drop(head);
+            drop(req_lease);
             return write_plain_http(
                 reader.get_mut(),
                 404,
@@ -1605,6 +1941,8 @@ impl FpServer {
         }
 
         if cfg.credentials.is_empty() {
+            drop(head);
+            drop(req_lease);
             return write_plain_http(
                 reader.get_mut(),
                 403,
@@ -1623,6 +1961,8 @@ impl FpServer {
         if query_has_forbidden_secret_param(&head.query)
             || head.fp_version.as_deref() != Some(FP_PROTO_VERSION)
         {
+            drop(head);
+            drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
             return write_fp_response(
                 reader.get_mut(),
@@ -1638,9 +1978,13 @@ impl FpServer {
                 && early_ka;
         }
 
-        // 2. Pre-validate X-FP-Auth format, timestamp skew, and known client_id BEFORE allocating body.
+        // 2. Pre-validate X-FP-Auth syntax and timestamp skew BEFORE reading body (without
+        //    checking whether `client_id` exists in `cfg.credentials`, eliminating any 401-vs-400
+        //    `client_id` enumeration oracle).
         let now_ms = (self.clock_ms)();
-        if !precheck_fp_auth_head(&head, &cfg.credentials, now_ms) {
+        if !precheck_fp_auth_head(&head, now_ms) {
+            drop(head);
+            drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
             return write_fp_response(
                 reader.get_mut(),
@@ -1656,11 +2000,67 @@ impl FpServer {
                 && early_ka;
         }
 
-        // 3. Read HTTP body incrementally (bounded, never pre-allocating declared length)
-        //    under a strict pre-HMAC concurrency semaphore so unauthenticated body floods
-        //    cannot allocate O(FP_MAX_CONCURRENT_CONNS * FP_MAX_HTTP_BODY_BYTES) RAM.
-        let (body, preauth_body_permit) = if head.has_body_carrier {
+        // 3. Read HTTP body incrementally (bounded by `req_budget`, global pre-auth concurrency
+        //    semaphore, and per-client-IP pre-auth cap normalized to IPv6 /64) so neither
+        //    single-IP/prefix slow-body floods nor multi-connection body bursts can lock out
+        //    legitimate clients or OOM 64 MiB routers.
+        let (body, preauth_body_permit, _preauth_ip_guard) = if head.has_body_carrier {
+            // `X-FP-Data` headers are unused whenever a body carrier is present; free them
+            // before attaching per-IP byte caps and waiting on `read_http_body_incremental`.
+            if !head.fp_data_raw.is_empty() {
+                let unused_hdr = std::mem::take(&mut head.fp_data_raw);
+                let unused_len = unused_hdr.len();
+                drop(unused_hdr);
+                req_lease.release_part(unused_len);
+            }
+            let eff_ip = normalize_client_ip(&resolve_client_ip_from_headers(
+                head.x_forwarded_for.as_deref(),
+                head.cf_connecting_ip.as_deref(),
+                peer,
+                &cfg,
+            ));
+            if !req_lease.attach_preauth_ip(
+                Arc::clone(&self.preauth_ip_bytes),
+                eff_ip.clone(),
+                FP_MAX_PREAUTH_REQ_BYTES_PER_IP,
+            ) {
+                drop(head);
+                drop(req_lease);
+                let _ = write_plain_http(
+                    reader.get_mut(),
+                    503,
+                    "Service Unavailable",
+                    "busy\n",
+                    is_head,
+                    false,
+                    stop,
+                )
+                .await;
+                return false;
+            }
+            let Some(ip_guard) = PreauthIpGuard::try_acquire(
+                &self.preauth_ip_counts,
+                eff_ip,
+                FP_MAX_PREAUTH_BODIES_PER_IP,
+            ) else {
+                drop(head);
+                drop(req_lease);
+                let _ = write_plain_http(
+                    reader.get_mut(),
+                    503,
+                    "Service Unavailable",
+                    "busy\n",
+                    is_head,
+                    false,
+                    stop,
+                )
+                .await;
+                return false;
+            };
             let Ok(permit) = self.preauth_body_sem.try_acquire() else {
+                drop(ip_guard);
+                drop(head);
+                drop(req_lease);
                 let _ = write_plain_http(
                     reader.get_mut(),
                     503,
@@ -1676,12 +2076,35 @@ impl FpServer {
             let read_res = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return false,
-                r = timeout(FP_IO_HEADER_TIMEOUT, read_http_body_incremental(reader, head.chunked, head.content_length)) => r,
+                r = timeout(
+                    FP_PREAUTH_BODY_TIMEOUT,
+                    read_http_body_incremental(reader, head.chunked, head.content_length, &mut req_lease),
+                ) => r,
             };
             match read_res {
-                Ok(Ok(b)) => (b, Some(permit)),
+                Ok(Ok(b)) => (b, Some(permit), Some(ip_guard)),
+                Ok(Err(HttpParseError::Busy)) => {
+                    drop(permit);
+                    drop(ip_guard);
+                    drop(head);
+                    drop(req_lease);
+                    let _ = write_plain_http(
+                        reader.get_mut(),
+                        503,
+                        "Service Unavailable",
+                        "busy\n",
+                        is_head,
+                        false,
+                        stop,
+                    )
+                    .await;
+                    return false;
+                }
                 Ok(Err(HttpParseError::PayloadTooLarge)) => {
                     drop(permit);
+                    drop(ip_guard);
+                    drop(head);
+                    drop(req_lease);
                     let _ = write_plain_http(
                         reader.get_mut(),
                         413,
@@ -1696,6 +2119,9 @@ impl FpServer {
                 }
                 Ok(Err(HttpParseError::BadRequest)) => {
                     drop(permit);
+                    drop(ip_guard);
+                    drop(head);
+                    drop(req_lease);
                     let _ = write_plain_http(
                         reader.get_mut(),
                         400,
@@ -1711,10 +2137,10 @@ impl FpServer {
                 Ok(Err(_)) | Err(_) => return false,
             }
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, None)
         };
 
-        let req = ParsedHttpRequest {
+        let mut req = ParsedHttpRequest {
             method: head.method,
             path: head.path,
             keep_alive: head.keep_alive,
@@ -1727,13 +2153,30 @@ impl FpServer {
         let keep_alive = req.keep_alive;
         let writer = reader.get_mut();
 
-        // Extract raw FP payload without cloning the HTTP body (body takes precedence over X-FP-Data* headers).
+        // Extract raw FP payload without retaining `req.fp_data_raw` alongside decoded bytes.
         let raw_fp_bytes: Vec<u8> = if req.has_body_carrier {
+            let unused_hdr = std::mem::take(&mut req.fp_data_raw);
+            let unused_len = unused_hdr.len();
+            drop(unused_hdr);
+            req_lease.release_part(unused_len);
             body
         } else if !req.fp_data_raw.is_empty() {
-            match decode_fp_b64_lenient(&req.fp_data_raw) {
-                Ok(bytes) => bytes,
+            let fp_data_raw = std::mem::take(&mut req.fp_data_raw);
+            let raw_hdr_len = fp_data_raw.len();
+            let decoded = decode_fp_b64_lenient(&fp_data_raw);
+            drop(fp_data_raw);
+            match decoded {
+                Ok(bytes) => {
+                    if let Some(excess) = raw_hdr_len.checked_sub(bytes.len()) {
+                        req_lease.release_part(excess);
+                    }
+                    bytes
+                }
                 Err(_) => {
+                    drop(req);
+                    drop(preauth_body_permit);
+                    drop(_preauth_ip_guard);
+                    drop(req_lease);
                     let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
                     return write_fp_response(
                         writer,
@@ -1757,10 +2200,12 @@ impl FpServer {
         let Some((matched_cred, replay_key)) =
             verify_fp_auth(&req, &cfg.credentials, &raw_fp_bytes, now_ms)
         else {
-            // Free the unauthenticated body buffer BEFORE releasing `preauth_body_permit` and
-            // awaiting the 401 write so slow/stalled writers cannot accumulate 256 KiB per conn.
+            // Free ALL request buffers BEFORE releasing permits/budget and awaiting the 401 write.
             drop(raw_fp_bytes);
+            drop(req);
             drop(preauth_body_permit);
+            drop(_preauth_ip_guard);
+            drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
             return write_fp_response(
                 writer,
@@ -1776,12 +2221,16 @@ impl FpServer {
                 && keep_alive;
         };
         drop(preauth_body_permit);
+        drop(_preauth_ip_guard);
+        req_lease.release_preauth_ip();
 
         // 5. Decode 54-byte FP01 binary request envelope.
         let mut fpreq = match decode_fp_request(&raw_fp_bytes) {
             Ok(env) => env,
             Err(_) => {
                 drop(raw_fp_bytes);
+                drop(req);
+                drop(req_lease);
                 let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
                 return write_fp_response(
                     writer,
@@ -1807,28 +2256,50 @@ impl FpServer {
             rc.check_and_insert(replay_key, now_ms)
         };
         if !is_fresh_nonce {
-            if fpreq.op == FP_OP_OPEN
-                && let Some(existing) = self.find_idempotent_session(&OpenIdKey::new(
-                    &matched_cred.client_id,
-                    &matched_cred.secret,
-                    fpreq.sid,
-                ))
-            {
-                let (http_code, http_reason, resp_env) =
-                    wait_idempotent_open(&existing, fpreq.sid, stop).await;
-                return write_fp_response(
-                    writer,
-                    http_code,
-                    http_reason,
-                    &resp_env,
-                    is_head,
-                    keep_alive,
-                    stop,
-                )
-                .await
-                .is_ok()
-                    && keep_alive;
+            if fpreq.op == FP_OP_OPEN {
+                let looks_vless = fpreq.payload.first() == Some(&0x00) && fpreq.payload.len() >= 22;
+                let replay_vless_owner = looks_vless
+                    .then(|| {
+                        parse_vless_header(fpreq.payload, &cfg.vless_clients)
+                            .ok()
+                            .filter(|v| {
+                                (v.command == VLESS_CMD_TCP || v.command == VLESS_CMD_UDP)
+                                    && matched_cred.owner_uuid.is_none_or(|ou| v.client_uuid == ou)
+                            })
+                            .map(|v| v.client_uuid)
+                    })
+                    .flatten();
+                if (!looks_vless || replay_vless_owner.is_some())
+                    && let Some(existing) = self.find_idempotent_session(&OpenIdKey::new(
+                        &matched_cred.client_id,
+                        &matched_cred.secret,
+                        fpreq.sid,
+                        replay_vless_owner,
+                    ))
+                {
+                    let open_sid = fpreq.sid;
+                    drop(raw_fp_bytes);
+                    drop(req);
+                    drop(req_lease);
+                    let (http_code, http_reason, resp_env) =
+                        wait_idempotent_open(&existing, open_sid, stop).await;
+                    return write_fp_response(
+                        writer,
+                        http_code,
+                        http_reason,
+                        &resp_env,
+                        is_head,
+                        keep_alive,
+                        stop,
+                    )
+                    .await
+                    .is_ok()
+                        && keep_alive;
+                }
             }
+            drop(raw_fp_bytes);
+            drop(req);
+            drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
             return write_fp_response(
                 writer,
@@ -1863,6 +2334,9 @@ impl FpServer {
                 FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, fpreq.sid, 0),
             ),
         };
+        drop(raw_fp_bytes);
+        drop(req);
+        drop(req_lease);
 
         write_fp_response(
             writer,
@@ -2008,19 +2482,43 @@ impl FpServer {
             canonicalize_fp_client_id(&cred.client_id)
         };
 
-        let okey = OpenIdKey::new(&cred.client_id, &cred.secret, req.sid);
+        let okey = OpenIdKey::new(&cred.client_id, &cred.secret, req.sid, vless_owner);
 
         // Fast idempotency check before acquiring a new ClientGuard lease.
         if let Some(existing) = self.find_idempotent_session(&okey) {
             return wait_idempotent_open(&existing, req.sid, stop).await;
         }
 
+        // Bound concurrent UDP sessions (`run_udp_reader` allocates a 64 KiB datagram buffer per
+        // active UDP session) before acquiring guard leases or dialing.
+        let udp_permit = if is_udp {
+            match self.udp_session_sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    return (
+                        503,
+                        "Service Unavailable",
+                        FpResponseEnvelope::error(FP_STATUS_RESOURCE_LIMIT, 0, req.sid, 0),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         let cred_guard_client_id = (cred.owner_uuid.is_none() && vless_owner.is_some())
             .then(|| canonicalize_fp_client_id(&cred.client_id))
             .filter(|cid| cid != &guard_client_id);
 
-        // Re-check live credentials before acquiring a ClientGuard lease so a stale in-flight
-        // request after async DNS cannot evict an active rotated user slot (e.g. `max_ips = 1`).
+        // Re-check shutdown and live credentials before acquiring a ClientGuard lease so a stale
+        // in-flight request after async DNS cannot leak a post-shutdown lease or evict a rotated slot.
+        if stop.is_cancelled() {
+            return (
+                502,
+                "Bad Gateway",
+                FpResponseEnvelope::error(FP_STATUS_DIAL_ERROR, 0, req.sid, 0),
+            );
+        }
         {
             let cur_cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
             if !cur_cfg.is_session_authorized(
@@ -2087,6 +2585,15 @@ impl FpServer {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            if stop.is_cancelled() {
+                drop(tbl);
+                drop(lease);
+                return (
+                    502,
+                    "Bad Gateway",
+                    FpResponseEnvelope::error(FP_STATUS_DIAL_ERROR, 0, req.sid, 0),
+                );
+            }
             if !cur_cfg.is_session_authorized(
                 &cred.client_id,
                 &cred.secret,
@@ -2180,26 +2687,50 @@ impl FpServer {
         };
 
         if let Some(existing) = existing_instead {
+            drop(udp_permit);
             return wait_idempotent_open(&existing, req.sid, stop).await;
         }
         let sess = sess.unwrap();
 
+        // Ensure an abandoned/cancelled `handle_open` future always cancels `dial_stop` and
+        // removes the unpublished dialing session (freeing table slot, budget, and guard leases).
+        struct DialingCleanupGuard<'a> {
+            server: &'a FpServer,
+            sess: Option<Arc<FpSession>>,
+        }
+        impl Drop for DialingCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(sess) = self.sess.take() {
+                    self.server.remove_session_if_present(&sess);
+                }
+            }
+        }
+        let mut cleanup_guard = DialingCleanupGuard {
+            server: self,
+            sess: Some(Arc::clone(&sess)),
+        };
+
         // Build combined cancellation token for dial & initial write (server stop | session cancel | guard lease cancel).
         let dial_stop = CancellationToken::new();
+        let _dial_stop_guard = dial_stop.clone().drop_guard();
         let lease_cancel = sess.lease_cancel_watch();
-        let dial_watcher = {
-            let ds = dial_stop.clone();
-            let ss = stop.clone();
-            let sc = sess.cancel.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = ss.cancelled() => ds.cancel(),
-                    _ = sc.cancelled() => ds.cancel(),
-                    _ = lease_cancel.cancelled() => ds.cancel(),
-                    _ = ds.cancelled() => {}
-                }
-            })
-        };
+        let dial_watcher =
+            if stop.is_cancelled() || sess.cancel.is_cancelled() || lease_cancel.is_cancelled() {
+                dial_stop.cancel();
+                None
+            } else {
+                let ds = dial_stop.clone();
+                let ss = stop.clone();
+                let sc = sess.cancel.clone();
+                Some(tokio::spawn(async move {
+                    tokio::select! {
+                        _ = ss.cancelled() => ds.cancel(),
+                        _ = sc.cancelled() => ds.cancel(),
+                        _ = lease_cancel.cancelled() => ds.cancel(),
+                        _ = ds.cancelled() => {}
+                    }
+                }))
+            };
 
         // Dial target outside any lock.
         let dial_deadline = TokioInstant::now() + FP_DIAL_TIMEOUT;
@@ -2219,8 +2750,11 @@ impl FpServer {
 
         let Some(dialed) = dialed else {
             dial_stop.cancel();
-            dial_watcher.abort();
+            if let Some(h) = dial_watcher {
+                h.abort();
+            }
             let revoked = self.is_session_revoked(&sess);
+            cleanup_guard.sess = None;
             self.remove_session_if_present(&sess);
             if revoked {
                 return (
@@ -2239,7 +2773,10 @@ impl FpServer {
         // Post-dial revocation check BEFORE sending any initial_up bytes.
         if self.is_session_revoked(&sess) || dial_stop.is_cancelled() {
             dial_stop.cancel();
-            dial_watcher.abort();
+            if let Some(h) = dial_watcher {
+                h.abort();
+            }
+            cleanup_guard.sess = None;
             self.remove_session_if_present(&sess);
             return (
                 401,
@@ -2266,8 +2803,11 @@ impl FpServer {
                     };
                     if write_res.is_err() {
                         dial_stop.cancel();
-                        dial_watcher.abort();
+                        if let Some(h) = dial_watcher {
+                            h.abort();
+                        }
                         let revoked = self.is_session_revoked(&sess);
+                        cleanup_guard.sess = None;
                         self.remove_session_if_present(&sess);
                         return if revoked {
                             (
@@ -2285,11 +2825,17 @@ impl FpServer {
                     }
                 }
                 dial_stop.cancel();
-                dial_watcher.abort();
+                if let Some(h) = dial_watcher {
+                    h.abort();
+                }
 
                 // Final atomic publish check under table lock.
-                if !self.publish_session(&sess, FpUpstreamWriter::Tcp(wh)).await {
+                if !self
+                    .publish_session(&sess, FpUpstreamWriter::Tcp(wh), stop)
+                    .await
+                {
                     let revoked = self.is_session_revoked(&sess);
+                    cleanup_guard.sess = None;
                     self.remove_session_if_present(&sess);
                     return if revoked {
                         (
@@ -2305,6 +2851,7 @@ impl FpServer {
                         )
                     };
                 }
+                cleanup_guard.sess = None;
 
                 if !initial_up.is_empty() {
                     sess.record_lease_activity(&self.guard, initial_up.len() as u64, 0);
@@ -2321,12 +2868,22 @@ impl FpServer {
             Dialed::Udp(pkt_stream, udp_target) => {
                 if !initial_up.is_empty() {
                     let urc = self
-                        .udp_feed_and_send(&sess, &pkt_stream, &udp_target, initial_up, &dial_stop)
+                        .udp_feed_and_send(
+                            &sess,
+                            &pkt_stream,
+                            &udp_target,
+                            initial_up,
+                            None,
+                            &dial_stop,
+                        )
                         .await;
                     if urc != UdpSendOutcome::Ok {
                         dial_stop.cancel();
-                        dial_watcher.abort();
+                        if let Some(h) = dial_watcher {
+                            h.abort();
+                        }
                         let revoked = self.is_session_revoked(&sess);
+                        cleanup_guard.sess = None;
                         self.remove_session_if_present(&sess);
                         return if revoked {
                             (
@@ -2350,14 +2907,17 @@ impl FpServer {
                     }
                 }
                 dial_stop.cancel();
-                dial_watcher.abort();
+                if let Some(h) = dial_watcher {
+                    h.abort();
+                }
 
                 let writer = FpUpstreamWriter::Udp {
                     stream: Arc::clone(&pkt_stream),
                     target: udp_target,
                 };
-                if !self.publish_session(&sess, writer).await {
+                if !self.publish_session(&sess, writer, stop).await {
                     let revoked = self.is_session_revoked(&sess);
+                    cleanup_guard.sess = None;
                     self.remove_session_if_present(&sess);
                     return if revoked {
                         (
@@ -2373,16 +2933,18 @@ impl FpServer {
                         )
                     };
                 }
+                cleanup_guard.sess = None;
 
                 if !initial_up.is_empty() {
                     sess.record_lease_activity(&self.guard, initial_up.len() as u64, 0);
                 }
 
-                // Spawn background UDP reader task.
+                // Spawn background UDP reader task (holds `udp_permit` for its entire lifetime).
                 let srv = Arc::clone(self);
                 let rsess = Arc::clone(&sess);
                 let rstop = stop.clone();
                 tokio::spawn(async move {
+                    let _udp_permit = udp_permit;
                     srv.run_udp_reader(rsess, pkt_stream, rstop).await;
                 });
             }
@@ -2404,7 +2966,12 @@ impl FpServer {
         )
     }
 
-    async fn publish_session(&self, sess: &Arc<FpSession>, writer: FpUpstreamWriter) -> bool {
+    async fn publish_session(
+        &self,
+        sess: &Arc<FpSession>,
+        writer: FpUpstreamWriter,
+        stop: &CancellationToken,
+    ) -> bool {
         {
             let mut tx = sess.tx.lock().await;
             *tx = Some(writer);
@@ -2416,7 +2983,13 @@ impl FpServer {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed
+        let in_table = tbl
+            .sessions
+            .get(&sess.sid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, sess));
+        if stop.is_cancelled()
+            || !in_table
+            || st.closed
             || !cur_cfg.is_session_authorized(
                 &sess.owner_id_lower,
                 &sess.owner_secret,
@@ -2524,7 +3097,43 @@ impl FpServer {
         // Serialize uplink operations per session without blocking DOWN or table locks.
         let _up_guard = sess.up_lock.lock().await;
 
-        let (to_write, ooo_only_acked, base_up_off, popped_pending, deferred_ooo) = {
+        enum UpSegment<'a> {
+            Borrowed(&'a [u8]),
+            Owned(Vec<u8>, usize),
+        }
+        impl UpSegment<'_> {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Borrowed(s) => s,
+                    Self::Owned(v, skip) => &v[*skip..],
+                }
+            }
+        }
+        enum UpWriteData<'a> {
+            Empty,
+            Borrowed(&'a [u8]),
+            TcpSegments {
+                segments: Vec<UpSegment<'a>>,
+                total_len: usize,
+            },
+            UdpAssembled(Vec<u8>),
+        }
+        impl UpWriteData<'_> {
+            fn total_len(&self) -> usize {
+                match self {
+                    Self::Empty => 0,
+                    Self::Borrowed(s) => s.len(),
+                    Self::TcpSegments { total_len, .. } => *total_len,
+                    Self::UdpAssembled(v) => v.len(),
+                }
+            }
+            fn is_empty(&self) -> bool {
+                self.total_len() == 0
+            }
+        }
+
+        let mut inflight_lease = BudgetLease::new(Arc::clone(&self.budget));
+        let (to_write, ooo_only_acked, base_up_off, popped_ranges, deferred_ooo) = {
             let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || st.closed {
                 return (
@@ -2568,6 +3177,19 @@ impl FpServer {
             if freed_ack > 0 {
                 self.budget.release(freed_ack);
                 sess.notify.notify_waiters();
+            }
+
+            // Once upstream reset/write-timeout occurred, reject further uplink writes so a
+            // retried or queued `FP_OP_UP` can never corrupt a half-written TCP stream, while
+            // still returning buffered downlink bytes and `FP_RESP_FLAG_TARGET_RESET`.
+            if st.target_reset {
+                let resp = build_down_slice_locked(
+                    &mut st,
+                    sess.sid,
+                    req.want_down_offset,
+                    req.max_down_bytes,
+                );
+                return (200, "OK", resp);
             }
 
             // Validate EOF flag & conflicting offsets (reject EOF before already-acked or pending data).
@@ -2631,59 +3253,247 @@ impl FpServer {
                     st.pending_up_bytes += plen;
                     st.reserved_bytes += plen;
                 }
-                (Vec::new(), Some(base_off), base_off, Vec::new(), None)
-            } else if (up_off == base_off && !payload.is_empty()) || has_ready_pending {
-                // Assemble contiguous chunks starting at `base_off`, splicing `payload` in-place
-                // if `up_off <= cursor` (so a chunk completing a restored pending_up segment never
-                // deadlocks or needs extra pending_up budget). Preserve the exact popped
-                // `(offset, bytes)` entries so `WriteOutcome::ResourceLimit` can restore every
-                // unconsumed previously-accepted OOO byte even when `payload` overlapped it.
-                let mut assembled = Vec::with_capacity(payload.len() + st.pending_up_bytes);
-                let mut cursor = base_off;
-                let mut freed_pending = 0usize;
-                let mut payload_consumed = payload.is_empty();
-                let mut popped_pending: Vec<(u64, Vec<u8>)> = Vec::new();
-
-                loop {
-                    if !payload_consumed && up_off <= cursor {
-                        let p_end_off = up_off.saturating_add(payload.len() as u64);
-                        if p_end_off > cursor {
-                            let skip = (cursor - up_off) as usize;
-                            assembled.extend_from_slice(&payload[skip..]);
-                            cursor = p_end_off;
+                (
+                    UpWriteData::Empty,
+                    Some(base_off),
+                    base_off,
+                    Vec::new(),
+                    None,
+                )
+            } else if up_off == base_off && !payload.is_empty() && !has_ready_pending {
+                // Fast path: in-order uplink with no pending_up merge -> zero copy!
+                let next_key = st.pending_up.keys().next().copied();
+                let payload_end = up_off.saturating_add(payload.len() as u64);
+                let merges_pending = next_key.is_some_and(|k| k <= payload_end);
+                if !merges_pending {
+                    (
+                        UpWriteData::Borrowed(payload),
+                        None,
+                        base_off,
+                        Vec::new(),
+                        None,
+                    )
+                } else if !sess.is_udp {
+                    // TCP zero-copy chunk list: keep all popped pending_up bytes charged to
+                    // `inflight_lease` until after `write_all` completes and chunks are dropped.
+                    let mut segments: Vec<UpSegment<'_>> = vec![UpSegment::Borrowed(payload)];
+                    let mut total_len = payload.len();
+                    let mut cursor = payload_end;
+                    let mut freed_pending = 0usize;
+                    while let Some(&k) = st.pending_up.keys().next() {
+                        if k > cursor {
+                            break;
                         }
-                        payload_consumed = true;
-                        continue;
+                        let chunk = st.pending_up.remove(&k).unwrap();
+                        let clen = chunk.len();
+                        st.pending_up_bytes -= clen;
+                        st.reserved_bytes -= clen;
+                        freed_pending += clen;
+                        let chunk_end = k.saturating_add(clen as u64);
+                        if chunk_end > cursor {
+                            let skip = (cursor - k) as usize;
+                            total_len += clen - skip;
+                            segments.push(UpSegment::Owned(chunk, skip));
+                            cursor = chunk_end;
+                        }
                     }
-                    let next_key = st.pending_up.keys().next().copied();
-                    let Some(k) = next_key else {
-                        break;
-                    };
-                    if k > cursor {
-                        break;
+                    inflight_lease.absorb_existing(freed_pending);
+                    (
+                        UpWriteData::TcpSegments {
+                            segments,
+                            total_len,
+                        },
+                        None,
+                        base_off,
+                        Vec::new(),
+                        None,
+                    )
+                } else {
+                    // UDP merge: assemble into a single contiguous buffer without keeping a
+                    // duplicate `popped_pending` Vec; record `(stream_off, start, len)` ranges
+                    // so `ResourceLimit` can restore unconsumed previously-accepted OOO bytes
+                    // directly from `assembled` while `inflight_lease` retains the `pending_up`
+                    // budget until dropped.
+                    // Pre-scan exact contiguous merged length across `st.pending_up` (<= 16 entries)
+                    // so unmerged OOO chunks beyond the first gap never inflate `assembled` capacity.
+                    let mut scan_cursor = payload_end;
+                    for (&k, v) in &st.pending_up {
+                        if k > scan_cursor {
+                            break;
+                        }
+                        scan_cursor = scan_cursor.max(k.saturating_add(v.len() as u64));
                     }
-                    let chunk = st.pending_up.remove(&k).unwrap();
-                    let clen = chunk.len();
-                    st.pending_up_bytes -= clen;
-                    st.reserved_bytes -= clen;
-                    freed_pending += clen;
-
-                    let chunk_end = k.saturating_add(clen as u64);
-                    if chunk_end > cursor {
-                        let skip = (cursor - k) as usize;
-                        assembled.extend_from_slice(&chunk[skip..]);
-                        cursor = chunk_end;
+                    let exact_len = (scan_cursor - base_off) as usize;
+                    let mut assembled = Vec::with_capacity(exact_len);
+                    assembled.extend_from_slice(payload);
+                    let mut cursor = payload_end;
+                    let mut freed_pending = 0usize;
+                    let mut popped_ranges: Vec<(u64, usize, usize)> = Vec::new();
+                    while let Some(&k) = st.pending_up.keys().next() {
+                        if k > cursor {
+                            break;
+                        }
+                        let chunk = st.pending_up.remove(&k).unwrap();
+                        let clen = chunk.len();
+                        st.pending_up_bytes -= clen;
+                        st.reserved_bytes -= clen;
+                        freed_pending += clen;
+                        let chunk_end = k.saturating_add(clen as u64);
+                        if chunk_end > base_off {
+                            let eff_k = k.max(base_off);
+                            let eff_skip = (eff_k - k) as usize;
+                            let eff_slice = &chunk[eff_skip..];
+                            let a_start = (eff_k - base_off) as usize;
+                            let a_end = a_start + eff_slice.len();
+                            if a_end > assembled.len() {
+                                assembled.resize(a_end, 0);
+                            }
+                            assembled[a_start..a_end].copy_from_slice(eff_slice);
+                            popped_ranges.push((eff_k, a_start, eff_slice.len()));
+                            cursor = cursor.max(chunk_end);
+                        }
                     }
-                    popped_pending.push((k, chunk));
+                    inflight_lease.absorb_existing(freed_pending);
+                    (
+                        UpWriteData::UdpAssembled(assembled),
+                        None,
+                        base_off,
+                        popped_ranges,
+                        None,
+                    )
                 }
-                if freed_pending > 0 {
-                    self.budget.release(freed_pending);
-                    sess.notify.notify_waiters();
+            } else if has_ready_pending {
+                if !sess.is_udp {
+                    // TCP zero-copy splice: move pending_up chunks without copying or keeping
+                    // `popped_pending`, retaining their budget in `inflight_lease` until sent.
+                    let mut segments: Vec<UpSegment<'_>> = Vec::new();
+                    let mut total_len = 0usize;
+                    let mut cursor = base_off;
+                    let mut freed_pending = 0usize;
+                    let mut payload_consumed = payload.is_empty();
+                    loop {
+                        if !payload_consumed && up_off <= cursor {
+                            let p_end_off = up_off.saturating_add(payload.len() as u64);
+                            if p_end_off > cursor {
+                                let skip = (cursor - up_off) as usize;
+                                total_len += payload.len() - skip;
+                                segments.push(UpSegment::Borrowed(&payload[skip..]));
+                                cursor = p_end_off;
+                            }
+                            payload_consumed = true;
+                            continue;
+                        }
+                        let Some(&k) = st.pending_up.keys().next() else {
+                            break;
+                        };
+                        if k > cursor {
+                            break;
+                        }
+                        let chunk = st.pending_up.remove(&k).unwrap();
+                        let clen = chunk.len();
+                        st.pending_up_bytes -= clen;
+                        st.reserved_bytes -= clen;
+                        freed_pending += clen;
+                        let chunk_end = k.saturating_add(clen as u64);
+                        if chunk_end > cursor {
+                            let skip = (cursor - k) as usize;
+                            total_len += clen - skip;
+                            segments.push(UpSegment::Owned(chunk, skip));
+                            cursor = chunk_end;
+                        }
+                    }
+                    inflight_lease.absorb_existing(freed_pending);
+                    let deferred_ooo = (!payload_consumed).then_some((up_off, payload));
+                    (
+                        UpWriteData::TcpSegments {
+                            segments,
+                            total_len,
+                        },
+                        None,
+                        base_off,
+                        Vec::new(),
+                        deferred_ooo,
+                    )
+                } else {
+                    // UDP splice: assemble into a single contiguous buffer without keeping a
+                    // duplicate `popped_pending` Vec; record `(stream_off, start, len)` ranges
+                    // for previously-accepted OOO bytes while retaining their budget in
+                    // `inflight_lease`.
+                    // Pre-scan exact contiguous merged length across `payload` + `st.pending_up`.
+                    let mut scan_cursor = base_off;
+                    let mut scan_payload_used = payload.is_empty();
+                    let mut pending_iter = st.pending_up.iter().peekable();
+                    loop {
+                        if !scan_payload_used && up_off <= scan_cursor {
+                            scan_cursor =
+                                scan_cursor.max(up_off.saturating_add(payload.len() as u64));
+                            scan_payload_used = true;
+                            continue;
+                        }
+                        let Some(&(&k, v)) = pending_iter.peek() else {
+                            break;
+                        };
+                        if k > scan_cursor {
+                            break;
+                        }
+                        pending_iter.next();
+                        scan_cursor = scan_cursor.max(k.saturating_add(v.len() as u64));
+                    }
+                    let exact_len = (scan_cursor - base_off) as usize;
+                    let mut assembled = Vec::with_capacity(exact_len);
+                    let mut cursor = base_off;
+                    let mut freed_pending = 0usize;
+                    let mut payload_consumed = payload.is_empty();
+                    let mut popped_ranges: Vec<(u64, usize, usize)> = Vec::new();
+                    loop {
+                        if !payload_consumed && up_off <= cursor {
+                            let p_end_off = up_off.saturating_add(payload.len() as u64);
+                            if p_end_off > cursor {
+                                let skip = (cursor - up_off) as usize;
+                                assembled.extend_from_slice(&payload[skip..]);
+                                cursor = p_end_off;
+                            }
+                            payload_consumed = true;
+                            continue;
+                        }
+                        let Some(&k) = st.pending_up.keys().next() else {
+                            break;
+                        };
+                        if k > cursor {
+                            break;
+                        }
+                        let chunk = st.pending_up.remove(&k).unwrap();
+                        let clen = chunk.len();
+                        st.pending_up_bytes -= clen;
+                        st.reserved_bytes -= clen;
+                        freed_pending += clen;
+                        let chunk_end = k.saturating_add(clen as u64);
+                        if chunk_end > base_off {
+                            let eff_k = k.max(base_off);
+                            let eff_skip = (eff_k - k) as usize;
+                            let eff_slice = &chunk[eff_skip..];
+                            let a_start = (eff_k - base_off) as usize;
+                            let a_end = a_start + eff_slice.len();
+                            if a_end > assembled.len() {
+                                assembled.resize(a_end, 0);
+                            }
+                            assembled[a_start..a_end].copy_from_slice(eff_slice);
+                            popped_ranges.push((eff_k, a_start, eff_slice.len()));
+                            cursor = cursor.max(chunk_end);
+                        }
+                    }
+                    inflight_lease.absorb_existing(freed_pending);
+                    let deferred_ooo = (!payload_consumed).then_some((up_off, payload));
+                    (
+                        UpWriteData::UdpAssembled(assembled),
+                        None,
+                        base_off,
+                        popped_ranges,
+                        deferred_ooo,
+                    )
                 }
-                let deferred_ooo = (!payload_consumed).then_some((up_off, payload));
-                (assembled, None, base_off, popped_pending, deferred_ooo)
             } else {
-                (Vec::new(), None, base_off, Vec::new(), None)
+                (UpWriteData::Empty, None, base_off, Vec::new(), None)
             }
         };
 
@@ -2704,21 +3514,10 @@ impl FpServer {
             );
         }
 
-        // Transmit contiguous uplink bytes outside state lock.
+        // Transmit contiguous uplink bytes outside state lock while keeping `inflight_lease` active.
+        let write_len = to_write.total_len();
         if !to_write.is_empty() {
-            let write_stop = CancellationToken::new();
-            let write_watcher = {
-                let ws = write_stop.clone();
-                let sc = sess.cancel.clone();
-                let ss = stop.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = sc.cancelled() => ws.cancel(),
-                        _ = ss.cancelled() => ws.cancel(),
-                        _ = ws.cancelled() => {}
-                    }
-                })
-            };
+            let (write_stop, _write_guard) = link_cancellation(sess.cancel.clone(), stop.clone());
 
             let write_outcome = {
                 let mut tx_guard = sess.tx.lock().await;
@@ -2729,7 +3528,23 @@ impl FpServer {
                             biased;
                             _ = write_stop.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
                             r = timeout(FP_WRITE_TIMEOUT, async {
-                                wh.write_all(&to_write).await?;
+                                match &to_write {
+                                    UpWriteData::Borrowed(s) => {
+                                        wh.write_all(s).await?;
+                                    }
+                                    UpWriteData::TcpSegments { segments, .. } => {
+                                        for seg in segments {
+                                            let slice = seg.as_slice();
+                                            if !slice.is_empty() {
+                                                wh.write_all(slice).await?;
+                                            }
+                                        }
+                                    }
+                                    UpWriteData::UdpAssembled(assembled) => {
+                                        wh.write_all(assembled).await?;
+                                    }
+                                    UpWriteData::Empty => {}
+                                }
                                 wh.flush().await
                             }) => match r {
                                 Ok(inner) => inner,
@@ -2739,6 +3554,9 @@ impl FpServer {
                         if res.is_ok() {
                             WriteOutcome::Ok
                         } else {
+                            // Close/drop the half-written TCP upstream writer immediately so no
+                            // subsequent `FP_OP_UP` can append duplicate/corrupted bytes onto it.
+                            *tx_guard = None;
                             WriteOutcome::Reset
                         }
                     }
@@ -2746,8 +3564,20 @@ impl FpServer {
                         let stream = Arc::clone(stream);
                         let target = target.clone();
                         drop(tx_guard);
+                        let udp_slice: &[u8] = match &to_write {
+                            UpWriteData::Borrowed(s) => s,
+                            UpWriteData::UdpAssembled(assembled) => assembled,
+                            UpWriteData::Empty | UpWriteData::TcpSegments { .. } => &[],
+                        };
                         match self
-                            .udp_feed_and_send(&sess, &stream, &target, &to_write, &write_stop)
+                            .udp_feed_and_send(
+                                &sess,
+                                &stream,
+                                &target,
+                                udp_slice,
+                                Some(&mut inflight_lease),
+                                &write_stop,
+                            )
                             .await
                         {
                             UdpSendOutcome::Ok => WriteOutcome::Ok,
@@ -2759,11 +3589,13 @@ impl FpServer {
                     }
                 }
             };
-            write_stop.cancel();
-            write_watcher.abort();
+            drop(_write_guard);
 
             match write_outcome {
                 WriteOutcome::Ok => {
+                    drop(to_write);
+                    drop(inflight_lease);
+                    sess.notify.notify_waiters();
                     let deferred_bp_acked = {
                         let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.closed {
@@ -2778,7 +3610,7 @@ impl FpServer {
                                 ),
                             );
                         }
-                        st.next_up_offset += to_write.len() as u64;
+                        st.next_up_offset += write_len as u64;
                         if let Some((ooo_off, ooo_payload)) = deferred_ooo
                             && ooo_off > st.next_up_offset
                             && !ooo_payload.is_empty()
@@ -2800,7 +3632,7 @@ impl FpServer {
                             None
                         }
                     };
-                    sess.record_lease_activity(&self.guard, to_write.len() as u64, 0);
+                    sess.record_lease_activity(&self.guard, write_len as u64, 0);
                     if let Some(acked) = deferred_bp_acked {
                         return (
                             429,
@@ -2826,33 +3658,52 @@ impl FpServer {
                             );
                         }
                         st.next_up_offset = st.next_up_offset.saturating_add(consumed as u64);
-                        // Restore every unconsumed suffix strictly from `popped_pending` beyond
-                        // `base_up_off + consumed`, preserving 100% of previously-accepted OOO
-                        // bytes even if the rejected 503 request overlapped them, without retaining
-                        // any unaccepted bytes from the 503 request itself.
+                        // Restore every unconsumed suffix strictly from `popped_ranges` beyond
+                        // `base_up_off + consumed`, transferring budget directly from `inflight_lease`
+                        // so concurrent sessions cannot steal the reservation mid-restore.
                         let mut restore_cursor = base_up_off.saturating_add(consumed as u64);
                         let mut to_restore: Vec<(u64, Vec<u8>)> = Vec::new();
-                        for (k, chunk) in popped_pending {
-                            let end = k.saturating_add(chunk.len() as u64);
-                            if end <= restore_cursor {
-                                continue;
+                        if let UpWriteData::UdpAssembled(ref assembled) = to_write {
+                            for (k, a_start, a_len) in popped_ranges {
+                                let end = k.saturating_add(a_len as u64);
+                                if end <= restore_cursor {
+                                    continue;
+                                }
+                                if k >= restore_cursor {
+                                    to_restore
+                                        .push((k, assembled[a_start..a_start + a_len].to_vec()));
+                                } else {
+                                    let skip = (restore_cursor - k) as usize;
+                                    to_restore.push((
+                                        restore_cursor,
+                                        assembled[a_start + skip..a_start + a_len].to_vec(),
+                                    ));
+                                }
+                                restore_cursor = end;
                             }
-                            if k >= restore_cursor {
-                                to_restore.push((k, chunk));
-                            } else {
-                                let skip = (restore_cursor - k) as usize;
-                                to_restore.push((restore_cursor, chunk[skip..].to_vec()));
-                            }
-                            restore_cursor = end;
                         }
                         if !to_restore.is_empty() {
                             let total_rlen: usize = to_restore.iter().map(|(_, v)| v.len()).sum();
-                            if st.pending_up.len().saturating_add(to_restore.len())
+                            let can_fit = st.pending_up.len().saturating_add(to_restore.len())
                                 <= FP_MAX_PENDING_UP
                                 && st.used_sess_bytes().saturating_add(total_rlen)
-                                    <= FP_MAX_SESS_BUF
-                                && self.budget.try_reserve(total_rlen)
-                            {
+                                    <= FP_MAX_SESS_BUF;
+                            let budget_ok = if !can_fit {
+                                false
+                            } else if inflight_lease.bytes >= total_rlen {
+                                let _ = inflight_lease.take_without_release(total_rlen);
+                                true
+                            } else {
+                                let extra = total_rlen - inflight_lease.bytes;
+                                if self.budget.try_reserve(extra) {
+                                    let _ =
+                                        inflight_lease.take_without_release(inflight_lease.bytes);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if budget_ok {
                                 for (off, bytes) in to_restore {
                                     let rlen = bytes.len();
                                     st.pending_up.insert(off, bytes);
@@ -2873,10 +3724,14 @@ impl FpServer {
                         }
                         st.next_up_offset
                     };
+                    drop(to_write);
+                    drop(inflight_lease);
+                    sess.notify.notify_waiters();
                     if consumed > 0 {
                         sess.record_lease_activity(&self.guard, consumed as u64, 0);
                     }
                     if let Some(resp) = reset_resp {
+                        *sess.tx.lock().await = None;
                         sess.notify.notify_waiters();
                         return (200, "OK", resp);
                     }
@@ -2887,6 +3742,9 @@ impl FpServer {
                     );
                 }
                 WriteOutcome::Reset => {
+                    drop(to_write);
+                    drop(inflight_lease);
+                    *sess.tx.lock().await = None;
                     let resp = {
                         let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
                         if st.closed {
@@ -3110,7 +3968,8 @@ impl FpServer {
                     );
                 }
                 let s = tbl.sessions.remove(&req.sid).unwrap();
-                let okey = OpenIdKey::new(&s.owner_id_lower, &s.owner_secret, s.open_id);
+                let okey =
+                    OpenIdKey::new(&s.owner_id_lower, &s.owner_secret, s.open_id, s.vless_owner);
                 if tbl.open_index.get(&okey) == Some(&s.sid) {
                     tbl.open_index.remove(&okey);
                 }
@@ -3147,106 +4006,151 @@ impl FpServer {
         stream: &Arc<dyn PacketStream>,
         target: &TargetAddr,
         data: &[u8],
+        mut inflight_lease: Option<&mut BudgetLease>,
         cancel: &CancellationToken,
     ) -> UdpSendOutcome {
         if data.is_empty() {
             return UdpSendOutcome::Ok;
         }
         let deadline = TokioInstant::now() + FP_WRITE_TIMEOUT;
-        let has_buffered = {
-            let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.closed {
-                return UdpSendOutcome::Fatal;
-            }
-            !st.udp_up_buf.is_empty()
-        };
-
-        // Fast path: send complete `[u16_be len][datagram]` frames directly without allocating.
         let mut pos = 0usize;
-        if !has_buffered {
-            while pos + 2 <= data.len() {
-                let dlen = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-                if pos + 2 + dlen > data.len() {
-                    break;
-                }
-                if dlen > 0 {
-                    if cancel.is_cancelled() {
-                        return UdpSendOutcome::Fatal;
-                    }
-                    let pkt = &data[pos + 2..pos + 2 + dlen];
-                    let res = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return UdpSendOutcome::Fatal,
-                        r = tokio::time::timeout_at(deadline, stream.send_to(pkt, target)) => r,
-                    };
-                    match res {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) if is_fatal_udp_err(&e) => return UdpSendOutcome::Fatal,
-                        Ok(Err(_)) => {}
-                        Err(_) => return UdpSendOutcome::Fatal,
-                    }
-                }
-                pos += 2 + dlen;
-            }
-            if pos == data.len() {
-                return UdpSendOutcome::Ok;
-            }
-        }
 
-        let rem = &data[pos..];
-        // Append remainder to per-session `udp_up_buf` under session & global budgets.
-        {
-            let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.closed {
-                return UdpSendOutcome::Fatal;
-            }
-            if st.used_sess_bytes().saturating_add(rem.len()) > FP_MAX_SESS_BUF {
-                return UdpSendOutcome::ResourceLimit { consumed: pos };
-            }
-            if !self.budget.try_reserve(rem.len()) {
-                return UdpSendOutcome::ResourceLimit { consumed: pos };
-            }
-            st.udp_up_buf.extend_from_slice(rem);
-            st.reserved_bytes += rem.len();
-        }
-
-        // Drain every complete datagram without holding state lock during send_to().
+        // 1. If a partial UDP datagram is already buffered in `st.udp_up_buf`, pull ONLY the
+        //    minimal prefix from `data` needed to complete and flush that single frame so we
+        //    never double-buffer or double-charge the remaining burst in `data`.
         loop {
-            let next_pkt: Option<Vec<u8>> = {
+            enum PartialStep {
+                Empty,
+                ReadyToSend(Vec<u8>),
+                ConsumedAll,
+                ResourceLimit,
+                Fatal,
+            }
+            let step = {
                 let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.closed {
-                    return UdpSendOutcome::Fatal;
-                }
-                if st.udp_up_buf.len() < 2 {
-                    None
+                    PartialStep::Fatal
+                } else if st.udp_up_buf.is_empty() {
+                    PartialStep::Empty
                 } else {
-                    let dlen = u16::from_be_bytes([st.udp_up_buf[0], st.udp_up_buf[1]]) as usize;
-                    let frame_len = 2 + dlen;
-                    if st.udp_up_buf.len() < frame_len {
-                        None
-                    } else {
-                        let pkt = st.udp_up_buf[2..frame_len].to_vec();
-                        st.udp_up_buf.drain(..frame_len);
-                        st.reserved_bytes -= frame_len;
-                        self.budget.release(frame_len);
-                        if st.udp_up_buf.is_empty() {
-                            st.udp_up_buf.shrink_to_fit();
+                    let rem_data = &data[pos..];
+                    // First ensure we have the 2-byte length prefix in `udp_up_buf`.
+                    let need_hdr = 2usize.saturating_sub(st.udp_up_buf.len());
+                    let take_hdr = need_hdr.min(rem_data.len());
+                    let mut append_len = take_hdr;
+                    if st.udp_up_buf.len() + take_hdr >= 2 {
+                        let (b0, b1) = match st.udp_up_buf.len() {
+                            0 => (rem_data[0], rem_data[1]),
+                            1 => (st.udp_up_buf[0], rem_data[0]),
+                            _ => (st.udp_up_buf[0], st.udp_up_buf[1]),
+                        };
+                        let dlen = u16::from_be_bytes([b0, b1]) as usize;
+                        let frame_len = 2 + dlen;
+                        let need_body = frame_len.saturating_sub(st.udp_up_buf.len() + take_hdr);
+                        let take_body = need_body.min(rem_data.len() - take_hdr);
+                        append_len += take_body;
+                    }
+                    if append_len > 0 {
+                        if st.used_sess_bytes().saturating_add(append_len) > FP_MAX_SESS_BUF {
+                            PartialStep::ResourceLimit
+                        } else {
+                            let from_lease = inflight_lease
+                                .as_deref()
+                                .map_or(0, |l| l.bytes.min(append_len));
+                            let extra_needed = append_len - from_lease;
+                            if !self.budget.try_reserve(extra_needed) {
+                                PartialStep::ResourceLimit
+                            } else {
+                                if let Some(l) = inflight_lease.as_deref_mut() {
+                                    let _ = l.take_without_release(from_lease);
+                                }
+                                st.udp_up_buf.extend_from_slice(&rem_data[..append_len]);
+                                st.reserved_bytes += append_len;
+                                pos += append_len;
+
+                                if st.udp_up_buf.len() >= 2 {
+                                    let dlen =
+                                        u16::from_be_bytes([st.udp_up_buf[0], st.udp_up_buf[1]])
+                                            as usize;
+                                    let frame_len = 2 + dlen;
+                                    if st.udp_up_buf.len() >= frame_len {
+                                        let pkt = st.udp_up_buf[2..frame_len].to_vec();
+                                        st.udp_up_buf.drain(..frame_len);
+                                        st.reserved_bytes -= frame_len;
+                                        // Return `from_lease` bytes back to `inflight_lease` so
+                                        // later `ResourceLimit` restoration cannot lose its
+                                        // reservation under concurrent pressure.
+                                        let reclaim = from_lease.min(frame_len);
+                                        if let Some(l) = inflight_lease.as_deref_mut() {
+                                            l.absorb_existing(reclaim);
+                                        }
+                                        let net_release = frame_len - reclaim;
+                                        if net_release > 0 {
+                                            self.budget.release(net_release);
+                                        }
+                                        if st.udp_up_buf.is_empty() {
+                                            st.udp_up_buf.shrink_to_fit();
+                                        }
+                                        PartialStep::ReadyToSend(pkt)
+                                    } else {
+                                        PartialStep::ConsumedAll
+                                    }
+                                } else {
+                                    PartialStep::ConsumedAll
+                                }
+                            }
                         }
-                        Some(pkt)
+                    } else {
+                        PartialStep::ConsumedAll
                     }
                 }
             };
-            let Some(pkt) = next_pkt else {
+            match step {
+                PartialStep::Empty => break,
+                PartialStep::ConsumedAll => return UdpSendOutcome::Ok,
+                PartialStep::ResourceLimit => {
+                    return UdpSendOutcome::ResourceLimit { consumed: pos };
+                }
+                PartialStep::Fatal => return UdpSendOutcome::Fatal,
+                PartialStep::ReadyToSend(pkt) => {
+                    if !pkt.is_empty() {
+                        if cancel.is_cancelled() {
+                            return UdpSendOutcome::Fatal;
+                        }
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return UdpSendOutcome::Fatal,
+                            r = tokio::time::timeout_at(deadline, stream.send_to(&pkt, target)) => r,
+                        };
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) if is_fatal_udp_err(&e) => return UdpSendOutcome::Fatal,
+                            Ok(Err(_)) => {}
+                            Err(_) => return UdpSendOutcome::Fatal,
+                        }
+                    }
+                    if pos == data.len() {
+                        return UdpSendOutcome::Ok;
+                    }
+                }
+            }
+        }
+
+        // 2. Zero-copy fast path: send complete `[u16_be len][datagram]` frames directly.
+        while pos + 2 <= data.len() {
+            let dlen = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            if pos + 2 + dlen > data.len() {
                 break;
-            };
-            if !pkt.is_empty() {
+            }
+            if dlen > 0 {
                 if cancel.is_cancelled() {
                     return UdpSendOutcome::Fatal;
                 }
+                let pkt = &data[pos + 2..pos + 2 + dlen];
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return UdpSendOutcome::Fatal,
-                    r = tokio::time::timeout_at(deadline, stream.send_to(&pkt, target)) => r,
+                    r = tokio::time::timeout_at(deadline, stream.send_to(pkt, target)) => r,
                 };
                 match res {
                     Ok(Ok(_)) => {}
@@ -3255,6 +4159,36 @@ impl FpServer {
                     Err(_) => return UdpSendOutcome::Fatal,
                 }
             }
+            pos += 2 + dlen;
+        }
+        if pos == data.len() {
+            return UdpSendOutcome::Ok;
+        }
+
+        // 3. Buffer the single trailing incomplete datagram in `st.udp_up_buf`, transferring
+        //    already-reserved bytes from `inflight_lease` so `pending_up` bytes are never
+        //    double-charged against `self.budget`.
+        let rem = &data[pos..];
+        {
+            let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return UdpSendOutcome::Fatal;
+            }
+            if st.used_sess_bytes().saturating_add(rem.len()) > FP_MAX_SESS_BUF {
+                return UdpSendOutcome::ResourceLimit { consumed: pos };
+            }
+            let from_lease = inflight_lease
+                .as_deref()
+                .map_or(0, |l| l.bytes.min(rem.len()));
+            let extra_needed = rem.len() - from_lease;
+            if !self.budget.try_reserve(extra_needed) {
+                return UdpSendOutcome::ResourceLimit { consumed: pos };
+            }
+            if let Some(l) = inflight_lease {
+                let _ = l.take_without_release(from_lease);
+            }
+            st.udp_up_buf.extend_from_slice(rem);
+            st.reserved_bytes += rem.len();
         }
         UdpSendOutcome::Ok
     }
@@ -3266,12 +4200,12 @@ impl FpServer {
         stop: CancellationToken,
     ) {
         let lease_cancel = sess.lease_cancel_watch();
-        let mut buf = vec![0u8; 16 * 1024];
 
         loop {
-            // Reserve buffer space BEFORE reading from upstream so TCP backpressure propagates naturally.
+            // Reserve buffer space BEFORE allocating or reading from upstream so idle/backpressured
+            // TCP readers hold 0 bytes and active readers stay strictly inside `GlobalBufBudget`.
             let max_read = match self
-                .wait_and_reserve_down_space(&sess, buf.len(), &stop, &lease_cancel)
+                .wait_and_reserve_down_space(&sess, FP_TCP_READ_CHUNK, &stop, &lease_cancel)
                 .await
             {
                 Some(n) if n > 0 => n,
@@ -3282,6 +4216,7 @@ impl FpServer {
                     return;
                 }
             };
+            let mut buf = vec![0u8; max_read];
 
             let read_res = tokio::select! {
                 biased;
@@ -3726,7 +4661,7 @@ fn is_trusted_proxy_ip(ip: IpAddr, trusted: &[IpAddr]) -> bool {
     })
 }
 
-fn precheck_fp_auth_head(head: &ParsedHttpHead, creds: &[FpCredential], now_ms: i64) -> bool {
+fn precheck_fp_auth_head(head: &ParsedHttpHead, now_ms: i64) -> bool {
     let Some(auth) = head.fp_auth.as_deref() else {
         return false;
     };
@@ -3752,16 +4687,12 @@ fn precheck_fp_auth_head(head: &ParsedHttpHead, creds: &[FpCredential], now_ms: 
     let Some(ts_ms) = parse_strict_i64(ts_str) else {
         return false;
     };
-    if (now_ms as i128 - ts_ms as i128).abs() > FP_AUTH_SKEW_MS {
-        return false;
-    }
-    creds
-        .iter()
-        .any(|c| c.client_id.eq_ignore_ascii_case(client_id))
+    (now_ms as i128 - ts_ms as i128).abs() <= FP_AUTH_SKEW_MS
 }
 
-fn resolve_effective_client_ip(
-    req: &ParsedHttpRequest,
+fn resolve_client_ip_from_headers(
+    x_forwarded_for: Option<&str>,
+    cf_connecting_ip: Option<&str>,
     peer: SocketAddr,
     cfg: &RuntimeConfig,
 ) -> String {
@@ -3776,12 +4707,19 @@ fn resolve_effective_client_ip(
         return peer_ip.to_string();
     }
     if cfg.trust_cf_connecting_ip
-        && let Some(cf) = req.cf_connecting_ip.as_deref()
+        && let Some(cf) = cf_connecting_ip
         && let Some(ip) = parse_client_ip(cf)
     {
-        return ip.to_string();
+        let norm = match ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        };
+        return norm.to_string();
     }
-    if let Some(xff) = req.x_forwarded_for.as_deref() {
+    if let Some(xff) = x_forwarded_for {
         // Walk right-to-left skipping trusted proxies to find the first untrusted client IP.
         for item in xff.rsplit(',') {
             let Some(ip) = parse_client_ip(item) else {
@@ -3800,6 +4738,19 @@ fn resolve_effective_client_ip(
         }
     }
     peer_ip.to_string()
+}
+
+fn resolve_effective_client_ip(
+    req: &ParsedHttpRequest,
+    peer: SocketAddr,
+    cfg: &RuntimeConfig,
+) -> String {
+    resolve_client_ip_from_headers(
+        req.x_forwarded_for.as_deref(),
+        req.cf_connecting_ip.as_deref(),
+        peer,
+        cfg,
+    )
 }
 
 struct ParsedHttpHead {
@@ -3832,40 +4783,98 @@ enum HttpParseError {
     BadRequest,
     UriTooLong,
     PayloadTooLarge,
+    Busy,
     Io,
+}
+
+/// Incrementally read one bounded HTTP line (`\n`-terminated) while reserving every buffered
+/// byte in `req_lease` so stalled unfinished header lines cannot bypass `req_budget`.
+async fn read_bounded_line_budgeted<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+    req_lease: &mut ReqBudgetLease,
+) -> Result<Option<Vec<u8>>, HttpParseError> {
+    let mut out = Vec::new();
+    loop {
+        let avail = reader.fill_buf().await.map_err(|_| HttpParseError::Io)?;
+        if avail.is_empty() {
+            let n = out.len();
+            drop(out);
+            req_lease.release_part(n);
+            return if n == 0 {
+                Ok(None)
+            } else {
+                Err(HttpParseError::Io)
+            };
+        }
+        let (take, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (avail.len(), false),
+        };
+        if out.len().saturating_add(take) > max_len {
+            let n = out.len();
+            drop(out);
+            req_lease.release_part(n);
+            return Err(HttpParseError::BadRequest);
+        }
+        if !req_lease.try_reserve(take) {
+            let n = out.len();
+            drop(out);
+            req_lease.release_part(n);
+            return Err(HttpParseError::Busy);
+        }
+        out.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if found_nl {
+            return Ok(Some(out));
+        }
+    }
 }
 
 async fn read_http_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    req_lease: &mut ReqBudgetLease,
 ) -> Result<Option<ParsedHttpHead>, HttpParseError> {
-    let raw_line = match read_bounded_line(reader, FP_MAX_REQUEST_LINE_BYTES).await {
-        Ok(Some(l)) => l,
-        Ok(None) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(HttpParseError::UriTooLong),
-        Err(_) => return Err(HttpParseError::Io),
-    };
-    let line = strip_http_line_ending(&raw_line, true).ok_or(HttpParseError::BadRequest)?;
-    let line_str = std::str::from_utf8(line).map_err(|_| HttpParseError::BadRequest)?;
-    let mut parts = line_str.split(' ');
-    let method = parts.next().ok_or(HttpParseError::BadRequest)?;
-    let target = parts.next().ok_or(HttpParseError::BadRequest)?;
-    let version = parts.next().ok_or(HttpParseError::BadRequest)?;
-    if parts.next().is_some() || !is_http_token(method) || !target.starts_with('/') {
-        return Err(HttpParseError::BadRequest);
-    }
-    let is_http11 = match version {
-        "HTTP/1.1" => true,
-        "HTTP/1.0" => false,
-        _ => return Err(HttpParseError::BadRequest),
-    };
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
-    };
-    if path.len() > FP_MAX_PATH_BYTES || query.len() > FP_MAX_QUERY_BYTES {
-        return Err(HttpParseError::UriTooLong);
-    }
+    let raw_line =
+        match read_bounded_line_budgeted(reader, FP_MAX_REQUEST_LINE_BYTES, req_lease).await {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(None),
+            Err(HttpParseError::BadRequest) => return Err(HttpParseError::UriTooLong),
+            Err(e) => return Err(e),
+        };
+    let raw_line_len = raw_line.len();
+    let parse_req_line = (|| -> Result<(String, String, String, bool), HttpParseError> {
+        let line = strip_http_line_ending(&raw_line, true).ok_or(HttpParseError::BadRequest)?;
+        let line_str = std::str::from_utf8(line).map_err(|_| HttpParseError::BadRequest)?;
+        let mut parts = line_str.split(' ');
+        let method = parts.next().ok_or(HttpParseError::BadRequest)?;
+        let target = parts.next().ok_or(HttpParseError::BadRequest)?;
+        let version = parts.next().ok_or(HttpParseError::BadRequest)?;
+        if parts.next().is_some() || !is_http_token(method) || !target.starts_with('/') {
+            return Err(HttpParseError::BadRequest);
+        }
+        let is_http11 = match version {
+            "HTTP/1.1" => true,
+            "HTTP/1.0" => false,
+            _ => return Err(HttpParseError::BadRequest),
+        };
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target, ""),
+        };
+        if path.len() > FP_MAX_PATH_BYTES || query.len() > FP_MAX_QUERY_BYTES {
+            return Err(HttpParseError::UriTooLong);
+        }
+        Ok((
+            method.to_string(),
+            path.to_string(),
+            query.to_string(),
+            is_http11,
+        ))
+    })();
+    drop(raw_line);
+    req_lease.release_part(raw_line_len);
+    let (method, path, query, is_http11) = parse_req_line?;
 
     let mut header_count = 0usize;
     let mut header_bytes = 0usize;
@@ -3878,6 +4887,7 @@ async fn read_http_head<R: AsyncBufRead + Unpin>(
     let mut fp_auth: Option<String> = None;
     let mut fp_data_raw = String::new();
     let mut xff_parts: Vec<String> = Vec::new();
+    let mut xff_bytes = 0usize;
     let mut cf_ip: Option<String> = None;
     let mut cf_ip_count = 0usize;
 
@@ -3886,92 +4896,124 @@ async fn read_http_head<R: AsyncBufRead + Unpin>(
         if rem_hdr == 0 {
             return Err(HttpParseError::BadRequest);
         }
-        let hline_raw = match read_bounded_line(reader, rem_hdr).await {
+        let hline_raw = match read_bounded_line_budgeted(reader, rem_hdr, req_lease).await {
             Ok(Some(l)) => l,
             Ok(None) => return Err(HttpParseError::Io),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                return Err(HttpParseError::BadRequest);
-            }
-            Err(_) => return Err(HttpParseError::Io),
+            Err(e) => return Err(e),
         };
-        header_bytes = header_bytes.saturating_add(hline_raw.len());
+        let hline_raw_len = hline_raw.len();
+        header_bytes = header_bytes.saturating_add(hline_raw_len);
         if header_bytes > FP_MAX_HEADER_BYTES {
+            drop(hline_raw);
+            req_lease.release_part(hline_raw_len);
             return Err(HttpParseError::BadRequest);
         }
-        let hline = strip_http_line_ending(&hline_raw, true).ok_or(HttpParseError::BadRequest)?;
-        if hline.is_empty() {
-            break;
-        }
-        header_count += 1;
-        if header_count > FP_MAX_HEADERS {
-            return Err(HttpParseError::BadRequest);
-        }
-        let hstr = std::str::from_utf8(hline).map_err(|_| HttpParseError::BadRequest)?;
-        let (name, val_raw) = hstr.split_once(':').ok_or(HttpParseError::BadRequest)?;
-        if !is_http_token(name) {
-            return Err(HttpParseError::BadRequest);
-        }
-        let val = val_raw.trim_matches(|c| c == ' ' || c == '\t');
+        let mut retained_bytes = 0usize;
+        let line_res: Result<bool, HttpParseError> = (|| {
+            let hline =
+                strip_http_line_ending(&hline_raw, true).ok_or(HttpParseError::BadRequest)?;
+            if hline.is_empty() {
+                return Ok(true);
+            }
+            header_count += 1;
+            if header_count > FP_MAX_HEADERS {
+                return Err(HttpParseError::BadRequest);
+            }
+            let hstr = std::str::from_utf8(hline).map_err(|_| HttpParseError::BadRequest)?;
+            let (name, val_raw) = hstr.split_once(':').ok_or(HttpParseError::BadRequest)?;
+            if !is_http_token(name) {
+                return Err(HttpParseError::BadRequest);
+            }
+            let val = val_raw.trim_matches(|c| c == ' ' || c == '\t');
 
-        if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return Err(HttpParseError::BadRequest);
-            }
-            let cl = parse_ascii_u64(val).ok_or(HttpParseError::BadRequest)?;
-            let cl_usize = usize::try_from(cl).map_err(|_| HttpParseError::PayloadTooLarge)?;
-            if cl_usize > FP_MAX_HTTP_BODY_BYTES {
-                return Err(HttpParseError::PayloadTooLarge);
-            }
-            content_length = Some(cl_usize);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if has_te {
-                return Err(HttpParseError::BadRequest);
-            }
-            has_te = true;
-            if val.eq_ignore_ascii_case("chunked") {
-                chunked = true;
-            } else {
-                return Err(HttpParseError::BadRequest);
-            }
-        } else if name.eq_ignore_ascii_case("connection") {
-            for tok in val.split(',') {
-                let t = tok.trim();
-                if t.eq_ignore_ascii_case("close") {
-                    conn_close = true;
-                } else if t.eq_ignore_ascii_case("keep-alive") {
-                    conn_keep_alive = true;
+            if name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(HttpParseError::BadRequest);
+                }
+                let cl = parse_ascii_u64(val).ok_or(HttpParseError::BadRequest)?;
+                let cl_usize = usize::try_from(cl).map_err(|_| HttpParseError::PayloadTooLarge)?;
+                if cl_usize > FP_MAX_HTTP_BODY_BYTES {
+                    return Err(HttpParseError::PayloadTooLarge);
+                }
+                content_length = Some(cl_usize);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if has_te {
+                    return Err(HttpParseError::BadRequest);
+                }
+                has_te = true;
+                if val.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(HttpParseError::BadRequest);
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        conn_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        conn_keep_alive = true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("x-fp-version") {
+                if !val.is_empty() {
+                    if val.len() <= FP_MAX_VERSION_HEADER_LEN {
+                        fp_version = Some(val.to_string());
+                    } else {
+                        fp_version = Some(String::from("__oversized__"));
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("x-fp-auth") {
+                if !val.is_empty() {
+                    if val.len() <= FP_MAX_AUTH_HEADER_LEN {
+                        fp_auth = Some(val.to_string());
+                    } else {
+                        fp_auth = Some(String::from("bad"));
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("x-fp-data")
+                || (name.len() > 10 && name[..10].eq_ignore_ascii_case("x-fp-data-"))
+            {
+                if fp_data_raw.len().saturating_add(val.len()) > FP_MAX_HEADER_DATA_BYTES {
+                    return Err(HttpParseError::BadRequest);
+                }
+                // `val.len() <= hline_raw_len` is already reserved in `req_lease` by
+                // `read_bounded_line_budgeted`; keep `val.len()` reserved and release the rest.
+                fp_data_raw.reserve_exact(val.len());
+                fp_data_raw.push_str(val);
+                retained_bytes = val.len();
+            } else if name.eq_ignore_ascii_case("x-forwarded-for") {
+                if !val.is_empty() {
+                    if xff_bytes.saturating_add(val.len()) > FP_MAX_XFF_BYTES {
+                        return Err(HttpParseError::BadRequest);
+                    }
+                    xff_bytes += val.len();
+                    xff_parts.push(val.to_string());
+                    retained_bytes = val.len();
+                }
+            } else if name.eq_ignore_ascii_case("cf-connecting-ip") {
+                cf_ip_count += 1;
+                if cf_ip_count == 1
+                    && !val.is_empty()
+                    && val.len() <= FP_MAX_CF_IP_HEADER_LEN
+                    && !val.contains(',')
+                {
+                    cf_ip = Some(val.to_string());
+                } else {
+                    cf_ip = None;
                 }
             }
-        } else if name.eq_ignore_ascii_case("x-fp-version") {
-            if !val.is_empty() {
-                fp_version = Some(val.to_string());
-            }
-        } else if name.eq_ignore_ascii_case("x-fp-auth") {
-            if !val.is_empty() {
-                fp_auth = Some(val.to_string());
-            }
-        } else if name.eq_ignore_ascii_case("x-fp-data")
-            || (name.len() > 10 && name[..10].eq_ignore_ascii_case("x-fp-data-"))
-        {
-            if fp_data_raw.len().saturating_add(val.len()) > FP_MAX_HEADER_DATA_BYTES {
-                return Err(HttpParseError::BadRequest);
-            }
-            fp_data_raw.push_str(val);
-        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
-            if !val.is_empty() {
-                xff_parts.push(val.to_string());
-            }
-        } else if name.eq_ignore_ascii_case("cf-connecting-ip") {
-            cf_ip_count += 1;
-            if cf_ip_count == 1 && !val.is_empty() && !val.contains(',') {
-                cf_ip = Some(val.to_string());
-            } else {
-                cf_ip = None;
-            }
+            Ok(false)
+        })();
+        drop(hline_raw);
+        let release_now = hline_raw_len.saturating_sub(retained_bytes);
+        req_lease.release_part(release_now);
+        if line_res? {
+            break;
         }
     }
 
-    if has_te && content_length.is_some() {
+    if has_te && (content_length.is_some() || !is_http11) {
         return Err(HttpParseError::BadRequest);
     }
 
@@ -3990,9 +5032,9 @@ async fn read_http_head<R: AsyncBufRead + Unpin>(
     };
 
     Ok(Some(ParsedHttpHead {
-        method: method.to_string(),
-        path: path.to_string(),
-        query: query.to_string(),
+        method,
+        path,
+        query,
         keep_alive,
         fp_version,
         fp_auth,
@@ -4009,6 +5051,8 @@ async fn read_exact_incremental<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
     mut remaining: usize,
+    max_cap: usize,
+    req_lease: &mut ReqBudgetLease,
 ) -> Result<(), HttpParseError> {
     if remaining == 0 {
         return Ok(());
@@ -4023,6 +5067,14 @@ async fn read_exact_incremental<R: AsyncBufRead + Unpin>(
         if n == 0 {
             return Err(HttpParseError::Io);
         }
+        if !req_lease.try_reserve(n) {
+            return Err(HttpParseError::Busy);
+        }
+        let need = out.len().saturating_add(n);
+        if need > out.capacity() {
+            let target = out.capacity().saturating_mul(2).max(need).min(max_cap);
+            out.reserve_exact(target.saturating_sub(out.len()));
+        }
         out.extend_from_slice(&tmp[..n]);
         remaining -= n;
     }
@@ -4033,9 +5085,10 @@ async fn read_http_body_incremental<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     chunked: bool,
     content_length: Option<usize>,
+    req_lease: &mut ReqBudgetLease,
 ) -> Result<Vec<u8>, HttpParseError> {
     if chunked {
-        return read_chunked_body(reader, FP_MAX_HTTP_BODY_BYTES).await;
+        return read_chunked_body(reader, FP_MAX_HTTP_BODY_BYTES, req_lease).await;
     }
     let Some(cl) = content_length else {
         return Ok(Vec::new());
@@ -4047,13 +5100,14 @@ async fn read_http_body_incremental<R: AsyncBufRead + Unpin>(
         return Err(HttpParseError::PayloadTooLarge);
     }
     let mut body = Vec::with_capacity(cl.min(4096));
-    read_exact_incremental(reader, &mut body, cl).await?;
+    read_exact_incremental(reader, &mut body, cl, cl, req_lease).await?;
     Ok(body)
 }
 
 async fn read_chunked_body<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
+    req_lease: &mut ReqBudgetLease,
 ) -> Result<Vec<u8>, HttpParseError> {
     let mut out = Vec::new();
     loop {
@@ -4068,7 +5122,12 @@ async fn read_chunked_body<R: AsyncBufRead + Unpin>(
         let size_line =
             strip_http_line_ending(&size_raw, true).ok_or(HttpParseError::BadRequest)?;
         let size_str = std::str::from_utf8(size_line).map_err(|_| HttpParseError::BadRequest)?;
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
+        // RFC 9112 §7.1.1: `chunk-size = 1*HEXDIG` with NO leading whitespace, and optional
+        // trailing ASCII BWS (`' '` / `'\t'`) ONLY immediately before `;`.
+        let hex_part = match size_str.split_once(';') {
+            Some((before, _)) => before.trim_end_matches([' ', '\t']),
+            None => size_str,
+        };
         let chunk_len = parse_ascii_hex_usize(hex_part).ok_or(HttpParseError::BadRequest)?;
 
         if chunk_len == 0 {
@@ -4107,7 +5166,7 @@ async fn read_chunked_body<R: AsyncBufRead + Unpin>(
         if out.len().saturating_add(chunk_len) > max_bytes {
             return Err(HttpParseError::PayloadTooLarge);
         }
-        read_exact_incremental(reader, &mut out, chunk_len).await?;
+        read_exact_incremental(reader, &mut out, chunk_len, max_bytes, req_lease).await?;
         let mut crlf = [0u8; 2];
         reader
             .read_exact(&mut crlf)
@@ -6004,5 +7063,348 @@ mod tests {
         assert!(rc.check_and_insert(key, 1_000));
         assert!(!rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS - 1));
         assert!(rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS));
+    }
+
+    #[tokio::test]
+    async fn fp_hardening_no_client_id_oracle_strict_chunk_size_and_reset_blocks_writes() {
+        let secret = SecretKey32::new([0x77u8; 32]);
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "known_user".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 4,
+            }],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_task = {
+            let s = Arc::clone(&srv);
+            let st = stop.clone();
+            tokio::spawn(async move {
+                let _ = s.serve_listener(listener, st).await;
+            })
+        };
+
+        // 1. No `client_id` enumeration oracle: unknown and known `client_id` with malformed
+        //    chunked body return identical 400 status (neither leaks credential existence).
+        let now_ms = current_epoch_ms();
+        let zeros = "0".repeat(64);
+        for cid in ["unknown_user", "known_user"] {
+            let raw = format!(
+                "POST /fp HTTP/1.1\r\nHost: example.com\r\nX-FP-Version: fp/1\r\nX-FP-Auth: {cid}:{now_ms}:0123456789abcdef:{zeros}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n 2\r\n{{}}\r\n0\r\n\r\n"
+            );
+            let mut tcp = TcpStream::connect(srv_addr).await.unwrap();
+            tcp.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).await.unwrap();
+            let resp_s = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_s.starts_with("HTTP/1.1 400 "),
+                "cid={cid} with leading-space chunk size must return 400 (no oracle & RFC 9112): {resp_s}"
+            );
+        }
+
+        // 2. Once `st.target_reset` is set on a TCP session, subsequent `FP_OP_UP` must NOT
+        //    deliver bytes to upstream and must return `FP_RESP_FLAG_TARGET_RESET`.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let up_task = tokio::spawn(async move {
+            let Ok((mut s, _)) = upstream.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 256];
+            if let Ok(n) = s.read(&mut buf).await
+                && n > 0
+            {
+                let _ = up_tx.send(buf[..n].to_vec());
+            }
+        });
+        let open_id = [0x99u8; 16];
+        let open_payload = up_addr.to_string().into_bytes();
+        let open_env = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: open_id,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &open_payload,
+        };
+        let (r_open, p_open) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "known_user",
+            &secret,
+            &open_env,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r_open.status, 200);
+        let sid = p_open.sid;
+
+        {
+            let tbl = srv.table.lock().unwrap();
+            let sess = tbl.sessions.get(&sid).unwrap();
+            let mut st = sess.state.lock().unwrap();
+            st.target_reset = true;
+        }
+        let up_env = FpRequestEnvelope {
+            op: FP_OP_UP,
+            flags: 0,
+            sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 1024,
+            payload: b"SHOULD_NOT_BE_WRITTEN",
+        };
+        let (r_up, p_up) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "known_user",
+            &secret,
+            &up_env,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r_up.status, 200);
+        assert_ne!(p_up.flags & FP_RESP_FLAG_TARGET_RESET, 0);
+        assert!(
+            timeout(Duration::from_millis(100), up_rx.recv())
+                .await
+                .is_err(),
+            "post-reset FP_OP_UP must not write to upstream TCP socket"
+        );
+
+        stop.cancel();
+        up_task.abort();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_fp_pass4_vless_openid_isolation_h10_te_and_trusted_proxy_preauth_cap() {
+        let secret = SecretKey32::new([0x5au8; 32]);
+        let uuid_a = Uuid::from_bytes([0x11u8; 16]);
+        let uuid_b = Uuid::from_bytes([0x22u8; 16]);
+
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "shared_fp".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            vless_clients: vec![
+                VlessClientSpec {
+                    uuid: uuid_a,
+                    max_ips: 0,
+                },
+                VlessClientSpec {
+                    uuid: uuid_b,
+                    max_ips: 0,
+                },
+            ],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            trusted_proxies: vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            skip_dns_acl: true,
+            ..Default::default()
+        };
+
+        let guard = ServerClientGuard::new(Duration::from_secs(0));
+        // Blocked VLESS user must NOT hijack uuid_a's open_id!
+        guard.set_client_blocked(&uuid_b.hyphenated().to_string(), true);
+        let srv = FpServer::new(cfg, Arc::clone(&guard), Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_task = {
+            let s = Arc::clone(&srv);
+            let st = stop.clone();
+            tokio::spawn(async move {
+                let _ = s.serve_listener(listener, st).await;
+            })
+        };
+
+        // 1. HTTP/1.0 + Transfer-Encoding: chunked MUST be rejected with 400 Bad Request.
+        let mut s = TcpStream::connect(srv_addr).await.unwrap();
+        s.write_all(
+            b"POST /fp HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp_buf = Vec::new();
+        let _ = s.read_to_end(&mut resp_buf).await;
+        let resp_s = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_s.starts_with("HTTP/1.1 400 "),
+            "HTTP/1.0 with Transfer-Encoding: chunked must return 400: {resp_s}"
+        );
+
+        // 2. Two VLESS users sharing one unowned FP credential with the SAME open_id MUST NOT
+        //    share/hijack sessions; blocked uuid_b must receive 429, not uuid_a's sid.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((c, _)) = upstream.accept().await {
+                conns.push(c);
+            }
+        });
+
+        let make_vless_open = |u: Uuid| -> Vec<u8> {
+            let mut p = Vec::new();
+            p.push(0x00); // VLESS v0
+            p.extend_from_slice(u.as_bytes());
+            p.push(0x00); // addons len = 0
+            p.push(VLESS_CMD_TCP);
+            p.extend_from_slice(&up_addr.port().to_be_bytes());
+            p.push(0x01); // IPv4
+            p.extend_from_slice(&[127, 0, 0, 1]);
+            p
+        };
+        let shared_open_id = [0xabu8; 16];
+        let payload_a = make_vless_open(uuid_a);
+        let env_a = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: shared_open_id,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &payload_a,
+        };
+        let (ra, pa) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_fp",
+            &secret,
+            &env_a,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(ra.status, 200);
+        assert_ne!(pa.sid, [0u8; 16]);
+
+        let payload_b = make_vless_open(uuid_b);
+        let env_b = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: shared_open_id,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &payload_b,
+        };
+        let (rb, pb) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared_fp",
+            &secret,
+            &env_b,
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(
+            rb.status, 429,
+            "blocked VLESS user with colliding open_id must not hijack uuid_a's session"
+        );
+        assert_ne!(pb.sid, pa.sid);
+
+        // 3. `read_exact_incremental` must cap Vec capacity at `max_cap` (no 256 KiB -> 512 KiB
+        //    doubling overshoot on `FP_MAX_HTTP_BODY_BYTES = 262_198`).
+        let full_body = vec![0x42u8; FP_MAX_HTTP_BODY_BYTES];
+        let mut cursor = std::io::Cursor::new(full_body.as_slice());
+        let mut lease = ReqBudgetLease::new(Arc::new(GlobalBufBudget::new(1024 * 1024)), None);
+        let Ok(got) = read_http_body_incremental(
+            &mut cursor,
+            false,
+            Some(FP_MAX_HTTP_BODY_BYTES),
+            &mut lease,
+        )
+        .await
+        else {
+            panic!("read_http_body_incremental failed");
+        };
+        assert_eq!(got.len(), FP_MAX_HTTP_BODY_BYTES);
+        assert!(
+            got.capacity() <= FP_MAX_HTTP_BODY_BYTES + 4096,
+            "body Vec capacity {} overshot max_cap {}",
+            got.capacity(),
+            FP_MAX_HTTP_BODY_BYTES
+        );
+
+        // 4. `publish_session` must return `false` if the dialing session was already evicted
+        //    from `tbl.sessions` before `close_and_cleanup()` set `st.closed`.
+        let evicted_sid = [0xddu8; 16];
+        let evicted_sess = Arc::new(FpSession {
+            sid: evicted_sid,
+            open_id: [0xeeu8; 16],
+            owner_id_lower: "shared_fp".to_string(),
+            owner_secret: secret.clone(),
+            vless_owner: None,
+            is_udp: false,
+            idle_timeout: FP_DEFAULT_IDLE_TIMEOUT,
+            guard_client_id: canonicalize_fp_client_id("shared_fp"),
+            cred_guard_client_id: None,
+            up_lock: tokio::sync::Mutex::new(()),
+            tx: tokio::sync::Mutex::new(None),
+            state: Mutex::new(FpSessionState::new(None)),
+            notify: Notify::new(),
+            cancel: CancellationToken::new(),
+            budget: Arc::clone(&srv.budget),
+        });
+        let (duplex_client, _duplex_peer) = tokio::io::duplex(64);
+        let (_, wh) = tokio::io::split(Box::new(duplex_client) as ProxyStream);
+        assert!(
+            !srv.publish_session(&evicted_sess, FpUpstreamWriter::Tcp(wh), &stop)
+                .await,
+            "publish_session must reject a dialing session that is no longer in tbl.sessions"
+        );
+
+        // 5. `publish_session` must also reject when `stop` is cancelled even if still in table.
+        {
+            let mut tbl = srv.table.lock().unwrap();
+            tbl.sessions.insert(evicted_sid, Arc::clone(&evicted_sess));
+        }
+        let cancelled_stop = CancellationToken::new();
+        cancelled_stop.cancel();
+        let (duplex_client2, _duplex_peer2) = tokio::io::duplex(64);
+        let (_, wh2) = tokio::io::split(Box::new(duplex_client2) as ProxyStream);
+        assert!(
+            !srv.publish_session(&evicted_sess, FpUpstreamWriter::Tcp(wh2), &cancelled_stop)
+                .await,
+            "publish_session must reject after shutdown cancellation"
+        );
+        srv.remove_session_if_present(&evicted_sess);
+
+        stop.cancel();
+        up_task.abort();
+        let _ = srv_task.await;
     }
 }

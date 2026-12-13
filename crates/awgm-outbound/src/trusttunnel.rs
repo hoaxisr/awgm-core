@@ -381,8 +381,6 @@ impl TrustTunnelOutbound {
         .with_context(|| format!("trusttunnel '{}' H2 handshake failed", self.tag))?;
 
         let ping_timeout = H2_PING_TIMEOUT.min(self.dial_opts.connect_timeout);
-        let (dead, ping_tx, _driver) = spawn_h2_driver(conn, self.tag.clone(), ping_timeout);
-
         let mut guard = self.h2_pool.lock().await;
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
         if let Some(existing) = guard.as_ref()
@@ -395,6 +393,7 @@ impl TrustTunnelOutbound {
                 existing.ping_tx.clone(),
             ));
         }
+        let (dead, ping_tx, _driver) = spawn_h2_driver(conn, self.tag.clone(), ping_timeout);
         if cur_epoch == dial_epoch {
             *guard = Some(H2PoolEntry {
                 epoch: dial_epoch,
@@ -467,8 +466,9 @@ impl TrustTunnelOutbound {
                 Ok(Err(e)) => {
                     // Per-stream RST_STREAM (e.g. target refused) must not tear down the shared
                     // H2 session serving other tunnels. Only invalidate on connection-level errors.
-                    let conn_dead = e.is_io() || e.is_go_away() || dead.load(Ordering::Acquire);
-                    if conn_dead && !e.is_reset() {
+                    let conn_dead = dead.load(Ordering::Acquire)
+                        || (!e.is_reset() && (e.is_io() || e.is_go_away() || e.is_library()));
+                    if conn_dead {
                         self.invalidate_h2(&dead).await;
                         last_err =
                             Some(anyhow::anyhow!("trusttunnel CONNECT response failed: {e}"));

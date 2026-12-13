@@ -33,16 +33,24 @@ pub enum TargetAddr {
 
 impl TargetAddr {
     pub fn from_host_port(host: &str, port: u16) -> Self {
-        let clean = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = clean.parse::<IpAddr>() {
-            TargetAddr::Ip(SocketAddr::new(ip, port))
-        } else {
-            TargetAddr::Domain(clean.to_string(), port)
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Ok(v6) = inner.parse::<Ipv6Addr>() {
+                return TargetAddr::Ip(SocketAddr::new(IpAddr::V6(v6), port));
+            }
+        } else if let Ok(ip) = host.parse::<IpAddr>() {
+            return TargetAddr::Ip(SocketAddr::new(ip, port));
         }
+        TargetAddr::Domain(host.to_string(), port)
     }
 
     pub fn parse_host_port(s: &str) -> io::Result<Self> {
         if let Ok(sa) = s.parse::<SocketAddr>() {
+            if s.contains('%') || matches!(sa, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ipv6 scope_id is not allowed in target addr: {s}"),
+                ));
+            }
             return Ok(TargetAddr::Ip(sa));
         }
         if let Some(rest) = s.strip_prefix('[') {
@@ -86,7 +94,10 @@ impl TargetAddr {
             || host.bytes().any(|b| {
                 b <= 0x20
                     || b >= 0x7f
-                    || matches!(b, b':' | b'[' | b']' | b'@' | b'/' | b'?' | b'#' | b'\\')
+                    || matches!(
+                        b,
+                        b':' | b'[' | b']' | b'@' | b'/' | b'?' | b'#' | b'\\' | b'%'
+                    )
             })
         {
             return Err(io::Error::new(
@@ -138,7 +149,13 @@ impl TargetAddr {
         match self {
             TargetAddr::Ip(SocketAddr::V4(v4)) => format!("{}:{}", v4.ip(), v4.port()),
             TargetAddr::Ip(SocketAddr::V6(v6)) => format!("[{}]:{}", v6.ip(), v6.port()),
-            TargetAddr::Domain(d, p) => format!("{d}:{p}"),
+            TargetAddr::Domain(d, p) => {
+                if d.contains(':') && !(d.starts_with('[') && d.ends_with(']')) {
+                    format!("[{d}]:{p}")
+                } else {
+                    format!("{d}:{p}")
+                }
+            }
         }
     }
 
@@ -171,6 +188,35 @@ impl TargetAddr {
             }
         }
         Ok(())
+    }
+
+    fn validate_socks5_domain(bytes: &[u8]) -> io::Result<&str> {
+        if bytes.is_empty()
+            || bytes.len() > 255
+            || bytes.iter().any(|&b| {
+                b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'%')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid byte in socks5 domain",
+            ));
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8"))?;
+        if s.bytes().any(|b| matches!(b, b':' | b'[' | b']')) {
+            let inner = s
+                .strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .unwrap_or(s);
+            if inner.parse::<Ipv6Addr>().is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid delimiter in socks5 domain",
+                ));
+            }
+        }
+        Ok(s)
     }
 
     /// Decode address in SOCKS5 / Shadowsocks wire format from slice, returning (addr, consumed).
@@ -214,15 +260,7 @@ impl TargetAddr {
                     ));
                 }
                 let domain_bytes = &buf[2..2 + len];
-                if domain_bytes.iter().any(|&b| b <= 0x20 || b == 0x7f) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid control or space byte in socks5 domain",
-                    ));
-                }
-                let domain = std::str::from_utf8(domain_bytes)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8"))?
-                    .to_string();
+                let domain = Self::validate_socks5_domain(domain_bytes)?.to_string();
                 let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
                 Ok((TargetAddr::Domain(domain, port), 4 + len))
             }
@@ -267,15 +305,7 @@ impl TargetAddr {
                 }
                 let mut b = vec![0u8; len + 2];
                 reader.read_exact(&mut b).await?;
-                if b[..len].iter().any(|&c| c <= 0x20 || c == 0x7f) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid control or space byte in socks5 domain",
-                    ));
-                }
-                let domain = String::from_utf8(b[..len].to_vec()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8")
-                })?;
+                let domain = Self::validate_socks5_domain(&b[..len])?.to_string();
                 let port = u16::from_be_bytes([b[len], b[len + 1]]);
                 Ok(TargetAddr::Domain(domain, port))
             }
@@ -398,6 +428,10 @@ mod tests {
             "evil.com\\x:443",
             "evil com:443",
             "evil.com\0:443",
+            "[fe80::1%2]:443",
+            "[fe80::1%0]:443",
+            "[::1%0]:443",
+            "127%2e0%2e0%2e1:443",
             too_long.as_str(),
         ] {
             assert!(
@@ -422,6 +456,14 @@ mod tests {
             b"evil com",
             b"evil\0.com",
             b"evil\x7f.com",
+            b"evil.com:9999",
+            b"user@evil.com",
+            b"evil.com/path",
+            b"evil.com?q=1",
+            b"evil.com#frag",
+            b"evil%2ecom",
+            b"evil\xc2\x9b.com",
+            b"[not-ipv6]",
         ] {
             let mut wire = Vec::with_capacity(4 + bad_dom.len());
             wire.push(0x03);
@@ -430,7 +472,8 @@ mod tests {
             wire.extend_from_slice(&443u16.to_be_bytes());
             assert_eq!(
                 TargetAddr::decode_socks5_slice(&wire).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
+                io::ErrorKind::InvalidData,
+                "expected slice decoder to reject {bad_dom:?}"
             );
             let mut cursor: &[u8] = &wire;
             assert_eq!(
@@ -438,8 +481,24 @@ mod tests {
                     .await
                     .unwrap_err()
                     .kind(),
-                io::ErrorKind::InvalidData
+                io::ErrorKind::InvalidData,
+                "expected async decoder to reject {bad_dom:?}"
             );
+        }
+        // Valid IPv6 literal inside ATYP=0x03 stays accepted and round-trips through `to_host_port`.
+        for ok_dom in [&b"2001:db8::1"[..], b"[2001:db8::1]"] {
+            let mut wire = Vec::with_capacity(4 + ok_dom.len());
+            wire.push(0x03);
+            wire.push(ok_dom.len() as u8);
+            wire.extend_from_slice(ok_dom);
+            wire.extend_from_slice(&443u16.to_be_bytes());
+            let (dec_slice, _) = TargetAddr::decode_socks5_slice(&wire).unwrap();
+            assert_eq!(dec_slice.to_host_port(), "[2001:db8::1]:443");
+            assert!(TargetAddr::parse_host_port(&dec_slice.to_host_port()).is_ok());
+            let mut cursor: &[u8] = &wire;
+            let dec_async = TargetAddr::decode_socks5_async(&mut cursor).await.unwrap();
+            assert_eq!(dec_async.to_host_port(), "[2001:db8::1]:443");
+            assert!(TargetAddr::parse_host_port(&dec_async.to_host_port()).is_ok());
         }
     }
 
@@ -457,5 +516,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(buf, vec![0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn from_host_port_only_unwraps_balanced_ipv6_brackets() {
+        assert_eq!(
+            TargetAddr::from_host_port("[2001:db8::1]", 443),
+            TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap())
+        );
+        assert_eq!(
+            TargetAddr::from_host_port("2001:db8::1", 443),
+            TargetAddr::Ip("[2001:db8::1]:443".parse().unwrap())
+        );
+        assert_eq!(
+            TargetAddr::from_host_port("1.2.3.4", 443),
+            TargetAddr::Ip("1.2.3.4:443".parse().unwrap())
+        );
+        for raw in ["[]", "[", "]", "[example.com]", "[[::1", "[1.2.3.4]"] {
+            assert_eq!(
+                TargetAddr::from_host_port(raw, 443),
+                TargetAddr::Domain(raw.to_string(), 443)
+            );
+        }
     }
 }

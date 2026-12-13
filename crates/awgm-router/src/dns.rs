@@ -105,28 +105,36 @@ enum ClientQueryEcs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QueryEdnsInfo {
     rd: bool,
+    ad: bool,
     cd: bool,
     has_edns0: bool,
     udp_payload_size: u16,
     do_bit: bool,
+    has_other_edns_options: bool,
+    has_non_opt_rrs: bool,
     ecs: ClientQueryEcs,
 }
 
-/// Inspects a DNS query header and EDNS0 OPT record (TYPE 41) for RD/CD/DO flags, client UDP
-/// payload size, and RFC 7871 ECS (Option Code 8) so cache keys and UDP truncation stay compliant.
+/// Inspects a DNS query header and EDNS0 OPT record (TYPE 41) for RD/AD/CD/DO flags, client UDP
+/// payload size, RFC 7871 ECS (Option Code 8), other EDNS0 options (e.g., RFC 7873 COOKIE/NSID),
+/// and non-OPT RRs (e.g., TSIG/SIG(0)) so cache keys and UDP truncation stay compliant.
 fn inspect_query_edns0(query: &[u8]) -> QueryEdnsInfo {
-    let malformed = |rd: bool, cd: bool| QueryEdnsInfo {
+    let malformed = |rd: bool, ad: bool, cd: bool| QueryEdnsInfo {
         rd,
+        ad,
         cd,
         has_edns0: false,
         udp_payload_size: 512,
         do_bit: false,
+        has_other_edns_options: false,
+        has_non_opt_rrs: false,
         ecs: ClientQueryEcs::Malformed,
     };
     if query.len() < 12 || (query[2] & 0x80) != 0 {
-        return malformed(false, false);
+        return malformed(false, false, false);
     }
     let rd = (query[2] & 0x01) != 0;
+    let ad = (query[3] & 0x20) != 0;
     let cd = (query[3] & 0x10) != 0;
     let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
     let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
@@ -136,24 +144,24 @@ fn inspect_query_edns0(query: &[u8]) -> QueryEdnsInfo {
     let mut pos = 12usize;
     for _ in 0..qdcount {
         let Some(next) = skip_dns_name(query, pos) else {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         };
         if next + 4 > query.len() {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         }
         pos = next + 4;
     }
     for _ in 0..(ancount + nscount) {
         let Some(next) = skip_dns_name(query, pos) else {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         };
         if next + 10 > query.len() {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         }
         let rdlen = u16::from_be_bytes([query[next + 8], query[next + 9]]) as usize;
         pos = next + 10;
         if pos + rdlen > query.len() {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         }
         pos += rdlen;
     }
@@ -161,28 +169,30 @@ fn inspect_query_edns0(query: &[u8]) -> QueryEdnsInfo {
     let mut has_edns0 = false;
     let mut udp_payload_size = 512u16;
     let mut do_bit = false;
+    let mut has_other_edns_options = false;
+    let mut has_non_opt_rrs = ancount > 0 || nscount > 0;
     let mut ecs = ClientQueryEcs::None;
     let mut opt_count = 0usize;
 
     for _ in 0..arcount {
         let Some(next) = skip_dns_name(query, pos) else {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         };
         if next + 10 > query.len() {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         }
         let rtype = u16::from_be_bytes([query[next], query[next + 1]]);
         let rdlen = u16::from_be_bytes([query[next + 8], query[next + 9]]) as usize;
         let rdata_start = next + 10;
         let rdata_end = rdata_start + rdlen;
         if rdata_end > query.len() {
-            return malformed(rd, cd);
+            return malformed(rd, ad, cd);
         }
         if rtype == 41 {
             opt_count += 1;
             // RFC 6891 §6.1.1 / §6.1.3: at most one OPT RR, owner must be root (0x00), EDNS version == 0.
             if opt_count > 1 || query[pos] != 0x00 || query[next + 5] != 0 {
-                return malformed(rd, cd);
+                return malformed(rd, ad, cd);
             }
             has_edns0 = true;
             udp_payload_size = u16::from_be_bytes([query[next + 2], query[next + 3]]).max(512);
@@ -193,11 +203,11 @@ fn inspect_query_edns0(query: &[u8]) -> QueryEdnsInfo {
                 let olen = u16::from_be_bytes([query[op + 2], query[op + 3]]) as usize;
                 op += 4;
                 if op + olen > rdata_end {
-                    return malformed(rd, cd);
+                    return malformed(rd, ad, cd);
                 }
                 if code == 8 {
                     if olen < 4 || matches!(ecs, ClientQueryEcs::Present(_)) {
-                        return malformed(rd, cd);
+                        return malformed(rd, ad, cd);
                     }
                     let family = u16::from_be_bytes([query[op], query[op + 1]]);
                     let source_prefix = query[op + 2];
@@ -205,43 +215,53 @@ fn inspect_query_edns0(query: &[u8]) -> QueryEdnsInfo {
                     let max_prefix = match family {
                         1 => 32,
                         2 => 128,
-                        _ => return malformed(rd, cd),
+                        _ => return malformed(rd, ad, cd),
                     };
                     if source_prefix > max_prefix
                         || addr.len() != usize::from(source_prefix).div_ceil(8)
                     {
-                        return malformed(rd, cd);
+                        return malformed(rd, ad, cd);
                     }
                     ecs = ClientQueryEcs::Present(EdnsClientSubnet {
                         family,
                         source_prefix,
                         addr,
                     });
+                } else {
+                    has_other_edns_options = true;
                 }
                 op += olen;
             }
             if op != rdata_end {
-                return malformed(rd, cd);
+                return malformed(rd, ad, cd);
             }
+        } else {
+            has_non_opt_rrs = true;
         }
         pos = rdata_end;
     }
     if pos != query.len() {
         return QueryEdnsInfo {
             rd,
+            ad,
             cd,
             has_edns0,
             udp_payload_size,
             do_bit,
+            has_other_edns_options,
+            has_non_opt_rrs,
             ecs: ClientQueryEcs::Malformed,
         };
     }
     QueryEdnsInfo {
         rd,
+        ad,
         cd,
         has_edns0,
         udp_payload_size,
         do_bit,
+        has_other_edns_options,
+        has_non_opt_rrs,
         ecs,
     }
 }
@@ -392,6 +412,10 @@ fn try_inject_edns0_client_subnet(query: &[u8], ecs: &EdnsClientSubnet) -> Optio
     let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
     let nscount = u16::from_be_bytes([query[8], query[9]]) as usize;
     let arcount = u16::from_be_bytes([query[10], query[11]]) as usize;
+    // Never mutate queries carrying Answer/Authority RRs (e.g., RFC 2136 UPDATE or signed queries).
+    if ancount > 0 || nscount > 0 {
+        return None;
+    }
 
     let mut pos = 12usize;
     for _ in 0..qdcount {
@@ -462,6 +486,10 @@ fn try_inject_edns0_client_subnet(query: &[u8], ecs: &EdnsClientSubnet) -> Optio
                 return None;
             }
             opt_rr = Some((ar_idx, rdlen_off, rdlen, rdata_end, has_ecs));
+        } else {
+            // Never mutate queries containing non-OPT Additional RRs (e.g., TSIG / SIG(0)),
+            // which would violate RFC 8945 §5.1 RR ordering or invalidate MAC signatures.
+            return None;
         }
         pos = rdata_end;
     }
@@ -625,6 +653,7 @@ enum DnsRuleAction {
         rcode: u8,
         answers: Vec<PredefinedRr>,
     },
+    RouteOptions,
     Return,
 }
 
@@ -878,10 +907,14 @@ impl CompiledDnsRule {
                 DnsRuleAction::Predefined { rcode, answers }
             }
             Some("return") => DnsRuleAction::Return,
-            _ => match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(srv) => DnsRuleAction::Server(srv.to_string()),
-                None => DnsRuleAction::Return,
-            },
+            Some("route-options") => DnsRuleAction::RouteOptions,
+            None | Some("") | Some("route") => {
+                match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(srv) => DnsRuleAction::Server(srv.to_string()),
+                    None => DnsRuleAction::Return,
+                }
+            }
+            Some(other) => bail!("unsupported DNS rule action '{other}'"),
         };
         let client_subnet = r
             .client_subnet
@@ -946,8 +979,20 @@ impl CompiledDnsRule {
         rule_sets: &HashMap<String, RuleSetData>,
     ) -> bool {
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
-        // outbound address resolution, never regular client DNS queries.
-        if self.has_outbound_cond || self.never_matches {
+        // outbound address resolution, never regular client DNS queries. Also fail closed if an
+        // inverted rule references an unevaluable matcher (missing/unloaded/unsatisfiable/port/
+        // post-resolution-IP rule_set, or source_ip_cidr when client_ip is unknown).
+        let allow_rs_ip = self.rule_set_ip_cidr_match_source && client_ip.is_some();
+        if self.has_outbound_cond
+            || self.never_matches
+            || (self.invert
+                && ((!self.source_ip_cidrs.is_empty() && client_ip.is_none())
+                    || self.rule_sets.iter().any(|tag| {
+                        rule_sets
+                            .get(tag)
+                            .is_none_or(|rs| rs.has_unsupported_dns_matchers(allow_rs_ip))
+                    })))
+        {
             return false;
         }
         let mut matched = true;
@@ -992,7 +1037,7 @@ impl CompiledDnsRule {
             let rs_ok = self.rule_sets.iter().any(|tag| {
                 rule_sets
                     .get(tag)
-                    .map(|rs| rs.matches(Some(qname), rs_ip, 0))
+                    .map(|rs| rs.matches_dns(qname, rs_ip, allow_rs_ip))
                     .unwrap_or(false)
             });
             if !rs_ok {
@@ -1180,6 +1225,7 @@ impl DnsServer {
                 || !r.rule_set.0.is_empty()
                 || !r.query_type.0.is_empty();
             if outbound_any_server_idx.is_none()
+                && !compiled.never_matches
                 && !r.invert
                 && is_route_action
                 && !has_other_predicates
@@ -1429,21 +1475,45 @@ impl DnsServer {
                                 query, qend, qtype, *rcode, answers,
                             ));
                         }
+                        DnsRuleAction::RouteOptions => {
+                            if rule.client_subnet.is_some() {
+                                rule_ecs = rule.client_subnet.clone();
+                            }
+                            rule_disable_cache |= rule.disable_cache;
+                            if rule.rewrite_ttl.is_some() {
+                                rule_rewrite_ttl = rule.rewrite_ttl;
+                            }
+                            if rule.strategy.is_some() {
+                                rule_strategy = rule.strategy.clone();
+                            }
+                        }
                         DnsRuleAction::Return => {
-                            rule_ecs = rule.client_subnet.clone();
-                            rule_disable_cache = rule.disable_cache;
-                            rule_rewrite_ttl = rule.rewrite_ttl;
-                            rule_strategy = rule.strategy.clone();
+                            if rule.client_subnet.is_some() {
+                                rule_ecs = rule.client_subnet.clone();
+                            }
+                            rule_disable_cache |= rule.disable_cache;
+                            if rule.rewrite_ttl.is_some() {
+                                rule_rewrite_ttl = rule.rewrite_ttl;
+                            }
+                            if rule.strategy.is_some() {
+                                rule_strategy = rule.strategy.clone();
+                            }
                             break;
                         }
                         DnsRuleAction::Server(tag) => {
                             if let Some(&idx) = self.servers_by_tag.get(tag) {
                                 chosen = Some(idx);
                             }
-                            rule_ecs = rule.client_subnet.clone();
-                            rule_disable_cache = rule.disable_cache;
-                            rule_rewrite_ttl = rule.rewrite_ttl;
-                            rule_strategy = rule.strategy.clone();
+                            if rule.client_subnet.is_some() {
+                                rule_ecs = rule.client_subnet.clone();
+                            }
+                            rule_disable_cache |= rule.disable_cache;
+                            if rule.rewrite_ttl.is_some() {
+                                rule_rewrite_ttl = rule.rewrite_ttl;
+                            }
+                            if rule.strategy.is_some() {
+                                rule_strategy = rule.strategy.clone();
+                            }
                             break;
                         }
                     }
@@ -1451,6 +1521,10 @@ impl DnsServer {
             }
         }
         let server_idx = chosen.unwrap_or(self.final_idx);
+        let srv = self.servers.get(server_idx)?;
+        if let DnsUpstream::Rcode(rc) = &srv.upstream {
+            return Some(build_empty_rcode_response(query, qend, *rc));
+        }
 
         // Enforce per-rule or top-level DNS IP-family strategy (`ipv4_only` / `ipv6_only`).
         let effective_strategy = rule_strategy
@@ -1462,45 +1536,50 @@ impl DnsServer {
             return Some(build_empty_rcode_response(query, qend, RCODE_NOERROR));
         }
 
-        let srv = self.servers.get(server_idx)?;
         let configured_ecs = rule_ecs
             .or_else(|| srv.client_subnet.clone())
             .or_else(|| self.default_client_subnet.clone());
         let edns_info = inspect_query_edns0(query);
         let (cache_ecs, inject_ecs, cacheable_ecs) = match edns_info.ecs {
-            ClientQueryEcs::None => (configured_ecs.clone(), configured_ecs, true),
+            ClientQueryEcs::None => (
+                configured_ecs.clone(),
+                if edns_info.has_non_opt_rrs {
+                    None
+                } else {
+                    configured_ecs
+                },
+                true,
+            ),
             ClientQueryEcs::Present(ecs) => (Some(ecs), None, true),
             ClientQueryEcs::Malformed => (None, None, false),
         };
 
-        match &srv.upstream {
-            DnsUpstream::FakeIp => {
-                if let Some(pool) = &self.fakeip {
-                    if qtype == QTYPE_A {
-                        if let Some(ip) = pool.try_allocate_v4(&qname) {
-                            return Some(build_fakeip_response(query, qend, QTYPE_A, &ip.octets()));
-                        }
-                    } else if qtype == QTYPE_AAAA
-                        && let Some(ip) = pool.try_allocate_v6(&qname)
-                    {
-                        return Some(build_fakeip_response(query, qend, QTYPE_AAAA, &ip.octets()));
+        if let DnsUpstream::FakeIp = &srv.upstream {
+            if let Some(pool) = &self.fakeip {
+                if qtype == QTYPE_A {
+                    if let Some(ip) = pool.try_allocate_v4(&qname) {
+                        return Some(build_fakeip_response(query, qend, QTYPE_A, &ip.octets()));
                     }
+                } else if qtype == QTYPE_AAAA
+                    && let Some(ip) = pool.try_allocate_v6(&qname)
+                {
+                    return Some(build_fakeip_response(query, qend, QTYPE_AAAA, &ip.octets()));
                 }
-                // Non-A/AAAA (or empty/invalid hostname) routed to fakeip returns empty NOERROR (NODATA)
-                return Some(build_empty_rcode_response(query, qend, RCODE_NOERROR));
             }
-            DnsUpstream::Rcode(rc) => {
-                return Some(build_empty_rcode_response(query, qend, *rc));
-            }
-            _ => {}
+            // Non-A/AAAA (or empty/invalid hostname) routed to fakeip returns empty NOERROR (NODATA)
+            return Some(build_empty_rcode_response(query, qend, RCODE_NOERROR));
         }
 
-        // Cache lookup (bypass when disable_cache, RD=0, CD=1, DO=1, rewrite_ttl=0, or malformed OPT/ECS)
+        // Cache lookup (bypass when disable_cache, RD=0, AD=1, CD=1, DO=1, rewrite_ttl=0, malformed
+        // OPT/ECS, non-ECS EDNS0 options like RFC 7873 COOKIE/NSID, or non-OPT RRs like TSIG).
         let cache_eligible = !rule_disable_cache
             && rule_rewrite_ttl != Some(0)
             && edns_info.rd
+            && !edns_info.ad
             && !edns_info.cd
             && !edns_info.do_bit
+            && !edns_info.has_other_edns_options
+            && !edns_info.has_non_opt_rrs
             && cacheable_ecs;
         let cache_key = if cache_eligible {
             Some((
@@ -2212,9 +2291,11 @@ impl DomainResolver for DnsServer {
             if (reply[2] & 0x02) != 0 {
                 bail!("truncated (TC=1) DNS HTTPS response for '{trimmed}'");
             }
-            let rcode = reply[3] & 0x0F;
-            if rcode != RCODE_NOERROR && rcode != RCODE_NXDOMAIN {
-                bail!("DNS HTTPS lookup for '{trimmed}' failed with RCODE {rcode}");
+            let Some(full_rcode) = extract_full_dns_rcode(&reply) else {
+                bail!("malformed DNS HTTPS response for '{trimmed}'");
+            };
+            if full_rcode != u16::from(RCODE_NOERROR) && full_rcode != u16::from(RCODE_NXDOMAIN) {
+                bail!("DNS HTTPS lookup for '{trimmed}' failed with RCODE {full_rcode}");
             }
             Ok(extract_https_rr_ech_configs(&reply)
                 .into_iter()
@@ -2946,9 +3027,9 @@ fn is_valid_dns_reply(query: &[u8], resp: &[u8]) -> bool {
     if q_qd != 1 {
         return false;
     }
-    let rcode = resp[3] & 0x0F;
     if r_qd == 0 {
-        return rcode != RCODE_NOERROR && rcode != RCODE_NXDOMAIN;
+        return extract_full_dns_rcode(resp)
+            .is_some_and(|rc| rc != u16::from(RCODE_NOERROR) && rc != u16::from(RCODE_NXDOMAIN));
     }
     if r_qd != 1 {
         return false;
@@ -4356,7 +4437,7 @@ pub(crate) fn extract_dns_answer_ips(pkt: &[u8], expected_qtype: u16) -> Vec<IpA
     if pkt.len() < 12
         || (pkt[2] & 0x80) == 0
         || (pkt[2] & 0x02) != 0
-        || (pkt[3] & 0x0F) != RCODE_NOERROR
+        || extract_full_dns_rcode(pkt) != Some(u16::from(RCODE_NOERROR))
     {
         return ips;
     }
@@ -4412,14 +4493,23 @@ pub(crate) fn extract_dns_answer_ips(pkt: &[u8], expected_qtype: u16) -> Vec<IpA
     ips
 }
 
+/// Combines the 4-bit header RCODE with the 8-bit EDNS0 extended RCODE (RFC 6891 §6.1.3).
+/// Returns `None` if `reply` is not a DNS response or has malformed wire sections.
+fn extract_full_dns_rcode(reply: &[u8]) -> Option<u16> {
+    if reply.len() < 12 || (reply[2] & 0x80) == 0 {
+        return None;
+    }
+    let ext = extract_reply_edns_ext_rcode(reply)?;
+    Some((u16::from(ext) << 4) | u16::from(reply[3] & 0x0F))
+}
+
 /// Parses RFC 9460 `HTTPS` (Type 65) answer records from a wire DNS response and extracts
 /// raw wire `ECHConfigList` values from `SvcParamKey = 5` (`ech`), ordered by `SvcPriority`.
 pub fn extract_https_rr_ech_configs(pkt: &[u8]) -> Vec<Vec<u8>> {
-    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 {
+    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 || (pkt[2] & 0x02) != 0 {
         return Vec::new();
     }
-    let rcode = pkt[3] & 0x0F;
-    if rcode != RCODE_NOERROR {
+    if extract_full_dns_rcode(pkt) != Some(u16::from(RCODE_NOERROR)) {
         return Vec::new();
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
@@ -4529,15 +4619,25 @@ pub async fn fetch_https_ech_via_cloudflare_doh(domain: &str) -> Result<Option<V
                     ));
                     continue;
                 }
-                let rcode = reply[3] & 0x0F;
-                if rcode == RCODE_NOERROR || rcode == RCODE_NXDOMAIN {
-                    return Ok(extract_https_rr_ech_configs(&reply)
-                        .into_iter()
-                        .find(|wire| awgm_crypto::ech::select_ech_config(wire).is_ok()));
+                match extract_full_dns_rcode(&reply) {
+                    Some(rc)
+                        if rc == u16::from(RCODE_NOERROR) || rc == u16::from(RCODE_NXDOMAIN) =>
+                    {
+                        return Ok(extract_https_rr_ech_configs(&reply)
+                            .into_iter()
+                            .find(|wire| awgm_crypto::ech::select_ech_config(wire).is_ok()));
+                    }
+                    Some(rc) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "DoH upstream ({host}) returned DNS RCODE {rc}"
+                        ));
+                    }
+                    None => {
+                        last_err = Some(anyhow::anyhow!(
+                            "DoH upstream ({host}) returned malformed DNS HTTPS response"
+                        ));
+                    }
                 }
-                last_err = Some(anyhow::anyhow!(
-                    "DoH upstream ({host}) returned DNS RCODE {rcode}"
-                ));
             }
             Err(e) => last_err = Some(e),
         }
@@ -4573,11 +4673,25 @@ pub async fn fetch_https_ech_via_cloudflare_doh(domain: &str) -> Result<Option<V
                             ));
                             continue;
                         }
-                        let rcode = reply[3] & 0x0F;
-                        if rcode == RCODE_NOERROR || rcode == RCODE_NXDOMAIN {
-                            return Ok(extract_https_rr_ech_configs(&reply)
-                                .into_iter()
-                                .find(|wire| awgm_crypto::ech::select_ech_config(wire).is_ok()));
+                        match extract_full_dns_rcode(&reply) {
+                            Some(rc)
+                                if rc == u16::from(RCODE_NOERROR)
+                                    || rc == u16::from(RCODE_NXDOMAIN) =>
+                            {
+                                return Ok(extract_https_rr_ech_configs(&reply).into_iter().find(
+                                    |wire| awgm_crypto::ech::select_ech_config(wire).is_ok(),
+                                ));
+                            }
+                            Some(rc) => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "DNS ({target}) returned HTTPS RCODE {rc}"
+                                ));
+                            }
+                            None => {
+                                last_err = Some(anyhow::anyhow!(
+                                    "DNS ({target}) returned malformed HTTPS response"
+                                ));
+                            }
                         }
                     }
                 }
@@ -6289,5 +6403,268 @@ mod tests {
 
         udp_task.abort();
         tcp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn edns0_cookie_tsig_ech_ext_rcode_and_rcode_strategy_precedence() {
+        // 1. RFC 7873 DNS COOKIE (option code 10) bypasses cache, and TSIG (non-OPT RR)
+        //    bypasses both cache and ECS injection.
+        let mut q_cookie = make_query(0x1111, "cookie.example", QTYPE_A);
+        q_cookie[11] = 1; // ARCOUNT = 1 (OPT with COOKIE option code 10, len 8)
+        q_cookie.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0x04, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, // OPT rdlen=12
+            0x00, 0x0a, 0x00, 0x08, // code=10 (COOKIE), len=8
+            1, 2, 3, 4, 5, 6, 7, 8,
+        ]);
+        let info_cookie = inspect_query_edns0(&q_cookie);
+        assert!(info_cookie.has_edns0);
+        assert!(info_cookie.has_other_edns_options);
+        assert!(!info_cookie.has_non_opt_rrs);
+        assert!(!info_cookie.ad);
+
+        let mut q_ad = make_query(0x1112, "ad-flag.example", QTYPE_A);
+        q_ad[3] |= 0x20; // RFC 6840 AD=1
+        assert!(inspect_query_edns0(&q_ad).ad);
+
+        let mut q_tsig = make_query(0x2222, "signed.example", QTYPE_A);
+        q_tsig[11] = 1; // ARCOUNT = 1 (non-OPT TSIG type 250)
+        q_tsig.extend_from_slice(&[
+            0x00, 0x00, 0xfa, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let info_tsig = inspect_query_edns0(&q_tsig);
+        assert!(info_tsig.has_non_opt_rrs);
+        let ecs = parse_edns_client_subnet("203.0.113.0/24").unwrap();
+        assert!(
+            try_inject_edns0_client_subnet(&q_tsig, &ecs).is_none(),
+            "ECS injection must never mutate queries carrying non-OPT RRs like TSIG"
+        );
+
+        // 2. ECH HTTPS (Type 65) parser rejects TC=1 and EDNS0 BADVERS (ext_rcode=1, header=0).
+        let q_https = make_query(0x3333, "ech.example", 65);
+        let (_, _, qend_h) = parse_dns_question(&q_https).unwrap();
+        let mut rep_badvers = build_empty_rcode_response(&q_https, qend_h, RCODE_NOERROR);
+        rep_badvers[11] = 1; // ARCOUNT=1
+        rep_badvers.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0x04, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]); // ext_rcode=1 => BADVERS(16)
+        assert_eq!(extract_full_dns_rcode(&rep_badvers), Some(16));
+        assert!(extract_https_rr_ech_configs(&rep_badvers).is_empty());
+
+        let mut rep_tc = build_empty_rcode_response(&q_https, qend_h, RCODE_NOERROR);
+        rep_tc[2] |= 0x02; // TC=1
+        assert!(extract_https_rr_ech_configs(&rep_tc).is_empty());
+
+        // 3. `ipv4_only` strategy must NOT mask `rcode://nxdomain` on AAAA queries.
+        let rcode_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "strategy": "ipv4_only",
+                "servers": [
+                    {"tag": "block-dns", "address": "rcode://nxdomain"}
+                ],
+                "final": "block-dns"
+            }"#,
+        )
+        .unwrap();
+        let rcode_srv = DnsServer::from_config(&rcode_cfg, None, None).unwrap();
+        let q_aaaa = make_query(0x4444, "ads.example", QTYPE_AAAA);
+        let rep = rcode_srv.handle_query(&q_aaaa).await.unwrap();
+        assert_eq!(rep[3] & 0x0F, RCODE_NXDOMAIN);
+
+        // 4. Inverted DNS rule referencing a rule_set with skipped/unsatisfiable matchers fails closed.
+        let rs_unsat = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"network":["tcp"],"domain":["exempt.example"]}]}"#,
+            "source",
+            None,
+            "rs-unsat",
+        )
+        .unwrap();
+        assert!(rs_unsat.has_skipped_matchers());
+        let rs_map: RuleSetMap = Arc::new(RwLock::new(HashMap::from([(
+            "rs-unsat".to_string(),
+            rs_unsat,
+        )])));
+        let inv_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "refused-srv", "address": "rcode://refused"},
+                    {"tag": "nx-srv", "address": "rcode://nxdomain"}
+                ],
+                "rules": [
+                    {"rule_set": ["rs-unsat"], "invert": true, "server": "refused-srv"}
+                ],
+                "final": "nx-srv"
+            }"#,
+        )
+        .unwrap();
+        let inv_srv = DnsServer::from_config_with_deps(&inv_cfg, None, None, rs_map, None).unwrap();
+        let q_inv = make_query(0x5555, "exempt.example", QTYPE_A);
+        let rep_inv = inv_srv.handle_query(&q_inv).await.unwrap();
+        assert_eq!(
+            rep_inv[3] & 0x0F,
+            RCODE_NXDOMAIN,
+            "inverted DNS rule referencing unsatisfiable rule_set must fail closed to final"
+        );
+
+        // 5. `outbound: "any"` rule with unsupported matcher in `extra` must NOT populate `outbound_any_server_idx`.
+        let out_any_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "local-leak", "type": "udp", "server": "127.0.0.1", "server_port": 5353},
+                    {"tag": "secure-final", "type": "udp", "server": "127.0.0.1", "server_port": 5354}
+                ],
+                "rules": [
+                    {"outbound": "any", "clash_mode": "Direct", "server": "local-leak"}
+                ],
+                "final": "secure-final"
+            }"#,
+        )
+        .unwrap();
+        let out_any_srv = DnsServer::from_config(&out_any_cfg, None, None).unwrap();
+        assert_eq!(out_any_srv.outbound_any_server_idx, None);
+
+        // 6. `extract_dns_answer_ips` rejects responses with non-zero EDNS0 extended RCODE (e.g. BADVERS=16).
+        let q_a = make_query(0x6666, "badvers-ip.example", QTYPE_A);
+        let (_, _, qend_a) = parse_dns_question(&q_a).unwrap();
+        let mut rep_a_badvers = build_fakeip_response(&q_a, qend_a, QTYPE_A, &[192, 0, 2, 1]);
+        assert_eq!(
+            extract_dns_answer_ips(&rep_a_badvers, QTYPE_A),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        rep_a_badvers[11] = 1; // ARCOUNT = 1 (OPT with ext_rcode=1 => BADVERS=16)
+        rep_a_badvers.extend_from_slice(&[
+            0x00, 0x00, 0x29, 0x04, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert!(extract_dns_answer_ips(&rep_a_badvers, QTYPE_A).is_empty());
+
+        // 7. `is_valid_dns_reply` accepts QDCOUNT=0 BADVERS(16) (ext_rcode=1, header=0).
+        let mut qd0_badvers = vec![
+            0x66, 0x66, 0x81, 0x80, // QR=1, RD=1, RA=1, header RCODE=0
+            0x00, 0x00, // QDCOUNT=0
+            0x00, 0x00, // ANCOUNT=0
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x01, // ARCOUNT=1
+            0x00, 0x00, 0x29, 0x04, 0xd0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // ext_rcode=1
+        ];
+        assert!(is_valid_dns_reply(&q_a, &qd0_badvers));
+        qd0_badvers[17] = 0x00; // ext_rcode=0 => QDCOUNT=0 NOERROR must still be rejected
+        assert!(!is_valid_dns_reply(&q_a, &qd0_badvers));
+
+        // 8. Inverted DNS rule referencing `geoip` (ip_cidr) or `port` rule_set or `source_ip_cidr`
+        //    without client_ip fails closed instead of widening into a catch-all.
+        let rs_geoip = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}"#,
+            "source",
+            None,
+            "geoip-test",
+        )
+        .unwrap();
+        let rs_port = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"port":[443]}]}"#,
+            "source",
+            None,
+            "port-test",
+        )
+        .unwrap();
+        let rs_map2: RuleSetMap = Arc::new(RwLock::new(HashMap::from([
+            ("geoip-test".to_string(), rs_geoip),
+            ("port-test".to_string(), rs_port),
+        ])));
+        let geoip_inv_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "refused-srv", "address": "rcode://refused"},
+                    {"tag": "nx-srv", "address": "rcode://nxdomain"}
+                ],
+                "rules": [
+                    {"rule_set": ["geoip-test"], "invert": true, "server": "refused-srv"},
+                    {"rule_set": ["port-test"], "invert": true, "server": "refused-srv"},
+                    {"source_ip_cidr": ["192.168.1.0/24"], "invert": true, "server": "refused-srv"}
+                ],
+                "final": "nx-srv"
+            }"#,
+        )
+        .unwrap();
+        let geoip_inv_srv =
+            DnsServer::from_config_with_deps(&geoip_inv_cfg, None, None, rs_map2, None).unwrap();
+        let q_geo = make_query(0x7777, "exempt-geo.example", QTYPE_A);
+        let rep_geo = geoip_inv_srv
+            .handle_query_with_client(&q_geo, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            rep_geo[3] & 0x0F,
+            RCODE_NXDOMAIN,
+            "inverted DNS rules with geoip/port rule_sets or missing client_ip must fail closed"
+        );
+
+        // 9. Non-inverted DNS rules referencing rule_sets with internal inverted IP/port rules or
+        //    open-lower-bound `port_range: ":1024"` must NOT falsely match DNS queries.
+        let rs_internal_inv = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"ip_cidr":["10.0.0.0/8"],"invert":true},{"port_range":[":1024"]}]}"#,
+            "source",
+            None,
+            "rs-internal-inv",
+        )
+        .unwrap();
+        let rs_map3: RuleSetMap = Arc::new(RwLock::new(HashMap::from([(
+            "rs-internal-inv".to_string(),
+            rs_internal_inv,
+        )])));
+        let noninv_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "refused-srv", "address": "rcode://refused"},
+                    {"tag": "nx-srv", "address": "rcode://nxdomain"}
+                ],
+                "rules": [
+                    {"rule_set": ["rs-internal-inv"], "server": "refused-srv"}
+                ],
+                "final": "nx-srv"
+            }"#,
+        )
+        .unwrap();
+        let noninv_srv =
+            DnsServer::from_config_with_deps(&noninv_cfg, None, None, rs_map3, None).unwrap();
+        let rep_noninv = noninv_srv.handle_query(&q_geo).await.unwrap();
+        assert_eq!(
+            rep_noninv[3] & 0x0F,
+            RCODE_NXDOMAIN,
+            "non-inverted DNS rule must not match internal inverted IP rule or port_range :1024"
+        );
+
+        // 10. `"action": "route-options"` is non-terminating (merges modifiers and continues to
+        //     subsequent rules), while unknown actions fail config load instead of falling open.
+        let ro_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag": "refused-srv", "address": "rcode://refused"},
+                    {"tag": "nx-srv", "address": "rcode://nxdomain"}
+                ],
+                "rules": [
+                    {"domain_suffix": ["opts.example"], "action": "route-options", "disable_cache": true, "strategy": "ipv4_only"},
+                    {"domain_suffix": ["opts.example"], "server": "refused-srv"}
+                ],
+                "final": "nx-srv"
+            }"#,
+        )
+        .unwrap();
+        let ro_srv = DnsServer::from_config(&ro_cfg, None, None).unwrap();
+        let q_ro = make_query(0x8888, "sub.opts.example", QTYPE_A);
+        let rep_ro = ro_srv.handle_query(&q_ro).await.unwrap();
+        assert_eq!(
+            rep_ro[3] & 0x0F,
+            RCODE_REFUSED,
+            "route-options must not short-circuit subsequent DNS rules to final"
+        );
+
+        let bad_action_cfg: DnsConfig = serde_json::from_str(
+            r#"{
+                "servers": [{"tag": "nx-srv", "address": "rcode://nxdomain"}],
+                "rules": [{"domain": ["ads.example"], "action": "rejct"}],
+                "final": "nx-srv"
+            }"#,
+        )
+        .unwrap();
+        assert!(DnsServer::from_config(&bad_action_cfg, None, None).is_err());
     }
 }

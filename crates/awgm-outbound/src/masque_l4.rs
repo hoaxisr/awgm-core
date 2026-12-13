@@ -14,6 +14,7 @@ use quinn::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, Notify};
+use zeroize::Zeroizing;
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config_with_cid_len;
 use awgm_proto::{ProxyStream, TargetAddr};
@@ -22,9 +23,9 @@ use crate::direct::{bind_udp_with_opts, resolve_target_with_opts};
 use crate::masque::{
     CF_QUIC_CID_LEN, H3_FRAME_HEADERS, H3_FRAME_SETTINGS, H3_SETTING_QPACK_BLOCKED_STREAMS,
     H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_STREAM_TYPE_CONTROL, MasqueInnerConfig,
-    MasqueTargetState, decode_quic_varint, h3_connection_memory_budget, parse_h3_server_settings,
-    push_quic_varint, qpack_push_literal_header, read_h3_response_status, read_quic_varint_async,
-    wait_for_network_change,
+    MasqueTargetState, decode_quic_varint, h3_connection_memory_budget, h3_connection_send_window,
+    parse_h3_server_settings, push_quic_varint, qpack_push_literal_header, read_h3_response_status,
+    read_quic_varint_async, wait_for_network_change,
 };
 use crate::transport::{connect_quic_with_ech_retry, resolve_dynamic_quic_crypto};
 
@@ -533,11 +534,15 @@ async fn connect_masque_h3_l4_once(
     if !cfg.keepalive.is_zero() {
         transport.keep_alive_interval(Some(cfg.keepalive));
     }
-    // Scale QUIC receive windows across `N + 1` slots to reserve headroom for GOAWAY-draining
-    // connections without growing global router RAM budget.
+    // Scale QUIC windows across `N + 1` slots to reserve headroom for GOAWAY-draining
+    // connections without growing global router RAM budget, and disallow server-initiated bidi streams.
     let (_, conn_win, stream_win) = h3_connection_memory_budget(cfg.masque_connections);
+    let send_win = h3_connection_send_window(cfg.masque_connections);
+    transport.max_concurrent_bidi_streams(0u32.into());
+    transport.max_concurrent_uni_streams(16u32.into());
     transport.receive_window(quinn::VarInt::from_u32(conn_win));
     transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
+    transport.send_window(send_win);
     // L4 mode carries TCP streams over QUIC bidi streams only (no QUIC datagram buffers needed).
     transport.datagram_receive_buffer_size(None);
     if cfg.initial_packet_size > 0 {
@@ -818,8 +823,11 @@ pub(crate) fn validate_connect_authority(target: &TargetAddr) -> Result<String> 
 
 /// Builds an RFC 9114 §4.4 HTTP/3 `HEADERS` frame for classic TCP `CONNECT`
 /// (`:method = CONNECT`, `:authority = host:port`, omitting `:scheme`, `:path`, and `:protocol`).
-pub(crate) fn build_h3_tcp_connect_headers(authority: &str, cfg: &MasqueInnerConfig) -> Vec<u8> {
-    let mut qpack = Vec::with_capacity(128);
+pub(crate) fn build_h3_tcp_connect_headers(
+    authority: &str,
+    cfg: &MasqueInnerConfig,
+) -> Zeroizing<Vec<u8>> {
+    let mut qpack = Zeroizing::new(Vec::with_capacity(128));
     // QPACK Encoded Field Section Prefix: Required Insert Count = 0, Delta Base = 0
     qpack.push(0x00);
     qpack.push(0x00);
@@ -832,7 +840,7 @@ pub(crate) fn build_h3_tcp_connect_headers(authority: &str, cfg: &MasqueInnerCon
 
     if let Some(auth) = &cfg.auth_header {
         // RFC 9110 §11.7.2: classic TCP CONNECT authenticates to the proxy via Proxy-Authorization.
-        qpack_push_literal_header(&mut qpack, "proxy-authorization", auth);
+        qpack_push_literal_header(&mut qpack, "proxy-authorization", auth.as_str());
     }
     for (k, v) in &cfg.extra_headers {
         if let Ok(vs) = v.to_str() {
@@ -840,7 +848,7 @@ pub(crate) fn build_h3_tcp_connect_headers(authority: &str, cfg: &MasqueInnerCon
         }
     }
 
-    let mut frame = Vec::with_capacity(qpack.len() + 8);
+    let mut frame = Zeroizing::new(Vec::with_capacity(qpack.len() + 8));
     push_quic_varint(&mut frame, H3_FRAME_HEADERS);
     push_quic_varint(&mut frame, qpack.len() as u64);
     frame.extend_from_slice(&qpack);

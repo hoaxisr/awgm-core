@@ -44,12 +44,12 @@ h2 = "0.4"
 # plus optional AWS-LC / BoringSSL hardware ASM backend (ARMv8-CE/NEON, AES-NI/AVX2, PQ ML-KEM)
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 aes = { version = "0.8", features = ["zeroize"] }
-ctr = "0.9"
-aes-gcm = "0.10"
-chacha20 = "0.9"
+ctr = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+chacha20 = { version = "0.9", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
-ml-kem = "0.2"
+ml-kem = { version = "0.2", features = ["zeroize"] }
 ed25519-dalek = "2"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 sha2 = "0.10"
@@ -59,7 +59,7 @@ md-5 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
 blake2 = "0.10"
-blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+blake3 = { version = "1", default-features = false, features = ["std", "pure", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = "0.2"
 base64 = "0.22"

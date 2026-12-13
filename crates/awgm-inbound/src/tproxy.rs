@@ -75,9 +75,8 @@ fn is_tproxy_self_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
 }
 
 pub(crate) struct BoundTproxy {
-    bind_addr: SocketAddr,
-    tcp: Option<TcpListener>,
-    udp: Option<UdpSocket>,
+    tcp: Option<(SocketAddr, TcpListener)>,
+    udp: Option<(SocketAddr, UdpSocket)>,
 }
 
 pub(crate) fn bind_tproxy_inbound(cfg: &InboundConfig, rt: &InboundRuntime) -> Result<BoundTproxy> {
@@ -111,21 +110,21 @@ pub(crate) fn bind_tproxy_inbound(cfg: &InboundConfig, rt: &InboundRuntime) -> R
 
     let reply_mark = cfg.routing_mark.or_else(|| rt.router.default_mark());
     let tcp = if want_tcp {
-        Some(bind_tproxy_tcp_listener(bind_addr, reply_mark)?)
+        let listener = bind_tproxy_tcp_listener(bind_addr, reply_mark)?;
+        let actual_addr = listener.local_addr()?;
+        Some((actual_addr, listener))
     } else {
         None
     };
     let udp = if want_udp {
-        Some(bind_tproxy_udp_listener(bind_addr)?)
+        let listener = bind_tproxy_udp_listener(bind_addr)?;
+        let actual_addr = listener.local_addr()?;
+        Some((actual_addr, listener))
     } else {
         None
     };
 
-    Ok(BoundTproxy {
-        bind_addr,
-        tcp,
-        udp,
-    })
+    Ok(BoundTproxy { tcp, udp })
 }
 
 pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
@@ -140,15 +139,15 @@ pub(crate) async fn serve_bound_tproxy(
 ) -> Result<()> {
     let cfg = Arc::new(cfg);
     match (bound.tcp, bound.udp) {
-        (Some(tcp), Some(udp)) => {
+        (Some((tcp_addr, tcp)), Some((udp_addr, udp))) => {
             tokio::try_join!(
-                serve_tproxy_tcp(bound.bind_addr, tcp, Arc::clone(&cfg), Arc::clone(&rt)),
-                serve_tproxy_udp(bound.bind_addr, udp, cfg, rt),
+                serve_tproxy_tcp(tcp_addr, tcp, Arc::clone(&cfg), Arc::clone(&rt)),
+                serve_tproxy_udp(udp_addr, udp, cfg, rt),
             )?;
             Ok(())
         }
-        (Some(tcp), None) => serve_tproxy_tcp(bound.bind_addr, tcp, cfg, rt).await,
-        (None, Some(udp)) => serve_tproxy_udp(bound.bind_addr, udp, cfg, rt).await,
+        (Some((tcp_addr, tcp)), None) => serve_tproxy_tcp(tcp_addr, tcp, cfg, rt).await,
+        (None, Some((udp_addr, udp))) => serve_tproxy_udp(udp_addr, udp, cfg, rt).await,
         (None, None) => unreachable!(),
     }
 }
@@ -490,7 +489,7 @@ async fn serve_tproxy_udp(
             .map(|d| TargetAddr::Domain(d, orig_dst.port()))
             .unwrap_or(target);
         tokio::spawn(async move {
-            let _permit = permit;
+            let _permit = Arc::new(permit);
             let mut rx = rx;
             let mut evict_rx = evict_rx;
             if dec.action == RouteAction::HijackDns {
@@ -543,8 +542,13 @@ async fn serve_tproxy_udp(
                     };
                     if let Some(reply) = reply_opt {
                         let wire = awgm_router::dns::truncate_dns_reply_for_udp(&pkt, &reply);
-                        if reply_sock.send(&wire).await.is_err() {
-                            break;
+                        match reply_sock.send(&wire).await {
+                            Ok(_) => {}
+                            Err(e) if crate::is_oversize_udp_err(&e) => {
+                                log::debug!("tproxy udp dropped oversize DNS reply to {peer}: {e}");
+                                continue;
+                            }
+                            Err(_) => break,
                         }
                     }
                 }
@@ -586,16 +590,25 @@ async fn serve_tproxy_udp(
             let reply_rx = Arc::clone(&reply_sock);
             let expected_target = dial_target.clone();
             let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
+            let rx_permit = Arc::clone(&_permit);
 
             let mut rx_task = AbortOnDrop(tokio::spawn(async move {
+                let _rx_permit = rx_permit;
                 let mut rbuf = vec![0u8; TPROXY_UDP_BUF_SIZE];
                 while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
                     if !sender_matches_expected(&expected_target, &from_addr) {
                         continue;
                     }
                     let _ = down_act_tx.try_send(());
-                    if reply_rx.send(&rbuf[..rn]).await.is_err() {
-                        break;
+                    match reply_rx.send(&rbuf[..rn]).await {
+                        Ok(_) => {}
+                        Err(e) if crate::is_oversize_udp_err(&e) => {
+                            log::debug!(
+                                "tproxy udp dropped oversize downlink datagram to {peer}: {e}"
+                            );
+                            continue;
+                        }
+                        Err(_) => break,
                     }
                 }
             }));
@@ -613,13 +626,6 @@ async fn serve_tproxy_udp(
                     _ = &mut evict_rx => break,
                     _ = &mut rx_task.0 => break,
                     _ = &mut deadline => break,
-                    act = down_act_rx.recv() => {
-                        if act.is_none() {
-                            break;
-                        }
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                    }
                     res = rx.recv() => {
                         let Some(data) = res else {
                             break;
@@ -676,6 +682,15 @@ async fn serve_tproxy_udp(
                             break;
                         }
                     }
+                    // Poll downlink liveness notifications last so heavy downlink bursts never
+                    // starve uplink packet forwarding (QUIC/DTLS ACKs) under `biased;`.
+                    act = down_act_rx.recv() => {
+                        if act.is_none() {
+                            break;
+                        }
+                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
+                    }
                 }
             }
             drop(rx_task);
@@ -693,11 +708,14 @@ async fn serve_tproxy_udp(
     bail!("TPROXY UDP is only supported on Linux")
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
+pub(crate) fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
     match expected {
         TargetAddr::Ip(exp) => match from {
-            TargetAddr::Ip(got) => normalize_sockaddr(*got) == normalize_sockaddr(*exp),
+            TargetAddr::Ip(got) => {
+                let g = normalize_sockaddr(*got);
+                let e = normalize_sockaddr(*exp);
+                g.ip() == e.ip() && g.port() == e.port()
+            }
             TargetAddr::Domain(_, p) => *p == exp.port(),
         },
         TargetAddr::Domain(exp_d, exp_p) => match from {
@@ -803,7 +821,12 @@ fn recv_tproxy_udp(
                     let sin6 = read_unaligned(data.cast::<libc::sockaddr_in6>());
                     let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     let port = u16::from_be(sin6.sin6_port);
-                    orig_dst = Some(SocketAddr::new(IpAddr::V6(ip), port));
+                    orig_dst = Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                        ip,
+                        port,
+                        0,
+                        sin6.sin6_scope_id,
+                    )));
                     break;
                 }
             }
@@ -866,7 +889,7 @@ async fn recv_reply_sock_checked(
             recvfrom_checked(sock.as_raw_fd(), buf)
         }) {
             Ok((n, from, truncated)) => {
-                if truncated || n == 0 || normalize_sockaddr(from) != expected_peer {
+                if truncated || normalize_sockaddr(from) != expected_peer {
                     return Ok(None);
                 }
                 return Ok(Some(n));
@@ -902,7 +925,12 @@ fn sockaddr_storage_to_std(
         };
         let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
         let port = u16::from_be(sin6.sin6_port);
-        Ok(SocketAddr::new(IpAddr::V6(ip), port))
+        Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip,
+            port,
+            0,
+            sin6.sin6_scope_id,
+        )))
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1000,6 +1028,11 @@ mod tests {
             &exp_dom,
             &TargetAddr::Domain("evil.test".to_string(), 53)
         ));
+
+        let v6_ll = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let exp_ll = TargetAddr::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(v6_ll, 53, 0, 0)));
+        let got_ll = TargetAddr::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(v6_ll, 53, 1, 7)));
+        assert!(sender_matches_expected(&exp_ll, &got_ll));
     }
 
     #[cfg(target_os = "linux")]
@@ -1030,15 +1063,15 @@ mod tests {
         );
 
         let mut storage6: libc::sockaddr_storage = unsafe { zeroed() };
-        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
         let sin6 = libc::sockaddr_in6 {
             sin6_family: libc::AF_INET6 as libc::sa_family_t,
             sin6_port: 443u16.to_be(),
-            sin6_flowinfo: 0,
+            sin6_flowinfo: 0x1234,
             sin6_addr: libc::in6_addr {
                 s6_addr: v6.octets(),
             },
-            sin6_scope_id: 0,
+            sin6_scope_id: 7,
         };
         unsafe {
             std::ptr::write_unaligned(
@@ -1047,7 +1080,10 @@ mod tests {
             );
         }
         let sa6 = sockaddr_storage_to_std(&storage6, size_of::<libc::sockaddr_in6>() as _).unwrap();
-        assert_eq!(sa6, SocketAddr::new(IpAddr::V6(v6), 443));
+        assert_eq!(
+            sa6,
+            SocketAddr::V6(std::net::SocketAddrV6::new(v6, 443, 0, 7))
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1088,5 +1124,14 @@ mod tests {
             Some(8)
         );
         assert_eq!(&buf[..8], b"hello-ok");
+
+        // 4. Valid 0-byte UDP keepalive from expected peer -> accepted (Some(0)), not dropped.
+        good_peer.send_to(b"", rx_addr).await.unwrap();
+        assert_eq!(
+            recv_reply_sock_checked(&rx_sock, &mut buf, good_addr)
+                .await
+                .unwrap(),
+            Some(0)
+        );
     }
 }

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256, Sha384};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
 use crate::ech::{
@@ -195,21 +196,21 @@ impl Tls13CipherSuite {
     pub fn make_aead(self, key: &[u8]) -> Result<AeadCipher> {
         match self {
             Self::Aes128GcmSha256 => {
-                let k: [u8; 16] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad AES-128 key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 16]>::try_from(key).map_err(|_| anyhow::anyhow!("bad AES-128 key"))?,
+                );
                 Ok(AeadCipher::new_aes128_gcm(&k))
             }
             Self::Aes256GcmSha384 => {
-                let k: [u8; 32] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad AES-256 key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad AES-256 key"))?,
+                );
                 Ok(AeadCipher::new_aes256_gcm(&k))
             }
             Self::ChaCha20Poly1305Sha256 => {
-                let k: [u8; 32] = key
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("bad ChaCha20 key"))?;
+                let k = Zeroizing::new(
+                    <[u8; 32]>::try_from(key).map_err(|_| anyhow::anyhow!("bad ChaCha20 key"))?,
+                );
                 Ok(AeadCipher::new_chacha20_poly1305(&k))
             }
         }
@@ -292,12 +293,18 @@ pub(crate) fn tls13_hkdf_expand_label(
     context: &[u8],
     len: usize,
 ) -> Result<Vec<u8>> {
+    let max_len = 255 * suite.hash_len();
+    let len_u16 = u16::try_from(len)
+        .map_err(|_| anyhow::anyhow!("TLS 1.3 HKDF output length {len} exceeds u16::MAX"))?;
+    if len > max_len {
+        bail!("TLS 1.3 HKDF output length {len} exceeds RFC 5869 max ({max_len})");
+    }
     let full_label_len = 6 + label.len();
     if full_label_len > 255 || context.len() > 255 {
         bail!("TLS 1.3 HKDF label/context too long");
     }
     let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + context.len());
-    info.extend_from_slice(&(len as u16).to_be_bytes());
+    info.extend_from_slice(&len_u16.to_be_bytes());
     info.push(full_label_len as u8);
     info.extend_from_slice(b"tls13 ");
     info.extend_from_slice(label);
@@ -345,10 +352,22 @@ fn tls_hmac(suite: Tls13CipherSuite, key: &[u8], data: &[u8]) -> Result<Vec<u8>>
 fn derive_traffic_keys(
     suite: Tls13CipherSuite,
     traffic_secret: &[u8],
-) -> Result<(AeadCipher, [u8; AEAD_NONCE_LEN])> {
-    let key = tls13_hkdf_expand_label(suite, traffic_secret, b"key", &[], suite.key_len())?;
-    let iv_vec = tls13_hkdf_expand_label(suite, traffic_secret, b"iv", &[], AEAD_NONCE_LEN)?;
-    let mut iv = [0u8; AEAD_NONCE_LEN];
+) -> Result<(AeadCipher, Zeroizing<[u8; AEAD_NONCE_LEN]>)> {
+    let key = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        traffic_secret,
+        b"key",
+        &[],
+        suite.key_len(),
+    )?);
+    let iv_vec = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        traffic_secret,
+        b"iv",
+        &[],
+        AEAD_NONCE_LEN,
+    )?);
+    let mut iv = Zeroizing::new([0u8; AEAD_NONCE_LEN]);
     iv.copy_from_slice(&iv_vec);
     let cipher = suite.make_aead(&key)?;
     Ok((cipher, iv))
@@ -409,9 +428,9 @@ struct EphemeralKeyShares {
 
 impl EphemeralKeyShares {
     fn generate(enable_pq: bool) -> Result<Self> {
-        let mut x_priv = [0u8; 32];
-        random_bytes(&mut x_priv)?;
-        let x25519_priv = X25519StaticSecret::from(x_priv);
+        let mut x_priv = Zeroizing::new([0u8; 32]);
+        random_bytes(&mut *x_priv)?;
+        let x25519_priv = X25519StaticSecret::from(*x_priv);
         let x25519_pub = X25519PublicKey::from(&x25519_priv).to_bytes();
 
         let p256_priv = p256::SecretKey::random(&mut OsRng);
@@ -420,9 +439,9 @@ impl EphemeralKeyShares {
         p256_pub.copy_from_slice(p256_ep.as_bytes());
 
         let (pq_x25519_priv, pq_x25519_pub, pq_mlkem_dk, pq_mlkem_ek) = if enable_pq {
-            let mut pq_x = [0u8; 32];
-            random_bytes(&mut pq_x)?;
-            let sk = X25519StaticSecret::from(pq_x);
+            let mut pq_x = Zeroizing::new([0u8; 32]);
+            random_bytes(&mut *pq_x)?;
+            let sk = X25519StaticSecret::from(*pq_x);
             let pk = X25519PublicKey::from(&sk).to_bytes();
             let (dk, ek) = MlKem768::generate(&mut OsRng);
             let ek_bytes = ek.as_bytes().as_slice().to_vec();
@@ -482,7 +501,11 @@ impl EphemeralKeyShares {
         }
     }
 
-    fn compute_shared_secret(&mut self, group: u16, server_share: &[u8]) -> Result<Vec<u8>> {
+    fn compute_shared_secret(
+        &mut self,
+        group: u16,
+        server_share: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
         match group {
             GROUP_X25519 => {
                 if server_share.len() != 32 {
@@ -497,16 +520,23 @@ impl EphemeralKeyShares {
                 if !ss.was_contributory() {
                     bail!("non-contributory X25519 server key_share");
                 }
-                Ok(ss.as_bytes().to_vec())
+                Ok(Zeroizing::new(ss.as_bytes().to_vec()))
             }
             GROUP_SECP256R1 => {
+                // RFC 8446 §4.2.8.2: secp256r1 key_exchange MUST use uncompressed SEC1 point encoding (0x04 || X || Y).
+                if server_share.len() != 65 || server_share[0] != 0x04 {
+                    bail!(
+                        "invalid secp256r1 server key_share encoding (expected 65-byte uncompressed point, got {} bytes)",
+                        server_share.len()
+                    );
+                }
                 let srv_pk = p256::PublicKey::from_sec1_bytes(server_share)
                     .map_err(|_| anyhow::anyhow!("invalid secp256r1 server key_share"))?;
                 let ss = p256::ecdh::diffie_hellman(
                     self.p256_priv.to_nonzero_scalar(),
                     srv_pk.as_affine(),
                 );
-                Ok(ss.raw_secret_bytes().to_vec())
+                Ok(Zeroizing::new(ss.raw_secret_bytes().to_vec()))
             }
             GROUP_SECP384R1 => {
                 let kx = self.p384_kx.take().ok_or_else(|| {
@@ -515,7 +545,7 @@ impl EphemeralKeyShares {
                 let ss = kx
                     .complete(server_share)
                     .map_err(|e| anyhow::anyhow!("invalid secp384r1 server key_share: {e}"))?;
-                Ok(ss.secret_bytes().to_vec())
+                Ok(Zeroizing::new(ss.secret_bytes().to_vec()))
             }
             GROUP_X25519_MLKEM768 => {
                 // draft-kwiatkowski-tls-ecdhe-mlkem-03 §3.2: ML-KEM-768 ct (1088) || X25519 pk (32)
@@ -530,9 +560,12 @@ impl EphemeralKeyShares {
                 };
                 let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&server_share[..1088])
                     .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 ciphertext"))?;
-                let pq_ss = dk
+                let mut pq_ss = dk
                     .decapsulate(&ct)
                     .map_err(|_| anyhow::anyhow!("ML-KEM-768 decapsulation failed"))?;
+                let mut pq_ss_z = Zeroizing::new([0u8; 32]);
+                pq_ss_z.copy_from_slice(pq_ss.as_slice());
+                pq_ss.as_mut_slice().zeroize();
                 let mut x_arr = [0u8; 32];
                 x_arr.copy_from_slice(&server_share[1088..1120]);
                 let x_ss = xsk.diffie_hellman(&X25519PublicKey::from(x_arr));
@@ -540,8 +573,8 @@ impl EphemeralKeyShares {
                     bail!("non-contributory X25519 component in X25519MLKEM768");
                 }
                 // Shared secret = ML-KEM-768 ss (32) || X25519 ss (32) = 64 bytes
-                let mut combined = Vec::with_capacity(64);
-                combined.extend_from_slice(pq_ss.as_slice());
+                let mut combined = Zeroizing::new(Vec::with_capacity(64));
+                combined.extend_from_slice(&*pq_ss_z);
                 combined.extend_from_slice(x_ss.as_bytes());
                 Ok(combined)
             }
@@ -585,17 +618,22 @@ fn is_ip_literal(s: &str) -> bool {
     trimmed.parse::<std::net::IpAddr>().is_ok()
 }
 
-fn encode_sni_body(host: &str) -> Vec<u8> {
+fn encode_sni_body(host: &str) -> Result<Vec<u8>> {
     let b = host.as_bytes();
+    let host_len = u16::try_from(b.len())
+        .map_err(|_| anyhow::anyhow!("SNI host_name exceeds u16 length ({})", b.len()))?;
+    let list_len = host_len
+        .checked_add(3)
+        .ok_or_else(|| anyhow::anyhow!("SNI server_name_list exceeds u16 length"))?;
     let mut out = Vec::with_capacity(5 + b.len());
-    out.extend_from_slice(&((3 + b.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&list_len.to_be_bytes());
     out.push(0x00);
-    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    out.extend_from_slice(&host_len.to_be_bytes());
     out.extend_from_slice(b);
-    out
+    Ok(out)
 }
 
-fn encode_alpn_body(alpn: &[String]) -> Option<Vec<u8>> {
+fn encode_alpn_body(alpn: &[String]) -> Result<Option<Vec<u8>>> {
     let mut list = Vec::new();
     for p in alpn {
         let pb = p.as_bytes();
@@ -606,12 +644,18 @@ fn encode_alpn_body(alpn: &[String]) -> Option<Vec<u8>> {
         list.extend_from_slice(pb);
     }
     if list.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let list_len = u16::try_from(list.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "ALPN protocol_name_list exceeds u16 length ({})",
+            list.len()
+        )
+    })?;
     let mut out = Vec::with_capacity(2 + list.len());
-    out.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    out.extend_from_slice(&list_len.to_be_bytes());
     out.extend_from_slice(&list);
-    Some(out)
+    Ok(Some(out))
 }
 
 fn encode_u16_list(items: &[u16]) -> Vec<u8> {
@@ -819,8 +863,8 @@ fn browser_signature_algorithms(fp: UtlsFingerprint) -> &'static [u16] {
 struct EchAttemptState {
     parsed: ParsedEchConfig,
     hpke_ctx: HpkeSenderContext,
-    inner_random: [u8; 32],
-    inner_ch1_hs: Vec<u8>,
+    inner_random: Zeroizing<[u8; 32]>,
+    inner_ch1_hs: Zeroizing<Vec<u8>>,
     inner_transcript: DualTranscript,
     accepted: Option<bool>,
 }
@@ -838,8 +882,8 @@ enum HandshakePhase {
 #[derive(Debug, Clone)]
 pub struct HandshakeKeyUpdate {
     pub suite: Tls13CipherSuite,
-    pub client_secret: Vec<u8>,
-    pub server_secret: Vec<u8>,
+    pub client_secret: Zeroizing<Vec<u8>>,
+    pub server_secret: Zeroizing<Vec<u8>>,
 }
 
 /// Pure synchronous TLS 1.3 handshake engine driving BOTH TCP (`UtlsStream`) and QUIC (`UtlsQuicSession`)
@@ -854,8 +898,9 @@ pub struct UtlsTls13Engine {
     grease: Vec<u16>,
     outer_random: [u8; 32],
     session_id: Vec<u8>,
-    key_shares: EphemeralKeyShares,
+    key_shares: Option<EphemeralKeyShares>,
     ech: Option<EchAttemptState>,
+    ech_accepted: bool,
 
     phase: HandshakePhase,
     hrr_received: bool,
@@ -873,12 +918,10 @@ pub struct UtlsTls13Engine {
     transcript: DualTranscript,
     suite: Option<Tls13CipherSuite>,
     selected_group: Option<u16>,
-    handshake_secret: Vec<u8>,
-    client_hs_secret: Vec<u8>,
-    server_hs_secret: Vec<u8>,
-    client_app_secret: Vec<u8>,
-    server_app_secret: Vec<u8>,
-    exporter_master_secret: Vec<u8>,
+    handshake_secret: Zeroizing<Vec<u8>>,
+    client_hs_secret: Zeroizing<Vec<u8>>,
+    server_hs_secret: Zeroizing<Vec<u8>>,
+    exporter_master_secret: Zeroizing<Vec<u8>>,
 
     alpn: Option<Vec<u8>>,
     server_quic_tp: Option<Vec<u8>>,
@@ -917,8 +960,8 @@ impl UtlsTls13Engine {
         let mut ech_state = None;
         if let Some(ech_wire) = &cfg.ech_config_list {
             let parsed = select_ech_config(ech_wire)?;
-            let mut inner_random = [0u8; 32];
-            random_bytes(&mut inner_random)?;
+            let mut inner_random = Zeroizing::new([0u8; 32]);
+            random_bytes(&mut *inner_random)?;
             // HPKE sender context will be initialized when building CH1 (we store placeholder after setup)
             ech_state = Some((parsed, inner_random));
         }
@@ -932,8 +975,9 @@ impl UtlsTls13Engine {
             grease,
             outer_random,
             session_id,
-            key_shares,
+            key_shares: Some(key_shares),
             ech: None,
+            ech_accepted: false,
             phase: HandshakePhase::WaitServerHello,
             hrr_received: false,
             hrr_suite: None,
@@ -950,12 +994,10 @@ impl UtlsTls13Engine {
             transcript: DualTranscript::new(),
             suite: None,
             selected_group: None,
-            handshake_secret: Vec::new(),
-            client_hs_secret: Vec::new(),
-            server_hs_secret: Vec::new(),
-            client_app_secret: Vec::new(),
-            server_app_secret: Vec::new(),
-            exporter_master_secret: Vec::new(),
+            handshake_secret: Zeroizing::new(Vec::new()),
+            client_hs_secret: Zeroizing::new(Vec::new()),
+            server_hs_secret: Zeroizing::new(Vec::new()),
+            exporter_master_secret: Zeroizing::new(Vec::new()),
             alpn: None,
             server_quic_tp: None,
             ech_retry_configs: None,
@@ -973,10 +1015,14 @@ impl UtlsTls13Engine {
     }
 
     fn build_key_share_extension(&mut self, hrr_group: Option<u16>) -> Result<Vec<u8>> {
+        let key_shares = self
+            .key_shares
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("ephemeral key shares already consumed"))?;
         let mut entries = Vec::new();
         self.sent_key_share_groups.clear();
         if let Some(group) = hrr_group {
-            let share = self.key_shares.key_share_bytes_for_group(group)?;
+            let share = key_shares.key_share_bytes_for_group(group)?;
             entries.extend_from_slice(&group.to_be_bytes());
             entries.extend_from_slice(&(share.len() as u16).to_be_bytes());
             entries.extend_from_slice(&share);
@@ -990,22 +1036,20 @@ impl UtlsTls13Engine {
                 entries.push(0x00);
             }
             if self.cfg.pq_enabled {
-                let pq = self
-                    .key_shares
-                    .key_share_bytes_for_group(GROUP_X25519_MLKEM768)?;
+                let pq = key_shares.key_share_bytes_for_group(GROUP_X25519_MLKEM768)?;
                 entries.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
                 entries.extend_from_slice(&(pq.len() as u16).to_be_bytes());
                 entries.extend_from_slice(&pq);
                 self.sent_key_share_groups.push(GROUP_X25519_MLKEM768);
             }
-            let x25519 = self.key_shares.key_share_bytes_for_group(GROUP_X25519)?;
+            let x25519 = key_shares.key_share_bytes_for_group(GROUP_X25519)?;
             entries.extend_from_slice(&GROUP_X25519.to_be_bytes());
             entries.extend_from_slice(&(x25519.len() as u16).to_be_bytes());
             entries.extend_from_slice(&x25519);
             self.sent_key_share_groups.push(GROUP_X25519);
 
             if self.effective_fp == UtlsFingerprint::Firefox {
-                let p256 = self.key_shares.key_share_bytes_for_group(GROUP_SECP256R1)?;
+                let p256 = key_shares.key_share_bytes_for_group(GROUP_SECP256R1)?;
                 entries.extend_from_slice(&GROUP_SECP256R1.to_be_bytes());
                 entries.extend_from_slice(&(p256.len() as u16).to_be_bytes());
                 entries.extend_from_slice(&p256);
@@ -1020,7 +1064,7 @@ impl UtlsTls13Engine {
 
     fn emit_client_hello(
         &mut self,
-        initial_ech: Option<(ParsedEchConfig, [u8; 32])>,
+        initial_ech: Option<(ParsedEchConfig, Zeroizing<[u8; 32]>)>,
         hrr_group: Option<u16>,
         hrr_cookie: Option<&[u8]>,
     ) -> Result<()> {
@@ -1051,7 +1095,7 @@ impl UtlsTls13Engine {
         let mut core_exts: Vec<(u16, Vec<u8>)> = Vec::with_capacity(18);
 
         if let Some(sni) = &outer_sni {
-            core_exts.push((EXT_SNI, encode_sni_body(sni)));
+            core_exts.push((EXT_SNI, encode_sni_body(sni)?));
         }
 
         // TLS 1.2 legacy extensions (TCP only, omitted in QUIC)
@@ -1099,7 +1143,7 @@ impl UtlsTls13Engine {
         core_exts.push((EXT_SUPPORTED_GROUPS, encode_u16_list(&groups)));
 
         // ALPN (0x0010)
-        if let Some(alpn_body) = encode_alpn_body(&self.cfg.alpn) {
+        if let Some(alpn_body) = encode_alpn_body(&self.cfg.alpn)? {
             core_exts.push((EXT_ALPN, alpn_body));
         }
 
@@ -1219,8 +1263,8 @@ impl UtlsTls13Engine {
                     self.ech = Some(EchAttemptState {
                         parsed: parsed.clone(),
                         hpke_ctx,
-                        inner_random: inner_rand,
-                        inner_ch1_hs: Vec::new(),
+                        inner_random: inner_rand.clone(),
+                        inner_ch1_hs: Zeroizing::new(Vec::new()),
                         inner_transcript: DualTranscript::new(),
                         accepted: None,
                     });
@@ -1231,7 +1275,7 @@ impl UtlsTls13Engine {
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("missing ECH state during HRR"))?;
                     // RFC 9849 §5.1: second ClientHello after HRR MUST send empty `enc`!
-                    (Vec::new(), st.parsed.clone(), st.inner_random)
+                    (Vec::new(), st.parsed.clone(), st.inner_random.clone())
                 };
 
             // Determine which outer extensions are shared with ClientHelloInner via `ech_outer_extensions` (0xfd00).
@@ -1272,7 +1316,7 @@ impl UtlsTls13Engine {
                 Vec::with_capacity(shared_ext_pairs.len() + 3);
 
             if let Some(sni) = inner_sni_opt {
-                let b = encode_sni_body(sni);
+                let b = encode_sni_body(sni)?;
                 encoded_inner_exts.push((EXT_SNI, b.clone()));
                 expanded_inner_exts.push((EXT_SNI, b));
             }
@@ -1296,25 +1340,46 @@ impl UtlsTls13Engine {
             encoded_inner_exts.push((EXT_ECH, vec![0x01]));
             expanded_inner_exts.push((EXT_ECH, vec![0x01]));
 
-            let mut encoded_inner =
-                encode_client_hello_body(&inner_random, &[], &inner_suites, &encoded_inner_exts)?;
+            let mut encoded_inner = Zeroizing::new(encode_client_hello_body(
+                &inner_random,
+                &[],
+                &inner_suites,
+                &encoded_inner_exts,
+            )?);
             let pad_len = compute_ech_inner_padding(
                 encoded_inner.len(),
                 inner_sni_opt.map(str::len),
                 parsed_cfg.maximum_name_length,
             );
-            encoded_inner.resize(encoded_inner.len() + pad_len, 0);
+            let padded_len = encoded_inner
+                .len()
+                .checked_add(pad_len)
+                .ok_or_else(|| anyhow::anyhow!("ECH inner padded length overflow"))?;
+            let payload_len = padded_len
+                .checked_add(AEAD_TAG_LEN)
+                .ok_or_else(|| anyhow::anyhow!("ECH outer payload length overflow"))?;
+            u16::try_from(enc_bytes.len())
+                .map_err(|_| anyhow::anyhow!("ECH outer enc exceeds u16::MAX"))?;
+            u16::try_from(payload_len)
+                .map_err(|_| anyhow::anyhow!("ECH outer payload exceeds u16::MAX"))?;
+            let ech_ext_len = 10usize
+                .saturating_add(enc_bytes.len())
+                .saturating_add(payload_len);
+            if ech_ext_len > usize::from(u16::MAX) {
+                bail!("ECH outer extension body exceeds u16::MAX ({ech_ext_len})");
+            }
+            encoded_inner.resize(padded_len, 0);
 
-            let reconstructed_inner_body = encode_client_hello_body(
+            let reconstructed_inner_body = Zeroizing::new(encode_client_hello_body(
                 &inner_random,
                 &self.session_id,
                 &inner_suites,
                 &expanded_inner_exts,
-            )?;
-            let reconstructed_inner_hs = wrap_handshake_msg(0x01, &reconstructed_inner_body);
+            )?);
+            let reconstructed_inner_hs =
+                Zeroizing::new(wrap_handshake_msg(0x01, &reconstructed_inner_body));
 
             // Insert placeholder ECH outer extension (payload zeroed) to compute ClientHelloOuterAAD
-            let payload_len = encoded_inner.len() + AEAD_TAG_LEN;
             let zero_payload = vec![0u8; payload_len];
             let ech_placeholder = encode_ech_outer_extension(
                 parsed_cfg.selected_suite.kdf_id,
@@ -1322,7 +1387,7 @@ impl UtlsTls13Engine {
                 parsed_cfg.config_id,
                 &enc_bytes,
                 &zero_payload,
-            );
+            )?;
             let ech_ext_idx = outer_exts.len();
             outer_exts.push((EXT_ECH, ech_placeholder));
 
@@ -1346,7 +1411,12 @@ impl UtlsTls13Engine {
 
             let st = self.ech.as_mut().expect("ech state present");
             let sealed_payload = st.hpke_ctx.seal(&aad_body, &encoded_inner)?;
-            debug_assert_eq!(sealed_payload.len(), payload_len);
+            if sealed_payload.len() != payload_len {
+                bail!(
+                    "ECH sealed payload length mismatch ({} != {payload_len})",
+                    sealed_payload.len()
+                );
+            }
 
             outer_exts[ech_ext_idx].1 = encode_ech_outer_extension(
                 parsed_cfg.selected_suite.kdf_id,
@@ -1354,7 +1424,7 @@ impl UtlsTls13Engine {
                 parsed_cfg.config_id,
                 &enc_bytes,
                 &sealed_payload,
-            );
+            )?;
 
             let outer_body = encode_client_hello_body(
                 &self.outer_random,
@@ -1453,7 +1523,8 @@ impl UtlsTls13Engine {
             cipher_suite: suite,
             key_exchange_group: self.selected_group.unwrap_or(GROUP_X25519),
             alpn: self.alpn.clone(),
-            ech_accepted: self.ech.as_ref().and_then(|e| e.accepted).unwrap_or(false),
+            ech_accepted: self.ech_accepted
+                || self.ech.as_ref().and_then(|e| e.accepted).unwrap_or(false),
             cert_count: self.peer_certs.len(),
             peer_certificates: self.peer_certs.clone(),
             quic_transport_params: self.server_quic_tp.clone(),
@@ -1504,7 +1575,7 @@ impl UtlsTls13Engine {
                 0x19 => {
                     // RFC 8879 CompressedCertificate: transcript hashes the compressed wire message!
                     self.transcript.update(msg);
-                    let decompressed = decompress_certificate_body(body)?;
+                    let decompressed = decompress_certificate_body(body, self.effective_fp)?;
                     self.parse_certificate_body(&decompressed)?;
                     self.phase = HandshakePhase::WaitCertVerify;
                 }
@@ -1739,7 +1810,12 @@ impl UtlsTls13Engine {
         }
         let srv_share = key_share_data
             .ok_or_else(|| anyhow::anyhow!("ServerHello missing key_share payload"))?;
-        let shared_secret = self.key_shares.compute_shared_secret(group, srv_share)?;
+        let mut key_shares = self
+            .key_shares
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("ephemeral key shares already consumed"))?;
+        let shared_secret = key_shares.compute_shared_secret(group, srv_share)?;
+        drop(key_shares);
 
         // Check ECH ServerHello confirmation (RFC 9849 §7.2 / §7.2.1)
         if let Some(st) = self.ech.as_mut()
@@ -1784,13 +1860,28 @@ impl UtlsTls13Engine {
 
         // RFC 8446 §7.1 Key Schedule
         let zero_key = vec![0u8; suite.hash_len()];
-        let early_secret = tls13_hkdf_extract(suite, &zero_key, &zero_key);
-        let derived_early =
-            derive_secret(suite, &early_secret, b"derived", &tls13_empty_hash(suite))?;
-        let handshake_secret = tls13_hkdf_extract(suite, &derived_early, &shared_secret);
+        let early_secret = Zeroizing::new(tls13_hkdf_extract(suite, &zero_key, &zero_key));
+        let derived_early = Zeroizing::new(derive_secret(
+            suite,
+            &early_secret,
+            b"derived",
+            &tls13_empty_hash(suite),
+        )?);
+        let handshake_secret =
+            Zeroizing::new(tls13_hkdf_extract(suite, &derived_early, &shared_secret));
 
-        let client_hs_secret = derive_secret(suite, &handshake_secret, b"c hs traffic", &th_sh)?;
-        let server_hs_secret = derive_secret(suite, &handshake_secret, b"s hs traffic", &th_sh)?;
+        let client_hs_secret = Zeroizing::new(derive_secret(
+            suite,
+            &handshake_secret,
+            b"c hs traffic",
+            &th_sh,
+        )?);
+        let server_hs_secret = Zeroizing::new(derive_secret(
+            suite,
+            &handshake_secret,
+            b"s hs traffic",
+            &th_sh,
+        )?);
 
         self.suite = Some(suite);
         self.selected_group = Some(group);
@@ -1817,6 +1908,16 @@ impl UtlsTls13Engine {
         let mut pos = 2;
         let end = 2 + ext_len;
         let mut seen_exts: Vec<u16> = Vec::with_capacity(8);
+        let sni_sent = if self.ech.as_ref().is_some_and(|e| e.accepted == Some(true)) {
+            !self.cfg.disable_sni
+                && !self.cfg.server_name.is_empty()
+                && !is_ip_literal(&self.cfg.server_name)
+        } else {
+            self.ech.is_some()
+                || (!self.cfg.disable_sni
+                    && !self.cfg.server_name.is_empty()
+                    && !is_ip_literal(&self.cfg.server_name))
+        };
         while pos < end {
             if pos + 4 > end {
                 bail!("truncated EncryptedExtensions item");
@@ -1833,6 +1934,23 @@ impl UtlsTls13Engine {
             seen_exts.push(et);
             let eb = &body[pos..pos + el];
             match et {
+                EXT_SNI => {
+                    if !sni_sent || el != 0 {
+                        bail!(
+                            "invalid or unsolicited server_name extension in EncryptedExtensions"
+                        );
+                    }
+                }
+                EXT_SUPPORTED_GROUPS => {
+                    if el < 2 {
+                        bail!("malformed supported_groups extension in EncryptedExtensions");
+                    }
+                    let list_len = u16::from_be_bytes([eb[0], eb[1]]) as usize;
+                    // RFC 8446 §4.2.7: NamedGroupList named_group_list<2..2^16-2>
+                    if list_len < 2 || 2 + list_len != el || !list_len.is_multiple_of(2) {
+                        bail!("malformed supported_groups list in EncryptedExtensions");
+                    }
+                }
                 EXT_ALPN => {
                     if el < 3 || self.cfg.alpn.is_empty() {
                         bail!("invalid or unsolicited ALPN extension in EncryptedExtensions");
@@ -1882,11 +2000,15 @@ impl UtlsTls13Engine {
                     if self.ech.is_none() && !self.sent_grease_ech {
                         bail!("unsolicited ECH extension in EncryptedExtensions");
                     }
+                    // RFC 9849 §5 / §6.2.1: validate ECHConfigList framing even on GREASE ECH.
+                    validate_ech_config_list_syntax(eb)?;
                     if self.ech.is_some() {
                         self.ech_retry_configs = Some(eb.to_vec());
                     }
                 }
-                _ => {}
+                other => {
+                    bail!("unexpected or unoffered EncryptedExtensions item {other:#06x}");
+                }
             }
             pos += el;
         }
@@ -1906,6 +2028,13 @@ impl UtlsTls13Engine {
             bail!("empty CertificateRequest");
         }
         let ctx_len = body[0] as usize;
+        // RFC 8446 §4.3.2: during initial handshake (no post_handshake_auth),
+        // `certificate_request_context` MUST be zero-length.
+        if ctx_len != 0 {
+            bail!(
+                "non-empty certificate_request_context ({ctx_len}) in handshake CertificateRequest"
+            );
+        }
         if 1 + ctx_len + 2 > body.len() {
             bail!("truncated CertificateRequest");
         }
@@ -1918,6 +2047,8 @@ impl UtlsTls13Engine {
         }
         let end = pos + ext_len;
         let mut schemes = Vec::new();
+        let mut seen_exts = Vec::with_capacity(4);
+        let mut has_sig_algs = false;
         while pos < end {
             if pos + 4 > end {
                 bail!("truncated CertificateRequest extension");
@@ -1928,17 +2059,33 @@ impl UtlsTls13Engine {
             if pos + el > end {
                 bail!("truncated CertificateRequest extension body");
             }
+            if seen_exts.contains(&et) {
+                bail!("duplicate CertificateRequest extension {et:#06x}");
+            }
+            seen_exts.push(et);
             let eb = &body[pos..pos + el];
-            if et == EXT_SIGNATURE_ALGORITHMS && el >= 2 {
+            if et == EXT_SIGNATURE_ALGORITHMS {
+                if el < 2 {
+                    bail!("malformed CertificateRequest signature_algorithms extension");
+                }
                 let list_len = u16::from_be_bytes([eb[0], eb[1]]) as usize;
-                if 2 + list_len <= el && list_len.is_multiple_of(2) {
-                    for chunk in eb[2..2 + list_len].as_chunks::<2>().0 {
-                        let code = u16::from_be_bytes(*chunk);
-                        schemes.push(SignatureScheme::from(code));
+                if list_len == 0 || 2 + list_len != el || !list_len.is_multiple_of(2) {
+                    bail!("malformed CertificateRequest signature_algorithms list");
+                }
+                has_sig_algs = true;
+                // RFC 8446 §4.2.3: only TLS 1.3-permitted schemes may be used in CertificateVerify.
+                for chunk in eb[2..2 + list_len].as_chunks::<2>().0 {
+                    let scheme = SignatureScheme::from(u16::from_be_bytes(*chunk));
+                    if is_tls13_sig_scheme(scheme) {
+                        schemes.push(scheme);
                     }
                 }
             }
             pos += el;
+        }
+        // RFC 8446 §4.3.2: `signature_algorithms` extension MUST be present in CertificateRequest.
+        if !has_sig_algs {
+            bail!("CertificateRequest missing mandatory signature_algorithms extension");
         }
         self.cert_req_context = Some(ctx);
         self.cert_req_sig_algs = schemes;
@@ -1965,10 +2112,14 @@ impl UtlsTls13Engine {
         if pos + list_len != body.len() {
             bail!("Certificate list length mismatch");
         }
+        const MAX_CERT_CHAIN_LEN: usize = 32;
         let end = pos + list_len;
         self.peer_certs.clear();
         self.peer_ocsp.clear();
         while pos < end {
+            if self.peer_certs.len() >= MAX_CERT_CHAIN_LEN {
+                bail!("server Certificate chain exceeds limit ({MAX_CERT_CHAIN_LEN})");
+            }
             if pos + 3 > end {
                 bail!("truncated CertificateEntry");
             }
@@ -1976,6 +2127,9 @@ impl UtlsTls13Engine {
                 | ((body[pos + 1] as usize) << 8)
                 | (body[pos + 2] as usize);
             pos += 3;
+            if cert_len == 0 {
+                bail!("empty CertificateEntry in server Certificate");
+            }
             if pos + cert_len + 2 > end {
                 bail!("truncated Certificate DER bytes");
             }
@@ -1987,27 +2141,54 @@ impl UtlsTls13Engine {
             if pos + ext_len > end {
                 bail!("truncated CertificateEntry extensions");
             }
-            // Extract OCSP response from end-entity certificate entry if present
-            if self.peer_certs.is_empty() {
-                let mut ep = pos;
-                let eend = pos + ext_len;
-                while ep + 4 <= eend {
-                    let et = u16::from_be_bytes([body[ep], body[ep + 1]]);
-                    let el = u16::from_be_bytes([body[ep + 2], body[ep + 3]]) as usize;
-                    ep += 4;
-                    if ep + el > eend {
-                        break;
-                    }
-                    if et == EXT_STATUS_REQUEST && el >= 4 && body[ep] == 1 {
+            // RFC 8446 §4.2 / §4.4.2: validate CertificateEntry extensions framing, uniqueness,
+            // and allowlist on every entry; extract OCSP response from end-entity (entry 0).
+            let mut ep = pos;
+            let eend = pos + ext_len;
+            let mut seen_cert_exts: Vec<u16> = Vec::with_capacity(4);
+            while ep < eend {
+                if ep + 4 > eend {
+                    bail!("truncated CertificateEntry extension header");
+                }
+                let et = u16::from_be_bytes([body[ep], body[ep + 1]]);
+                let el = u16::from_be_bytes([body[ep + 2], body[ep + 3]]) as usize;
+                ep += 4;
+                if ep + el > eend {
+                    bail!("truncated CertificateEntry extension body");
+                }
+                if seen_cert_exts.contains(&et) {
+                    bail!("duplicate CertificateEntry extension {et:#06x}");
+                }
+                seen_cert_exts.push(et);
+                match et {
+                    EXT_STATUS_REQUEST => {
+                        if el < 4 || body[ep] != 1 {
+                            bail!("malformed status_request extension in CertificateEntry");
+                        }
                         let ocsp_len = ((body[ep + 1] as usize) << 16)
                             | ((body[ep + 2] as usize) << 8)
                             | (body[ep + 3] as usize);
-                        if 4 + ocsp_len <= el {
+                        if ocsp_len == 0 || 4 + ocsp_len != el {
+                            bail!("malformed OCSP response length in CertificateEntry");
+                        }
+                        if self.peer_certs.is_empty() {
                             self.peer_ocsp = body[ep + 4..ep + 4 + ocsp_len].to_vec();
                         }
                     }
-                    ep += el;
+                    EXT_SCT => {
+                        if el < 2 {
+                            bail!("malformed SCT extension in CertificateEntry");
+                        }
+                        let sct_list_len = u16::from_be_bytes([body[ep], body[ep + 1]]) as usize;
+                        if sct_list_len == 0 || 2 + sct_list_len != el {
+                            bail!("malformed SCT list length in CertificateEntry");
+                        }
+                    }
+                    other => {
+                        bail!("unexpected or unoffered CertificateEntry extension {other:#06x}");
+                    }
                 }
+                ep += el;
             }
             pos += ext_len;
             self.peer_certs.push(CertificateDer::from(cert_der));
@@ -2057,20 +2238,14 @@ impl UtlsTls13Engine {
         signed_content.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
         signed_content.extend_from_slice(transcript_hash);
 
-        // RFC 8446 §4.2.3: reject legacy RSA PKCS#1 v1.5 / SHA-1 schemes in TLS 1.3 CertificateVerify
+        // RFC 8446 §4.2.3: reject legacy RSA PKCS#1 v1.5 / SHA-1 schemes in TLS 1.3 CertificateVerify,
+        // require that the server chose a signature scheme we actually offered in ClientHello,
         // and honor the configured ServerCertVerifier's allowed signature schemes.
-        if !matches!(
-            scheme,
-            SignatureScheme::ECDSA_NISTP256_SHA256
-                | SignatureScheme::ECDSA_NISTP384_SHA384
-                | SignatureScheme::ECDSA_NISTP521_SHA512
-                | SignatureScheme::RSA_PSS_SHA256
-                | SignatureScheme::RSA_PSS_SHA384
-                | SignatureScheme::RSA_PSS_SHA512
-                | SignatureScheme::ED25519
-                | SignatureScheme::ED448
-        ) {
+        if !is_tls13_sig_scheme(scheme) {
             bail!("disallowed TLS 1.3 CertificateVerify signature scheme {scheme:?}");
+        }
+        if !browser_signature_algorithms(self.effective_fp).contains(&scheme_u16) {
+            bail!("server used unoffered TLS 1.3 CertificateVerify signature scheme {scheme:?}");
         }
         if !self
             .cfg
@@ -2100,13 +2275,13 @@ impl UtlsTls13Engine {
     fn handle_server_finished(&mut self, full_msg: &[u8], body: &[u8]) -> Result<()> {
         let suite = self.suite.ok_or_else(|| anyhow::anyhow!("missing suite"))?;
         let th_before_fin = self.transcript.hash(suite);
-        let finished_key = tls13_hkdf_expand_label(
+        let finished_key = Zeroizing::new(tls13_hkdf_expand_label(
             suite,
             &self.server_hs_secret,
             b"finished",
             &[],
             suite.hash_len(),
-        )?;
+        )?);
         let expected_mac = tls_hmac(suite, &finished_key, &th_before_fin)?;
         if body.len() != expected_mac.len() || !bool::from(expected_mac.ct_eq(body)) {
             bail!("server Finished verify_data mismatch");
@@ -2126,20 +2301,32 @@ impl UtlsTls13Engine {
         }
 
         // Derive master secret & 1-RTT application traffic secrets (RFC 8446 §7.1)
-        let derived_hs = derive_secret(
+        let derived_hs = Zeroizing::new(derive_secret(
             suite,
             &self.handshake_secret,
             b"derived",
             &tls13_empty_hash(suite),
-        )?;
+        )?);
         let zero_key = vec![0u8; suite.hash_len()];
-        let master_secret = tls13_hkdf_extract(suite, &derived_hs, &zero_key);
-        let client_app_secret =
-            derive_secret(suite, &master_secret, b"c ap traffic", &th_after_sfin)?;
-        let server_app_secret =
-            derive_secret(suite, &master_secret, b"s ap traffic", &th_after_sfin)?;
-        let exporter_master_secret =
-            derive_secret(suite, &master_secret, b"exp master", &th_after_sfin)?;
+        let master_secret = Zeroizing::new(tls13_hkdf_extract(suite, &derived_hs, &zero_key));
+        let client_app_secret = Zeroizing::new(derive_secret(
+            suite,
+            &master_secret,
+            b"c ap traffic",
+            &th_after_sfin,
+        )?);
+        let server_app_secret = Zeroizing::new(derive_secret(
+            suite,
+            &master_secret,
+            b"s ap traffic",
+            &th_after_sfin,
+        )?);
+        let exporter_master_secret = Zeroizing::new(derive_secret(
+            suite,
+            &master_secret,
+            b"exp master",
+            &th_after_sfin,
+        )?);
 
         // draft-vvv-tls-alps: if server echoed ALPS (`0x44cd`) in Server EncryptedExtensions,
         // emit Client EncryptedExtensions (`0x08`) carrying empty ALPS settings (`0x44cd`)
@@ -2156,22 +2343,38 @@ impl UtlsTls13Engine {
                 .cfg
                 .client_cert
                 .as_ref()
-                .and_then(|r| r.resolve(&[], &self.cert_req_sig_algs));
+                .and_then(|r| r.resolve(&[], &self.cert_req_sig_algs))
+                .filter(|ck| !ck.cert.is_empty());
             if let Some(certified_key) = resolved {
+                const MAX_U24: usize = 0x00ff_ffff;
                 // Build client Certificate message (0x0b)
                 let mut cert_list = Vec::new();
                 for c in &certified_key.cert {
                     let cl = c.as_ref().len();
+                    if cl == 0 || cl > MAX_U24 {
+                        bail!("invalid client certificate DER length {cl}");
+                    }
                     cert_list.push(((cl >> 16) & 0xff) as u8);
                     cert_list.push(((cl >> 8) & 0xff) as u8);
                     cert_list.push((cl & 0xff) as u8);
                     cert_list.extend_from_slice(c.as_ref());
                     cert_list.extend_from_slice(&[0x00, 0x00]); // empty per-cert extensions
                 }
-                let mut cert_body = Vec::with_capacity(1 + req_ctx.len() + 3 + cert_list.len());
-                cert_body.push(req_ctx.len() as u8);
-                cert_body.extend_from_slice(&req_ctx);
                 let ll = cert_list.len();
+                let req_ctx_len = u8::try_from(req_ctx.len())
+                    .map_err(|_| anyhow::anyhow!("CertificateRequest context exceeds u8 length"))?;
+                if ll > MAX_U24
+                    || 1usize
+                        .saturating_add(req_ctx.len())
+                        .saturating_add(3)
+                        .saturating_add(ll)
+                        > MAX_U24
+                {
+                    bail!("client Certificate message exceeds 24-bit TLS handshake limit");
+                }
+                let mut cert_body = Vec::with_capacity(1 + req_ctx.len() + 3 + ll);
+                cert_body.push(req_ctx_len);
+                cert_body.extend_from_slice(&req_ctx);
                 cert_body.push(((ll >> 16) & 0xff) as u8);
                 cert_body.push(((ll >> 8) & 0xff) as u8);
                 cert_body.push((ll & 0xff) as u8);
@@ -2190,10 +2393,13 @@ impl UtlsTls13Engine {
                     let sig = signer.sign(&to_sign).map_err(|e| {
                         anyhow::anyhow!("client CertificateVerify sign failed: {e}")
                     })?;
+                    let sig_len = u16::try_from(sig.len()).map_err(|_| {
+                        anyhow::anyhow!("client CertificateVerify signature exceeds u16 length")
+                    })?;
                     let scheme_u16: u16 = signer.scheme().into();
                     let mut cv_body = Vec::with_capacity(4 + sig.len());
                     cv_body.extend_from_slice(&scheme_u16.to_be_bytes());
-                    cv_body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+                    cv_body.extend_from_slice(&sig_len.to_be_bytes());
                     cv_body.extend_from_slice(&sig);
                     let cv_hs = wrap_handshake_msg(0x0f, &cv_body);
                     self.transcript.update(&cv_hs);
@@ -2217,20 +2423,25 @@ impl UtlsTls13Engine {
 
         // Build client Finished (0x14)
         let th_cfin = self.transcript.hash(suite);
-        let c_fin_key = tls13_hkdf_expand_label(
+        let c_fin_key = Zeroizing::new(tls13_hkdf_expand_label(
             suite,
             &self.client_hs_secret,
             b"finished",
             &[],
             suite.hash_len(),
-        )?;
+        )?);
         let c_verify_data = tls_hmac(suite, &c_fin_key, &th_cfin)?;
         let cfin_hs = wrap_handshake_msg(0x14, &c_verify_data);
         self.transcript.update(&cfin_hs);
         self.pending_hs_out.extend_from_slice(&cfin_hs);
 
-        self.client_app_secret = client_app_secret.clone();
-        self.server_app_secret = server_app_secret.clone();
+        // Scrub handshake-only secrets and ECH HPKE state now that 1-RTT keys are derived.
+        self.ech_accepted = self.ech.as_ref().and_then(|e| e.accepted).unwrap_or(false);
+        self.ech = None;
+        self.handshake_secret = Zeroizing::new(Vec::new());
+        self.client_hs_secret = Zeroizing::new(Vec::new());
+        self.server_hs_secret = Zeroizing::new(Vec::new());
+
         self.exporter_master_secret = exporter_master_secret;
         self.pending_app_keys = Some(HandshakeKeyUpdate {
             suite,
@@ -2240,6 +2451,43 @@ impl UtlsTls13Engine {
         self.phase = HandshakePhase::Connected;
         Ok(())
     }
+}
+
+fn validate_ech_config_list_syntax(wire: &[u8]) -> Result<()> {
+    if wire.len() < 2 {
+        bail!("malformed ECH retry_configs: too short");
+    }
+    let list_len = u16::from_be_bytes([wire[0], wire[1]]) as usize;
+    if list_len == 0 || 2 + list_len != wire.len() {
+        bail!("malformed ECH retry_configs: list length mismatch");
+    }
+    let mut p = 2usize;
+    while p < wire.len() {
+        if p + 4 > wire.len() {
+            bail!("malformed ECH retry_configs: truncated ECHConfig header");
+        }
+        let cfg_len = u16::from_be_bytes([wire[p + 2], wire[p + 3]]) as usize;
+        p += 4;
+        if p + cfg_len > wire.len() {
+            bail!("malformed ECH retry_configs: truncated ECHConfig body");
+        }
+        p += cfg_len;
+    }
+    Ok(())
+}
+
+fn is_tls13_sig_scheme(scheme: SignatureScheme) -> bool {
+    matches!(
+        scheme,
+        SignatureScheme::ECDSA_NISTP256_SHA256
+            | SignatureScheme::ECDSA_NISTP384_SHA384
+            | SignatureScheme::ECDSA_NISTP521_SHA512
+            | SignatureScheme::RSA_PSS_SHA256
+            | SignatureScheme::RSA_PSS_SHA384
+            | SignatureScheme::RSA_PSS_SHA512
+            | SignatureScheme::ED25519
+            | SignatureScheme::ED448
+    )
 }
 
 fn maybe_add_padding_ext(
@@ -2261,11 +2509,19 @@ fn maybe_add_padding_ext(
     Ok(())
 }
 
-fn decompress_certificate_body(body: &[u8]) -> Result<Vec<u8>> {
+fn decompress_certificate_body(body: &[u8], effective_fp: UtlsFingerprint) -> Result<Vec<u8>> {
     if body.len() < 8 {
         bail!("CompressedCertificate message too short");
     }
     let alg = u16::from_be_bytes([body[0], body[1]]);
+    let offered = match effective_fp {
+        UtlsFingerprint::Firefox => matches!(alg, 1 | 2),
+        UtlsFingerprint::Safari | UtlsFingerprint::Ios => alg == 1,
+        _ => alg == 2,
+    };
+    if !offered {
+        bail!("server used unoffered CompressedCertificate algorithm {alg}");
+    }
     let uncomp_len = ((body[2] as usize) << 16) | ((body[3] as usize) << 8) | (body[4] as usize);
     let comp_len = ((body[5] as usize) << 16) | ((body[6] as usize) << 8) | (body[7] as usize);
     if 8 + comp_len != body.len() {
@@ -2275,7 +2531,7 @@ fn decompress_certificate_body(body: &[u8]) -> Result<Vec<u8>> {
         bail!("CompressedCertificate uncompressed_length {uncomp_len} out of bounds");
     }
     let comp_data = &body[8..8 + comp_len];
-    let mut out = Vec::with_capacity(uncomp_len);
+    let mut out = Vec::with_capacity(uncomp_len.min(16 * 1024));
     match alg {
         1 => {
             // zlib (RFC 1950)
@@ -2497,10 +2753,12 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         stream.flush().await?;
     }
 
-    let mut read_cipher: Option<(AeadCipher, [u8; AEAD_NONCE_LEN], u64)> = None;
-    let mut write_cipher: Option<(AeadCipher, [u8; AEAD_NONCE_LEN], u64)> = None;
+    const MAX_CCS_RECORDS: usize = 4;
+    let mut read_cipher: Option<(AeadCipher, Zeroizing<[u8; AEAD_NONCE_LEN]>, u64)> = None;
+    let mut write_cipher: Option<(AeadCipher, Zeroizing<[u8; AEAD_NONCE_LEN]>, u64)> = None;
     let mut hs_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut sent_ccs = false;
+    let mut ccs_seen = 0usize;
 
     while !engine.is_connected() {
         let (hdr, mut body) = read_tls_record(&mut stream).await?;
@@ -2509,7 +2767,8 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
             0x14 => {
                 // ChangeCipherSpec compatibility middlebox record (RFC 8446 §D.4):
                 // must have exact body [0x01] and must not split a fragmented handshake message.
-                if !hs_buf.is_empty() || body != [0x01] {
+                ccs_seen += 1;
+                if ccs_seen > MAX_CCS_RECORDS || !hs_buf.is_empty() || body != [0x01] {
                     bail!("invalid TLS 1.3 ChangeCipherSpec record during handshake");
                 }
                 continue;
@@ -2644,18 +2903,36 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         plain_read_buf: Vec::new(),
         plain_read_pos: 0,
         read_eof: false,
+        read_fatal: false,
         pending_err: None,
         write_buf: Vec::new(),
         write_pos: 0,
         pending_key_updates: 0,
+        consecutive_key_updates: 0,
+        consecutive_empty_records: 0,
+        consecutive_post_hs_msgs: 0,
+        consecutive_post_hs_records: 0,
+        write_fatal: false,
+        write_shutdown: WriteShutdownState::Open,
         writer_parked: false,
     })
 }
 
 const MAX_POST_HS_BUF: usize = 64 * 1024;
 const MAX_PENDING_KEY_UPDATES: u8 = 16;
+const MAX_CONSECUTIVE_KEY_UPDATES: u8 = 32;
+const MAX_CONSECUTIVE_EMPTY_RECORDS: u8 = 32;
+const MAX_CONSECUTIVE_POST_HS_MSGS: u8 = 64;
+const MAX_CONSECUTIVE_POST_HS_RECORDS: u8 = 128;
 /// RFC 8446 §5.5: rotate AES-GCM write key proactively well before the 2^24.5-record confidentiality limit.
 const AES_GCM_KEY_UPDATE_SEQ: u64 = 1 << 23;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteShutdownState {
+    Open,
+    CloseNotifyQueued,
+    InnerShutdown,
+}
 
 /// Async TLS 1.3 stream established via native `uTLS` / `ECH` / `X25519MLKEM768`, supporting
 /// TLS 1.3 `KeyUpdate` and `NewSessionTicket` transparently on the data plane.
@@ -2665,23 +2942,30 @@ pub struct UtlsStream<S> {
     info: UtlsConnectionInfo,
     max_write_plaintext: usize,
     read_cipher: AeadCipher,
-    read_iv: [u8; AEAD_NONCE_LEN],
+    read_iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
     read_seq: u64,
-    server_app_secret: Vec<u8>,
+    server_app_secret: Zeroizing<Vec<u8>>,
     write_cipher: AeadCipher,
-    write_iv: [u8; AEAD_NONCE_LEN],
+    write_iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
     write_seq: u64,
-    client_app_secret: Vec<u8>,
+    client_app_secret: Zeroizing<Vec<u8>>,
     raw_read_buf: Vec<u8>,
     raw_read_pos: usize,
     post_hs_buf: Vec<u8>,
     plain_read_buf: Vec<u8>,
     plain_read_pos: usize,
     read_eof: bool,
+    read_fatal: bool,
     pending_err: Option<io::Error>,
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_key_updates: u8,
+    consecutive_key_updates: u8,
+    consecutive_empty_records: u8,
+    consecutive_post_hs_msgs: u8,
+    consecutive_post_hs_records: u8,
+    write_fatal: bool,
+    write_shutdown: WriteShutdownState,
     /// True while `AsyncWrite::poll_write`/`poll_flush` is parked in `Poll::Pending` on `inner`,
     /// so `poll_read` KeyUpdate(0) best-effort flush never steals the writer's epoll waker.
     writer_parked: bool,
@@ -2707,6 +2991,23 @@ impl<S> UtlsStream<S> {
         }
     }
 
+    fn release_read_buffers(&mut self) {
+        self.raw_read_buf = Vec::new();
+        self.raw_read_pos = 0;
+        self.post_hs_buf = Vec::new();
+        if self.plain_read_pos >= self.plain_read_buf.len() {
+            self.plain_read_buf = Vec::new();
+            self.plain_read_pos = 0;
+        }
+    }
+
+    fn mark_write_fatal(&mut self) {
+        self.write_fatal = true;
+        self.write_buf = Vec::new();
+        self.write_pos = 0;
+        self.pending_key_updates = 0;
+    }
+
     fn enqueue_client_key_update(&mut self) -> io::Result<()> {
         let ku = [0x18, 0x00, 0x00, 0x01, 0x00];
         encrypt_tls13_record_into(
@@ -2719,14 +3020,16 @@ impl<S> UtlsStream<S> {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        let next_c = tls13_hkdf_expand_label(
-            self.suite,
-            &self.client_app_secret,
-            b"traffic upd",
-            &[],
-            self.suite.hash_len(),
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let next_c = Zeroizing::new(
+            tls13_hkdf_expand_label(
+                self.suite,
+                &self.client_app_secret,
+                b"traffic upd",
+                &[],
+                self.suite.hash_len(),
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?,
+        );
         let (new_wcip, new_wiv) = derive_traffic_keys(self.suite, &next_c)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.write_cipher = new_wcip;
@@ -2760,11 +3063,25 @@ impl<S> UtlsStream<S> {
             }
             let msg: Vec<u8> = self.post_hs_buf.drain(..4 + hs_len).collect();
             let body = &msg[4..];
+            if self.consecutive_post_hs_msgs >= MAX_CONSECUTIVE_POST_HS_MSGS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "excessive consecutive post-handshake TLS messages without application data",
+                ));
+            }
+            self.consecutive_post_hs_msgs += 1;
             match hs_type {
                 0x04 => {
                     // NewSessionTicket — safely ignored
                 }
                 0x18 => {
+                    if self.consecutive_key_updates >= MAX_CONSECUTIVE_KEY_UPDATES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "excessive consecutive TLS 1.3 KeyUpdate messages",
+                        ));
+                    }
+                    self.consecutive_key_updates += 1;
                     // RFC 8446 §4.6.3: KeyUpdate body must be exactly 1 byte in {0, 1}.
                     if body.len() != 1 || body[0] > 1 {
                         return Err(io::Error::new(
@@ -2779,14 +3096,16 @@ impl<S> UtlsStream<S> {
                             "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
                         ));
                     }
-                    let next_s = tls13_hkdf_expand_label(
-                        self.suite,
-                        &self.server_app_secret,
-                        b"traffic upd",
-                        &[],
-                        self.suite.hash_len(),
-                    )
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let next_s = Zeroizing::new(
+                        tls13_hkdf_expand_label(
+                            self.suite,
+                            &self.server_app_secret,
+                            b"traffic upd",
+                            &[],
+                            self.suite.hash_len(),
+                        )
+                        .map_err(|e| io::Error::other(e.to_string()))?,
+                    );
                     let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     self.read_cipher = new_cip;
@@ -2794,7 +3113,10 @@ impl<S> UtlsStream<S> {
                     self.read_seq = 0;
                     self.server_app_secret = next_s;
 
-                    if body[0] == 1 {
+                    if body[0] == 1
+                        && !self.write_fatal
+                        && self.write_shutdown == WriteShutdownState::Open
+                    {
                         if self.pending_key_updates >= MAX_PENDING_KEY_UPDATES
                             || self.write_buf.len().saturating_sub(self.write_pos)
                                 >= MAX_TLS_RECORD_LEN * 2
@@ -2816,6 +3138,9 @@ impl<S> UtlsStream<S> {
                 }
             }
         }
+        if self.post_hs_buf.is_empty() && self.post_hs_buf.capacity() > 0 {
+            self.post_hs_buf = Vec::new();
+        }
         Ok(())
     }
 }
@@ -2823,6 +3148,8 @@ impl<S> UtlsStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> UtlsStream<S> {
     fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
         while !self.writer_parked
+            && !self.write_fatal
+            && self.write_shutdown == WriteShutdownState::Open
             && self.pending_key_updates > 0
             && self.write_pos < self.write_buf.len()
         {
@@ -2861,6 +3188,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
         if let Some(err) = this.pending_err.take() {
             return Poll::Ready(Err(err));
         }
+        if this.read_fatal {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream read closed after fatal error",
+            )));
+        }
         if this.read_eof || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -2869,6 +3202,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
         macro_rules! fail_or_defer {
             ($err:expr) => {{
                 let err = $err;
+                this.read_fatal = true;
+                this.release_read_buffers();
                 if buf.filled().len() > start_filled {
                     this.pending_err = Some(err);
                     return Poll::Ready(Ok(()));
@@ -2927,12 +3262,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                         ));
                                     }
                                     if plain.is_empty() {
+                                        if this.consecutive_empty_records
+                                            >= MAX_CONSECUTIVE_EMPTY_RECORDS
+                                        {
+                                            fail_or_defer!(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "excessive consecutive empty TLS 1.3 records",
+                                            ));
+                                        }
+                                        this.consecutive_empty_records += 1;
                                         if reset_raw {
                                             this.raw_read_buf.clear();
                                             this.raw_read_pos = 0;
                                         }
                                         continue;
                                     }
+                                    this.consecutive_empty_records = 0;
+                                    this.consecutive_key_updates = 0;
+                                    this.consecutive_post_hs_msgs = 0;
+                                    this.consecutive_post_hs_records = 0;
                                     let n = plain.len().min(buf.remaining());
                                     buf.put_slice(&plain[..n]);
                                     if n < plain.len() {
@@ -2967,6 +3315,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                             "empty post-handshake TLS 1.3 record",
                                         ));
                                     }
+                                    if this.consecutive_post_hs_records
+                                        >= MAX_CONSECUTIVE_POST_HS_RECORDS
+                                    {
+                                        fail_or_defer!(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "excessive consecutive post-handshake TLS 1.3 records",
+                                        ));
+                                    }
+                                    this.consecutive_post_hs_records += 1;
                                     let hs_copy = plain.to_vec();
                                     if reset_raw {
                                         this.raw_read_buf.clear();
@@ -3002,6 +3359,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                             ));
                                         }
                                         this.read_eof = true;
+                                        this.release_read_buffers();
                                         return Poll::Ready(Ok(()));
                                     }
                                     fail_or_defer!(io::Error::new(
@@ -3055,15 +3413,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
             let mut rb = ReadBuf::uninit(&mut spare[..read_cap]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) {
+                        this.read_fatal = true;
+                        this.release_read_buffers();
+                    }
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled();
                     let n = filled.len();
                     if n == 0 {
                         this.read_eof = true;
-                        if this.raw_read_pos < this.raw_read_buf.len()
-                            || !this.post_hs_buf.is_empty()
-                        {
+                        let truncated = this.raw_read_pos < this.raw_read_buf.len()
+                            || !this.post_hs_buf.is_empty();
+                        this.release_read_buffers();
+                        if truncated {
+                            this.read_fatal = true;
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "truncated TLS 1.3 record at EOF",
@@ -3093,6 +3464,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if this.write_shutdown != WriteShutdownState::Open {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream write closed after shutdown",
+            )));
+        }
+        if this.write_fatal {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream write closed after fatal error",
+            )));
+        }
         this.writer_parked = false;
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
@@ -3100,8 +3483,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
                     this.writer_parked = true;
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_fatal();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_fatal();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "TLS write zero",
@@ -3135,12 +3525,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-        // Best-effort immediate flush without losing write progress
+        // Best-effort immediate flush without losing write progress or duplicating plaintext
+        // on `EINTR` (since `buf[..n]` is already encrypted and committed into `write_buf`).
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_fatal();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_fatal();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "TLS write zero",
@@ -3159,6 +3555,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if this.write_fatal {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream write closed after fatal error",
+            )));
+        }
         this.writer_parked = false;
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
@@ -3166,8 +3568,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
                     this.writer_parked = true;
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_fatal();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_fatal();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "TLS flush write zero",
@@ -3189,12 +3598,60 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match self.as_mut().poll_flush(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+        let this = self.as_mut().get_mut();
+        if this.write_shutdown == WriteShutdownState::Open {
+            if this.write_fatal {
+                this.write_shutdown = WriteShutdownState::InnerShutdown;
+            } else {
+                // RFC 8446 §6.1: enqueue encrypted TLS 1.3 `close_notify` alert before half-closing.
+                if encrypt_tls13_record_into(
+                    &this.write_cipher,
+                    &this.write_iv,
+                    &mut this.write_seq,
+                    0x15,
+                    &[0x01, 0x00],
+                    &mut this.write_buf,
+                )
+                .is_ok()
+                {
+                    this.write_shutdown = WriteShutdownState::CloseNotifyQueued;
+                } else {
+                    this.mark_write_fatal();
+                    this.write_shutdown = WriteShutdownState::InnerShutdown;
+                }
+            }
         }
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+        if this.write_shutdown == WriteShutdownState::CloseNotifyQueued {
+            match self.as_mut().poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    let this = self.as_mut().get_mut();
+                    this.mark_write_fatal();
+                    this.write_shutdown = WriteShutdownState::InnerShutdown;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    let this = self.as_mut().get_mut();
+                    this.write_buf = Vec::new();
+                    this.write_pos = 0;
+                    this.write_shutdown = WriteShutdownState::InnerShutdown;
+                }
+            }
+        }
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                this.writer_parked = true;
+                Poll::Pending
+            }
+            Poll::Ready(res) => {
+                this.writer_parked = false;
+                Poll::Ready(res)
+            }
+        }
     }
 }
 
@@ -3516,21 +3973,28 @@ mod tests {
             read_cipher: r_cip,
             read_iv: r_iv,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w_cip,
             write_iv: w_iv,
             write_seq: 0,
-            client_app_secret: c_secret,
+            client_app_secret: Zeroizing::new(c_secret),
             raw_read_buf: Vec::new(),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
             plain_read_buf: Vec::new(),
             plain_read_pos: 0,
             read_eof: false,
+            read_fatal: false,
             pending_err: None,
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
             writer_parked: false,
         };
 
@@ -3591,21 +4055,28 @@ mod tests {
             read_cipher: r2,
             read_iv: riv2,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w2,
             write_iv: wiv2,
             write_seq: 0,
-            client_app_secret: s_secret,
+            client_app_secret: Zeroizing::new(s_secret),
             raw_read_buf: Vec::new(),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
             plain_read_buf: Vec::new(),
             plain_read_pos: 0,
             read_eof: false,
+            read_fatal: false,
             pending_err: None,
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
             writer_parked: false,
         };
         srv2.write_all(&[0x17, 0x03, 0x03, 0x00, 0x20, 0xde, 0xad])
@@ -3668,21 +4139,28 @@ mod tests {
             read_cipher: r_cip,
             read_iv: r_iv,
             read_seq: 0,
-            server_app_secret: s_secret.clone(),
+            server_app_secret: Zeroizing::new(s_secret.clone()),
             write_cipher: w_cip,
             write_iv: w_iv,
             write_seq: 0,
-            client_app_secret: s_secret,
+            client_app_secret: Zeroizing::new(s_secret),
             raw_read_buf: Vec::with_capacity(32 * 1024),
             raw_read_pos: 0,
             post_hs_buf: Vec::new(),
             plain_read_buf: Vec::new(),
             plain_read_pos: 0,
             read_eof: false,
+            read_fatal: false,
             pending_err: None,
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
             writer_parked: false,
         };
 
@@ -3721,9 +4199,184 @@ mod tests {
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"hello world!");
 
-        // Deferred alert surfaces on the very next read.
+        // Deferred alert surfaces on the very next read, and sticky `read_fatal` keeps failing.
         let err = stream.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        let sticky = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(sticky.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn utls_stream_write_eintr_does_not_duplicate_plaintext() {
+        struct EintrOnceWriter {
+            fail_first: bool,
+            written: Vec<u8>,
+        }
+        impl AsyncWrite for EintrOnceWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_first {
+                    self.fail_first = false;
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR")));
+                }
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let secret = vec![0x44u8; 32];
+        let (r_cip, r_iv) = derive_traffic_keys(suite, &secret).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(suite, &secret).unwrap();
+        let (srv_r_cip, srv_r_iv) = derive_traffic_keys(suite, &secret).unwrap();
+        let mut stream = UtlsStream {
+            inner: EintrOnceWriter {
+                fail_first: true,
+                written: Vec::new(),
+            },
+            suite,
+            info: UtlsConnectionInfo {
+                cipher_suite: suite,
+                key_exchange_group: GROUP_X25519,
+                alpn: None,
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: 1024,
+            read_cipher: r_cip,
+            read_iv: r_iv,
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(secret.clone()),
+            write_cipher: w_cip,
+            write_iv: w_iv,
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(secret),
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            read_fatal: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
+            writer_parked: false,
+        };
+
+        stream.write_all(b"once-only").await.unwrap();
+        stream.flush().await.unwrap();
+        let wire = stream.into_inner().written;
+        let rlen = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        assert_eq!(
+            wire.len(),
+            5 + rlen,
+            "must emit exactly one TLS record without duplication"
+        );
+        let mut hdr = [0u8; 5];
+        hdr.copy_from_slice(&wire[..5]);
+        let mut body = wire[5..].to_vec();
+        let mut seq = 0u64;
+        let t = decrypt_tls13_record(&srv_r_cip, &srv_r_iv, &mut seq, &hdr, &mut body).unwrap();
+        assert_eq!(t, 0x17);
+        assert_eq!(&body, b"once-only");
+    }
+
+    #[test]
+    fn utls_hkdf_bounds_p256_uncompressed_and_sni_alpn_limits() {
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let secret = [0x11u8; 32];
+        assert!(tls13_hkdf_expand_label(suite, &secret, b"key", &[], 255 * 32 + 1).is_err());
+        assert!(
+            tls13_hkdf_expand_label(suite, &secret, b"key", &[], usize::from(u16::MAX) + 1)
+                .is_err()
+        );
+
+        let mut ks = EphemeralKeyShares::generate(false).unwrap();
+        let compressed_p256 = ks
+            .p256_priv
+            .public_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        assert_eq!(compressed_p256.len(), 33);
+        assert!(
+            ks.compute_shared_secret(GROUP_SECP256R1, &compressed_p256)
+                .is_err()
+        );
+
+        let huge_host = "a".repeat(usize::from(u16::MAX));
+        assert!(encode_sni_body(&huge_host).is_err());
+        let huge_alpn = vec!["a".repeat(250); 300];
+        assert!(encode_alpn_body(&huge_alpn).is_err());
+
+        // CertificateRequest: reject missing/malformed/duplicate extensions and filter out TLS 1.2 legacy schemes
+        let cfg = UtlsClientConfig {
+            server_name: "example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h2".to_string()],
+            fingerprint: UtlsFingerprint::Chrome,
+            pq_enabled: false,
+            ech_config_list: None,
+            record_fragment: false,
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+        };
+        let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
+        // Missing signature_algorithms extension (RFC 8446 §4.3.2)
+        assert!(eng.handle_certificate_request(&[0x00, 0x00, 0x00]).is_err());
+        // Valid CertificateRequest carrying RSA_PKCS1_SHA256 (0x0401) + ECDSA_NISTP256_SHA256 (0x0403) + RSA_PSS_SHA256 (0x0804)
+        let cr = [
+            0x00, // empty context
+            0x00, 0x0c, // exts len = 12
+            0x00, 0x0d, // signature_algorithms
+            0x00, 0x08, // ext len = 8
+            0x00, 0x06, // list len = 6
+            0x04, 0x01, // RSA_PKCS1_SHA256 (forbidden in TLS 1.3)
+            0x04, 0x03, // ECDSA_NISTP256_SHA256
+            0x08, 0x04, // RSA_PSS_SHA256
+        ];
+        eng.handle_certificate_request(&cr).unwrap();
+        assert_eq!(
+            eng.cert_req_sig_algs,
+            vec![
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::RSA_PSS_SHA256
+            ]
+        );
+
+        // EncryptedExtensions: accept empty SNI when offered, reject non-empty SNI and forbidden extensions
+        eng.handle_encrypted_extensions(&[0x00, 0x04, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        assert!(
+            eng.handle_encrypted_extensions(&[0x00, 0x05, 0x00, 0x00, 0x00, 0x01, 0x00])
+                .is_err()
+        );
+        assert!(
+            eng.handle_encrypted_extensions(&[0x00, 0x04, 0x00, 0x33, 0x00, 0x00])
+                .is_err()
+        );
     }
 
     #[test]
@@ -3744,5 +4397,65 @@ mod tests {
         assert!(encrypt_tls13_record_into(&cip, &iv, &mut seq2, 0x17, &huge, &mut out).is_err());
         assert_eq!(out, b"existing-prefix");
         assert_eq!(seq2, 0);
+    }
+
+    #[tokio::test]
+    async fn utls_rejects_empty_cert_entry_chain_limit_unoffered_comp_and_ccs_flood() {
+        let cfg = UtlsClientConfig {
+            server_name: "example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h2".to_string()],
+            fingerprint: UtlsFingerprint::Chrome,
+            pq_enabled: false,
+            ech_config_list: None,
+            record_fragment: false,
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+        };
+        let mut eng = UtlsTls13Engine::new(cfg.clone(), false, None).unwrap();
+
+        // 1. Empty CertificateEntry (cert_len == 0) must be rejected (RFC 8446 §4.4.2)
+        let empty_entry_cert = [0x00u8, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(eng.parse_certificate_body(&empty_entry_cert).is_err());
+
+        // 2. Certificate chain > 32 entries must be rejected
+        let mut entries = Vec::new();
+        for _ in 0..33 {
+            entries.extend_from_slice(&[0x00, 0x00, 0x01, 0x30, 0x00, 0x00]);
+        }
+        let mut huge_chain = vec![0x00];
+        let ll = entries.len();
+        huge_chain.extend_from_slice(&[
+            ((ll >> 16) & 0xff) as u8,
+            ((ll >> 8) & 0xff) as u8,
+            (ll & 0xff) as u8,
+        ]);
+        huge_chain.extend_from_slice(&entries);
+        assert!(eng.parse_certificate_body(&huge_chain).is_err());
+
+        // 3. Unoffered CompressedCertificate algorithm must be rejected (RFC 8879 §4)
+        let fake_zlib_hdr = [0x00u8, 0x01, 0x00, 0x00, 0x04, 0x00, 0x00, 0x02, 0x78, 0x9c];
+        assert!(decompress_certificate_body(&fake_zlib_hdr, UtlsFingerprint::Chrome).is_err());
+        let fake_br_hdr = [0x00u8, 0x02, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00];
+        assert!(decompress_certificate_body(&fake_br_hdr, UtlsFingerprint::Safari).is_err());
+
+        // 4. Flooding > 4 ChangeCipherSpec records during connect_utls must fail promptly
+        let (cli, mut srv) = tokio::io::duplex(4096);
+        let srv_task = tokio::spawn(async move {
+            let mut ch = [0u8; 2048];
+            let _ = srv.read(&mut ch).await;
+            for _ in 0..6 {
+                let _ = srv.write_all(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]).await;
+            }
+        });
+        let err = connect_utls(cli, cfg)
+            .await
+            .err()
+            .expect("CCS flood must fail");
+        assert!(
+            err.to_string().contains("ChangeCipherSpec"),
+            "unexpected error: {err:#}"
+        );
+        srv_task.await.unwrap();
     }
 }

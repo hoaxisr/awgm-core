@@ -86,6 +86,31 @@ pub struct RouteSpec {
     pub table: u32,
 }
 
+impl RouteSpec {
+    /// Enforces reserved-table (`0` / `RT_TABLE_LOCAL`) and prefix-length invariants.
+    pub fn validate(&self) -> Result<()> {
+        if self.table == 0 || self.table == RT_TABLE_LOCAL {
+            bail!(
+                "routing table {} is reserved (must be >= 1 and != 255)",
+                self.table
+            );
+        }
+        let max_prefix = match self.dst {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if self.prefix_len > max_prefix {
+            bail!(
+                "invalid route prefix_len {} for {} (max {})",
+                self.prefix_len,
+                self.dst,
+                max_prefix
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Parses a routing table identifier (`"main"`, `"default"`, decimal, or `0x` hex).
 /// Rejects reserved tables `0` (`unspec`) and `255` (`local`).
 pub fn parse_table_id(raw: &str) -> Result<u32> {
@@ -611,21 +636,31 @@ mod linux_impl {
                 tv_sec: 2,
                 tv_usec: 0,
             };
-            unsafe {
+            let rcv_rc = unsafe {
                 libc::setsockopt(
                     fd.as_raw_fd(),
                     libc::SOL_SOCKET,
                     libc::SO_RCVTIMEO,
                     (&tv as *const libc::timeval).cast(),
                     std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-                );
+                )
+            };
+            if rcv_rc < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("setsockopt SO_RCVTIMEO on AF_NETLINK socket");
+            }
+            let snd_rc = unsafe {
                 libc::setsockopt(
                     fd.as_raw_fd(),
                     libc::SOL_SOCKET,
                     libc::SO_SNDTIMEO,
                     (&tv as *const libc::timeval).cast(),
                     std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-                );
+                )
+            };
+            if snd_rc < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("setsockopt SO_SNDTIMEO on AF_NETLINK socket");
             }
         }
 
@@ -775,6 +810,9 @@ mod linux_impl {
 
     impl NetlinkRouteGuard {
         pub fn install(dev: &str, routes: &[RouteSpec]) -> Result<Self> {
+            for r in routes {
+                r.validate()?;
+            }
             if routes.is_empty() {
                 return Ok(Self {
                     dev: dev.to_string(),
@@ -1019,11 +1057,18 @@ mod linux_impl {
             }
         };
 
-        let mut filter = WanEventFilter::new(ignored_ifnames);
-        filter.refresh_ignored_indices();
-        seed_initial_state(&mut filter);
-
         Some(tokio::spawn(async move {
+            let mut filter = match tokio::task::spawn_blocking(move || {
+                let mut f = WanEventFilter::new(ignored_ifnames);
+                f.refresh_ignored_indices();
+                seed_initial_state(&mut f);
+                f
+            })
+            .await
+            {
+                Ok(seeded) => seeded,
+                Err(_) => return,
+            };
             let mut buf = vec![0u8; 16_384];
             let mut debounce_deadline: Option<tokio::time::Instant> = None;
             loop {
@@ -1127,6 +1172,9 @@ mod non_linux_stub {
 
     impl NetlinkRouteGuard {
         pub fn install(dev: &str, routes: &[RouteSpec]) -> Result<Self> {
+            for r in routes {
+                r.validate()?;
+            }
             if routes.is_empty() {
                 return Ok(Self);
             }
@@ -1583,5 +1631,37 @@ mod tests {
             Some(&wan_v4),
             None,
         )));
+    }
+
+    #[test]
+    fn route_spec_validate_and_guard_reject_reserved_tables_and_bad_prefix() {
+        for bad in [
+            RouteSpec {
+                dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+                prefix_len: 8,
+                table: 0,
+            },
+            RouteSpec {
+                dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+                prefix_len: 8,
+                table: RT_TABLE_LOCAL,
+            },
+            RouteSpec {
+                dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
+                prefix_len: 33,
+                table: RT_TABLE_MAIN,
+            },
+            RouteSpec {
+                dst: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                prefix_len: 129,
+                table: RT_TABLE_MAIN,
+            },
+        ] {
+            assert!(bad.validate().is_err(), "must reject {bad:?}");
+            assert!(
+                NetlinkRouteGuard::install("lo", &[bad]).is_err(),
+                "NetlinkRouteGuard::install must reject invalid RouteSpec"
+            );
+        }
     }
 }

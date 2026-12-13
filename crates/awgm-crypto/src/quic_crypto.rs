@@ -31,6 +31,7 @@ use rustls::{CipherSuite, SupportedCipherSuite};
 #[cfg(not(feature = "aws-lc"))]
 use rustls::{CipherSuiteCommon, Tls13CipherSuite as RustlsTls13CipherSuite};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
 use crate::utls::{
@@ -81,7 +82,7 @@ fn chacha20_block_first5(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8;
         s[b] = s[b].rotate_left(7);
     }
 
-    let mut init = [0u32; 16];
+    let mut init = Zeroizing::new([0u32; 16]);
     init[0] = 0x6170_7865;
     init[1] = 0x3320_646e;
     init[2] = 0x7962_2d32;
@@ -99,7 +100,7 @@ fn chacha20_block_first5(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8;
             nonce[4 * i + 3],
         ]);
     }
-    let mut st = init;
+    let mut st = Zeroizing::new(*init);
     for _ in 0..10 {
         qr(&mut st, 0, 4, 8, 12);
         qr(&mut st, 1, 5, 9, 13);
@@ -157,7 +158,7 @@ mod pure_quic_suites {
     enum HpCipher {
         Aes128(Box<Aes128>),
         Aes256(Box<Aes256>),
-        ChaCha20([u8; 32]),
+        ChaCha20(Zeroizing<[u8; 32]>),
     }
 
     pub(super) struct PureRustlsHpKey {
@@ -174,7 +175,7 @@ mod pure_quic_suites {
                     Aes256::new_from_slice(&key.as_ref()[..32]).expect("valid aes256 hp key"),
                 )),
                 QuicAeadAlg::ChaCha20Poly1305 => {
-                    let mut k = [0u8; 32];
+                    let mut k = Zeroizing::new([0u8; 32]);
                     k.copy_from_slice(&key.as_ref()[..32]);
                     HpCipher::ChaCha20(k)
                 }
@@ -241,17 +242,14 @@ mod pure_quic_suites {
             packet_number: &mut [u8],
         ) -> std::result::Result<(), rustls::Error> {
             let mask = self.compute_mask(sample)?;
-            if *first & 0x80 != 0 {
-                *first ^= mask[0] & 0x0f;
-            } else {
-                *first ^= mask[0] & 0x1f;
-            }
-            let pn_len = ((*first & 0x03) as usize) + 1;
+            let unmasked_first = *first ^ (mask[0] & if *first & 0x80 != 0 { 0x0f } else { 0x1f });
+            let pn_len = ((unmasked_first & 0x03) as usize) + 1;
             if packet_number.len() < pn_len {
                 return Err(rustls::Error::General(
                     "QUIC packet_number buffer too short".into(),
                 ));
             }
+            *first = unmasked_first;
             for i in 0..pn_len {
                 packet_number[i] ^= mask[1 + i];
             }
@@ -571,13 +569,13 @@ fn find_initial_suite(provider: &rustls::crypto::CryptoProvider) -> Result<Suite
     bail!("active CryptoProvider missing QUIC-enabled TLS13_AES_128_GCM_SHA256")
 }
 
-struct PureHmacSha256Key([u8; 64]);
+struct PureHmacSha256Key(Zeroizing<[u8; 64]>);
 
 impl HmacKey for PureHmacSha256Key {
     fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("valid hmac key");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("valid hmac key");
         mac.update(data);
         let tag = mac.finalize().into_bytes();
         let n = signature_out.len().min(tag.len());
@@ -607,7 +605,7 @@ impl ConnectionIdGenerator for FixedLenCidGenerator {
     fn generate_cid(&mut self) -> ConnectionId {
         let len = self.0.clamp(1, MAX_QUIC_CID_SIZE);
         let mut buf = [0u8; MAX_QUIC_CID_SIZE];
-        let _ = crate::random_bytes(&mut buf[..len]);
+        crate::random_bytes(&mut buf[..len]).expect("OS RNG failed for QUIC CID");
         ConnectionId::new(&buf[..len])
     }
 
@@ -623,8 +621,8 @@ impl ConnectionIdGenerator for FixedLenCidGenerator {
 /// Builds a pure-Rust `quinn_proto::EndpointConfig` with a random HMAC-SHA256 stateless reset key
 /// (avoids `EndpointConfig::default()` which requires `ring` / `aws-lc-rs`).
 pub fn new_pure_endpoint_config() -> Result<EndpointConfig> {
-    let mut key = [0u8; 64];
-    crate::random_bytes(&mut key)?;
+    let mut key = Zeroizing::new([0u8; 64]);
+    crate::random_bytes(&mut *key)?;
     Ok(EndpointConfig::new(Arc::new(PureHmacSha256Key(key))))
 }
 
@@ -843,7 +841,7 @@ impl Session for PureQuicSession {
 enum UtlsHpCipher {
     Aes128(Box<Aes128>),
     Aes256(Box<Aes256>),
-    ChaCha20([u8; 32]),
+    ChaCha20(Zeroizing<[u8; 32]>),
 }
 
 struct UtlsQuicHeaderKey {
@@ -862,7 +860,7 @@ impl UtlsQuicHeaderKey {
                     .map_err(|_| anyhow::anyhow!("bad QUIC AES-256 HP key"))?,
             )),
             Tls13CipherSuite::ChaCha20Poly1305Sha256 => {
-                let mut k = [0u8; 32];
+                let mut k = Zeroizing::new([0u8; 32]);
                 k.copy_from_slice(&key[..32]);
                 UtlsHpCipher::ChaCha20(k)
             }
@@ -954,7 +952,7 @@ impl HeaderKey for UtlsQuicHeaderKey {
 struct UtlsQuicPacketKey {
     suite: Tls13CipherSuite,
     aead: AeadCipher,
-    iv: [u8; AEAD_NONCE_LEN],
+    iv: Zeroizing<[u8; AEAD_NONCE_LEN]>,
 }
 
 impl PacketKey for UtlsQuicPacketKey {
@@ -1024,9 +1022,21 @@ fn derive_utls_quic_packet_key(
     secret: &[u8],
 ) -> Result<Box<dyn PacketKey>> {
     let (key_lbl, iv_lbl, _, _) = quic_labels(version);
-    let key = tls13_hkdf_expand_label(suite, secret, key_lbl, &[], suite.key_len())?;
-    let iv_vec = tls13_hkdf_expand_label(suite, secret, iv_lbl, &[], AEAD_NONCE_LEN)?;
-    let mut iv = [0u8; AEAD_NONCE_LEN];
+    let key = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        secret,
+        key_lbl,
+        &[],
+        suite.key_len(),
+    )?);
+    let iv_vec = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        secret,
+        iv_lbl,
+        &[],
+        AEAD_NONCE_LEN,
+    )?);
+    let mut iv = Zeroizing::new([0u8; AEAD_NONCE_LEN]);
     iv.copy_from_slice(&iv_vec);
     let aead = suite.make_aead(&key)?;
     Ok(Box::new(UtlsQuicPacketKey { suite, aead, iv }))
@@ -1039,9 +1049,20 @@ fn derive_utls_quic_keys(
     remote_secret: &[u8],
 ) -> Result<Keys> {
     let (_, _, hp_lbl, _) = quic_labels(version);
-    let local_hp_key = tls13_hkdf_expand_label(suite, local_secret, hp_lbl, &[], suite.key_len())?;
-    let remote_hp_key =
-        tls13_hkdf_expand_label(suite, remote_secret, hp_lbl, &[], suite.key_len())?;
+    let local_hp_key = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        local_secret,
+        hp_lbl,
+        &[],
+        suite.key_len(),
+    )?);
+    let remote_hp_key = Zeroizing::new(tls13_hkdf_expand_label(
+        suite,
+        remote_secret,
+        hp_lbl,
+        &[],
+        suite.key_len(),
+    )?);
     Ok(Keys {
         header: KeyPair {
             local: Box::new(UtlsQuicHeaderKey::new(suite, &local_hp_key)?),
@@ -1120,8 +1141,8 @@ impl crypto::ClientConfig for UtlsQuicClientConfig {
             hs_rx_buf: Vec::with_capacity(4096),
             got_handshake_data: false,
             app_suite: None,
-            client_app_secret: Vec::new(),
-            server_app_secret: Vec::new(),
+            client_app_secret: Zeroizing::new(Vec::new()),
+            server_app_secret: Zeroizing::new(Vec::new()),
             retry_slot: Arc::clone(&self.retry_slot),
         }))
     }
@@ -1133,8 +1154,8 @@ struct UtlsQuicSession {
     hs_rx_buf: Vec<u8>,
     got_handshake_data: bool,
     app_suite: Option<Tls13CipherSuite>,
-    client_app_secret: Vec<u8>,
-    server_app_secret: Vec<u8>,
+    client_app_secret: Zeroizing<Vec<u8>>,
+    server_app_secret: Zeroizing<Vec<u8>>,
     retry_slot: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
@@ -1288,6 +1309,13 @@ impl Session for UtlsQuicSession {
                 break;
             }
         }
+        if self.hs_rx_buf.is_empty() {
+            if self.engine.is_connected() {
+                self.hs_rx_buf = Vec::new();
+            } else if self.hs_rx_buf.capacity() > 4096 {
+                self.hs_rx_buf.shrink_to(4096);
+            }
+        }
         if !self.got_handshake_data
             && (self.engine.alpn().is_some()
                 || self.engine.server_quic_transport_params().is_some()
@@ -1319,27 +1347,25 @@ impl Session for UtlsQuicSession {
         // RFC 9001 §4.1.4: when transitioning Initial -> Handshake, return Handshake keys
         // WITHOUT draining Handshake-level outbound bytes into the Initial `buf`.
         if let Some(hs_keys) = self.engine.take_handshake_keys() {
-            return derive_utls_quic_keys(
-                self.version,
-                hs_keys.suite,
-                &hs_keys.client_secret,
-                &hs_keys.server_secret,
-            )
-            .ok();
+            let suite = hs_keys.suite;
+            let client_secret = hs_keys.client_secret;
+            let server_secret = hs_keys.server_secret;
+            return derive_utls_quic_keys(self.version, suite, &client_secret, &server_secret).ok();
         }
         let out = self.engine.take_handshake_out();
         if !out.is_empty() {
             buf.extend_from_slice(&out);
         }
         if let Some(app_keys) = self.engine.take_application_keys() {
-            self.app_suite = Some(app_keys.suite);
-            self.client_app_secret = app_keys.client_secret.clone();
-            self.server_app_secret = app_keys.server_secret.clone();
+            let suite = app_keys.suite;
+            self.app_suite = Some(suite);
+            self.client_app_secret = app_keys.client_secret;
+            self.server_app_secret = app_keys.server_secret;
             return derive_utls_quic_keys(
                 self.version,
-                app_keys.suite,
-                &app_keys.client_secret,
-                &app_keys.server_secret,
+                suite,
+                &self.client_app_secret,
+                &self.server_app_secret,
             )
             .ok();
         }
@@ -1349,22 +1375,26 @@ impl Session for UtlsQuicSession {
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
         let suite = self.app_suite?;
         let (_, _, _, ku_lbl) = quic_labels(self.version);
-        let next_c = tls13_hkdf_expand_label(
-            suite,
-            &self.client_app_secret,
-            ku_lbl,
-            &[],
-            suite.hash_len(),
-        )
-        .ok()?;
-        let next_s = tls13_hkdf_expand_label(
-            suite,
-            &self.server_app_secret,
-            ku_lbl,
-            &[],
-            suite.hash_len(),
-        )
-        .ok()?;
+        let next_c = Zeroizing::new(
+            tls13_hkdf_expand_label(
+                suite,
+                &self.client_app_secret,
+                ku_lbl,
+                &[],
+                suite.hash_len(),
+            )
+            .ok()?,
+        );
+        let next_s = Zeroizing::new(
+            tls13_hkdf_expand_label(
+                suite,
+                &self.server_app_secret,
+                ku_lbl,
+                &[],
+                suite.hash_len(),
+            )
+            .ok()?,
+        );
         let local = derive_utls_quic_packet_key(self.version, suite, &next_c).ok()?;
         let remote = derive_utls_quic_packet_key(self.version, suite, &next_s).ok()?;
         self.client_app_secret = next_c;
@@ -1409,8 +1439,10 @@ impl Session for UtlsQuicSession {
             return Err(ExportKeyingMaterialError);
         }
         let empty_h = crate::utls::tls13_empty_hash(suite);
-        let derived = tls13_hkdf_expand_label(suite, exp_master, label, &empty_h, suite.hash_len())
-            .map_err(|_| ExportKeyingMaterialError)?;
+        let derived = Zeroizing::new(
+            tls13_hkdf_expand_label(suite, exp_master, label, &empty_h, suite.hash_len())
+                .map_err(|_| ExportKeyingMaterialError)?,
+        );
         let ctx_hash: Vec<u8> = if suite.is_sha384() {
             use sha2::Digest;
             sha2::Sha384::digest(context).to_vec()
@@ -1418,8 +1450,10 @@ impl Session for UtlsQuicSession {
             use sha2::Digest;
             sha2::Sha256::digest(context).to_vec()
         };
-        let out = tls13_hkdf_expand_label(suite, &derived, b"exporter", &ctx_hash, output.len())
-            .map_err(|_| ExportKeyingMaterialError)?;
+        let out = Zeroizing::new(
+            tls13_hkdf_expand_label(suite, &derived, b"exporter", &ctx_hash, output.len())
+                .map_err(|_| ExportKeyingMaterialError)?,
+        );
         output.copy_from_slice(&out);
         Ok(())
     }

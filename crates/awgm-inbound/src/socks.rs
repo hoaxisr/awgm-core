@@ -20,6 +20,10 @@ use crate::relay::{
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(target_pointer_width = "32")]
+const MAX_SOCKS_TCP_CONNS: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_SOCKS_TCP_CONNS: usize = 2048;
+#[cfg(target_pointer_width = "32")]
 const MAX_SOCKS_UDP_ASSOCS: usize = 32;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_SOCKS_UDP_ASSOCS: usize = 128;
@@ -27,6 +31,10 @@ const MAX_SOCKS_UDP_ASSOCS: usize = 128;
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 16;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const SOCKS_UDP_CHAN_CAP: usize = 8;
+#[cfg(not(target_pointer_width = "32"))]
+const SOCKS_UDP_CHAN_CAP: usize = 32;
 #[cfg(target_pointer_width = "32")]
 const SOCKS_UDP_BUF_SIZE: usize = 4096;
 #[cfg(not(target_pointer_width = "32"))]
@@ -168,20 +176,31 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
     log::info!("SOCKS5 inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
+    let conn_sem = Arc::new(Semaphore::new(MAX_SOCKS_TCP_CONNS));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
-            Err(e) => {
-                log::warn!("socks5 '{}' accept error: {e}", cfg.tag);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
+            Err(e) => match e.kind() {
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset => continue,
+                _ => {
+                    log::warn!("socks5 '{}' accept error: {e}", cfg.tag);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
         };
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_socks5_stream(stream, peer, &cfg_c, rt_c, false).await {
                 log::debug!("socks5 {} error: {e:#}", peer);
             }
@@ -330,8 +349,8 @@ async fn handle_socks5_udp_associate(
         bail!("SOCKS5 UDP associate concurrency limit reached");
     };
     let peer = normalize_sockaddr(peer);
-    let local_ip = normalize_sockaddr(tcp_ctrl.local_addr()?).ip();
-    let udp_bind = SocketAddr::new(local_ip, 0);
+    let mut udp_bind = normalize_sockaddr(tcp_ctrl.local_addr()?);
+    udp_bind.set_port(0);
     let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
     let bound = udp_sock.local_addr()?;
 
@@ -483,6 +502,9 @@ async fn handle_socks5_udp_associate(
                 else {
                     continue;
                 };
+                if !dial_ob.supports_udp() {
+                    continue;
+                }
                 let can_mux = base_can_mux && reply_override.is_none();
                 let cache_key = if let Some(ref fake_ip) = reply_override {
                     format!(
@@ -525,7 +547,7 @@ async fn handle_socks5_udp_associate(
                     upstreams.remove(&oldest_key);
                 }
 
-                let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(32);
+                let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(SOCKS_UDP_CHAN_CAP);
                 let _ = tx.try_send((payload.to_vec(), dial_target.clone()));
                 let sock_tx = Arc::clone(&udp_sock);
                 let act_tx = down_act_tx.clone();
@@ -543,10 +565,20 @@ async fn handle_socks5_udp_associate(
                     };
                     let pkt_stream: Arc<dyn awgm_proto::PacketStream> = Arc::from(pkt_stream);
                     let rx_stream = Arc::clone(&pkt_stream);
+                    let expected_target = first_target.clone();
+                    let validate_sender = reply_override.is_some() || !can_mux;
                     let mut rx_task = AbortOnDrop(tokio::spawn(async move {
                         let mut rbuf = vec![0u8; SOCKS_UDP_BUF_SIZE];
                         let mut frame = Vec::with_capacity(SOCKS_UDP_BUF_SIZE + 64);
                         while let Ok((rn, from_addr)) = rx_stream.recv_from(&mut rbuf).await {
+                            if validate_sender
+                                && !crate::tproxy::sender_matches_expected(
+                                    &expected_target,
+                                    &from_addr,
+                                )
+                            {
+                                continue;
+                            }
                             let _ = act_tx.try_send(());
                             frame.clear();
                             frame.extend_from_slice(&[0x00, 0x00, 0x00]);

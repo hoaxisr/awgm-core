@@ -146,27 +146,34 @@ impl DialOptions {
     }
 }
 
+const MAX_PARSED_DURATION: Duration = Duration::from_secs(365 * 86_400);
+
+fn deadline_after(dur: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(dur.min(MAX_PARSED_DURATION)).unwrap_or(now)
+}
+
 pub fn parse_duration_opt(s: Option<&str>, default: Duration) -> Duration {
     let Some(raw) = s else {
-        return default;
+        return default.min(MAX_PARSED_DURATION);
     };
     let trimmed = raw.trim();
     if let Some(ms) = trimmed.strip_suffix("ms") {
         if let Ok(v) = ms.parse::<u64>() {
-            return Duration::from_millis(v);
+            return Duration::from_millis(v).min(MAX_PARSED_DURATION);
         }
     } else if let Some(sec) = trimmed.strip_suffix('s') {
         if let Ok(v) = sec.parse::<u64>() {
-            return Duration::from_secs(v);
+            return Duration::from_secs(v).min(MAX_PARSED_DURATION);
         }
     } else if let Some(min) = trimmed.strip_suffix('m') {
         if let Ok(v) = min.parse::<u64>() {
-            return Duration::from_secs(v.saturating_mul(60));
+            return Duration::from_secs(v.saturating_mul(60)).min(MAX_PARSED_DURATION);
         }
     } else if let Ok(v) = trimmed.parse::<u64>() {
-        return Duration::from_secs(v);
+        return Duration::from_secs(v).min(MAX_PARSED_DURATION);
     }
-    default
+    default.min(MAX_PARSED_DURATION)
 }
 
 #[cfg(target_os = "linux")]
@@ -242,7 +249,7 @@ pub async fn resolve_target_with_opts(
                 });
             }
 
-            let deadline = tokio::time::Instant::now() + opts.connect_timeout;
+            let deadline = deadline_after(opts.connect_timeout);
 
             // 1. Built-in pure-Rust DomainResolver (`DnsServer`) when attached.
             // Fail closed whenever `DnsServer` is attached so outbound resolution never bypasses
@@ -531,7 +538,7 @@ async fn query_single_udp_dns(
     sock.connect(ns).await?;
     sock.send(&query).await?;
     let mut buf = [0u8; 1500];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     loop {
         let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
             .await
@@ -696,7 +703,7 @@ pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Resu
     // Only apply TFO on single-endpoint client-speaks-first dials without `tcp_user_timeout`.
     let allow_tfo = opts.tcp_fast_open && addrs.len() == 1 && opts.tcp_user_timeout.is_none();
     let total_addrs = addrs.len();
-    let dial_deadline = tokio::time::Instant::now() + opts.connect_timeout;
+    let dial_deadline = deadline_after(opts.connect_timeout);
     let mut last_err = None;
     for (idx, sa) in addrs.into_iter().enumerate() {
         let Some(remaining) = dial_deadline

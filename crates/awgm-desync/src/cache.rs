@@ -807,6 +807,18 @@ impl AdaptiveStrategyCache {
                         suppressed_flap: true,
                     };
                 }
+            } else if let Some(ref winner_id) = entry.active_winner
+                && winner_id != profile_id
+                && entry.scores.get(winner_id).is_some_and(|s| s.successes > 0)
+            {
+                // A different proven winner is still active (e.g., redialing non-working
+                // fallback candidates after a single transient failure on the winner).
+                // Keep the proven winner intact without poisoning `last_switch_ms`,
+                // incrementing `rotations`, or prematurely entering exhausted backoff.
+                return RotationOutcome::KeepCurrent {
+                    profile_id: winner_id.clone(),
+                    suppressed_flap: false,
+                };
             }
 
             // Check whether any other eligible candidate hasn't already failed in this probe cycle.
@@ -1568,5 +1580,66 @@ mod tests {
         assert_eq!(snap2.entries.len(), 0);
         assert_eq!(snap2.entry_count, 0);
         assert_eq!(snap2.current_winner, None);
+    }
+
+    #[test]
+    fn non_winner_redial_failure_preserves_proven_winner_hysteresis_and_switch_timestamp() {
+        let clock = Arc::new(StepClock::new(10_000));
+        let catalog = ProfileCatalog::default_tcp();
+        let p0 = catalog.profiles()[0].id.clone();
+        let p1 = catalog.profiles()[1].id.clone();
+        let two_profile_catalog = ProfileCatalog::from_profiles(vec![
+            catalog.profiles()[0].clone(),
+            catalog.profiles()[1].clone(),
+        ])
+        .unwrap();
+        let cfg = AdaptiveCacheConfig {
+            switch_fail_threshold: 2,
+            min_switch_interval: Duration::from_secs(15),
+            ..AdaptiveCacheConfig::default()
+        };
+        let cache = AdaptiveStrategyCache::with_clock(
+            two_profile_catalog,
+            cfg,
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        )
+        .unwrap();
+        let target = TargetHint::host("hysteresis.example", 443);
+
+        // Prove p0 as active winner.
+        cache.record_success(&target, &p0, Duration::from_millis(20));
+
+        // 1st transient failure on p0 -> KeepCurrent (consec=1 < threshold=2).
+        let out1 = cache.record_failure(&target, &p0, FailureKind::Timeout);
+        assert!(matches!(
+            out1,
+            RotationOutcome::KeepCurrent { ref profile_id, suppressed_flap: true } if profile_id == &p0
+        ));
+
+        // Redialing non-winner p1 fails -> must NOT wipe active_winner, enter exhausted backoff,
+        // increment rotations, or set a bogus last_switch_ms.
+        let out_other = cache.record_failure(&target, &p1, FailureKind::Reset);
+        assert!(matches!(
+            out_other,
+            RotationOutcome::KeepCurrent { ref profile_id, suppressed_flap: false } if profile_id == &p0
+        ));
+        let snap_mid = cache.detailed_snapshot(10);
+        let metrics_mid = cache.metrics();
+        assert_eq!(snap_mid.current_winner.as_deref(), Some(p0.as_str()));
+        assert_eq!(metrics_mid.rotations.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics_mid.backoffs_entered.load(Ordering::Relaxed), 0);
+        assert_eq!(snap_mid.last_switch_unix_secs, None);
+
+        // 2nd consecutive failure on p0 (within 15s, no prior switch) must now immediately demote p0
+        // instead of being suppressed by a phantom last_switch_ms.
+        clock.set(11_000);
+        let out2 = cache.record_failure(&target, &p0, FailureKind::Reset);
+        assert!(!matches!(
+            out2,
+            RotationOutcome::KeepCurrent {
+                suppressed_flap: true,
+                ..
+            }
+        ));
     }
 }

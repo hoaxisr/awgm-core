@@ -28,7 +28,10 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONCURRENT_HTTP_CONNS: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_HTTP_CONNS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
 const DEFAULT_LIST_LIMIT: usize = 128;
 const MAX_BATCH_IDS: usize = 256;
 const MAX_RECHECK_IDS: usize = 32;
@@ -446,7 +449,7 @@ pub async fn probe_domain_dpi(domain: &str, opts: &ProbeOptions) -> DpiProbeRepo
                 detail: Some(format!("refusing to probe private/loopback IP '{ip}'")),
             };
         }
-        (vec![ip], sa)
+        (vec![ip], SocketAddr::new(ip, sa.port()))
     } else {
         let target = TargetAddr::Domain(norm.clone(), opts.port);
         let addrs = match resolve_target_with_opts(&target, &dial_opts).await {
@@ -499,7 +502,8 @@ pub async fn probe_domain_dpi(domain: &str, opts: &ProbeOptions) -> DpiProbeRepo
                 detail: Some("DNS resolved public domain to bogon/private/stub IP".to_string()),
             };
         }
-        (ips, addrs[0])
+        let connect_target = SocketAddr::new(ips[0], opts.port);
+        (ips, connect_target)
     };
 
     let connected_ip = unwrap_v4_mapped(connect_target.ip());
@@ -917,15 +921,30 @@ fn save_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create parent dir '{}'", parent.display()))?;
     }
-    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("autolist");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut rnd = [0u8; 8];
+    let suffix = if awgm_crypto::random_bytes(&mut rnd).is_ok() {
+        format!("{:016x}", u64::from_le_bytes(rnd))
+    } else {
+        format!("{}", ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed))
+    };
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{suffix}", std::process::id()));
+    let mut created = false;
     let write_res = (|| -> Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
             .with_context(|| format!("create temp file '{}'", tmp_path.display()))?;
+        created = true;
         std::io::Write::write_all(&mut f, content)
             .with_context(|| format!("write temp file '{}'", tmp_path.display()))?;
         f.sync_all()
@@ -933,9 +952,19 @@ fn save_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
         drop(f);
         std::fs::rename(&tmp_path, path)
             .with_context(|| format!("rename '{}' -> '{}'", tmp_path.display(), path.display()))?;
+        #[cfg(unix)]
+        {
+            let dir_path = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
-    if write_res.is_err() {
+    if write_res.is_err() && created {
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
@@ -947,6 +976,7 @@ struct DaemonState {
     config_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     io_lock: Mutex<()>,
+    probe_sem: Arc<Semaphore>,
     version: String,
     probe_base: ProbeOptions,
 }
@@ -1001,12 +1031,28 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn persist_config(&self, cfg: &AutolistConfig) -> Result<()> {
+    fn serialize_config_bounded(cfg: &AutolistConfig) -> Result<String> {
+        let json = serde_json::to_string_pretty(cfg)?;
+        if json.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            bail!(
+                "serialized config exceeds maximum size of {MAX_CONFIG_FILE_BYTES} bytes ({} bytes)",
+                json.len()
+            );
+        }
+        Ok(json)
+    }
+
+    async fn persist_config_json(&self, json: String) -> Result<()> {
         let Some(path) = self.config_path.as_ref() else {
             return Ok(());
         };
+        if json.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            bail!(
+                "serialized config exceeds maximum size of {MAX_CONFIG_FILE_BYTES} bytes ({} bytes)",
+                json.len()
+            );
+        }
         let _guard = self.io_lock.lock().await;
-        let json = serde_json::to_string_pretty(cfg)?;
         let path_owned = path.clone();
         tokio::task::spawn_blocking(move || save_file_atomic(&path_owned, json.as_bytes()))
             .await
@@ -1129,6 +1175,7 @@ async fn cmd_serve(args: &[String], version: &str) -> Result<()> {
         config_path,
         state_path,
         io_lock: Mutex::new(()),
+        probe_sem: Arc::new(Semaphore::new(RECHECK_CONCURRENCY)),
         version: version.to_string(),
         probe_base: ProbeOptions {
             bind_interface,
@@ -1222,40 +1269,100 @@ async fn shutdown_signal() {
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, String, Vec<u8>)>> {
+enum HttpReadError {
+    BadRequest(String),
+    Forbidden(String),
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_part, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port_part) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port_part.is_empty()
+                || !port_part.bytes().all(|b| b.is_ascii_digit())
+                || port_part.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        return ip_part
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    } else if let Some((h, port_part)) = trimmed.rsplit_once(':') {
+        if port_part.is_empty()
+            || !port_part.bytes().all(|b| b.is_ascii_digit())
+            || port_part.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_only
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<Option<(String, String, Vec<u8>)>, HttpReadError> {
     let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            bail!("HTTP headers exceed limit ({MAX_HTTP_HEADER_BYTES} bytes)");
+            return Err(HttpReadError::BadRequest(format!(
+                "HTTP headers exceed limit ({MAX_HTTP_HEADER_BYTES} bytes)"
+            )));
         }
         let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(chunk.len());
         let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..max_read]))
             .await
-            .context("HTTP header read timeout")??;
+            .map_err(|_| HttpReadError::BadRequest("HTTP header read timeout".to_string()))?
+            .map_err(|e| HttpReadError::BadRequest(format!("HTTP header read error: {e}")))?;
         if n == 0 {
             return Ok(None);
         }
+        let scan_start = buf.len().saturating_sub(3);
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let end = pos + 4;
+        if let Some(rel_pos) = buf[scan_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = scan_start + rel_pos + 4;
             if end > MAX_HTTP_HEADER_BYTES {
-                bail!("HTTP headers exceed limit ({MAX_HTTP_HEADER_BYTES} bytes)");
+                return Err(HttpReadError::BadRequest(format!(
+                    "HTTP headers exceed limit ({MAX_HTTP_HEADER_BYTES} bytes)"
+                )));
             }
             break end;
         }
     };
 
-    let head_str = std::str::from_utf8(&buf[..header_end - 4]).context("invalid UTF-8 headers")?;
+    let head_str = std::str::from_utf8(&buf[..header_end - 4])
+        .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 headers".to_string()))?;
     let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().ok_or_else(|| anyhow!("empty request line"))?;
+    let req_line = lines
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("empty request line".to_string()))?;
     let mut parts = req_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| anyhow!("missing HTTP method"))?
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP method".to_string()))?
         .to_ascii_uppercase();
-    let raw_target = parts.next().ok_or_else(|| anyhow!("missing HTTP target"))?;
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP target".to_string()))?;
     let path = raw_target
         .split_once('?')
         .map(|(p, _)| p)
@@ -1263,23 +1370,60 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Str
         .to_string();
 
     let mut content_len: Option<usize> = None;
+    let mut saw_host = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
+            if key.eq_ignore_ascii_case("origin") {
+                return Err(HttpReadError::Forbidden(
+                    "cross-origin requests are forbidden".to_string(),
+                ));
+            }
+            if key.eq_ignore_ascii_case("sec-fetch-site") {
+                let sfs = v.trim();
+                if !sfs.eq_ignore_ascii_case("none") && !sfs.eq_ignore_ascii_case("same-origin") {
+                    return Err(HttpReadError::Forbidden(
+                        "cross-site requests are forbidden".to_string(),
+                    ));
+                }
+            }
+            if key.eq_ignore_ascii_case("host") {
+                if saw_host {
+                    return Err(HttpReadError::BadRequest(
+                        "duplicate Host headers are not allowed".to_string(),
+                    ));
+                }
+                saw_host = true;
+                if !is_loopback_host_header(v) {
+                    return Err(HttpReadError::Forbidden(
+                        "non-loopback Host header is forbidden".to_string(),
+                    ));
+                }
+            }
             if key.eq_ignore_ascii_case("transfer-encoding") {
-                bail!("Transfer-Encoding request headers are not supported");
+                return Err(HttpReadError::BadRequest(
+                    "Transfer-Encoding request headers are not supported".to_string(),
+                ));
             }
             if key.eq_ignore_ascii_case("content-length") {
                 if content_len.is_some() {
-                    bail!("duplicate Content-Length headers are not allowed");
+                    return Err(HttpReadError::BadRequest(
+                        "duplicate Content-Length headers are not allowed".to_string(),
+                    ));
                 }
                 let val = v.trim();
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    bail!("invalid Content-Length");
+                    return Err(HttpReadError::BadRequest(
+                        "invalid Content-Length".to_string(),
+                    ));
                 }
-                let cl = val.parse::<usize>().context("invalid Content-Length")?;
+                let cl = val
+                    .parse::<usize>()
+                    .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".to_string()))?;
                 if cl > MAX_HTTP_BODY_BYTES {
-                    bail!("request body exceeds {MAX_HTTP_BODY_BYTES} bytes");
+                    return Err(HttpReadError::BadRequest(format!(
+                        "request body exceeds {MAX_HTTP_BODY_BYTES} bytes"
+                    )));
                 }
                 content_len = Some(cl);
             }
@@ -1287,7 +1431,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Str
     }
     let content_len = content_len.unwrap_or(0);
 
-    let mut body = Vec::with_capacity(content_len);
+    let mut body = Vec::with_capacity(content_len.min(4096));
     if buf.len() > header_end {
         let take = (buf.len() - header_end).min(content_len);
         body.extend_from_slice(&buf[header_end..header_end + take]);
@@ -1296,9 +1440,12 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Str
         let want = (content_len - body.len()).min(chunk.len());
         let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..want]))
             .await
-            .context("HTTP body read timeout")??;
+            .map_err(|_| HttpReadError::BadRequest("HTTP body read timeout".to_string()))?
+            .map_err(|e| HttpReadError::BadRequest(format!("HTTP body read error: {e}")))?;
         if n == 0 {
-            bail!("unexpected EOF reading HTTP body");
+            return Err(HttpReadError::BadRequest(
+                "unexpected EOF reading HTTP body".to_string(),
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -1306,27 +1453,32 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(String, Str
     Ok(Some((method, path, body)))
 }
 
-async fn write_json_response(
+fn json_bytes<T: Serialize>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+async fn write_json_bytes_response(
     stream: &mut TcpStream,
     status: u16,
-    body: &serde_json::Value,
+    payload: &[u8],
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Status",
     };
-    let payload = serde_json::to_vec(body)?;
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     tokio::time::timeout(HTTP_WRITE_TIMEOUT, async {
         stream.write_all(resp.as_bytes()).await?;
-        stream.write_all(&payload).await?;
+        stream.write_all(payload).await?;
         stream.flush().await
     })
     .await
@@ -1470,19 +1622,20 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<DaemonState>) -> Res
     let (method, path, body) = match read_http_request(&mut stream).await {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(()),
-        Err(e) => {
-            let _ = write_json_response(
-                &mut stream,
-                400,
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            )
-            .await;
+        Err(HttpReadError::Forbidden(msg)) => {
+            let payload = json_bytes(&serde_json::json!({ "error": msg }));
+            let _ = write_json_bytes_response(&mut stream, 403, &payload).await;
+            return Ok(());
+        }
+        Err(HttpReadError::BadRequest(msg)) => {
+            let payload = json_bytes(&serde_json::json!({ "error": msg }));
+            let _ = write_json_bytes_response(&mut stream, 400, &payload).await;
             return Ok(());
         }
     };
 
-    let (status, resp) = dispatch_request(&state, &method, &path, &body).await;
-    write_json_response(&mut stream, status, &resp).await
+    let (status, resp_bytes) = dispatch_request(&state, &method, &path, &body).await;
+    write_json_bytes_response(&mut stream, status, &resp_bytes).await
 }
 
 async fn dispatch_request(
@@ -1490,33 +1643,35 @@ async fn dispatch_request(
     method: &str,
     path: &str,
     body: &[u8],
-) -> (u16, serde_json::Value) {
+) -> (u16, Vec<u8>) {
     let body_slice = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
 
     match (method, path) {
         ("GET", "/v1/autolist") => {
             let snap = state.with_engine(|eng| eng.snapshot());
-            (200, serde_json::to_value(snap).unwrap_or_default())
+            let payload = json_bytes(&snap);
+            drop(snap);
+            (200, payload)
         }
         ("GET", "/status") => {
-            let snap = state.with_engine(|eng| eng.snapshot());
+            let (status, stats) = state.with_engine(|eng| eng.status_and_stats());
             (
                 200,
-                serde_json::json!({
+                json_bytes(&serde_json::json!({
                     "version": state.version,
-                    "enabled": snap.status.enabled,
-                    "targetOutbound": snap.status.target_outbound,
-                    "activeDomains": snap.stats.active_domains,
-                    "activeIps": snap.stats.active_ips,
-                    "trackedSuspects": snap.stats.tracked_suspects,
-                    "activeCooldowns": snap.stats.active_cooldowns,
-                    "stats": snap.stats,
-                }),
+                    "enabled": status.enabled,
+                    "targetOutbound": status.target_outbound,
+                    "activeDomains": stats.active_domains,
+                    "activeIps": stats.active_ips,
+                    "trackedSuspects": stats.tracked_suspects,
+                    "activeCooldowns": stats.active_cooldowns,
+                    "stats": stats,
+                })),
             )
         }
         ("GET", "/config") | ("GET", "/v1/autolist/config") => {
             let cfg = state.config.lock().await.clone();
-            (200, serde_json::to_value(cfg).unwrap_or_default())
+            (200, json_bytes(&cfg))
         }
         ("POST", "/config") | ("POST", "/v1/autolist/config") => {
             let patch: serde_json::Value = match serde_json::from_slice(body_slice) {
@@ -1524,18 +1679,21 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
             let Some(patch_obj) = patch.as_object() else {
                 return (
                     400,
-                    serde_json::json!({ "error": "config patch must be a JSON object" }),
+                    json_bytes(
+                        &serde_json::json!({ "error": "config patch must be a JSON object" }),
+                    ),
                 );
             };
-            // Hold `state.config` across read -> patch -> validate -> persist -> live engine swap
-            // so concurrent PATCH calls cannot lost-update and disk errors leave memory untouched.
+            // Hold `state.config` across read -> patch -> validate -> persist -> in-place
+            // reconfigure so concurrent PATCH calls cannot lost-update and disk errors leave
+            // memory untouched while preserving cooldowns, suspects, hold timers, and stats.
             let mut cur_cfg = state.config.lock().await;
             let mut cur_val =
                 serde_json::to_value(&*cur_cfg).unwrap_or_else(|_| serde_json::json!({}));
@@ -1549,34 +1707,47 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid config: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid config: {e}") })),
                     );
                 }
             };
-            let new_engine = match AutolistEngine::try_new(updated.clone()) {
-                Ok(e) => e,
-                Err(e) => return (400, serde_json::json!({ "error": format!("{e:#}") })),
-            };
-            if let Err(e) = state.persist_config(&updated).await {
-                return (500, serde_json::json!({ "error": format!("{e:#}") }));
+            if let Err(e) = AutolistEngine::validate_config(&updated) {
+                return (
+                    400,
+                    json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                );
             }
-            // Hold write lock across snapshot -> default-outbound migration -> import -> swap
-            // so concurrent mutations (which hold the read lock via `with_engine`) cannot be lost.
-            let outbound_changed = cur_cfg.target_outbound != updated.target_outbound;
-            {
-                let mut eng_guard = state.engine.write().unwrap_or_else(|e| e.into_inner());
-                let mut old_snap = eng_guard.snapshot();
-                migrate_snapshot_target_outbound(&mut old_snap, &updated.target_outbound);
-                if let Err(e) = new_engine.import_snapshot(&old_snap, true) {
-                    log::warn!("autolist reconfigure snapshot migration warning: {e:#}");
+            let serialized_cfg = match DaemonState::serialize_config_bounded(&updated) {
+                Ok(j) => j,
+                Err(e) => {
+                    return (
+                        400,
+                        json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                    );
                 }
-                *eng_guard = Arc::new(new_engine);
+            };
+            if let Err(e) = state.persist_config_json(serialized_cfg).await {
+                return (
+                    500,
+                    json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                );
+            }
+            let outbound_changed = cur_cfg.target_outbound != updated.target_outbound;
+            let capacity_shrunk = updated.max_active_domains < cur_cfg.max_active_domains
+                || updated.max_active_ips < cur_cfg.max_active_ips;
+            if let Err(e) = state.with_engine(|eng| eng.reconfigure(updated.clone())) {
+                return (
+                    400,
+                    json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                );
             }
             *cur_cfg = updated.clone();
-            if outbound_changed && let Err(e) = state.persist_state().await {
-                log::warn!("autolist persist state after target_outbound change failed: {e:#}");
+            if (outbound_changed || capacity_shrunk)
+                && let Err(e) = state.persist_state().await
+            {
+                log::warn!("autolist persist state after config change failed: {e:#}");
             }
-            (200, serde_json::to_value(updated).unwrap_or_default())
+            (200, json_bytes(&updated))
         }
         ("POST", "/v1/autolist/add") => {
             let req: NativeAddReq = match serde_json::from_slice(body_slice) {
@@ -1584,7 +1755,7 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
@@ -1596,21 +1767,24 @@ async fn dispatch_request(
             let res = state.with_engine(|engine| match (req.domain.as_deref(), req.ip) {
                 (Some(d), None) => engine
                     .add_domain(d, req.ttl_secs, ob)
-                    .map(|entry| serde_json::json!({ "added": true, "entry": entry })),
-                (None, Some(ip)) => engine
-                    .add_ip(ip, req.ttl_secs, ob)
-                    .map(|ip_entry| serde_json::json!({ "added": true, "ip_entry": ip_entry })),
+                    .map(|entry| json_bytes(&serde_json::json!({ "added": true, "entry": entry }))),
+                (None, Some(ip)) => engine.add_ip(ip, req.ttl_secs, ob).map(|ip_entry| {
+                    json_bytes(&serde_json::json!({ "added": true, "ip_entry": ip_entry }))
+                }),
                 (None, None) => Err(anyhow!("either 'domain' or 'ip' is required")),
                 (Some(_), Some(_)) => Err(anyhow!("specify only one of 'domain' or 'ip'")),
             });
             match res {
-                Ok(val) => {
+                Ok(payload) => {
                     if let Err(e) = state.persist_state().await {
                         log::warn!("autolist persist after add failed: {e:#}");
                     }
-                    (200, val)
+                    (200, payload)
                 }
-                Err(e) => (400, serde_json::json!({ "error": format!("{e:#}") })),
+                Err(e) => (
+                    400,
+                    json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                ),
             }
         }
         ("POST", "/v1/autolist/clear") | ("POST", "/history/clear") => {
@@ -1620,13 +1794,13 @@ async fn dispatch_request(
             }
             (
                 200,
-                serde_json::json!({
+                json_bytes(&serde_json::json!({
                     "cleared": true,
                     "cleared_domains": res.cleared_domains,
                     "cleared_ips": res.cleared_ips,
                     "cleared_suspects": res.cleared_suspects,
                     "cleared_cooldowns": res.cleared_cooldowns,
-                }),
+                })),
             )
         }
         ("POST", "/v1/autolist/probe") => {
@@ -1635,7 +1809,7 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
@@ -1644,7 +1818,7 @@ async fn dispatch_request(
                 if p == 0 {
                     return (
                         400,
-                        serde_json::json!({ "error": "port must be 1..=65535" }),
+                        json_bytes(&serde_json::json!({ "error": "port must be 1..=65535" })),
                     );
                 }
                 popts.port = p;
@@ -1653,7 +1827,22 @@ async fn dispatch_request(
                 popts.timeout =
                     Duration::from_millis(ms.clamp(MIN_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS));
             }
+            let _probe_permit = match tokio::time::timeout(
+                popts.timeout,
+                Arc::clone(&state.probe_sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => {
+                    return (
+                        503,
+                        json_bytes(&serde_json::json!({ "error": "probe concurrency busy" })),
+                    );
+                }
+            };
             let report = probe_domain_dpi(&req.domain, &popts).await;
+            drop(_probe_permit);
             let mut recorded_outcome: Option<String> = None;
             let mut need_persist = false;
             if req.record {
@@ -1679,10 +1868,10 @@ async fn dispatch_request(
             }
             (
                 200,
-                serde_json::json!({
+                json_bytes(&serde_json::json!({
                     "probe": report,
                     "recorded": recorded_outcome,
-                }),
+                })),
             )
         }
         ("POST", "/add") => {
@@ -1691,13 +1880,18 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
             let ids = match collect_batch_ids(req, MAX_BATCH_IDS) {
                 Ok(v) => v,
-                Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
+                Err(e) => {
+                    return (
+                        400,
+                        json_bytes(&serde_json::json!({ "error": e.to_string() })),
+                    );
+                }
             };
             let (results, changed) = state.with_engine(|engine| {
                 let mut results = serde_json::Map::new();
@@ -1718,7 +1912,7 @@ async fn dispatch_request(
             if changed && let Err(e) = state.persist_state().await {
                 log::warn!("autolist: failed to persist state after /add: {e:#}");
             }
-            (200, serde_json::json!({ "results": results }))
+            (200, json_bytes(&serde_json::json!({ "results": results })))
         }
         ("POST", "/remove") | ("POST", "/dismiss") => {
             let is_dismiss = path == "/dismiss";
@@ -1727,37 +1921,32 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
             let ids = match collect_batch_ids(req, MAX_BATCH_IDS) {
                 Ok(v) => v,
-                Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
+                Err(e) => {
+                    return (
+                        400,
+                        json_bytes(&serde_json::json!({ "error": e.to_string() })),
+                    );
+                }
             };
             let (results, changed) = state.with_engine(|engine| {
-                let mut suspect_targets: std::collections::HashSet<String> = if is_dismiss {
-                    engine
-                        .snapshot()
-                        .suspects
-                        .into_iter()
-                        .map(|s| s.target)
-                        .collect()
-                } else {
-                    std::collections::HashSet::new()
-                };
                 let mut results = serde_json::Map::new();
                 let mut changed = false;
                 for id in ids {
-                    let norm_key = if let Ok(ip) = parse_ip_target(id.trim()) {
-                        Some(unwrap_v4_mapped(ip).to_string())
+                    let was_suspect = if is_dismiss {
+                        if let Ok(ip) = parse_ip_target(id.trim()) {
+                            engine.has_suspect(None, Some(ip))
+                        } else {
+                            engine.has_suspect(Some(id.trim()), None)
+                        }
                     } else {
-                        normalize_and_validate_domain(id.trim()).ok()
+                        false
                     };
-                    let was_suspect = is_dismiss
-                        && norm_key
-                            .as_deref()
-                            .is_some_and(|k| suspect_targets.remove(k));
                     match remove_target_str(engine, &id) {
                         Ok((200, _)) => {
                             results.insert(id, serde_json::Value::Null);
@@ -1784,7 +1973,7 @@ async fn dispatch_request(
             if changed && let Err(e) = state.persist_state().await {
                 log::warn!("autolist: failed to persist state after {path}: {e:#}");
             }
-            (200, serde_json::json!({ "results": results }))
+            (200, json_bytes(&serde_json::json!({ "results": results })))
         }
         ("POST", "/recheck") => {
             let req: BatchActionReq = match serde_json::from_slice(body_slice) {
@@ -1792,32 +1981,121 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
             let ids = match collect_batch_ids(req, MAX_RECHECK_IDS) {
                 Ok(v) => v,
-                Err(e) => return (400, serde_json::json!({ "error": e.to_string() })),
+                Err(e) => {
+                    return (
+                        400,
+                        json_bytes(&serde_json::json!({ "error": e.to_string() })),
+                    );
+                }
             };
-            let popts = state.current_probe_options().await;
-            let sem = Arc::new(Semaphore::new(RECHECK_CONCURRENCY));
+            let popts = Arc::new(state.current_probe_options().await);
+            let mut pending = std::collections::VecDeque::from(ids.clone());
             let mut set = tokio::task::JoinSet::new();
-            for id in ids.clone() {
-                let permit_sem = Arc::clone(&sem);
-                let opts_c = popts.clone();
-                set.spawn(async move {
-                    let _p = permit_sem.acquire_owned().await.ok();
-                    let rep = probe_domain_dpi(&id, &opts_c).await;
-                    (id, rep)
-                });
-            }
-
             let mut results = serde_json::Map::new();
             let mut changed = false;
             let deadline = tokio::time::Instant::now() + RECHECK_TOTAL_TIMEOUT;
+
             loop {
-                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                let mut timed_out = false;
+                if tokio::time::Instant::now() >= deadline {
+                    set.abort_all();
+                    for id in &ids {
+                        if !results.contains_key(id) {
+                            results.insert(
+                                id.clone(),
+                                serde_json::Value::String("recheck budget exceeded".to_string()),
+                            );
+                        }
+                    }
+                    break;
+                }
+                // Acquire daemon-wide probe permits BEFORE spawning tasks so concurrent
+                // `/recheck` calls never multiply in-flight tasks/FDs beyond `RECHECK_CONCURRENCY`.
+                while pending.front().is_some() {
+                    if let Ok(permit) = Arc::clone(&state.probe_sem).try_acquire_owned() {
+                        let id = pending.pop_front().unwrap();
+                        let opts_c = Arc::clone(&popts);
+                        set.spawn(async move {
+                            let _p = permit;
+                            let rep = probe_domain_dpi(&id, &opts_c).await;
+                            (id, rep)
+                        });
+                        continue;
+                    }
+                    break;
+                }
+                if pending.is_empty() && set.is_empty() {
+                    break;
+                }
+                let joined = if pending.is_empty() {
+                    tokio::time::timeout_at(deadline, set.join_next()).await
+                } else if set.is_empty() {
+                    match tokio::time::timeout_at(
+                        deadline,
+                        Arc::clone(&state.probe_sem).acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(permit)) => {
+                            if let Some(id) = pending.pop_front() {
+                                let opts_c = Arc::clone(&popts);
+                                set.spawn(async move {
+                                    let _p = permit;
+                                    let rep = probe_domain_dpi(&id, &opts_c).await;
+                                    (id, rep)
+                                });
+                            }
+                            continue;
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            timed_out = true;
+                            Ok(None)
+                        }
+                    }
+                } else {
+                    let acquire_fut = Arc::clone(&state.probe_sem).acquire_owned();
+                    tokio::select! {
+                        biased;
+                        res = set.join_next() => Ok(res),
+                        _ = tokio::time::sleep_until(deadline) => {
+                            timed_out = true;
+                            Ok(None)
+                        }
+                        p = acquire_fut => {
+                            if let Ok(permit) = p
+                                && let Some(id) = pending.pop_front()
+                            {
+                                let opts_c = Arc::clone(&popts);
+                                set.spawn(async move {
+                                    let _p = permit;
+                                    let rep = probe_domain_dpi(&id, &opts_c).await;
+                                    (id, rep)
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                };
+                if timed_out {
+                    set.abort_all();
+                    for id in &ids {
+                        if !results.contains_key(id) {
+                            results.insert(
+                                id.clone(),
+                                serde_json::Value::String("recheck budget exceeded".to_string()),
+                            );
+                        }
+                    }
+                    break;
+                }
+                match joined {
                     Ok(Some(Ok((id, report)))) => {
                         state.with_engine(|engine| {
                             if let Some(kind) = report.dpi_failure {
@@ -1840,7 +2118,11 @@ async fn dispatch_request(
                         results.insert(id, serde_json::to_value(&report).unwrap_or_default());
                     }
                     Ok(Some(Err(_))) => {}
-                    Ok(None) => break,
+                    Ok(None) => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                    }
                     Err(_) => {
                         set.abort_all();
                         for id in &ids {
@@ -1860,7 +2142,7 @@ async fn dispatch_request(
             if changed && let Err(e) = state.persist_state().await {
                 log::warn!("autolist: failed to persist state after /recheck: {e:#}");
             }
-            (200, serde_json::json!({ "results": results }))
+            (200, json_bytes(&serde_json::json!({ "results": results })))
         }
         ("POST", "/list") => {
             let req: ListApiReq = match serde_json::from_slice(body_slice) {
@@ -1868,10 +2150,21 @@ async fn dispatch_request(
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        json_bytes(&serde_json::json!({ "error": format!("invalid JSON: {e}") })),
                     );
                 }
             };
+            if !matches!(
+                req.kind.as_str(),
+                "candidates" | "suspects" | "active" | "history"
+            ) {
+                return (
+                    400,
+                    json_bytes(&serde_json::json!({
+                        "error": "kind must be candidates, active, or history"
+                    })),
+                );
+            }
             let limit = if req.limit == 0 {
                 DEFAULT_LIST_LIMIT
             } else {
@@ -1889,10 +2182,10 @@ async fn dispatch_request(
                         .collect();
                     (
                         200,
-                        serde_json::json!({ "items": items, "total": items.len() }),
+                        json_bytes(&serde_json::json!({ "items": items, "total": items.len() })),
                     )
                 }
-                "active" | "history" => {
+                _ => {
                     let domains: Vec<_> = snap
                         .domains
                         .into_iter()
@@ -1906,12 +2199,11 @@ async fn dispatch_request(
                         .filter(|i| q.is_empty() || i.ip.to_string().contains(&q))
                         .take(rem)
                         .collect();
-                    (200, serde_json::json!({ "domains": domains, "ips": ips }))
+                    (
+                        200,
+                        json_bytes(&serde_json::json!({ "domains": domains, "ips": ips })),
+                    )
                 }
-                _ => (
-                    400,
-                    serde_json::json!({ "error": "kind must be candidates, active, or history" }),
-                ),
             }
         }
         ("DELETE", p) if p.starts_with("/v1/autolist/") => {
@@ -1921,13 +2213,17 @@ async fn dispatch_request(
                 Ok(_) => {
                     return (
                         400,
-                        serde_json::json!({ "error": "autolist target cannot be empty" }),
+                        json_bytes(
+                            &serde_json::json!({ "error": "autolist target cannot be empty" }),
+                        ),
                     );
                 }
                 Err(e) => {
                     return (
                         400,
-                        serde_json::json!({ "error": format!("invalid target encoding: {e}") }),
+                        json_bytes(
+                            &serde_json::json!({ "error": format!("invalid target encoding: {e}") }),
+                        ),
                     );
                 }
             };
@@ -1941,12 +2237,18 @@ async fn dispatch_request(
                             "autolist: failed to persist state after DELETE /v1/autolist: {e:#}"
                         );
                     }
-                    (code, val)
+                    (code, json_bytes(&val))
                 }
-                Err(e) => (400, serde_json::json!({ "error": format!("{e:#}") })),
+                Err(e) => (
+                    400,
+                    json_bytes(&serde_json::json!({ "error": format!("{e:#}") })),
+                ),
             }
         }
-        _ => (404, serde_json::json!({ "error": "not found" })),
+        _ => (
+            404,
+            json_bytes(&serde_json::json!({ "error": "not found" })),
+        ),
     }
 }
 
@@ -2154,6 +2456,7 @@ mod tests {
             config_path: Some(cfg_path.clone()),
             state_path: Some(state_path.clone()),
             io_lock: Mutex::new(()),
+            probe_sem: Arc::new(Semaphore::new(RECHECK_CONCURRENCY)),
             version: "0.1.0-test".to_string(),
             probe_base: ProbeOptions {
                 port: ok_addr.port(),
@@ -2162,9 +2465,19 @@ mod tests {
                 ..Default::default()
             },
         });
+        async fn dispatch_json(
+            state: &DaemonState,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> (u16, serde_json::Value) {
+            let (code, raw) = dispatch_request(state, method, path, body).await;
+            let val = serde_json::from_slice(&raw).unwrap_or_default();
+            (code, val)
+        }
 
         // 1. Add manual domain + verify persistence
-        let (code, body) = dispatch_request(
+        let (code, body) = dispatch_json(
             &state,
             "POST",
             "/v1/autolist/add",
@@ -2176,7 +2489,8 @@ mod tests {
 
         // 2. Patch config live -> must update live engine targetOutbound & probe thresholds while
         // migrating existing default-outbound entries to the new target_outbound (H1 + M2)
-        let (code, patched) = dispatch_request(
+        // AND preserving live stats / suspects / cooldowns.
+        let (code, patched) = dispatch_json(
             &state,
             "POST",
             "/config",
@@ -2184,10 +2498,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200, "patch failed: {patched}");
-        let (code, status) = dispatch_request(&state, "GET", "/status", &[]).await;
+        let (code, status) = dispatch_json(&state, "GET", "/status", &[]).await;
         assert_eq!(code, 200);
         assert_eq!(status["targetOutbound"], "awg-fast");
         assert_eq!(status["activeDomains"], 1);
+        assert_eq!(
+            status["stats"]["total_manual_adds"], 1,
+            "live POST /config must preserve cumulative counters"
+        );
         let snap_after = state.with_engine(|eng| eng.snapshot());
         assert_eq!(snap_after.domains[0].outbound, "awg-fast");
         // Verify state.json was persisted immediately after target_outbound migration (M2)
@@ -2217,7 +2535,7 @@ mod tests {
         state.persist_state().await.unwrap();
         assert!(state.with_engine(|eng| eng.contains_domain("flaky.example.org")));
 
-        let (code, probe_resp) = dispatch_request(
+        let (code, probe_resp) = dispatch_json(
             &state,
             "POST",
             "/v1/autolist/probe",
@@ -2240,11 +2558,12 @@ mod tests {
             .map(|i| format!("d{i}.example.org"))
             .collect();
         let too_many_body = serde_json::to_vec(&serde_json::json!({ "ids": too_many })).unwrap();
-        let (code, _) = dispatch_request(&state, "POST", "/recheck", &too_many_body).await;
+        let (code, _) = dispatch_json(&state, "POST", "/recheck", &too_many_body).await;
         assert_eq!(code, 400);
 
-        // 5. Dismiss a pending suspect candidate returns null (success) rather than not-found (R4 L3)
-        let _ = dispatch_request(&state, "POST", "/config", br#"{"failure_threshold":3}"#).await;
+        // 5. Dismiss a pending suspect candidate returns null (success) rather than not-found (R4 L3),
+        //    and a live POST /config preserves tracked suspects.
+        let _ = dispatch_json(&state, "POST", "/config", br#"{"failure_threshold":3}"#).await;
         let _ = state.with_engine(|eng| {
             eng.record_failure(
                 Some("pending.example.org"),
@@ -2252,8 +2571,12 @@ mod tests {
                 DpiFailureKind::TcpRstAfterClientHello,
             )
         });
-        assert_eq!(state.with_engine(|eng| eng.snapshot().suspects.len()), 1);
-        let (code, dismiss_resp) = dispatch_request(
+        let _ = dispatch_json(&state, "POST", "/config", br#"{"early_rst_max_ms":1500}"#).await;
+        assert!(
+            state.with_engine(|eng| eng.has_suspect(Some("pending.example.org"), None)),
+            "live POST /config must preserve pending suspects"
+        );
+        let (code, dismiss_resp) = dispatch_json(
             &state,
             "POST",
             "/dismiss",
@@ -2262,13 +2585,33 @@ mod tests {
         .await;
         assert_eq!(code, 200);
         assert!(dismiss_resp["results"]["pending.example.org"].is_null());
-        assert!(state.with_engine(|eng| eng.snapshot().suspects.is_empty()));
+        assert!(!state.with_engine(|eng| eng.has_suspect(Some("pending.example.org"), None)));
 
         // 6. Delete via REST path
         let (code, _) =
-            dispatch_request(&state, "DELETE", "/v1/autolist/blocked.example.org", &[]).await;
+            dispatch_json(&state, "DELETE", "/v1/autolist/blocked.example.org", &[]).await;
         assert_eq!(code, 200);
         assert!(!state.with_engine(|eng| eng.contains_domain("blocked.example.org")));
+
+        // 7. Loopback Host validation rejects DNS rebinding hosts and allows loopback literals
+        assert!(is_loopback_host_header("127.0.0.1:2226"));
+        assert!(is_loopback_host_header("localhost:2226"));
+        assert!(is_loopback_host_header("[::1]:2226"));
+        assert!(is_loopback_host_header("[::1]"));
+        assert!(!is_loopback_host_header("evil.com:2226"));
+        assert!(!is_loopback_host_header("127.0.0.1.evil.com:2226"));
+        assert!(!is_loopback_host_header(""));
+
+        // 8. Oversized pretty-printed config patch (> MAX_CONFIG_FILE_BYTES) returns 400 and
+        //    leaves live state and disk config untouched.
+        let huge_suffixes: Vec<String> = (0..22_000).map(|i| format!("d{i}.test")).collect();
+        let huge_patch = serde_json::to_vec(&serde_json::json!({
+            "excluded_suffixes": huge_suffixes
+        }))
+        .unwrap();
+        let (code, _) = dispatch_json(&state, "POST", "/config", &huge_patch).await;
+        assert_eq!(code, 400);
+        assert!(parse_autolist_config_file(&cfg_path).is_ok());
 
         ok_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

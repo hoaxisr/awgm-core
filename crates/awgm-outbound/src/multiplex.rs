@@ -69,8 +69,22 @@ const YAMUX_FLAG_RST: u16 = 0x0008;
 const YAMUX_INIT_WINDOW: u32 = 256 * 1024;
 const YAMUX_MAX_PAYLOAD: usize = 32 * 1024;
 
+#[cfg(target_pointer_width = "64")]
 const H2_STREAM_WINDOW: u32 = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+#[cfg(target_pointer_width = "64")]
 const H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const H2_CONN_WINDOW: u32 = 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+const H2_MAX_SEND_BUF: usize = 256 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const H2_MAX_SEND_BUF: usize = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_MUX_CONNECTIONS_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_MUX_CONNECTIONS_CAP: usize = 16;
 const MUX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAMED_MUX_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAMED_MUX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -139,10 +153,16 @@ impl MuxOptions {
             bail!("multiplex cannot combine max_streams with max_connections or min_streams");
         }
         let (max_connections, min_streams, max_streams) = if raw_max_streams > 0 {
-            (64usize, 0usize, raw_max_streams.clamp(1, 1024))
+            (
+                MAX_MUX_CONNECTIONS_CAP,
+                0usize,
+                raw_max_streams.clamp(1, 1024),
+            )
         } else {
             (
-                cfg.max_connections.unwrap_or(4).clamp(1, 64),
+                cfg.max_connections
+                    .unwrap_or(4)
+                    .clamp(1, MAX_MUX_CONNECTIONS_CAP),
                 cfg.min_streams.unwrap_or(4).clamp(1, 1024),
                 0usize,
             )
@@ -583,7 +603,7 @@ impl Drop for H2RawStream {
     fn drop(&mut self) {
         if !self.decremented {
             self.decremented = true;
-            self.active_streams.fetch_sub(1, Ordering::Relaxed);
+            self.active_streams.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -594,6 +614,9 @@ impl AsyncRead for H2RawStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
         if !this.read_buf.is_empty() {
             let n = this.read_buf.len().min(buf.remaining());
@@ -697,6 +720,7 @@ impl H2MuxSession {
             h2::client::Builder::new()
                 .initial_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONN_WINDOW)
+                .max_send_buffer_size(H2_MAX_SEND_BUF)
                 .enable_push(false)
                 .handshake::<_, Bytes>(underlay),
         )
@@ -814,6 +838,12 @@ fn try_reserve_rx_budget(counter: &AtomicUsize, len: usize, cap: usize) -> bool 
     }
 }
 
+enum RxPushOutcome {
+    Ok,
+    StreamExceeded,
+    SessionBudgetFull(Bytes),
+}
+
 impl StreamRxQueue {
     fn new(session_rx_bytes: Arc<AtomicUsize>) -> Arc<Self> {
         Arc::new(Self {
@@ -828,43 +858,68 @@ impl StreamRxQueue {
         })
     }
 
-    /// Pushes an inbound chunk without blocking the session reader. Returns `false` if the
-    /// stream or session RX budget was exceeded (caller should reset the offending stream without stalling peers).
-    fn push_nonblocking(
+    fn buffered_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffered_bytes
+    }
+
+    fn evict_reset(&self) {
+        let (released, waker) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.chunks.clear();
+            let released = std::mem::take(&mut g.buffered_bytes);
+            g.reset = true;
+            (released, g.waker.take())
+        };
+        if released > 0 {
+            self.session_rx_bytes.fetch_sub(released, Ordering::AcqRel);
+        }
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn try_push_nonblocking(
         &self,
         data: Bytes,
         max_stream_bytes: usize,
         max_session_bytes: usize,
-    ) -> bool {
+    ) -> RxPushOutcome {
         if data.is_empty() {
-            return true;
+            return RxPushOutcome::Ok;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.eof || g.reset {
-            return true;
+            return RxPushOutcome::Ok;
         }
         let len = data.len();
-        if g.buffered_bytes.saturating_add(len) > max_stream_bytes
-            || !try_reserve_rx_budget(&self.session_rx_bytes, len, max_session_bytes)
-        {
+        if g.buffered_bytes.saturating_add(len) > max_stream_bytes {
             g.chunks.clear();
             let released = std::mem::take(&mut g.buffered_bytes);
             g.reset = true;
-            if let Some(w) = g.waker.take() {
-                w.wake();
-            }
+            let waker = g.waker.take();
             drop(g);
             if released > 0 {
                 self.session_rx_bytes.fetch_sub(released, Ordering::AcqRel);
             }
-            return false;
+            if let Some(w) = waker {
+                w.wake();
+            }
+            return RxPushOutcome::StreamExceeded;
+        }
+        if !try_reserve_rx_budget(&self.session_rx_bytes, len, max_session_bytes) {
+            return RxPushOutcome::SessionBudgetFull(data);
         }
         g.buffered_bytes += len;
         g.chunks.push_back(data);
-        if let Some(w) = g.waker.take() {
+        let waker = g.waker.take();
+        drop(g);
+        if let Some(w) = waker {
             w.wake();
         }
-        true
+        RxPushOutcome::Ok
     }
 
     fn clear_and_release(&self) {
@@ -925,12 +980,36 @@ struct FramedStreamEntry {
     stream_closed: Arc<AtomicBool>,
 }
 
+struct DataTxFrame {
+    frame: Vec<u8>,
+    in_flight: Option<Arc<AtomicUsize>>,
+}
+
+impl DataTxFrame {
+    fn into_frame(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+impl Drop for DataTxFrame {
+    fn drop(&mut self) {
+        if let Some(ref c) = self.in_flight {
+            c.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct DeferCloseFrame {
+    frame: Vec<u8>,
+    in_flight: Arc<AtomicUsize>,
+}
+
 struct FramedMuxSession {
     proto: MuxProtocol,
     next_sid: AtomicU32,
     tx_ctrl: mpsc::Sender<Vec<u8>>,
-    tx_data: mpsc::Sender<Vec<u8>>,
-    tx_defer_close: mpsc::Sender<Vec<u8>>,
+    tx_data: mpsc::Sender<DataTxFrame>,
+    tx_defer_close: mpsc::Sender<DeferCloseFrame>,
     shutdown_tx: watch::Sender<bool>,
     streams: Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     closed: Arc<AtomicBool>,
@@ -975,8 +1054,8 @@ impl FramedMuxSession {
     fn start(proto: MuxProtocol, underlay: ProxyStream) -> Self {
         let (mut rd, mut wr) = tokio::io::split(underlay);
         let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<Vec<u8>>(256);
-        let (tx_data, mut rx_data) = mpsc::channel::<Vec<u8>>(FRAMED_MUX_TX_DATA_CAP);
-        let (tx_defer_close, mut rx_defer_close) = mpsc::channel::<Vec<u8>>(256);
+        let (tx_data, mut rx_data) = mpsc::channel::<DataTxFrame>(FRAMED_MUX_TX_DATA_CAP);
+        let (tx_defer_close, mut rx_defer_close) = mpsc::channel::<DeferCloseFrame>(256);
         let (shutdown_tx, mut shutdown_rx_w) = watch::channel(false);
         let mut shutdown_rx_r = shutdown_tx.subscribe();
         let ping_ack_slot: Arc<std::sync::Mutex<Option<u32>>> =
@@ -997,6 +1076,7 @@ impl FramedMuxSession {
         let ping_notify_w = Arc::clone(&ping_ack_notify);
         let last_tx_w = Arc::clone(&last_tx_sec);
         tokio::spawn(async move {
+            let mut pending_defer: VecDeque<DeferCloseFrame> = VecDeque::new();
             loop {
                 if *shutdown_rx_w.borrow() {
                     let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, async {
@@ -1010,17 +1090,31 @@ impl FramedMuxSession {
                     .await;
                     break;
                 }
-                // Coalesced Yamux PING(ACK) has highest priority and never drops under tx_ctrl burst.
+                while pending_defer.len() < 256 {
+                    match rx_defer_close.try_recv() {
+                        Ok(d) => pending_defer.push_back(d),
+                        Err(_) => break,
+                    }
+                }
+                // Priority order:
+                // 1) Shutdown (drains pending control frames like Yamux GO_AWAY under bounded timeout)
+                // 2) Coalesced PING(ACK)
+                // 3) Control frames (SYN, WINDOW_UPDATE, zero-in-flight abort RST)
+                // 4) Ready deferred Drop FIN/RST (whose stream's `tx_in_flight == 0`: strictly AFTER
+                //    this stream's queued DATA, yet never starved by other streams' continuous uploads)
+                // 5) Ordered data & explicit FIN
                 let pending_ping = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let mut active_data_frame: Option<DataTxFrame> = None;
                 let frame = if let Some(val) = pending_ping {
                     encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[])
+                } else if let Ok(f) = rx_ctrl.try_recv() {
+                    f
+                } else if let Some(pos) = pending_defer
+                    .iter()
+                    .position(|d| d.in_flight.load(Ordering::Acquire) == 0)
+                {
+                    pending_defer.remove(pos).unwrap().frame
                 } else {
-                    // Priority order:
-                    // 1) Shutdown (drains pending control frames like Yamux GO_AWAY under bounded timeout)
-                    // 2) Coalesced PING(ACK)
-                    // 3) Control frames (SYN, WINDOW_UPDATE, abort RST)
-                    // 4) Ordered data & explicit FIN
-                    // 5) Deferred Drop FIN (strictly AFTER queued data so Drop never truncates uploads)
                     tokio::select! {
                         biased;
                         _ = shutdown_rx_w.changed() => {
@@ -1047,32 +1141,45 @@ impl FramedMuxSession {
                             None => break,
                         },
                         data = rx_data.recv() => match data {
-                            Some(f) => f,
+                            Some(df) => {
+                                let bytes = std::mem::take(&mut active_data_frame);
+                                drop(bytes);
+                                active_data_frame = Some(df);
+                                Vec::new()
+                            }
                             None => break,
                         },
-                        defer = rx_defer_close.recv() => match defer {
-                            Some(f) => f,
+                        defer = rx_defer_close.recv(), if pending_defer.len() < 256 => match defer {
+                            Some(d) => {
+                                pending_defer.push_back(d);
+                                continue;
+                            }
                             None => break,
                         },
                     }
+                };
+                let wire_slice: &[u8] = match active_data_frame.as_ref() {
+                    Some(df) => &df.frame,
+                    None => &frame,
                 };
                 let write_ok = tokio::select! {
                     biased;
                     _ = shutdown_rx_w.changed() => false,
                     timed = tokio::time::timeout(FRAMED_MUX_WRITE_TIMEOUT, async {
-                        wr.write_all(&frame).await?;
+                        wr.write_all(wire_slice).await?;
                         wr.flush().await
                     }) => matches!(timed, Ok(Ok(()))),
                 };
+                drop(active_data_frame);
                 if !write_ok {
                     break;
                 }
                 last_tx_w.store(start_at.elapsed().as_secs(), Ordering::Release);
             }
-            let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, wr.shutdown()).await;
             closed_w.store(true, Ordering::Release);
             let _ = shutdown_tx_w.send(true);
             close_all_framed_streams(&streams_w);
+            let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, wr.shutdown()).await;
         });
 
         let closed_r = Arc::clone(&closed);
@@ -1202,13 +1309,13 @@ impl FramedMuxSession {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        close_all_framed_streams(&self.streams);
         if self.proto == MuxProtocol::Yamux {
             let _ = self
                 .tx_ctrl
                 .try_send(encode_yamux_frame(YAMUX_TYPE_GO_AWAY, 0, 0, 0, &[]));
         }
         let _ = self.shutdown_tx.send(true);
-        close_all_framed_streams(&self.streams);
     }
 
     async fn open_raw_stream(self: &Arc<Self>) -> Result<ProxyStream> {
@@ -1223,7 +1330,24 @@ impl FramedMuxSession {
         if self.closed.load(Ordering::Acquire) {
             bail!("multiplex session closed");
         }
-        let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
+        let sid = {
+            let mut cur = self.next_sid.load(Ordering::Acquire);
+            loop {
+                if cur == 0 {
+                    bail!("multiplex session stream IDs exhausted");
+                }
+                let next = if cur == u32::MAX { 0 } else { cur + 2 };
+                match self.next_sid.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break cur,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let rx = StreamRxQueue::new(Arc::clone(&self.session_rx_bytes));
         let send_window = Arc::new(AtomicU32::new(match self.proto {
             MuxProtocol::Yamux => YAMUX_INIT_WINDOW,
@@ -1240,6 +1364,9 @@ impl FramedMuxSession {
         };
         {
             let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                bail!("multiplex session closed");
+            }
             map.insert(
                 sid,
                 FramedStreamEntry {
@@ -1249,9 +1376,9 @@ impl FramedMuxSession {
                     stream_closed: Arc::clone(&stream_closed),
                 },
             );
+            permit.send(syn_frame);
+            self.active_streams.fetch_add(1, Ordering::AcqRel);
         }
-        permit.send(syn_frame);
-        self.active_streams.fetch_add(1, Ordering::Relaxed);
 
         Ok(Box::new(FramedMuxStream {
             _session: Arc::clone(self),
@@ -1263,6 +1390,7 @@ impl FramedMuxSession {
             tx_ctrl: self.tx_ctrl.clone(),
             tx_data: self.tx_data.clone(),
             tx_defer_close: self.tx_defer_close.clone(),
+            tx_in_flight: Arc::new(AtomicUsize::new(0)),
             ctrl_reserve_fut: None,
             reserve_fut: None,
             send_window,
@@ -1281,6 +1409,86 @@ impl FramedMuxSession {
 impl Drop for FramedMuxSession {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn send_rx_eviction_frame(proto: MuxProtocol, tx_ctrl: &mpsc::Sender<Vec<u8>>, sid: u32) {
+    let frame = match proto {
+        MuxProtocol::Smux => encode_smux_frame(SMUX_CMD_FIN, sid, &[]),
+        MuxProtocol::Yamux => {
+            encode_yamux_frame(YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_RST, sid, 0, &[])
+        }
+        MuxProtocol::H2Mux => return,
+    };
+    let _ = tx_ctrl.try_send(frame);
+}
+
+fn deliver_rx_with_hog_eviction(
+    proto: MuxProtocol,
+    streams: &Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
+    tx_ctrl: &mpsc::Sender<Vec<u8>>,
+    sid: u32,
+    rx: &Arc<StreamRxQueue>,
+    mut data: Bytes,
+    max_stream_bytes: usize,
+) -> bool {
+    loop {
+        match rx.try_push_nonblocking(data, max_stream_bytes, FRAMED_MUX_SESSION_RX_BUDGET) {
+            RxPushOutcome::Ok => return true,
+            RxPushOutcome::StreamExceeded => {
+                let removed = streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sid);
+                if let Some(removed) = removed {
+                    removed.stream_closed.store(true, Ordering::Release);
+                    removed.send_win_notify.notify_waiters();
+                }
+                send_rx_eviction_frame(proto, tx_ctrl, sid);
+                return false;
+            }
+            RxPushOutcome::SessionBudgetFull(returned) => {
+                data = returned;
+                let candidates: Vec<(u32, Arc<StreamRxQueue>)> = {
+                    let map = streams.lock().unwrap_or_else(|e| e.into_inner());
+                    map.iter()
+                        .filter(|&(&other_sid, _)| other_sid != sid)
+                        .map(|(&other_sid, e)| (other_sid, Arc::clone(&e.rx)))
+                        .collect()
+                };
+                let victim_sid = candidates
+                    .into_iter()
+                    .map(|(other_sid, other_rx)| (other_sid, other_rx.buffered_bytes()))
+                    .filter(|&(_, b)| b > 0)
+                    .max_by_key(|&(_, b)| b)
+                    .map(|(other_sid, _)| other_sid);
+                let Some(victim_sid) = victim_sid else {
+                    let removed = streams
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&sid);
+                    if let Some(removed) = removed {
+                        removed.stream_closed.store(true, Ordering::Release);
+                        removed.rx.evict_reset();
+                        removed.send_win_notify.notify_waiters();
+                    } else {
+                        rx.evict_reset();
+                    }
+                    send_rx_eviction_frame(proto, tx_ctrl, sid);
+                    return false;
+                };
+                let victim = streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&victim_sid);
+                if let Some(victim) = victim {
+                    victim.stream_closed.store(true, Ordering::Release);
+                    victim.rx.evict_reset();
+                    victim.send_win_notify.notify_waiters();
+                    send_rx_eviction_frame(proto, tx_ctrl, victim_sid);
+                }
+            }
+        }
     }
 }
 
@@ -1318,21 +1526,16 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&sid)
                     .map(|e| Arc::clone(&e.rx));
-                if let Some(rx) = rx_opt
-                    && !rx.push_nonblocking(
+                if let Some(rx) = rx_opt {
+                    let _ = deliver_rx_with_hog_eviction(
+                        MuxProtocol::Smux,
+                        streams,
+                        tx_ctrl,
+                        sid,
+                        &rx,
                         Bytes::from(payload),
                         SMUX_MAX_STREAM_BUF,
-                        FRAMED_MUX_SESSION_RX_BUDGET,
-                    )
-                {
-                    if let Some(removed) = streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&sid)
-                    {
-                        removed.stream_closed.store(true, Ordering::Release);
-                    }
-                    let _ = tx_ctrl.try_send(encode_smux_frame(SMUX_CMD_FIN, sid, &[]));
+                    );
                 }
             }
             SMUX_CMD_FIN => {
@@ -1395,26 +1598,15 @@ async fn run_yamux_reader<R: AsyncRead + Unpin>(
                         .get(&sid)
                         .map(|e| Arc::clone(&e.rx));
                     if let Some(rx) = rx_opt {
-                        if !rx.push_nonblocking(
+                        if !deliver_rx_with_hog_eviction(
+                            MuxProtocol::Yamux,
+                            streams,
+                            tx_ctrl,
+                            sid,
+                            &rx,
                             Bytes::from(payload),
                             yamux_rx_cap,
-                            FRAMED_MUX_SESSION_RX_BUDGET,
                         ) {
-                            if let Some(removed) = streams
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&sid)
-                            {
-                                removed.stream_closed.store(true, Ordering::Release);
-                                removed.send_win_notify.notify_waiters();
-                            }
-                            let _ = tx_ctrl.try_send(encode_yamux_frame(
-                                YAMUX_TYPE_WINDOW_UPDATE,
-                                YAMUX_FLAG_RST,
-                                sid,
-                                0,
-                                &[],
-                            ));
                             continue;
                         }
                     } else if (flags & (YAMUX_FLAG_FIN | YAMUX_FLAG_RST)) == 0 {
@@ -1505,10 +1697,18 @@ async fn run_yamux_reader<R: AsyncRead + Unpin>(
     }
 }
 
-type ReserveDataFut = Pin<
+type ReserveCtrlFut = Pin<
     Box<
         dyn std::future::Future<
                 Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>,
+            > + Send,
+    >,
+>;
+
+type ReserveDataFut = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<mpsc::OwnedPermit<DataTxFrame>, mpsc::error::SendError<()>>,
             > + Send,
     >,
 >;
@@ -1521,9 +1721,10 @@ struct FramedMuxStream {
     read_buf: Bytes,
     rx_unacked: u32,
     tx_ctrl: mpsc::Sender<Vec<u8>>,
-    tx_data: mpsc::Sender<Vec<u8>>,
-    tx_defer_close: mpsc::Sender<Vec<u8>>,
-    ctrl_reserve_fut: Option<ReserveDataFut>,
+    tx_data: mpsc::Sender<DataTxFrame>,
+    tx_defer_close: mpsc::Sender<DeferCloseFrame>,
+    tx_in_flight: Arc<AtomicUsize>,
+    ctrl_reserve_fut: Option<ReserveCtrlFut>,
     reserve_fut: Option<ReserveDataFut>,
     send_window: Arc<AtomicU32>,
     send_win_notify: Arc<Notify>,
@@ -1581,7 +1782,7 @@ impl FramedMuxStream {
                 Ok(p) => p,
                 Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(()),
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    let mut fut: ReserveDataFut = Box::pin(self.tx_ctrl.clone().reserve_owned());
+                    let mut fut: ReserveCtrlFut = Box::pin(self.tx_ctrl.clone().reserve_owned());
                     match fut.as_mut().poll(cx) {
                         Poll::Pending => {
                             self.ctrl_reserve_fut = Some(fut);
@@ -1609,17 +1810,37 @@ impl FramedMuxStream {
         match self.proto {
             MuxProtocol::Yamux => {
                 // If peer hasn't closed its read side yet (aborted/cancelled download or early drop),
-                // emit RST via priority control channel so `hashicorp/yamux` releases the server stream
-                // immediately instead of stalling 5 minutes on a full 256 KiB send window.
+                // emit RST so `hashicorp/yamux` releases the server stream immediately instead of
+                // stalling 5 minutes on a full 256 KiB send window. Only take the priority `tx_ctrl`
+                // fast path if THIS stream has zero DATA/FIN frames in flight; otherwise order it
+                // strictly after this stream's queued frames via `tx_data` / `tx_defer_close`.
                 if !self.rx.is_eof_or_reset() {
                     self.fin_sent = true;
-                    let _ = self.tx_ctrl.try_send(encode_yamux_frame(
+                    let rst_frame = encode_yamux_frame(
                         YAMUX_TYPE_WINDOW_UPDATE,
                         YAMUX_FLAG_RST,
                         self.sid,
                         0,
                         &[],
-                    ));
+                    );
+                    if self.tx_in_flight.load(Ordering::Acquire) == 0 {
+                        if let Err(mpsc::error::TrySendError::Full(frame)) =
+                            self.tx_ctrl.try_send(rst_frame)
+                        {
+                            let _ = self.tx_defer_close.try_send(DeferCloseFrame {
+                                frame,
+                                in_flight: Arc::clone(&self.tx_in_flight),
+                            });
+                        }
+                    } else if let Err(err) = self.tx_data.try_send(DataTxFrame {
+                        frame: rst_frame,
+                        in_flight: None,
+                    }) {
+                        let _ = self.tx_defer_close.try_send(DeferCloseFrame {
+                            frame: err.into_inner().into_frame(),
+                            in_flight: Arc::clone(&self.tx_in_flight),
+                        });
+                    }
                     return;
                 }
                 if self.fin_sent {
@@ -1628,9 +1849,15 @@ impl FramedMuxStream {
                 self.fin_sent = true;
                 let fin_frame =
                     encode_yamux_frame(YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_FIN, self.sid, 0, &[]);
-                // Never jump ahead of queued DATA frames: fall back to low-priority `tx_defer_close`.
-                if let Err(err) = self.tx_data.try_send(fin_frame) {
-                    let _ = self.tx_defer_close.try_send(err.into_inner());
+                // Never jump ahead of queued DATA frames: fall back to `tx_defer_close` gated on `tx_in_flight == 0`.
+                if let Err(err) = self.tx_data.try_send(DataTxFrame {
+                    frame: fin_frame,
+                    in_flight: None,
+                }) {
+                    let _ = self.tx_defer_close.try_send(DeferCloseFrame {
+                        frame: err.into_inner().into_frame(),
+                        in_flight: Arc::clone(&self.tx_in_flight),
+                    });
                 }
             }
             MuxProtocol::Smux => {
@@ -1639,9 +1866,15 @@ impl FramedMuxStream {
                 }
                 self.fin_sent = true;
                 let fin_frame = encode_smux_frame(SMUX_CMD_FIN, self.sid, &[]);
-                // Never jump ahead of queued SMUX_CMD_PSH frames: fall back to low-priority `tx_defer_close`.
-                if let Err(err) = self.tx_data.try_send(fin_frame) {
-                    let _ = self.tx_defer_close.try_send(err.into_inner());
+                // Never jump ahead of queued SMUX_CMD_PSH frames: fall back to `tx_defer_close` gated on `tx_in_flight == 0`.
+                if let Err(err) = self.tx_data.try_send(DataTxFrame {
+                    frame: fin_frame,
+                    in_flight: None,
+                }) {
+                    let _ = self.tx_defer_close.try_send(DeferCloseFrame {
+                        frame: err.into_inner().into_frame(),
+                        in_flight: Arc::clone(&self.tx_in_flight),
+                    });
                 }
             }
             MuxProtocol::H2Mux => {}
@@ -1659,7 +1892,7 @@ impl Drop for FramedMuxStream {
             .remove(&self.sid);
         if !self.decremented {
             self.decremented = true;
-            self.active_streams.fetch_sub(1, Ordering::Relaxed);
+            self.active_streams.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -1670,12 +1903,18 @@ impl AsyncRead for FramedMuxStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.as_mut().get_mut();
         if !this.read_buf.is_empty() {
             let n = this.read_buf.len().min(buf.remaining());
             buf.put_slice(&this.read_buf[..n]);
             this.read_buf.advance(n);
             this.maybe_send_window_update(n);
+            if this.ctrl_reserve_fut.is_some() {
+                let _ = this.poll_flush_pending_window_update(cx);
+            }
             return Poll::Ready(Ok(()));
         }
         let next_chunk = {
@@ -1691,7 +1930,7 @@ impl AsyncRead for FramedMuxStream {
                     io::ErrorKind::ConnectionReset,
                     "multiplex stream reset",
                 )))
-            } else if g.eof {
+            } else if g.eof || this.session_closed.load(Ordering::Acquire) {
                 None
             } else {
                 g.waker = Some(cx.waker().clone());
@@ -1702,8 +1941,14 @@ impl AsyncRead for FramedMuxStream {
             }
         };
         match next_chunk {
-            None => Poll::Ready(Ok(())),
-            Some(Err(e)) => Poll::Ready(Err(e)),
+            None => {
+                this.ctrl_reserve_fut = None;
+                Poll::Ready(Ok(()))
+            }
+            Some(Err(e)) => {
+                this.ctrl_reserve_fut = None;
+                Poll::Ready(Err(e))
+            }
             Some(Ok(data)) => {
                 let n = data.len().min(buf.remaining());
                 buf.put_slice(&data[..n]);
@@ -1711,6 +1956,9 @@ impl AsyncRead for FramedMuxStream {
                     this.read_buf = data.slice(n..);
                 }
                 this.maybe_send_window_update(n);
+                if this.ctrl_reserve_fut.is_some() {
+                    let _ = this.poll_flush_pending_window_update(cx);
+                }
                 Poll::Ready(Ok(()))
             }
         }
@@ -1727,11 +1975,19 @@ impl AsyncWrite for FramedMuxStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.as_mut().get_mut();
-        if this.session_closed.load(Ordering::Acquire) || this.stream_closed.load(Ordering::Acquire)
+        if this.fin_sent
+            || this.session_closed.load(Ordering::Acquire)
+            || this.stream_closed.load(Ordering::Acquire)
         {
+            this.reserve_fut = None;
+            this.win_wait = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "multiplex session closed",
+                if this.fin_sent {
+                    "multiplex stream write half closed"
+                } else {
+                    "multiplex session closed"
+                },
             )));
         }
 
@@ -1845,7 +2101,11 @@ impl AsyncWrite for FramedMuxStream {
             }
             MuxProtocol::H2Mux => unreachable!(),
         };
-        permit.send(frame);
+        this.tx_in_flight.fetch_add(1, Ordering::AcqRel);
+        permit.send(DataTxFrame {
+            frame,
+            in_flight: Some(Arc::clone(&this.tx_in_flight)),
+        });
         Poll::Ready(Ok(n))
     }
 
@@ -1858,13 +2118,19 @@ impl AsyncWrite for FramedMuxStream {
         // Upstream `smux` (`sagernet/smux`) does NOT support TCP half-close: `cmdFIN` aborts
         // server writes with EOF (`sing-mux/client.go:103-107`). Full close sends `cmdFIN` on Drop.
         if this.proto == MuxProtocol::Smux {
+            this.reserve_fut = None;
+            this.win_wait = None;
             return Poll::Ready(Ok(()));
         }
         if this.fin_sent {
+            this.reserve_fut = None;
+            this.win_wait = None;
             return Poll::Ready(Ok(()));
         }
         if this.session_closed.load(Ordering::Acquire) || this.stream_closed.load(Ordering::Acquire)
         {
+            this.reserve_fut = None;
+            this.win_wait = None;
             this.fin_sent = true;
             return Poll::Ready(Ok(()));
         }
@@ -1905,7 +2171,11 @@ impl AsyncWrite for FramedMuxStream {
             }
         };
         let frame = encode_yamux_frame(YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_FIN, this.sid, 0, &[]);
-        permit.send(frame);
+        this.tx_in_flight.fetch_add(1, Ordering::AcqRel);
+        permit.send(DataTxFrame {
+            frame,
+            in_flight: Some(Arc::clone(&this.tx_in_flight)),
+        });
         this.fin_sent = true;
         Poll::Ready(Ok(()))
     }
@@ -2049,9 +2319,43 @@ impl AsyncWrite for SingMuxTcpStream {
 
 // ---- `sing-mux` UDP PacketStream (single-target or PacketAddr multi-target) ----
 
+struct CancelSafeUdpWriter {
+    wr: tokio::io::WriteHalf<ProxyStream>,
+    pending: Bytes,
+    pos: usize,
+}
+
+impl CancelSafeUdpWriter {
+    fn new(wr: tokio::io::WriteHalf<ProxyStream>) -> Self {
+        Self {
+            wr,
+            pending: Bytes::new(),
+            pos: 0,
+        }
+    }
+
+    async fn flush_pending(&mut self) -> io::Result<()> {
+        while self.pos < self.pending.len() {
+            let n = self.wr.write(&self.pending[self.pos..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sing-mux UDP writer returned 0 bytes",
+                ));
+            }
+            self.pos += n;
+        }
+        if !self.pending.is_empty() {
+            self.pending = Bytes::new();
+            self.pos = 0;
+        }
+        Ok(())
+    }
+}
+
 struct SingMuxUdpStream {
     rd: Mutex<crate::replay::ReplayReader<tokio::io::ReadHalf<ProxyStream>>>,
-    wr: Mutex<tokio::io::WriteHalf<ProxyStream>>,
+    wr: Mutex<CancelSafeUdpWriter>,
     resp_checked: AtomicBool,
     packet_addr: bool,
     fixed_target: TargetAddr,
@@ -2081,8 +2385,11 @@ impl PacketStream for SingMuxUdpStream {
             pkt.extend_from_slice(data);
 
             let mut wr = self.wr.lock().await;
-            wr.write_all(&pkt).await?;
-            wr.flush().await?;
+            wr.flush_pending().await?;
+            wr.pending = pkt.freeze();
+            wr.pos = 0;
+            wr.flush_pending().await?;
+            wr.wr.flush().await?;
             Ok(data.len())
         })
     }
@@ -2130,10 +2437,12 @@ enum MuxSessionKind {
 }
 
 impl MuxSessionKind {
-    fn is_closed(&self) -> bool {
+    fn is_usable(&self) -> bool {
         match self {
-            Self::H2(h) => h.closed.load(Ordering::Acquire),
-            Self::Framed(f) => f.closed.load(Ordering::Acquire),
+            Self::H2(h) => !h.closed.load(Ordering::Acquire),
+            Self::Framed(f) => {
+                !f.closed.load(Ordering::Acquire) && f.next_sid.load(Ordering::Acquire) != 0
+            }
         }
     }
 
@@ -2148,8 +2457,8 @@ impl MuxSessionKind {
 
     fn active_streams(&self) -> usize {
         match self {
-            Self::H2(h) => h.active_streams.load(Ordering::Relaxed),
-            Self::Framed(f) => f.active_streams.load(Ordering::Relaxed),
+            Self::H2(h) => h.active_streams.load(Ordering::Acquire),
+            Self::Framed(f) => f.active_streams.load(Ordering::Acquire),
         }
     }
 
@@ -2192,9 +2501,8 @@ impl MuxPool {
     }
 
     async fn evict_session(&self, sess: &Arc<MuxSessionKind>) {
-        sess.close();
         let mut guard = self.sessions.lock().await;
-        guard.retain(|e| !Arc::ptr_eq(&e.sess, sess) && !e.sess.is_closed());
+        guard.retain(|e| !Arc::ptr_eq(&e.sess, sess) && e.sess.is_usable());
     }
 
     async fn acquire_session<F, Fut>(
@@ -2211,7 +2519,7 @@ impl MuxPool {
             let mut guard = self.sessions.lock().await;
             // Dropping stale-epoch entries from the pool releases the pool's Arc so truly idle
             // sessions close via Drop without prematurely closing a session between acquire and open.
-            guard.retain(|e| !e.sess.is_closed() && e.epoch == dial_epoch);
+            guard.retain(|e| e.sess.is_usable() && e.epoch == dial_epoch);
             if let Some(best) = guard.iter().min_by_key(|e| e.sess.active_streams()) {
                 let active = best.sess.active_streams();
                 let at_conn_cap =
@@ -2256,7 +2564,7 @@ impl MuxPool {
 
         let mut guard = self.sessions.lock().await;
         let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-        guard.retain(|e| !e.sess.is_closed() && e.epoch == cur_epoch);
+        guard.retain(|e| e.sess.is_usable() && e.epoch == cur_epoch);
         if cur_epoch != dial_epoch {
             return Ok((sess, false));
         }
@@ -2354,7 +2662,7 @@ impl MuxPool {
                     let (rd, wr) = tokio::io::split(raw);
                     return Ok(Box::new(SingMuxUdpStream {
                         rd: Mutex::new(crate::replay::ReplayReader::new(rd)),
-                        wr: Mutex::new(wr),
+                        wr: Mutex::new(CancelSafeUdpWriter::new(wr)),
                         resp_checked: AtomicBool::new(false),
                         packet_addr,
                         fixed_target: target.clone(),
@@ -2838,7 +3146,7 @@ mod tests {
         let fixed = TargetAddr::from_host_port("1.1.1.1", 53);
         let udp = SingMuxUdpStream {
             rd: tokio::sync::Mutex::new(crate::replay::ReplayReader::new(rd)),
-            wr: tokio::sync::Mutex::new(wr),
+            wr: tokio::sync::Mutex::new(CancelSafeUdpWriter::new(wr)),
             resp_checked: AtomicBool::new(false),
             packet_addr: false,
             fixed_target: fixed.clone(),
@@ -2872,13 +3180,23 @@ mod tests {
         let session_bytes = Arc::new(AtomicUsize::new(0));
         let q1 = StreamRxQueue::new(Arc::clone(&session_bytes));
         let q2 = StreamRxQueue::new(Arc::clone(&session_bytes));
-        assert!(q1.push_nonblocking(Bytes::from(vec![1u8; 64]), 128, 100));
+        assert!(matches!(
+            q1.try_push_nonblocking(Bytes::from(vec![1u8; 64]), 128, 100),
+            RxPushOutcome::Ok
+        ));
         assert_eq!(session_bytes.load(Ordering::Acquire), 64);
-        // Second stream pushing 40 bytes exceeds shared 100-byte session cap -> rejected & reset.
-        assert!(!q2.push_nonblocking(Bytes::from(vec![2u8; 40]), 128, 100));
+        // Second stream pushing 40 bytes exceeds shared 100-byte session cap -> reports SessionBudgetFull
+        // without resetting innocent q2 so caller can evict hogging sibling q1.
+        assert!(matches!(
+            q2.try_push_nonblocking(Bytes::from(vec![2u8; 40]), 128, 100),
+            RxPushOutcome::SessionBudgetFull(_)
+        ));
         assert_eq!(session_bytes.load(Ordering::Acquire), 64);
         // Overflowing q1 (64 + 80 > 128) must immediately release q1's 64 bytes so siblings aren't starved.
-        assert!(!q1.push_nonblocking(Bytes::from(vec![1u8; 80]), 128, 100));
+        assert!(matches!(
+            q1.try_push_nonblocking(Bytes::from(vec![1u8; 80]), 128, 100),
+            RxPushOutcome::StreamExceeded
+        ));
         assert_eq!(session_bytes.load(Ordering::Acquire), 0);
         // Subsequent clear_and_release / Drop on already-released q1 must not underflow.
         q1.clear_and_release();

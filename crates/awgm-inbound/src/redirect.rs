@@ -38,7 +38,10 @@ pub(crate) fn bind_redirect_listener(cfg: &InboundConfig) -> Result<(SocketAddr,
         .with_context(|| format!("set_nonblocking redirect inbound '{}'", cfg.tag))?;
     let listener = TcpListener::from_std(std_listener)
         .with_context(|| format!("register redirect inbound '{}' in tokio", cfg.tag))?;
-    Ok((bind_addr, listener))
+    let actual_addr = listener
+        .local_addr()
+        .with_context(|| format!("query local_addr for redirect inbound '{}'", cfg.tag))?;
+    Ok((actual_addr, listener))
 }
 
 pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {

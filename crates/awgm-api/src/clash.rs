@@ -34,6 +34,13 @@ const MAX_API_BODY_BYTES: usize = 65_536;
 const MAX_SCOUT_API_BODY_BYTES: usize = 512 * 1024;
 const MAX_WS_CLIENT_FRAME_BYTES: usize = 65_536;
 const MAX_CONCURRENT_API_CONNS: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_DELAY_PROBES: usize = 8;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_CONCURRENT_DELAY_PROBES: usize = 16;
+#[cfg(feature = "scout")]
+const MAX_CONCURRENT_SCOUT_STARTS: usize = 2;
+const MAX_CHUNK_RAW_BUF: usize = 16_384;
 const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_LOGS_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -63,6 +70,9 @@ pub struct ClashApiState {
     pub(crate) scout: Arc<ScoutController>,
     #[cfg(feature = "proton")]
     pub(crate) proton: Arc<ProtonController>,
+    delay_probe_sem: Arc<Semaphore>,
+    #[cfg(feature = "scout")]
+    scout_start_sem: Arc<Semaphore>,
 }
 
 impl ClashApiState {
@@ -87,6 +97,9 @@ impl ClashApiState {
             scout: Arc::new(ScoutController::new()),
             #[cfg(feature = "proton")]
             proton: Arc::new(ProtonController::new()),
+            delay_probe_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DELAY_PROBES)),
+            #[cfg(feature = "scout")]
+            scout_start_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOUT_STARTS)),
         }
     }
 }
@@ -123,12 +136,23 @@ impl ClashApiServer {
         log::info!("Clash API listening on http://{}", self.listen_addr);
 
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
-        const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+        const RESP_503_CORS: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
             Content-Type: application/json; charset=utf-8\r\n\
             Access-Control-Allow-Origin: *\r\n\
             Content-Length: 49\r\n\
             Connection: close\r\n\r\n\
             {\"message\":\"too many concurrent API connections\"}";
+        const RESP_503_NO_CORS: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+            Content-Type: application/json; charset=utf-8\r\n\
+            Vary: Origin\r\n\
+            Content-Length: 49\r\n\
+            Connection: close\r\n\r\n\
+            {\"message\":\"too many concurrent API connections\"}";
+        let resp_503 = if self.state.secret.as_deref().is_some_and(|s| !s.is_empty()) {
+            RESP_503_CORS
+        } else {
+            RESP_503_NO_CORS
+        };
         loop {
             let (stream, _peer) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -147,7 +171,7 @@ impl ClashApiServer {
             enable_api_keepalive(&stream);
             let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                 // Non-blocking best-effort 503 so slow peers can never stall the accept loop.
-                let _ = stream.try_write(RESP_503);
+                let _ = stream.try_write(resp_503);
                 continue;
             };
             let st = Arc::clone(&self.state);
@@ -375,10 +399,10 @@ async fn read_chunked_body(
     max_body: usize,
     deadline: tokio::time::Instant,
 ) -> std::result::Result<ZeroizingBuf, ChunkReadError> {
-    let max_raw = max_body.saturating_add(65_536);
+    let max_raw = MAX_CHUNK_RAW_BUF.max(raw.len());
     let max_total_raw = max_body.saturating_mul(2).saturating_add(65_536);
     let mut total_raw = raw.len();
-    if raw.len() > max_raw || total_raw > max_total_raw {
+    if total_raw > max_total_raw {
         return Err(ChunkReadError::TooLarge);
     }
     let mut out = ZeroizingBuf::with_capacity(4096);
@@ -386,6 +410,10 @@ async fn read_chunked_body(
     let mut pos = 0usize;
 
     loop {
+        if pos > 0 {
+            raw.consume_prefix(pos);
+            pos = 0;
+        }
         // Locate chunk-size line ending in CRLF with O(N) rolling scan and strict line cap.
         let mut scan_off = 0usize;
         let line_end = loop {
@@ -413,9 +441,17 @@ async fn read_chunked_body(
             )
             .await?;
         };
-        let size_line = std::str::from_utf8(&raw.as_slice()[pos..line_end])
-            .map_err(|_| ChunkReadError::Malformed)?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let raw_line = &raw.as_slice()[pos..line_end];
+        if raw_line
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(ChunkReadError::Malformed);
+        }
+        let size_line = std::str::from_utf8(raw_line).map_err(|_| ChunkReadError::Malformed)?;
+        let size_part = size_line.split(';').next().unwrap_or("");
+        // RFC 9112 §7.1: chunk-size has no leading whitespace; allow only trailing HTTP BWS before ';'.
+        let size_hex = size_part.trim_end_matches([' ', '\t']);
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ChunkReadError::Malformed);
         }
@@ -462,8 +498,35 @@ async fn read_chunked_body(
             }
         }
 
-        // Ensure `chunk_len + 2` (data + trailing CRLF) are available.
-        while raw.len() - pos < chunk_len + 2 {
+        // Stream chunk payload directly into `out` so `raw` stays bounded to `<= MAX_CHUNK_RAW_BUF`
+        // (eliminating 2x-3x double-buffering on large `/v1/scout/start` requests).
+        let mut remaining = chunk_len;
+        let avail = raw.len() - pos;
+        if avail > 0 {
+            let take = avail.min(remaining);
+            out.push_slice(&raw.as_slice()[pos..pos + take]);
+            pos += take;
+            remaining -= take;
+        }
+        if pos > 0 {
+            raw.consume_prefix(pos);
+            pos = 0;
+        }
+        while remaining > 0 {
+            let want = remaining.min(tmp.len());
+            let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp[..want])).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return Err(ChunkReadError::Closed),
+            };
+            total_raw = total_raw.saturating_add(n);
+            if total_raw > max_total_raw {
+                return Err(ChunkReadError::TooLarge);
+            }
+            out.push_slice(&tmp[..n]);
+            remaining -= n;
+        }
+        // Verify trailing CRLF after chunk data.
+        while raw.len() - pos < 2 {
             read_more_chunked(
                 stream,
                 &mut raw,
@@ -476,15 +539,10 @@ async fn read_chunked_body(
             )
             .await?;
         }
-        if &raw.as_slice()[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+        if &raw.as_slice()[pos..pos + 2] != b"\r\n" {
             return Err(ChunkReadError::Malformed);
         }
-        out.push_slice(&raw.as_slice()[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
-        if pos >= 4096 {
-            raw.consume_prefix(pos);
-            pos = 0;
-        }
+        pos += 2;
     }
 }
 
@@ -517,7 +575,139 @@ fn trim_http_ows(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
+fn is_valid_dns_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Extracts the normalized lowercase host from an HTTP `Host` / authority string (`host[:port]`
+/// or `[ipv6][:port]`), rejecting control/whitespace/userinfo/path characters and invalid ports.
+/// IPv6 and IPv4 literals are canonicalized (`IpAddr::to_string()`), and DNS names allow at most
+/// one optional trailing FQDN dot with strict RFC 1035/1123 label validation.
+fn extract_authority_host(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'%')
+        })
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let ip_str = &rest[..end];
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || !port_str.parse::<u16>().is_ok_and(|p| p != 0)
+            {
+                return None;
+            }
+        }
+        let ip = ip_str.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(ip.to_string());
+    }
+    let host_part = if let Some((h, port_str)) = raw.rsplit_once(':') {
+        if h.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || !port_str.parse::<u16>().is_ok_and(|p| p != 0)
+        {
+            return None;
+        }
+        h
+    } else {
+        raw
+    };
+    if host_part.contains(['[', ']']) {
+        return None;
+    }
+    if let Ok(ip4) = host_part.parse::<std::net::Ipv4Addr>() {
+        return Some(ip4.to_string());
+    }
+    let had_trailing_dot = host_part.ends_with('.');
+    let clean = host_part.strip_suffix('.').unwrap_or(host_part);
+    if had_trailing_dot && clean.parse::<std::net::Ipv4Addr>().is_ok() {
+        return None;
+    }
+    if !is_valid_dns_hostname(clean) {
+        return None;
+    }
+    Some(clean.to_ascii_lowercase())
+}
+
+/// Extracts the normalized host from an HTTP `Origin` header (`http(s)://host[:port]`).
+/// Rejects `null`, non-http/https schemes, paths, queries, fragments, and userinfo.
+fn extract_origin_host(origin: &str) -> Option<String> {
+    let authority = if let Some(prefix) = origin.as_bytes().get(..7)
+        && prefix.eq_ignore_ascii_case(b"http://")
+    {
+        &origin[7..]
+    } else if let Some(prefix) = origin.as_bytes().get(..8)
+        && prefix.eq_ignore_ascii_case(b"https://")
+    {
+        &origin[8..]
+    } else {
+        return None;
+    };
+    extract_authority_host(authority)
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    (host == "localhost" || host.ends_with(".localhost")) && is_valid_dns_hostname(host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    is_localhost_name(host)
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_local_or_ip_host(host: &str) -> bool {
+    is_localhost_name(host) || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+#[derive(Clone, Copy)]
+enum CorsPolicy<'a> {
+    Wildcard,
+    Reflect(&'a str),
+    VaryOnly,
+}
+
+fn format_cors_headers(cors: CorsPolicy<'_>) -> String {
+    match cors {
+        CorsPolicy::Wildcard => "Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n"
+            .to_string(),
+        CorsPolicy::Reflect(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n"
+        ),
+        CorsPolicy::VaryOnly => "Vary: Origin\r\n".to_string(),
+    }
+}
+
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
+    let has_secret = state.secret.as_deref().is_some_and(|s| !s.is_empty());
+    let early_cors = if has_secret {
+        CorsPolicy::Wildcard
+    } else {
+        CorsPolicy::VaryOnly
+    };
     let mut buf = ZeroizingBuf::with_capacity(4096);
     let header_deadline = tokio::time::Instant::now() + API_READ_TIMEOUT;
     let mut hdr_tmp = Zeroizing::new([0u8; 2048]);
@@ -535,6 +725,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 431,
                 "Request Header Fields Too Large",
                 r#"{"message":"headers too large"}"#,
+                early_cors,
             )
             .await?;
             return Ok(());
@@ -558,6 +749,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             431,
             "Request Header Fields Too Large",
             r#"{"message":"headers too large"}"#,
+            early_cors,
         )
         .await?;
         return Ok(());
@@ -595,6 +787,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let mut te_chunked = false;
             let mut te_unsupported = false;
             let mut host_count: usize = 0;
+            let mut host_header: Option<String> = None;
+            let mut origin_count: usize = 0;
+            let mut origin_header: Option<String> = None;
+            let mut sec_fetch_cross_site = false;
             let mut auth_header: Option<Zeroizing<String>> = None;
             let mut awgm_token_header: Option<Zeroizing<String>> = None;
             let mut last_event_id: Option<u64> = None;
@@ -650,6 +846,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     }
                 } else if k.eq_ignore_ascii_case("host") {
                     host_count += 1;
+                    host_header = Some(val.to_string());
+                } else if k.eq_ignore_ascii_case("origin") {
+                    origin_count += 1;
+                    origin_header = Some(val.to_string());
+                } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                    if val.eq_ignore_ascii_case("cross-site") {
+                        sec_fetch_cross_site = true;
+                    }
                 } else if k.eq_ignore_ascii_case("authorization") {
                     auth_header = Some(Zeroizing::new(val.to_string()));
                 } else if k.eq_ignore_ascii_case("x-awgm-token") {
@@ -696,6 +900,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 bad_content_len,
                 te_chunked,
                 te_unsupported,
+                host_header,
+                origin_count,
+                origin_header,
+                sec_fetch_cross_site,
                 auth_header,
                 awgm_token_header,
                 last_event_id,
@@ -717,6 +925,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         bad_content_len,
         te_chunked,
         te_unsupported,
+        host_header,
+        origin_count,
+        origin_header,
+        sec_fetch_cross_site,
         auth_header,
         awgm_token_header,
         last_event_id,
@@ -732,6 +944,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             400,
             "Bad Request",
             r#"{"message":"malformed HTTP request"}"#,
+            early_cors,
         )
         .await?;
         return Ok(());
@@ -753,6 +966,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             400,
             "Bad Request",
             r#"{"message":"invalid Content-Length or Transfer-Encoding"}"#,
+            early_cors,
         )
         .await?;
         return Ok(());
@@ -767,17 +981,103 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             501,
             "Not Implemented",
             r#"{"message":"unsupported Transfer-Encoding"}"#,
+            early_cors,
         )
         .await?;
         return Ok(());
     }
+
+    // When no API secret is configured, defend against DNS rebinding, cross-origin CSRF,
+    // cross-site no-cors GET requests (`Sec-Fetch-Site: cross-site`), and Cross-Site WebSocket
+    // Hijacking (CSWSH) by rejecting external Host/Origin/Fetch-Metadata headers and omitting
+    // wildcard `Access-Control-Allow-Origin: *`.
+    let cors_origin: CorsPolicy<'_> = if has_secret {
+        CorsPolicy::Wildcard
+    } else {
+        let req_host = match host_header.as_deref() {
+            Some(h) => match extract_authority_host(h) {
+                Some(host) if is_local_or_ip_host(&host) => Some(host),
+                _ => {
+                    drop(auth_header);
+                    drop(awgm_token_header);
+                    drop(query_token);
+                    drop(buf);
+                    write_json(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        r#"{"message":"forbidden Host header"}"#,
+                        CorsPolicy::VaryOnly,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        if origin_count > 1 {
+            drop(auth_header);
+            drop(awgm_token_header);
+            drop(query_token);
+            drop(buf);
+            write_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                r#"{"message":"forbidden Origin header"}"#,
+                CorsPolicy::VaryOnly,
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some(orig) = origin_header.as_deref() {
+            let allowed = extract_origin_host(orig).is_some_and(|orig_host| {
+                req_host.as_deref() == Some(orig_host.as_str())
+                    || (is_loopback_host(&orig_host)
+                        && req_host.as_deref().is_none_or(is_loopback_host))
+            });
+            if !allowed {
+                drop(auth_header);
+                drop(awgm_token_header);
+                drop(query_token);
+                drop(buf);
+                write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    r#"{"message":"cross-origin request forbidden without API secret"}"#,
+                    CorsPolicy::VaryOnly,
+                )
+                .await?;
+                return Ok(());
+            }
+            CorsPolicy::Reflect(orig)
+        } else {
+            if sec_fetch_cross_site {
+                drop(auth_header);
+                drop(awgm_token_header);
+                drop(query_token);
+                drop(buf);
+                write_json(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    r#"{"message":"cross-site request forbidden without API secret"}"#,
+                    CorsPolicy::VaryOnly,
+                )
+                .await?;
+                return Ok(());
+            }
+            CorsPolicy::VaryOnly
+        }
+    };
 
     if method_owned.eq_ignore_ascii_case("OPTIONS") {
         drop(auth_header);
         drop(awgm_token_header);
         drop(query_token);
         drop(buf);
-        write_empty(&mut stream, 204, "No Content").await?;
+        write_empty(&mut stream, 204, "No Content", cors_origin).await?;
         return Ok(());
     }
 
@@ -799,6 +1099,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             401,
             "Unauthorized",
             r#"{"message":"Unauthorized"}"#,
+            cors_origin,
         )
         .await?;
         return Ok(());
@@ -820,6 +1121,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 400,
                 "Bad Request",
                 r#"{"message":"WebSocket upgrade request must not carry a body"}"#,
+                cors_origin,
             )
             .await?;
             return Ok(());
@@ -827,11 +1129,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         if ws_version.as_deref() != Some("13") {
             drop(buf);
             let body = r#"{"message":"Sec-WebSocket-Version 13 required"}"#;
+            let cors_hdrs = format_cors_headers(cors_origin);
             let resp = format!(
                 "HTTP/1.1 426 Upgrade Required\r\n\
                  Sec-WebSocket-Version: 13\r\n\
                  Content-Type: application/json; charset=utf-8\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
+                 {cors_hdrs}\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\r\n{}",
                 body.len(),
@@ -847,8 +1150,39 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         let leftover = buf.as_slice()[header_end + 4..].to_vec();
         drop(buf);
         let key = ws_key.unwrap_or_default();
-        return handle_ws_route(stream, &key, leftover, &path_owned, &query, state).await;
+        return handle_ws_route(
+            stream,
+            &key,
+            leftover,
+            &path_owned,
+            &query,
+            state,
+            cors_origin,
+        )
+        .await;
     }
+
+    // Gate 512 KiB `/v1/scout/start` bodies before buffering or DOM-parsing to prevent OOM on 64 MiB routers.
+    #[cfg(feature = "scout")]
+    let _scout_start_permit = if method_owned == "POST" && path_owned == "/v1/scout/start" {
+        match Arc::clone(&state.scout_start_sem).try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                drop(buf);
+                write_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    r#"{"message":"too many concurrent scout start requests"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     #[cfg(feature = "scout")]
     let max_body = if method_owned == "POST" && path_owned == "/v1/scout/start" {
@@ -867,7 +1201,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             "message": format!("request body exceeds {} KiB limit", max_body / 1024)
         })
         .to_string();
-        write_json(&mut stream, 413, "Payload Too Large", &msg).await?;
+        write_json(&mut stream, 413, "Payload Too Large", &msg, cors_origin).await?;
         return Ok(());
     }
 
@@ -882,7 +1216,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     "message": format!("request body exceeds {} KiB limit", max_body / 1024)
                 })
                 .to_string();
-                write_json(&mut stream, 413, "Payload Too Large", &msg).await?;
+                write_json(&mut stream, 413, "Payload Too Large", &msg, cors_origin).await?;
                 return Ok(());
             }
             Err(ChunkReadError::Malformed) => {
@@ -891,6 +1225,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     400,
                     "Bad Request",
                     r#"{"message":"malformed chunked request body"}"#,
+                    cors_origin,
                 )
                 .await?;
                 return Ok(());
@@ -934,6 +1269,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 404,
                 "Not Found",
                 r#"{"message":"Proxy not found"}"#,
+                cors_origin,
             )
             .await?;
             return Ok(());
@@ -944,26 +1280,56 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             .unwrap_or("http://www.gstatic.com/generate_204");
         if let Err(e) = awgm_outbound::validate_public_probe_url(url) {
             let payload = serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+            write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
             return Ok(());
         }
         let timeout_ms = query
             .get("timeout")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5000);
-        match state
-            .outbounds
-            .test_public_delay(&name, url, timeout_ms)
-            .await
-        {
-            Ok(delay) => {
-                let payload = serde_json::to_string(&serde_json::json!({ "delay": delay }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
+        let clamped_ms = timeout_ms.clamp(100, 60_000);
+        let delay_fut = tokio::time::timeout(Duration::from_millis(clamped_ms), async {
+            let Ok(_permit) = Arc::clone(&state.delay_probe_sem).acquire_owned().await else {
+                bail!("delay probe semaphore closed");
+            };
+            state
+                .outbounds
+                .test_public_delay(&name, url, clamped_ms)
+                .await
+        });
+        tokio::pin!(delay_fut);
+        let mut eof_buf = [0u8; 16];
+        let mut watch_eof = true;
+        let delay_res = loop {
+            tokio::select! {
+                res = &mut delay_fut => break res,
+                r = stream.read(&mut eof_buf), if watch_eof => {
+                    match r {
+                        Ok(0) | Err(_) => return Ok(()),
+                        Ok(_) => watch_eof = false,
+                    }
+                }
             }
-            Err(e) => {
+        };
+        match delay_res {
+            Ok(Ok(delay)) => {
+                let payload = serde_json::to_string(&serde_json::json!({ "delay": delay }))?;
+                write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
+            }
+            Ok(Err(e)) => {
                 let payload =
                     serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                write_json(&mut stream, 504, "Gateway Timeout", &payload).await?;
+                write_json(&mut stream, 504, "Gateway Timeout", &payload, cors_origin).await?;
+            }
+            Err(_) => {
+                write_json(
+                    &mut stream,
+                    504,
+                    "Gateway Timeout",
+                    r#"{"message":"delay probe timed out"}"#,
+                    cors_origin,
+                )
+                .await?;
             }
         }
         return Ok(());
@@ -979,6 +1345,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 404,
                 "Not Found",
                 r#"{"message":"Group not found"}"#,
+                cors_origin,
             )
             .await?;
             return Ok(());
@@ -989,6 +1356,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 400,
                 "Bad Request",
                 r#"{"message":"Proxy is not a group"}"#,
+                cors_origin,
             )
             .await?;
             return Ok(());
@@ -999,21 +1367,23 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string());
         if let Err(e) = awgm_outbound::validate_public_probe_url(&url) {
             let payload = serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+            write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
             return Ok(());
         }
         let timeout_ms = query
             .get("timeout")
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(5000);
-        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        const MAX_PER_GROUP_IN_FLIGHT: usize = 8;
+        let mut pending = members.into_iter();
         let mut join_set = tokio::task::JoinSet::new();
-        for member in members {
+        let spawn_next = |join_set: &mut tokio::task::JoinSet<(String, Option<u32>)>,
+                          member: String| {
             let outbounds = Arc::clone(&state.outbounds);
-            let sem_c = Arc::clone(&sem);
+            let global_sem = Arc::clone(&state.delay_probe_sem);
             let url_c = url.clone();
             join_set.spawn(async move {
-                let Ok(_permit) = sem_c.acquire_owned().await else {
+                let Ok(_permit) = global_sem.acquire_owned().await else {
                     return (member, None);
                 };
                 let res = outbounds
@@ -1022,6 +1392,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     .ok();
                 (member, res)
             });
+        };
+        for _ in 0..MAX_PER_GROUP_IN_FLIGHT {
+            let Some(member) = pending.next() else {
+                break;
+            };
+            spawn_next(&mut join_set, member);
         }
         let mut results = std::collections::BTreeMap::new();
         let outer_deadline = tokio::time::Instant::now()
@@ -1036,8 +1412,15 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     match joined {
                         Some(Ok((member, Some(delay)))) => {
                             results.insert(member, delay);
+                            if let Some(next_member) = pending.next() {
+                                spawn_next(&mut join_set, next_member);
+                            }
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            if let Some(next_member) = pending.next() {
+                                spawn_next(&mut join_set, next_member);
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1066,11 +1449,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 504,
                 "Gateway Timeout",
                 r#"{"message":"all group members timed out"}"#,
+                cors_origin,
             )
             .await?;
         } else {
             let payload = serde_json::to_string(&results)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         return Ok(());
     }
@@ -1089,6 +1473,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                         404,
                         "Not Found",
                         r#"{"message":"outbound not found"}"#,
+                        cors_origin,
                     )
                     .await?;
                     return Ok(());
@@ -1098,20 +1483,20 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 match swap_res {
                     Ok(res) => {
                         let payload = serde_json::to_string(&res)?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
+                        write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     }
                     Err(e) => {
                         let payload = serde_json::to_string(
                             &serde_json::json!({ "message": e.to_string() }),
                         )?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                        write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     }
                 }
             }
             Err(e) => {
                 let payload =
                     serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
             }
         }
         return Ok(());
@@ -1122,7 +1507,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let autolist = state.router.autolist();
             let snap = handle_get_autolist(&autolist);
             let payload = serde_json::to_string(&snap)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             return Ok(());
         }
         ("POST", "/v1/autolist/add") => {
@@ -1132,11 +1517,11 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             match res {
                 Ok(added) => {
                     let payload = serde_json::to_string(&added)?;
-                    write_json(&mut stream, 200, "OK", &payload).await?;
+                    write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                 }
                 Err(msg) => {
                     let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                 }
             }
             return Ok(());
@@ -1145,7 +1530,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let autolist = state.router.autolist();
             let resp = handle_clear_autolist(&autolist);
             let payload = serde_json::to_string(&resp)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             return Ok(());
         }
         ("DELETE", p) if p.starts_with("/v1/autolist/") => {
@@ -1154,16 +1539,16 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 match handle_delete_autolist(&autolist, &target) {
                     Ok((200, resp)) => {
                         let payload = serde_json::to_string(&resp)?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
+                        write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     }
                     Ok((_, resp)) => {
                         let payload = serde_json::to_string(&resp)?;
-                        write_json(&mut stream, 404, "Not Found", &payload).await?;
+                        write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                     }
                     Err(msg) => {
                         let payload =
                             serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                        write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     }
                 }
                 return Ok(());
@@ -1186,19 +1571,19 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                         map.insert(tag.to_string(), snap);
                         let payload =
                             serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
+                        write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     }
                     None => {
                         let payload = serde_json::to_string(&serde_json::json!({
                             "message": format!("desync outbound '{tag}' not found")
                         }))?;
-                        write_json(&mut stream, 404, "Not Found", &payload).await?;
+                        write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                     }
                 }
             } else {
                 let map = state.outbounds.desync_status_map();
                 let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
+                write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             }
             return Ok(());
         }
@@ -1212,7 +1597,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     let payload = serde_json::to_string(&serde_json::json!({
                         "message": format!("desync outbound '{tag}' not found")
                     }))?;
-                    write_json(&mut stream, 404, "Not Found", &payload).await?;
+                    write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                     return Ok(());
                 }
                 let outbounds = Arc::clone(&state.outbounds);
@@ -1225,7 +1610,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 if let Err(e) = clear_res {
                     let payload =
                         serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     return Ok(());
                 }
                 let mut map = serde_json::Map::new();
@@ -1233,7 +1618,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     map.insert(tag.to_string(), snap);
                 }
                 let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
+                write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             } else {
                 let outbounds = Arc::clone(&state.outbounds);
                 let clear_res =
@@ -1243,19 +1628,19 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 if let Err(e) = clear_res {
                     let payload =
                         serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     return Ok(());
                 }
                 let map = state.outbounds.desync_status_map();
                 let payload = serde_json::to_string(&serde_json::json!({ "outbounds": map }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
+                write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             }
             return Ok(());
         }
         ("GET", "/v1/desync/status") => {
             let items = state.outbounds.desync_status_all();
             let payload = serde_json::to_string(&serde_json::json!({ "outbounds": items }))?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             return Ok(());
         }
         ("GET", p) if p.starts_with("/v1/desync/") => {
@@ -1263,13 +1648,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 match state.outbounds.desync_status(&tag) {
                     Some(snap) => {
                         let payload = serde_json::to_string(&snap)?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
+                        write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     }
                     None => {
                         let payload = serde_json::to_string(
                             &serde_json::json!({ "message": format!("desync outbound '{tag}' not found") }),
                         )?;
-                        write_json(&mut stream, 404, "Not Found", &payload).await?;
+                        write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                     }
                 }
                 return Ok(());
@@ -1285,13 +1670,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     let payload = serde_json::to_string(
                         &serde_json::json!({ "ok": true, "cleared": cleared }),
                     )?;
-                    write_json(&mut stream, 200, "OK", &payload).await?;
+                    write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     return Ok(());
                 }
                 Err(e) => {
                     let payload =
                         serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     return Ok(());
                 }
             }
@@ -1302,7 +1687,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     let payload = serde_json::to_string(
                         &serde_json::json!({ "message": format!("outbound '{tag}' not found") }),
                     )?;
-                    write_json(&mut stream, 404, "Not Found", &payload).await?;
+                    write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                     return Ok(());
                 }
                 let outbounds = Arc::clone(&state.outbounds);
@@ -1317,13 +1702,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                         let payload = serde_json::to_string(
                             &serde_json::json!({ "ok": true, "tag": tag, "cleared": cleared }),
                         )?;
-                        write_json(&mut stream, 200, "OK", &payload).await?;
+                        write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
                     }
                     Err(e) => {
                         let payload = serde_json::to_string(
                             &serde_json::json!({ "message": e.to_string() }),
                         )?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                        write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                     }
                 }
                 return Ok(());
@@ -1345,19 +1730,19 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             match res {
                 Ok(started) => {
                     let payload = serde_json::to_string(&started)?;
-                    write_json(&mut stream, 202, "Accepted", &payload).await?;
+                    write_json(&mut stream, 202, "Accepted", &payload, cors_origin).await?;
                 }
                 Err((404, msg)) => {
                     let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 404, "Not Found", &payload).await?;
+                    write_json(&mut stream, 404, "Not Found", &payload, cors_origin).await?;
                 }
                 Err((409, msg)) => {
                     let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 409, "Conflict", &payload).await?;
+                    write_json(&mut stream, 409, "Conflict", &payload, cors_origin).await?;
                 }
                 Err((_, msg)) => {
                     let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                 }
             }
             return Ok(());
@@ -1365,13 +1750,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         ("GET", "/v1/scout/status") => {
             let snap = state.scout.status();
             let payload = serde_json::to_string(&snap)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             return Ok(());
         }
         ("POST", "/v1/scout/stop") => {
             let resp = state.scout.stop();
             let payload = serde_json::to_string(&resp)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             return Ok(());
         }
         ("GET", "/v1/scout/stream") => {
@@ -1382,7 +1767,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 .get("follow")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             drop(body);
-            stream_http_scout_sse(stream, state, since_id, follow).await?;
+            stream_http_scout_sse(stream, state, since_id, follow, cors_origin).await?;
             return Ok(());
         }
         _ => {}
@@ -1395,37 +1780,79 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         ("GET", "/v1/proton/status") => {
             drop(body);
             let reply = state.proton.handle_status().await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/logout") => {
             body.zeroize_all();
             let reply = state.proton.handle_logout().await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/guest") => {
             let payload = body.take_zeroizing();
             let reply = state.proton.handle_guest(payload, &state.outbounds).await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/login") => {
             let payload = body.take_zeroizing();
             let reply = state.proton.handle_login(payload, &state.outbounds).await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/2fa") => {
             let payload = body.take_zeroizing();
             let reply = state.proton.handle_2fa(payload, &state.outbounds).await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("GET", "/v1/proton/servers") => {
             drop(body);
             let reply = state.proton.handle_servers(&query, &state.outbounds).await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/certificate") => {
@@ -1434,7 +1861,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 .proton
                 .handle_certificate(payload, &state.outbounds)
                 .await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         ("POST", "/v1/proton/local-agent/status") => {
@@ -1443,7 +1877,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 .proton
                 .handle_local_agent(payload, &state.outbounds)
                 .await;
-            write_json(&mut stream, reply.status, reply.reason, &reply.body).await?;
+            write_json(
+                &mut stream,
+                reply.status,
+                reply.reason,
+                &reply.body,
+                cors_origin,
+            )
+            .await?;
             return Ok(());
         }
         _ => {}
@@ -1451,7 +1892,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
 
     match (method, path) {
         ("GET", "/") => {
-            write_json(&mut stream, 200, "OK", r#"{"hello":"awgm-core"}"#).await?;
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                r#"{"hello":"awgm-core"}"#,
+                cors_origin,
+            )
+            .await?;
         }
         ("GET", "/version") => {
             let payload = serde_json::to_string(&VersionResp {
@@ -1459,7 +1907,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 meta: true,
                 premium: true,
             })?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", "/configs") => {
             let payload = serde_json::json!({
@@ -1475,24 +1923,25 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 "ipv6": true
             })
             .to_string();
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", "/proxies") => {
             let proxies = state.outbounds.snapshot_all();
             let payload = serde_json::to_string(&serde_json::json!({ "proxies": proxies }))?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", p) if p.starts_with("/proxies/") => {
             let name = percent_decode_path(&p["/proxies/".len()..]);
             if let Some(snap) = state.outbounds.snapshot_one(&name) {
                 let payload = serde_json::to_string(&snap)?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
+                write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
             } else {
                 write_json(
                     &mut stream,
                     404,
                     "Not Found",
                     r#"{"message":"Proxy not found"}"#,
+                    cors_origin,
                 )
                 .await?;
             }
@@ -1507,57 +1956,65 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                         .await
                         .unwrap_or_else(|e| Err(anyhow::anyhow!("select task failed: {e}")));
                     match select_res {
-                        Ok(()) => write_empty(&mut stream, 204, "No Content").await?,
+                        Ok(()) => write_empty(&mut stream, 204, "No Content", cors_origin).await?,
                         Err(e) => {
                             let payload = serde_json::to_string(
                                 &serde_json::json!({ "message": e.to_string() }),
                             )?;
-                            write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                            write_json(&mut stream, 400, "Bad Request", &payload, cors_origin)
+                                .await?;
                         }
                     }
                 }
                 Err(e) => {
                     let payload =
                         serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
+                    write_json(&mut stream, 400, "Bad Request", &payload, cors_origin).await?;
                 }
             }
         }
         ("GET", "/connections") => {
             let snap = state.stats.snapshot();
             let payload = serde_json::to_string(&snap)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("DELETE", "/connections") => {
             state.stats.close_all();
-            write_empty(&mut stream, 204, "No Content").await?;
+            write_empty(&mut stream, 204, "No Content", cors_origin).await?;
         }
         ("DELETE", p) if p.starts_with("/connections/") => {
             let id = &p["/connections/".len()..];
             state.stats.close_one(id);
-            write_empty(&mut stream, 204, "No Content").await?;
+            write_empty(&mut stream, 204, "No Content", cors_origin).await?;
         }
         ("GET", "/rules") => {
             let rules = state.router.rules_info();
             let payload = serde_json::to_string(&serde_json::json!({ "rules": rules }))?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", "/memory") => {
             let mem = StatsRegistry::memory_info();
             let payload = serde_json::to_string(&mem)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", "/traffic") => {
             drop(body);
-            stream_http_traffic(stream, state).await?;
+            stream_http_traffic(stream, state, cors_origin).await?;
         }
         ("GET", "/logs") => {
             let min_rank = log_level_rank(query.get("level").map(String::as_str).unwrap_or("info"));
             drop(body);
-            stream_http_logs(stream, state, min_rank).await?;
+            stream_http_logs(stream, state, min_rank, cors_origin).await?;
         }
         _ => {
-            write_json(&mut stream, 404, "Not Found", r#"{"message":"Not Found"}"#).await?;
+            write_json(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"message":"Not Found"}"#,
+                cors_origin,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -1709,19 +2166,34 @@ async fn handle_ws_route(
     path: &str,
     query: &HashMap<String, String>,
     state: Arc<ClashApiState>,
+    cors_origin: CorsPolicy<'_>,
 ) -> Result<()> {
     if !matches!(path, "/traffic" | "/memory" | "/logs" | "/connections") {
-        write_json(&mut stream, 404, "Not Found", r#"{"message":"Not Found"}"#).await?;
+        write_json(
+            &mut stream,
+            404,
+            "Not Found",
+            r#"{"message":"Not Found"}"#,
+            cors_origin,
+        )
+        .await?;
         return Ok(());
     }
 
     let accept = compute_ws_accept(ws_key);
+    let cors_line = match cors_origin {
+        CorsPolicy::Wildcard => "Access-Control-Allow-Origin: *\r\n".to_string(),
+        CorsPolicy::Reflect(origin) => {
+            format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
+        }
+        CorsPolicy::VaryOnly => "Vary: Origin\r\n".to_string(),
+    };
     let handshake = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\
-         Access-Control-Allow-Origin: *\r\n\r\n"
+         {cors_line}\r\n"
     );
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
         stream.write_all(handshake.as_bytes()).await?;
@@ -1892,14 +2364,18 @@ async fn handle_ws_route(
     Ok(())
 }
 
-async fn write_http_stream_headers(wr: &mut OwnedWriteHalf) -> Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: application/json; charset=utf-8\r\n\
-                Access-Control-Allow-Origin: *\r\n\
-                Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-                Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
+async fn write_http_stream_headers(
+    wr: &mut OwnedWriteHalf,
+    cors_origin: CorsPolicy<'_>,
+) -> Result<()> {
+    let cors_hdrs = format_cors_headers(cors_origin);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         {cors_hdrs}\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
         wr.write_all(head.as_bytes()).await?;
         wr.flush().await
@@ -1920,9 +2396,13 @@ async fn write_http_chunk_line(wr: &mut OwnedWriteHalf, json: &str) -> Result<()
     Ok(())
 }
 
-async fn stream_http_traffic(stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
+async fn stream_http_traffic(
+    stream: TcpStream,
+    state: Arc<ClashApiState>,
+    cors_origin: CorsPolicy<'_>,
+) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
-    write_http_stream_headers(&mut wr).await?;
+    write_http_stream_headers(&mut wr, cors_origin).await?;
     let (mut prev_up, mut prev_down) = state.stats.totals();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1957,9 +2437,10 @@ async fn stream_http_logs(
     stream: TcpStream,
     state: Arc<ClashApiState>,
     min_rank: u8,
+    cors_origin: CorsPolicy<'_>,
 ) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
-    write_http_stream_headers(&mut wr).await?;
+    write_http_stream_headers(&mut wr, cors_origin).await?;
     let mut rx = state.logs.subscribe();
     let mut drain = [0u8; 64];
     loop {
@@ -1990,16 +2471,20 @@ async fn stream_http_logs(
 }
 
 #[cfg(feature = "scout")]
-async fn write_http_sse_headers(wr: &mut OwnedWriteHalf) -> Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream; charset=utf-8\r\n\
-                Cache-Control: no-cache\r\n\
-                X-Accel-Buffering: no\r\n\
-                Access-Control-Allow-Origin: *\r\n\
-                Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-                Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
+async fn write_http_sse_headers(
+    wr: &mut OwnedWriteHalf,
+    cors_origin: CorsPolicy<'_>,
+) -> Result<()> {
+    let cors_hdrs = format_cors_headers(cors_origin);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         X-Accel-Buffering: no\r\n\
+         {cors_hdrs}\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
         wr.write_all(head.as_bytes()).await?;
         wr.flush().await
@@ -2071,9 +2556,10 @@ async fn stream_http_scout_sse(
     state: Arc<ClashApiState>,
     since_id: u64,
     follow: bool,
+    cors_origin: CorsPolicy<'_>,
 ) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
-    write_http_sse_headers(&mut wr).await?;
+    write_http_sse_headers(&mut wr, cors_origin).await?;
 
     let sub = state.scout.subscribe(since_id);
     let target_scan_id = sub.scan_id;
@@ -2182,13 +2668,18 @@ async fn stream_http_scout_sse(
     Ok(())
 }
 
-async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> Result<()> {
+async fn write_json(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    body: &str,
+    cors_origin: CorsPolicy<'_>,
+) -> Result<()> {
+    let cors_hdrs = format_cors_headers(cors_origin);
     let head = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
+         {cors_hdrs}\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -2205,18 +2696,22 @@ async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str)
     Ok(())
 }
 
-async fn write_empty(stream: &mut TcpStream, code: u16, reason: &str) -> Result<()> {
+async fn write_empty(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    cors_origin: CorsPolicy<'_>,
+) -> Result<()> {
     // RFC 9110 §8.6: MUST NOT send `Content-Length` on 1xx or 204 No Content responses.
     let cl_header = if code == 204 || (100..200).contains(&code) {
         ""
     } else {
         "Content-Length: 0\r\n"
     };
+    let cors_hdrs = format_cors_headers(cors_origin);
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
+         {cors_hdrs}\
          {cl_header}\
          Connection: close\r\n\r\n"
     );
@@ -3745,6 +4240,200 @@ mod tests {
         )
         .await;
         assert!(r_logout.starts_with("HTTP/1.1 200"), "logout: {r_logout}");
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_cors_csrf_cswsh_dns_rebinding_and_strict_chunk_size_hardening() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let outbounds = awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap());
+        let unauth_state = Arc::new(ClashApiState::new(
+            "test".to_string(),
+            None,
+            Arc::clone(&outbounds),
+            Arc::clone(&router),
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&unauth_state);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+
+        // 1. DNS rebinding: external Host header rejected with 403 when secret is unset.
+        let r_rebind = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: rebind.evil.example:9090\r\n\r\n",
+        )
+        .await;
+        assert!(r_rebind.starts_with("HTTP/1.1 403"), "rebind: {r_rebind}");
+        assert!(!r_rebind.contains("Access-Control-Allow-Origin"));
+
+        // 2. Cross-origin CSRF / preflight / CSWSH rejected with 403 when secret is unset.
+        let r_csrf = http_roundtrip(
+            addr,
+            "POST /v1/autolist/clear HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nOrigin: https://evil.example\r\n\r\n",
+        )
+        .await;
+        assert!(r_csrf.starts_with("HTTP/1.1 403"), "csrf: {r_csrf}");
+        assert!(!r_csrf.contains("Access-Control-Allow-Origin"));
+
+        let r_cswsh = http_roundtrip(
+            addr,
+            "GET /logs HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(r_cswsh.starts_with("HTTP/1.1 403"), "cswsh: {r_cswsh}");
+
+        let r_null_orig = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_null_orig.starts_with("HTTP/1.1 403"),
+            "null origin: {r_null_orig}"
+        );
+
+        // 3. Unauthenticated local requests without Origin succeed without wildcard ACAO
+        //    and include `Vary: Origin` so caches do not reuse responses across CORS requests.
+        let r_local =
+            http_roundtrip(addr, "GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(r_local.starts_with("HTTP/1.1 200"), "local: {r_local}");
+        assert!(!r_local.contains("Access-Control-Allow-Origin"));
+        assert!(r_local.contains("Vary: Origin\r\n"));
+
+        // 4. Same-host router UI (different port) Origin is allowed and echoed with Vary: Origin.
+        let r_same_host = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: 192.168.90.1:9090\r\nOrigin: http://192.168.90.1:8080\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_same_host.starts_with("HTTP/1.1 200"),
+            "same-host: {r_same_host}"
+        );
+        assert!(r_same_host.contains("Access-Control-Allow-Origin: http://192.168.90.1:8080\r\n"));
+        assert!(r_same_host.contains("Vary: Origin\r\n"));
+
+        // 4b. Unauthenticated cross-site `no-cors` GET (no Origin, Sec-Fetch-Site: cross-site) is blocked.
+        let r_fetch_cross = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: 192.168.90.1:9090\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_fetch_cross.starts_with("HTTP/1.1 403"),
+            "sec-fetch cross-site: {r_fetch_cross}"
+        );
+        assert!(r_fetch_cross.contains("Vary: Origin\r\n"));
+        let r_fetch_same_site = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: 192.168.90.1:9090\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_fetch_same_site.starts_with("HTTP/1.1 200"),
+            "sec-fetch same-site: {r_fetch_same_site}"
+        );
+
+        // 4c. Non-canonical IPv6 Host vs canonical Origin matches after RFC 5952 canonicalization.
+        let r_ipv6_same = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: [fd00:0:0:0::1]:9090\r\nOrigin: http://[fd00::1]:8080\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_ipv6_same.starts_with("HTTP/1.1 200"),
+            "ipv6 canonical: {r_ipv6_same}"
+        );
+        assert!(r_ipv6_same.contains("Access-Control-Allow-Origin: http://[fd00::1]:8080\r\n"));
+
+        // 4d. Malformed whitespace / NBSP / punctuation / multi-dot / IPv4-trailing-dot rejected.
+        for bad_req in [
+            "GET /version HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nOrigin: http://\t127.0.0.1:8080\r\n\r\n",
+            "GET /version HTTP/1.1\r\nHost: \u{00a0}localhost\r\n\r\n",
+            "GET /version HTTP/1.1\r\nHost: .localhost\r\n\r\n",
+            "GET /version HTTP/1.1\r\nHost: localhost..\r\n\r\n",
+            "GET /version HTTP/1.1\r\nHost: 127.0.0.1.\r\n\r\n",
+            "GET /version HTTP/1.1\r\nHost: localhost\r\nOrigin: http://a,b.localhost\r\n\r\n",
+        ] {
+            let r_bad_host = http_roundtrip(addr, bad_req).await;
+            assert!(
+                r_bad_host.starts_with("HTTP/1.1 403"),
+                "bad host/origin ({bad_req:?}): {r_bad_host}"
+            );
+        }
+        // Single trailing FQDN dot on localhost/sub.localhost remains valid.
+        let r_fqdn_local = http_roundtrip(
+            addr,
+            "GET /version HTTP/1.1\r\nHost: localhost.:9090\r\nOrigin: http://sub.localhost.:8080\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_fqdn_local.starts_with("HTTP/1.1 200"),
+            "fqdn localhost: {r_fqdn_local}"
+        );
+
+        // 4e. Single-proxy delay endpoint enforces `timeout` across semaphore wait (returns 504 promptly).
+        let held_permits: Vec<_> = (0..MAX_CONCURRENT_DELAY_PROBES)
+            .map(|_| {
+                unauth_state
+                    .delay_probe_sem
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect();
+        let delay_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            http_roundtrip(
+                addr,
+                "GET /proxies/direct/delay?url=http://1.1.1.1/&timeout=150 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ),
+        )
+        .await
+        .expect("single-proxy delay must not hang past timeout while semaphore is saturated");
+        assert!(
+            delay_resp.starts_with("HTTP/1.1 504"),
+            "saturated delay sem: {delay_resp}"
+        );
+        drop(held_permits);
+
+        // 5. Strict RFC 9112 §7.1 chunk-size line rejects leading space, NBSP, and bare CR in ext.
+        for bad_chunk in [
+            "POST /v1/autolist/add HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\n{}\r\n0\r\n\r\n",
+            "POST /v1/autolist/add HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\u{00a0}2\r\n{}\r\n0\r\n\r\n",
+            "POST /v1/autolist/add HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2;x=\ry\r\n{}\r\n0\r\n\r\n",
+        ] {
+            let r_bad = http_roundtrip(addr, bad_chunk).await;
+            assert!(r_bad.starts_with("HTTP/1.1 400"), "bad chunk: {r_bad}");
+        }
+
+        // Valid chunked request with trailing BWS before ';' and multi-chunk streaming succeeds.
+        let r_ok_chunk = http_roundtrip(
+            addr,
+            "POST /v1/autolist/clear HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1 ;ext=1\r\n{\r\n1\r\n}\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r_ok_chunk.starts_with("HTTP/1.1 200"),
+            "ok chunk: {r_ok_chunk}"
+        );
 
         srv_task.abort();
     }

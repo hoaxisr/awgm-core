@@ -147,7 +147,15 @@ impl NaiveOutbound {
             bail!("naive '{}' with quic=true does not support detour", cfg.tag);
         }
 
-        let concurrency = cfg.insecure_concurrency.unwrap_or(1).clamp(1, 16) as usize;
+        #[cfg(target_pointer_width = "64")]
+        const MAX_NAIVE_CONCURRENCY: u32 = 16;
+        #[cfg(not(target_pointer_width = "64"))]
+        const MAX_NAIVE_CONCURRENCY: u32 = 4;
+
+        let concurrency = cfg
+            .insecure_concurrency
+            .unwrap_or(1)
+            .clamp(1, MAX_NAIVE_CONCURRENCY) as usize;
         let udp_over_tcp = parse_uot_enabled(&cfg.udp_over_tcp);
 
         let mut h2_pool = Vec::with_capacity(concurrency);
@@ -209,11 +217,21 @@ impl NaiveOutbound {
             *guard = None;
         }
 
+        #[cfg(target_pointer_width = "64")]
+        const NAIVE_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const NAIVE_H2_STREAM_WINDOW: u32 = 512 * 1024;
+
+        #[cfg(target_pointer_width = "64")]
+        const NAIVE_H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const NAIVE_H2_CONN_WINDOW: u32 = 1024 * 1024;
+
         let (send, mut h2_conn) = tokio::time::timeout(
             self.dial_opts.connect_timeout,
             h2::client::Builder::new()
-                .initial_window_size(2 * 1024 * 1024)
-                .initial_connection_window_size(4 * 1024 * 1024)
+                .initial_window_size(NAIVE_H2_STREAM_WINDOW)
+                .initial_connection_window_size(NAIVE_H2_CONN_WINDOW)
                 .enable_push(false)
                 .handshake(tls_stream),
         )
@@ -457,9 +475,21 @@ impl NaiveOutbound {
         let label = format!("naive '{}'", self.tag);
 
         let sni_clean = self.sni.trim_start_matches('[').trim_end_matches(']');
+        let total_budget = self
+            .dial_opts
+            .connect_timeout
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(10), Duration::from_secs(30));
+        let dial_deadline = tokio::time::Instant::now() + total_budget;
         let mut last_err = None;
         let mut connected = None;
         for server_sa in addrs {
+            let remaining = dial_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last_err = Some(anyhow::anyhow!("naive QUIC dial deadline exceeded"));
+                break;
+            }
+            let step_timeout = self.dial_opts.connect_timeout.min(remaining);
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
                 let std_udp = tokio_udp.into_std()?;
@@ -471,7 +501,7 @@ impl NaiveOutbound {
                     Arc::clone(&transport),
                     server_sa,
                     sni_clean,
-                    self.dial_opts.connect_timeout,
+                    step_timeout,
                     &label,
                 )
                 .await?;
@@ -608,27 +638,59 @@ impl NaiveOutbound {
                 }
             };
 
-            if let Err(e) =
-                tokio::time::timeout(self.dial_opts.connect_timeout, send.write_all(&frame))
-                    .await
-                    .context("naive H3 write CONNECT HEADERS timeout")
-                    .and_then(|r| r.context("naive H3 write CONNECT HEADERS failed"))
+            match tokio::time::timeout(self.dial_opts.connect_timeout, send.write_all(&frame)).await
             {
-                self.evict_h3_slot(slot, gen_id).await;
-                if attempt == 0 && reused {
-                    continue;
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let conn_dead = sess.conn.close_reason().is_some()
+                        || matches!(e, quinn::WriteError::ConnectionLost(_));
+                    if conn_dead {
+                        self.evict_h3_slot(slot, gen_id).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                    }
+                    return Err(
+                        anyhow::Error::new(e).context("naive H3 write CONNECT HEADERS failed")
+                    );
                 }
-                return Err(e);
+                Err(_) => {
+                    let session_dead = sess.conn.close_reason().is_some()
+                        || sess.conn.stats().udp_rx.datagrams == rx_before;
+                    if session_dead {
+                        self.evict_h3_slot(slot, gen_id).await;
+                        if attempt == 0 && reused {
+                            continue;
+                        }
+                    }
+                    bail!("naive H3 write CONNECT HEADERS timeout");
+                }
             }
 
             // Read HTTP/3 response HEADERS frame (rejecting unexpected DATA before HEADERS).
             // Evict & retry once if a reused pooled QUIC session died silently after `open_bi()`,
-            // while preserving healthy sessions when only a remote target is slow/blackholed.
+            // while preserving healthy sessions when only a remote target is slow/blackholed
+            // or a single stream is reset.
+            async fn read_quinn_varint(recv: &mut QuicRecvStream) -> Result<u64> {
+                let mut first = [0u8; 1];
+                recv.read_exact(&mut first).await?;
+                let prefix = first[0] >> 6;
+                let len = 1usize << prefix;
+                let mut v = u64::from(first[0] & 0x3f);
+                if len > 1 {
+                    let mut rest = [0u8; 7];
+                    recv.read_exact(&mut rest[..len - 1]).await?;
+                    for &b in &rest[..len - 1] {
+                        v = (v << 8) | u64::from(b);
+                    }
+                }
+                Ok(v)
+            }
             let (status, padding_enabled) =
                 match tokio::time::timeout(self.dial_opts.connect_timeout, async {
                     loop {
-                        let ftype = read_quic_varint_async(&mut recv).await?;
-                        let flen = read_quic_varint_async(&mut recv).await?;
+                        let ftype = read_quinn_varint(&mut recv).await?;
+                        let flen = read_quinn_varint(&mut recv).await?;
                         if flen > 65_536 {
                             bail!("naive H3 response frame too large ({flen})");
                         }
@@ -646,9 +708,27 @@ impl NaiveOutbound {
                 {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(e)) => {
-                        self.evict_h3_slot(slot, gen_id).await;
-                        if attempt == 0 && reused {
-                            continue;
+                        let conn_lost = sess.conn.close_reason().is_some()
+                            || e.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<quinn::ReadExactError>()
+                                    .is_some_and(|re| {
+                                        matches!(
+                                            re,
+                                            quinn::ReadExactError::ReadError(
+                                                quinn::ReadError::ConnectionLost(_)
+                                            )
+                                        )
+                                    })
+                                    || cause.downcast_ref::<quinn::ReadError>().is_some_and(|re| {
+                                        matches!(re, quinn::ReadError::ConnectionLost(_))
+                                    })
+                            });
+                        if conn_lost {
+                            self.evict_h3_slot(slot, gen_id).await;
+                            if attempt == 0 && reused {
+                                continue;
+                            }
                         }
                         return Err(e);
                     }
@@ -1591,18 +1671,6 @@ fn decode_quic_varint(bytes: &[u8]) -> u64 {
         v = (v << 8) | (b as u64);
     }
     v
-}
-
-async fn read_quic_varint_async<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
-    let mut first = [0u8; 1];
-    r.read_exact(&mut first).await?;
-    let len = 1usize << (first[0] >> 6);
-    let mut buf = [0u8; 8];
-    buf[0] = first[0];
-    if len > 1 {
-        r.read_exact(&mut buf[1..len]).await?;
-    }
-    Ok(decode_quic_varint(&buf[..len]))
 }
 
 fn qpack_write_int(out: &mut Vec<u8>, prefix_mask: u8, prefix_bits: u8, mut val: usize) {

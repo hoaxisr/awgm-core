@@ -329,6 +329,22 @@ impl CompiledRule {
         }
     }
 
+    /// True if this rule (or any logical child) references a `rule_set` tag that is missing or
+    /// contains skipped/unsatisfiable matchers, which would invert fail-closed `false` into a
+    /// fail-open catch-all `true`.
+    fn has_unsafe_ruleset_for_invert(&self, rule_sets: &HashMap<String, RuleSetData>) -> bool {
+        match &self.predicate {
+            RulePredicate::Simple(p) => p.rule_sets.iter().any(|tag| {
+                rule_sets
+                    .get(tag)
+                    .is_none_or(RuleSetData::has_skipped_matchers)
+            }),
+            RulePredicate::Logical { rules, .. } => rules
+                .iter()
+                .any(|r| r.has_unsafe_ruleset_for_invert(rule_sets)),
+        }
+    }
+
     /// True if sniffing TLS SNI / HTTP Host on `ctx` could plausibly change whether this rule matches.
     fn could_match_after_sniff(
         &self,
@@ -338,7 +354,7 @@ impl CompiledRule {
         socket_ip: Option<IpAddr>,
         rule_sets: &HashMap<String, RuleSetData>,
     ) -> bool {
-        if self.never_matches {
+        if self.never_matches || (self.invert && self.has_unsafe_ruleset_for_invert(rule_sets)) {
             return false;
         }
         match &self.predicate {
@@ -618,7 +634,7 @@ impl CompiledRule {
         socket_ip: Option<IpAddr>,
         rule_sets: &HashMap<String, RuleSetData>,
     ) -> bool {
-        if self.never_matches {
+        if self.never_matches || (self.invert && self.has_unsafe_ruleset_for_invert(rule_sets)) {
             return false;
         }
         let matched = match &self.predicate {
@@ -1915,5 +1931,128 @@ mod tests {
                 "expected blank matcher rule {bad_rule} to fail"
             );
         }
+    }
+
+    #[test]
+    fn inverted_route_rule_with_missing_or_unsatisfiable_ruleset_fails_closed() {
+        let cfg = Config::from_json_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"}
+                ],
+                "route": {
+                    "rule_set": [
+                        {
+                            "tag": "rs-live",
+                            "type": "inline",
+                            "rules": [{"domain": ["exempt.example"]}]
+                        }
+                    ],
+                    "rules": [
+                        {"rule_set": ["missing-tag"], "invert": true, "outbound": "block"},
+                        {"rule_set": ["rs-live"], "invert": true, "outbound": "block"}
+                    ],
+                    "final": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+
+        // Missing tag inverted rule fails closed; valid `rs-live` inverted rule matches non-exempt.
+        let dec_exempt = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("exempt.example".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(dec_exempt.outbound, "direct");
+
+        let dec_other = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("other.example".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(dec_other.outbound, "block");
+
+        // Hot-swapping `rs-live` to a rule-set containing an unsatisfiable AND-constraint must
+        // immediately fail closed on the inverted route rule instead of widening into catch-all.
+        let unsat = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"network":["tcp"],"domain":["exempt.example"]}]}"#,
+            "source",
+            None,
+            "rs-live",
+        )
+        .unwrap();
+        router.update_rule_set("rs-live".to_string(), unsat);
+        let dec_after = router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("exempt.example".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(dec_after.outbound, "direct");
+
+        // Unloaded offline remote rule_set must also fail closed on `invert: true` until populated.
+        let offline_cfg = Config::from_json_str(
+            r#"{
+                "outbounds": [
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"}
+                ],
+                "route": {
+                    "rule_set": [
+                        {
+                            "tag": "rs-remote-offline",
+                            "type": "remote",
+                            "format": "binary",
+                            "url": "https://example.invalid/geoip.srs"
+                        }
+                    ],
+                    "rules": [
+                        {"rule_set": ["rs-remote-offline"], "invert": true, "outbound": "block"}
+                    ],
+                    "final": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let offline_router = Router::from_config(&offline_cfg, None).unwrap();
+        let dec_offline = offline_router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("anything.example".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(dec_offline.outbound, "direct");
+
+        // Once loaded via `update_rule_set`, the inverted rule activates normally.
+        let loaded = RuleSetData::from_bytes(
+            br#"{"version":2,"rules":[{"domain":["exempt.example"]}]}"#,
+            "source",
+            None,
+            "rs-remote-offline",
+        )
+        .unwrap();
+        offline_router.update_rule_set("rs-remote-offline".to_string(), loaded);
+        let dec_loaded = offline_router.route(&MatchContext {
+            inbound: "tun-in".to_string(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: TargetAddr::Domain("anything.example".to_string(), 443),
+            protocol: None,
+            sniffed_domain: None,
+        });
+        assert_eq!(dec_loaded.outbound, "block");
     }
 }

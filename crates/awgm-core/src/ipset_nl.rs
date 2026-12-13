@@ -65,6 +65,7 @@ const NLMSG_DONE: u16 = 3;
 
 const NLM_F_REQUEST: u16 = 0x0001;
 const NLM_F_ACK: u16 = 0x0004;
+const NLM_F_DUMP_INTR: u16 = 0x0010;
 const NLM_F_ROOT: u16 = 0x0100;
 const NLM_F_MATCH: u16 = 0x0200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
@@ -333,9 +334,24 @@ pub fn append_prefix_op_msg(
 
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedNlMsg<'a> {
-    Error { seq: u32, err_code: i32 },
-    Done { seq: u32 },
-    Ipset { seq: u32, cmd: u8, attrs: &'a [u8] },
+    Error {
+        seq: u32,
+        pid: u32,
+        err_code: i32,
+    },
+    Done {
+        seq: u32,
+        pid: u32,
+        err_code: i32,
+        dump_intr: bool,
+    },
+    Ipset {
+        seq: u32,
+        pid: u32,
+        cmd: u8,
+        dump_intr: bool,
+        attrs: &'a [u8],
+    },
     Other,
 }
 
@@ -348,7 +364,10 @@ fn parse_nl_messages(datagram: &[u8]) -> Vec<ParsedNlMsg<'_>> {
             break;
         }
         let nlmsg_type = u16::from_ne_bytes(datagram[off + 4..off + 6].try_into().unwrap());
+        let nlmsg_flags = u16::from_ne_bytes(datagram[off + 6..off + 8].try_into().unwrap());
         let seq = u32::from_ne_bytes(datagram[off + 8..off + 12].try_into().unwrap());
+        let pid = u32::from_ne_bytes(datagram[off + 12..off + 16].try_into().unwrap());
+        let dump_intr = (nlmsg_flags & NLM_F_DUMP_INTR) != 0;
         let payload = &datagram[off + NLMSG_HDRLEN..off + nlmsg_len];
 
         if nlmsg_type == NLMSG_ERROR {
@@ -357,15 +376,29 @@ fn parse_nl_messages(datagram: &[u8]) -> Vec<ParsedNlMsg<'_>> {
                 let code = if raw < 0 { raw.saturating_neg() } else { raw };
                 out.push(ParsedNlMsg::Error {
                     seq,
+                    pid,
                     err_code: code,
                 });
             }
         } else if nlmsg_type == NLMSG_DONE {
-            out.push(ParsedNlMsg::Done { seq });
+            let err_code = if payload.len() >= 4 {
+                let raw = i32::from_ne_bytes(payload[..4].try_into().unwrap());
+                if raw < 0 { raw.saturating_neg() } else { raw }
+            } else {
+                0
+            };
+            out.push(ParsedNlMsg::Done {
+                seq,
+                pid,
+                err_code,
+                dump_intr,
+            });
         } else if (nlmsg_type >> 8) == NFNL_SUBSYS_IPSET && payload.len() >= NFGENMSG_LEN {
             out.push(ParsedNlMsg::Ipset {
                 seq,
+                pid,
                 cmd: (nlmsg_type & 0xff) as u8,
+                dump_intr,
                 attrs: &payload[NFGENMSG_LEN..],
             });
         } else {
@@ -442,6 +475,7 @@ fn format_ipset_error(code: i32) -> anyhow::Error {
 #[cfg(target_os = "linux")]
 pub struct IpsetClient {
     fd: libc::c_int,
+    local_pid: u32,
     seq: u32,
     caps: Option<IpsetCaps>,
     recv_buf: Vec<u8>,
@@ -488,8 +522,25 @@ impl IpsetClient {
             }
             return Err(err).context("bind NETLINK_NETFILTER socket");
         }
+        let mut bound_sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut bound_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        let grc = unsafe {
+            libc::getsockname(
+                fd,
+                (&mut bound_sa as *mut libc::sockaddr_nl).cast(),
+                &mut bound_len,
+            )
+        };
+        if grc != 0 || bound_len < std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err).context("getsockname NETLINK_NETFILTER socket");
+        }
         Ok(Self {
             fd,
+            local_pid: bound_sa.nl_pid,
             seq: 0,
             caps: None,
             recv_buf: vec![0u8; SETNL_RECV_BUF],
@@ -515,8 +566,19 @@ impl IpsetClient {
     where
         F: FnMut(u8, &[u8]),
     {
+        let mut kernel_sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        kernel_sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         let sent = loop {
-            let n = unsafe { libc::send(self.fd, msg.as_ptr().cast(), msg.len(), 0) };
+            let n = unsafe {
+                libc::sendto(
+                    self.fd,
+                    msg.as_ptr().cast(),
+                    msg.len(),
+                    0,
+                    (&kernel_sa as *const libc::sockaddr_nl).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
@@ -536,6 +598,7 @@ impl IpsetClient {
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_millis(SETNL_ROUND_TIMEOUT_MS as u64);
         let mut first_err: i32 = 0;
+        let mut saw_dump_intr = false;
 
         loop {
             let rem = deadline
@@ -559,12 +622,16 @@ impl IpsetClient {
                 return Err(err).context("poll ipset netlink socket");
             }
 
+            let mut src_sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            let mut src_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
             let got = unsafe {
-                libc::recv(
+                libc::recvfrom(
                     self.fd,
                     self.recv_buf.as_mut_ptr().cast(),
                     self.recv_buf.len(),
                     libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+                    (&mut src_sa as *mut libc::sockaddr_nl).cast(),
+                    &mut src_len,
                 )
             };
             if got < 0 {
@@ -577,6 +644,13 @@ impl IpsetClient {
                 }
                 return Err(err).context("recv ipset netlink reply");
             }
+            // Authenticate kernel sender: genuine kernel replies always originate from `nl_pid == 0`.
+            if src_len < std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t
+                || src_sa.nl_family != libc::AF_NETLINK as libc::sa_family_t
+                || src_sa.nl_pid != 0
+            {
+                continue;
+            }
             let got_usize = got as usize;
             if got_usize == 0 || got_usize > self.recv_buf.len() {
                 bail!("unexpected ipset netlink datagram length ({got_usize})");
@@ -584,8 +658,10 @@ impl IpsetClient {
 
             for parsed in parse_nl_messages(&self.recv_buf[..got_usize]) {
                 match parsed {
-                    ParsedNlMsg::Error { seq, err_code } => {
-                        if seq.wrapping_sub(first_seq) <= last_seq.wrapping_sub(first_seq) {
+                    ParsedNlMsg::Error { seq, pid, err_code } => {
+                        if (pid == 0 || pid == self.local_pid)
+                            && seq.wrapping_sub(first_seq) <= last_seq.wrapping_sub(first_seq)
+                        {
                             if err_code != 0 && first_err == 0 {
                                 first_err = err_code;
                             }
@@ -594,15 +670,44 @@ impl IpsetClient {
                             }
                         }
                     }
-                    ParsedNlMsg::Done { seq } => {
+                    ParsedNlMsg::Done {
+                        seq,
+                        pid,
+                        err_code,
+                        dump_intr,
+                    } => {
                         if is_dump
+                            && (pid == 0 || pid == self.local_pid)
                             && seq.wrapping_sub(first_seq) <= last_seq.wrapping_sub(first_seq)
                         {
-                            return Ok(first_err);
+                            if err_code != 0 && first_err == 0 {
+                                first_err = err_code;
+                            }
+                            if dump_intr {
+                                saw_dump_intr = true;
+                            }
+                            return Ok(if first_err != 0 {
+                                first_err
+                            } else if saw_dump_intr {
+                                libc::EINTR
+                            } else {
+                                0
+                            });
                         }
                     }
-                    ParsedNlMsg::Ipset { seq, cmd, attrs } => {
-                        if seq.wrapping_sub(first_seq) <= last_seq.wrapping_sub(first_seq) {
+                    ParsedNlMsg::Ipset {
+                        seq,
+                        pid,
+                        cmd,
+                        dump_intr,
+                        attrs,
+                    } => {
+                        if (pid == 0 || pid == self.local_pid)
+                            && seq.wrapping_sub(first_seq) <= last_seq.wrapping_sub(first_seq)
+                        {
+                            if dump_intr {
+                                saw_dump_intr = true;
+                            }
                             on_ipset(cmd, attrs);
                         }
                     }
@@ -656,21 +761,29 @@ impl IpsetClient {
     }
 
     pub fn list_names(&mut self) -> Result<Vec<String>> {
-        let seq = self.next_seq();
-        let msg = build_list_names_msg(seq);
-        let mut names = Vec::new();
-        let code = self.round_trip(&msg, seq, seq, true, |cmd, attrs| {
-            if cmd == IPSET_CMD_LIST
-                && let Some(n) = extract_setname_from_attrs(attrs)
-            {
-                names.push(n);
+        // Retry bounded times if kernel reports `NLM_F_DUMP_INTR` due to concurrent ipset change.
+        const MAX_DUMP_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_DUMP_ATTEMPTS {
+            let seq = self.next_seq();
+            let msg = build_list_names_msg(seq);
+            let mut names = Vec::new();
+            let code = self.round_trip(&msg, seq, seq, true, |cmd, attrs| {
+                if cmd == IPSET_CMD_LIST
+                    && let Some(n) = extract_setname_from_attrs(attrs)
+                {
+                    names.push(n);
+                }
+            })?;
+            if code == 0 {
+                names.sort();
+                return Ok(names);
             }
-        })?;
-        if code != 0 {
+            if code == libc::EINTR && attempt + 1 < MAX_DUMP_ATTEMPTS {
+                continue;
+            }
             return Err(format_ipset_error(code));
         }
-        names.sort();
-        Ok(names)
+        Err(format_ipset_error(libc::EINTR))
     }
 
     pub fn destroy(&mut self, name: &str) -> Result<()> {
@@ -979,7 +1092,9 @@ mod tests {
         let parsed = parse_nl_messages(&create);
         assert_eq!(parsed.len(), 1);
         match &parsed[0] {
-            ParsedNlMsg::Ipset { seq, cmd, attrs } => {
+            ParsedNlMsg::Ipset {
+                seq, cmd, attrs, ..
+            } => {
                 assert_eq!(*seq, 7);
                 assert_eq!(*cmd, IPSET_CMD_CREATE);
                 assert_eq!(
@@ -1043,7 +1158,9 @@ mod tests {
         let msgs = parse_nl_messages(&batch);
         assert_eq!(msgs.len(), 2);
         match &msgs[0] {
-            ParsedNlMsg::Ipset { seq, cmd, attrs } => {
+            ParsedNlMsg::Ipset {
+                seq, cmd, attrs, ..
+            } => {
                 assert_eq!(*seq, 10);
                 assert_eq!(*cmd, IPSET_CMD_ADD);
                 let data = iter_nlattrs(attrs)
@@ -1073,7 +1190,9 @@ mod tests {
         // FLUSH + DEL message encoding
         let flush_msg = build_flush_msg(12, "awgm_t4").unwrap();
         match &parse_nl_messages(&flush_msg)[0] {
-            ParsedNlMsg::Ipset { seq, cmd, attrs } => {
+            ParsedNlMsg::Ipset {
+                seq, cmd, attrs, ..
+            } => {
                 assert_eq!(*seq, 12);
                 assert_eq!(*cmd, IPSET_CMD_FLUSH);
                 assert_eq!(
@@ -1113,7 +1232,26 @@ mod tests {
             parse_nl_messages(&err_pkt),
             vec![ParsedNlMsg::Error {
                 seq: 42,
+                pid: 0,
                 err_code: IPSET_ERR_EXIST_SETNAME2,
+            }]
+        );
+
+        // Synthetic NLMSG_DONE with NLM_F_DUMP_INTR and -ENOMEM (-12) payload
+        let mut done_pkt = Vec::new();
+        done_pkt.extend_from_slice(&20u32.to_ne_bytes());
+        done_pkt.extend_from_slice(&NLMSG_DONE.to_ne_bytes());
+        done_pkt.extend_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
+        done_pkt.extend_from_slice(&99u32.to_ne_bytes());
+        done_pkt.extend_from_slice(&1234u32.to_ne_bytes());
+        done_pkt.extend_from_slice(&(-12i32).to_ne_bytes());
+        assert_eq!(
+            parse_nl_messages(&done_pkt),
+            vec![ParsedNlMsg::Done {
+                seq: 99,
+                pid: 1234,
+                err_code: 12,
+                dump_intr: true,
             }]
         );
 

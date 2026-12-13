@@ -300,6 +300,7 @@ enum RxPhase {
     Read2022FirstChunk(usize),
     ReadChunkLen,
     ReadChunkPayload(usize),
+    Failed,
 }
 
 struct ShadowsocksTcpStream {
@@ -315,6 +316,7 @@ struct ShadowsocksTcpStream {
     tx_header_sent: bool,
     tx_buf: Vec<u8>,
     tx_pos: usize,
+    write_failed: bool,
 
     // Read state
     rx_phase: RxPhase,
@@ -350,6 +352,7 @@ impl ShadowsocksTcpStream {
             tx_header_sent: false,
             tx_buf: Vec::new(),
             tx_pos: 0,
+            write_failed: false,
             rx_phase: RxPhase::ReadSalt,
             rx_cipher: None,
             rx_nonce: [0u8; AEAD_NONCE_LEN],
@@ -488,6 +491,21 @@ impl ShadowsocksTcpStream {
         }
         self.tx_pos = 0;
     }
+
+    fn mark_read_failed(&mut self) {
+        self.rx_phase = RxPhase::Failed;
+        self.raw_in = Vec::new();
+        self.raw_pos = 0;
+        self.raw_end = 0;
+        self.plain_in = Vec::new();
+        self.plain_pos = 0;
+    }
+
+    fn mark_write_failed(&mut self) {
+        self.write_failed = true;
+        self.tx_buf = Vec::new();
+        self.tx_pos = 0;
+    }
 }
 
 impl AsyncRead for ShadowsocksTcpStream {
@@ -524,6 +542,12 @@ impl AsyncRead for ShadowsocksTcpStream {
         loop {
             let avail = this.raw_end - this.raw_pos;
             match this.rx_phase {
+                RxPhase::Failed => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Shadowsocks TCP read stream failed",
+                    )));
+                }
                 RxPhase::ReadSalt => {
                     let salt_len = this.kind.salt_len();
                     if avail >= salt_len {
@@ -531,17 +555,23 @@ impl AsyncRead for ShadowsocksTcpStream {
                         this.raw_pos += salt_len;
                         // Reject reflected client salt (prevents Shadowsocks AEAD reflection attacks).
                         if salt == this.tx_salt {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "Shadowsocks server reflected client TCP salt",
                             )));
                         }
-                        let cipher = this
-                            .kind
-                            .derive_session_cipher(&this.master_key, &salt)
-                            .map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                            })?;
+                        let cipher = match this.kind.derive_session_cipher(&this.master_key, &salt)
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                this.mark_read_failed();
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    e.to_string(),
+                                )));
+                            }
+                        };
                         this.rx_cipher = Some(cipher);
                         this.rx_nonce = [0u8; AEAD_NONCE_LEN];
                         this.rx_phase = if this.kind.is_2022() {
@@ -566,6 +596,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         if let Err(e) =
                             cipher.open_in_place_detached(&this.rx_nonce, &[], &mut hdr, &tag)
                         {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 e.to_string(),
@@ -573,6 +604,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         }
                         increment_nonce_le(&mut this.rx_nonce);
                         if hdr[0] != 1 {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("SS-2022 invalid server header type {}", hdr[0]),
@@ -582,6 +614,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                             hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8],
                         ]);
                         if unix_now_secs().abs_diff(srv_ts) > SS2022_MAX_TIME_DIFF_SECS {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "SS-2022 server response timestamp drift exceeds 30s",
@@ -590,6 +623,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         let req_salt_start = 9;
                         let req_salt_end = 9 + this.kind.salt_len();
                         if hdr[req_salt_start..req_salt_end] != this.tx_salt[..] {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "SS-2022 server echoed mismatched request salt",
@@ -618,6 +652,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         if let Err(e) =
                             cipher.open_in_place_detached(&this.rx_nonce, &[], data, &tag)
                         {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 e.to_string(),
@@ -655,6 +690,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                         if let Err(e) =
                             cipher.open_in_place_detached(&this.rx_nonce, &[], &mut len_b, &tag)
                         {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 e.to_string(),
@@ -666,6 +702,7 @@ impl AsyncRead for ShadowsocksTcpStream {
                             raw_len as usize
                         } else {
                             if raw_len as usize > MAX_SS_PAYLOAD {
+                                this.mark_read_failed();
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     format!(
@@ -694,12 +731,15 @@ impl AsyncRead for ShadowsocksTcpStream {
             let mut rbuf = ReadBuf::new(&mut this.raw_in[this.raw_end..read_end]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Poll::Ready(Err(e)) => {
+                    this.mark_read_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
                     let n = rbuf.filled().len();
                     this.raw_end += n;
                     if n == 0 {
-                        this.read_eof = true;
                         let truncated = this.raw_pos < this.raw_end
                             || matches!(
                                 this.rx_phase,
@@ -707,15 +747,17 @@ impl AsyncRead for ShadowsocksTcpStream {
                                     | RxPhase::Read2022FirstChunk(_)
                                     | RxPhase::ReadChunkPayload(_)
                             );
-                        this.raw_in = Vec::new();
-                        this.raw_pos = 0;
-                        this.raw_end = 0;
                         if truncated {
+                            this.mark_read_failed();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "truncated Shadowsocks TCP stream at EOF",
                             )));
                         }
+                        this.raw_in = Vec::new();
+                        this.raw_pos = 0;
+                        this.raw_end = 0;
+                        this.read_eof = true;
                         return Poll::Ready(Ok(()));
                     }
                 }
@@ -731,12 +773,25 @@ impl AsyncWrite for ShadowsocksTcpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Shadowsocks TCP write stream closed after fatal error",
+            )));
+        }
 
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "shadowsocks TCP closed",
@@ -752,22 +807,32 @@ impl AsyncWrite for ShadowsocksTcpStream {
         }
 
         let consumed = if !this.tx_header_sent {
-            this.encode_initial_tx(buf)?
+            match this.encode_initial_tx(buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
+            }
         } else {
             let take = buf.len().min(MAX_SS_PAYLOAD);
-            this.encrypt_aead_chunk(&buf[..take])?;
+            if let Err(e) = this.encrypt_aead_chunk(&buf[..take]) {
+                this.mark_write_failed();
+                return Poll::Ready(Err(e));
+            }
             take
         };
 
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => break,
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
                 Poll::Ready(Err(e)) => {
-                    this.clear_tx_buf();
+                    this.mark_write_failed();
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(0)) => {
-                    this.clear_tx_buf();
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "shadowsocks TCP closed",
@@ -784,18 +849,32 @@ impl AsyncWrite for ShadowsocksTcpStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if this.write_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Shadowsocks TCP write stream closed after fatal error",
+            )));
+        }
         // Allow server-speaks-first protocols (SSH/SMTP) to flush the SS request header alone
         // when the client does not send initial payload bytes.
         if !this.tx_header_sent
             && let Err(e) = this.encode_initial_tx(&[])
         {
+            this.mark_write_failed();
             return Poll::Ready(Err(e));
         }
         while this.tx_pos < this.tx_buf.len() {
             match Pin::new(&mut this.io).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(0)) => {
+                    this.mark_write_failed();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "shadowsocks TCP closed during flush",
@@ -938,7 +1017,14 @@ impl PacketStream for ShadowsocksUdpStream {
                                 tmp.truncate(n);
                                 tmp
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
                             Err(e) => return Err(e),
                         }
                     }

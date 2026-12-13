@@ -297,6 +297,26 @@ pub async fn read_agent_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Va
     serde_json::from_slice(&buf).context("parse LocalAgent JSON frame")
 }
 
+/// Validates and parses a Proton LocalAgent TLS SNI, enforcing a valid DNS hostname
+/// (rejecting empty strings, IP literals, port suffixes, and malformed DNS labels).
+pub fn parse_local_agent_sni(server_sni: &str) -> Result<ServerName<'static>> {
+    let sni_clean = server_sni.trim();
+    if sni_clean.is_empty() {
+        bail!("LocalAgent TLS SNI cannot be empty");
+    }
+    let sni = ServerName::try_from(sni_clean.to_string())
+        .map_err(|_| anyhow::anyhow!("invalid LocalAgent TLS SNI '{sni_clean}'"))?;
+    if !matches!(sni, ServerName::DnsName(_)) {
+        bail!("LocalAgent TLS SNI must be a server DNS hostname (got '{sni_clean}')");
+    }
+    Ok(sni)
+}
+
+/// Validates that `server_sni` is a valid DNS hostname accepted by `LocalAgentClient::connect`.
+pub fn validate_local_agent_sni(server_sni: &str) -> Result<()> {
+    parse_local_agent_sni(server_sni).map(|_| ())
+}
+
 /// Connected mTLS Proton LocalAgent session running over any `OutboundRef` (such as a `WireGuardOutbound`).
 pub struct LocalAgentClient {
     stream: TlsStream<ProxyStream>,
@@ -312,12 +332,7 @@ impl LocalAgentClient {
         keypair: &ProtonKeyPair,
         timeout: Duration,
     ) -> Result<Self> {
-        let sni_clean = server_sni.trim();
-        let sni = ServerName::try_from(sni_clean.to_string())
-            .map_err(|_| anyhow::anyhow!("invalid LocalAgent TLS SNI '{sni_clean}'"))?;
-        if !matches!(sni, ServerName::DnsName(_)) {
-            bail!("LocalAgent TLS SNI must be a server DNS hostname (got '{sni_clean}')");
-        }
+        let sni = parse_local_agent_sni(server_sni)?;
         let tls_cfg = build_local_agent_tls_config(client_cert_pem, keypair, PROTON_VPN_CA_PEM)?;
         let addr = SocketAddr::new(IpAddr::V4(LOCAL_AGENT_IP), LOCAL_AGENT_PORT);
         Self::connect_with_config(outbound, addr, sni, tls_cfg, timeout).await

@@ -26,7 +26,7 @@ pub use api::{
 pub use keys::ProtonKeyPair;
 pub use local_agent::{
     LOCAL_AGENT_IP, LOCAL_AGENT_PORT, LocalAgentClient, LocalAgentFeatures, LocalAgentStatus,
-    PROTON_VPN_CA_PEM,
+    PROTON_VPN_CA_PEM, validate_local_agent_sni,
 };
 
 const MAX_STORED_TUNNELS: usize = 64;

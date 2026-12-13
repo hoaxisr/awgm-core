@@ -4620,6 +4620,7 @@ async fn run_wg_control(
                     obf.reserved.is_some() || peers.iter().any(|p| p.cfg.reserved.is_some());
 
                 if !net_changed {
+                    transport.refresh_disconnected_detour_caps(&dial_opts);
                     let peer0_addr = peers.first().and_then(|p| p.current_addr(&transport));
                     let mut torn_down_bound_target: Option<SocketAddr> = None;
                     if let WgTransport::Detour(det) = &mut transport
@@ -5160,6 +5161,7 @@ async fn run_wg_control(
                     peers[peer_idx].dns_in_flight = false;
                     match dns_res {
                         Ok(addrs) => {
+                            transport.refresh_disconnected_detour_caps(&dial_opts);
                             let compat: Vec<SocketAddr> = addrs
                                 .into_iter()
                                 .filter(|&a| transport.supports_addr_family(a))
@@ -6181,6 +6183,7 @@ async fn initiate_peer_handshake(
                 addr,
             )
             .await
+            && !transport.is_ready_for(addr)
         {
             return Ok(());
         }
@@ -6197,6 +6200,7 @@ async fn initiate_peer_handshake(
             addr,
         )
         .await
+            && !transport.is_ready_for(addr)
         {
             return Ok(());
         }
@@ -9895,5 +9899,115 @@ mod tests {
             resolve_detour_src_addr(TargetAddr::Domain("relay.example".into(), 51820), &snap),
             Some(ip0)
         );
+    }
+
+    #[tokio::test]
+    async fn sync_junk_non_fatal_send_error_still_emits_handshake_initiation() {
+        struct OversizeRejectPacketStream {
+            sent: Arc<StdMutex<Vec<Vec<u8>>>>,
+        }
+        impl PacketStream for OversizeRejectPacketStream {
+            fn send_to<'a>(
+                &'a self,
+                data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, std::io::Result<usize>> {
+                let data = data.to_vec();
+                let sent = Arc::clone(&self.sent);
+                Box::pin(async move {
+                    if data.len() > 200 {
+                        // Non-fatal per-packet oversize error (like EMSGSIZE / InvalidInput)
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "junk packet exceeds path MTU",
+                        ));
+                    }
+                    let n = data.len();
+                    sent.lock().unwrap().push(data);
+                    Ok(n)
+                })
+            }
+            fn recv_from<'a>(
+                &'a self,
+                _buf: &'a mut [u8],
+            ) -> awgm_proto::BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let local_priv = [43u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let srv_pub = PublicKey::from(&StaticSecret::from([44u8; 32])).to_bytes();
+        let peer_addr: SocketAddr = "198.51.100.120:51820".parse().unwrap();
+        let obf = AwgObfConfig {
+            jc: 2,
+            jmin: 400,
+            jmax: 400,
+            ..Default::default()
+        };
+
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let stream: Arc<dyn PacketStream> = Arc::new(OversizeRejectPacketStream {
+            sent: Arc::clone(&sent),
+        });
+        let mut transport = WgTransport::Detour(DetourUdpState {
+            stream: Some(stream),
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut detour_ctrl = DetourCtrlState::new();
+        let peer = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(peer_addr),
+                public_key: srv_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut peers = vec![peer];
+        let dial_opts = DialOptions::default();
+        let mut clock = Tai64nClock::new();
+        let cps_counter = AtomicU32::new(0);
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let mut hs_emit_tasks = tokio::task::JoinSet::new();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+
+        initiate_peer_handshake(
+            "awg-junk-mtu",
+            &mut transport,
+            &mut detour_ctrl,
+            0,
+            &mut peers,
+            &local_pub,
+            &obf,
+            &dial_opts,
+            &mut clock,
+            &cps_counter,
+            &mut dns_tasks,
+            &mut hs_emit_tasks,
+            &snap_tx,
+        )
+        .await
+        .unwrap();
+
+        // Both 400-byte junk packets failed non-fatally, yet the 148-byte handshake initiation
+        // MUST still be transmitted and the detour stream MUST remain open.
+        assert!(transport.is_ready_for(peer_addr));
+        let sent_pkts = sent.lock().unwrap();
+        assert_eq!(sent_pkts.len(), 1);
+        assert_eq!(sent_pkts[0].len(), MSG_INITIATION_SIZE);
     }
 }

@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -140,46 +140,66 @@ impl Drop for L4StreamLease {
     }
 }
 
-/// Waits until `draining` becomes true (returns `true`) or the session is dropped (`false`).
+/// Waits until `draining` becomes `true`, `net_epoch` advances past `session_epoch`, or
+/// `still_alive()` becomes `false` (e.g. session dropped). Arms both `drain_notify` and
+/// `net_change` BEFORE checking state so no wakeup can be lost.
 async fn wait_for_draining_or_drop(
     draining: &AtomicBool,
     drain_notify: &Notify,
+    net_epoch: &AtomicU32,
+    net_change: &Notify,
+    session_epoch: u32,
     mut still_alive: impl FnMut() -> bool,
 ) -> bool {
     loop {
-        if draining.load(Ordering::Acquire) {
+        if draining.load(Ordering::Acquire) || net_epoch.load(Ordering::Acquire) != session_epoch {
             return true;
         }
         if !still_alive() {
             return false;
         }
-        let notified = drain_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if draining.load(Ordering::Acquire) {
+        let drain_notified = drain_notify.notified();
+        let net_notified = net_change.notified();
+        tokio::pin!(drain_notified);
+        tokio::pin!(net_notified);
+        drain_notified.as_mut().enable();
+        net_notified.as_mut().enable();
+        if draining.load(Ordering::Acquire) || net_epoch.load(Ordering::Acquire) != session_epoch {
             return true;
         }
         if !still_alive() {
             return false;
         }
-        notified.await;
+        tokio::select! {
+            _ = drain_notified => {}
+            _ = net_notified => {}
+        }
     }
 }
 
-/// Proactively evicts and drains a pooled session as soon as an unsolicited server `GOAWAY` or
-/// control-stream EOF marks it draining, without waiting for a future `dial_tcp` on that slot.
-/// Holds only `Weak` references to avoid `Arc` cycles and exits immediately if the session drops.
+/// Proactively evicts and drains a pooled session as soon as an unsolicited server `GOAWAY`,
+/// control-stream EOF, or a `net_epoch` change invalidates it — without waiting for a future
+/// `dial_tcp` on that slot (and recovering reliably even if `on_network_change`'s `try_lock()`
+/// saw transient contention). Holds only `Weak` references to slot/session to avoid `Arc` cycles
+/// and exits immediately if the session drops.
 fn spawn_goaway_reaper(
     weak_slot: Weak<Mutex<L4Slot>>,
     weak_session: Weak<H3L4Session>,
+    cfg: Arc<MasqueInnerConfig>,
+    session_epoch: u32,
     draining: Arc<AtomicBool>,
     drain_notify: Arc<Notify>,
     drain_timeout: Duration,
 ) {
     tokio::spawn(async move {
-        let should_evict = wait_for_draining_or_drop(&draining, &drain_notify, || {
-            weak_session.strong_count() > 0 && weak_slot.strong_count() > 0
-        })
+        let should_evict = wait_for_draining_or_drop(
+            &draining,
+            &drain_notify,
+            &cfg.net_epoch,
+            &cfg.net_change,
+            session_epoch,
+            || weak_session.strong_count() > 0 && weak_slot.strong_count() > 0,
+        )
         .await;
         if !should_evict {
             return;
@@ -260,6 +280,7 @@ impl MasqueL4Pool {
     /// Marks every pooled L4 session draining so subsequent `dial_tcp` calls immediately open
     /// fresh sessions while in-flight TCP streams drain gracefully.
     pub(crate) fn on_network_change(&self) {
+        self.cfg.net_change.notify_waiters();
         let drain_timeout = self.drain_timeout;
         for slot in &self.slots {
             if let Ok(mut guard) = slot.try_lock()
@@ -290,6 +311,8 @@ impl MasqueL4Pool {
                 spawn_goaway_reaper(
                     Arc::downgrade(slot),
                     Arc::downgrade(&fresh),
+                    Arc::clone(&self.cfg),
+                    cur_epoch,
                     Arc::clone(&fresh.draining),
                     Arc::clone(&fresh.drain_notify),
                     self.drain_timeout,
@@ -1389,10 +1412,15 @@ mod tests {
         // and dropping a non-draining session also wakes it cleanly without leaking the task.
         let draining_flag = Arc::new(AtomicBool::new(false));
         let goaway_notify = Arc::new(Notify::new());
+        let epoch_zero = Arc::new(AtomicU32::new(0));
+        let net_notify = Arc::new(Notify::new());
         let df_c = Arc::clone(&draining_flag);
         let gn_c = Arc::clone(&goaway_notify);
-        let reaper =
-            tokio::spawn(async move { wait_for_draining_or_drop(&df_c, &gn_c, || true).await });
+        let ez_c = Arc::clone(&epoch_zero);
+        let nn_c = Arc::clone(&net_notify);
+        let reaper = tokio::spawn(async move {
+            wait_for_draining_or_drop(&df_c, &gn_c, &ez_c, &nn_c, 0, || true).await
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!reaper.is_finished());
         draining_flag.store(true, Ordering::Release);
@@ -1405,13 +1433,39 @@ mod tests {
             "GOAWAY must wake reaper immediately"
         );
 
+        // Case 5: Network/swap epoch advance wakes reaper even without GOAWAY (covers contended
+        // slots skipped by `try_lock()` in `on_network_change`).
+        let epoch_swap = Arc::new(AtomicU32::new(7));
+        let net_notify2 = Arc::new(Notify::new());
+        let df_net = Arc::new(AtomicBool::new(false));
+        let dn_net = Arc::new(Notify::new());
+        let es_c = Arc::clone(&epoch_swap);
+        let nn2_c = Arc::clone(&net_notify2);
+        let reaper_net = tokio::spawn(async move {
+            wait_for_draining_or_drop(&df_net, &dn_net, &es_c, &nn2_c, 7, || true).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reaper_net.is_finished());
+        epoch_swap.store(8, Ordering::Release);
+        net_notify2.notify_waiters();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), reaper_net)
+                .await
+                .unwrap()
+                .unwrap(),
+            "net_epoch bump must wake reaper immediately to evict stale slot"
+        );
+
         let alive_flag = Arc::new(AtomicBool::new(true));
         let drop_notify = Arc::new(Notify::new());
         let df2 = Arc::new(AtomicBool::new(false));
+        let ez2 = Arc::new(AtomicU32::new(0));
+        let nn3 = Arc::new(Notify::new());
         let af_c = Arc::clone(&alive_flag);
         let dn_c = Arc::clone(&drop_notify);
         let reaper2 = tokio::spawn(async move {
-            wait_for_draining_or_drop(&df2, &dn_c, || af_c.load(Ordering::Acquire)).await
+            wait_for_draining_or_drop(&df2, &dn_c, &ez2, &nn3, 0, || af_c.load(Ordering::Acquire))
+                .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!reaper2.is_finished());

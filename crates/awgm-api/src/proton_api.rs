@@ -18,7 +18,7 @@ use awgm_proto::config::EndpointConfig;
 use awgm_proton::{
     HumanVerificationHeaders, LocalAgentClient, LocalAgentFeatures, ProtonApiClient,
     ProtonCertificateResponse, ProtonError, ProtonManager, ProtonServerFilter, ProtonServerNode,
-    ProtonTunnelSummary, is_better_server_node,
+    ProtonTunnelSummary, is_better_server_node, validate_local_agent_sni,
 };
 
 const DEFAULT_API_TIMEOUT_MS: u64 = 15_000;
@@ -599,24 +599,8 @@ impl ProtonController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&stored.bundle.server.domain);
-        if sni.is_empty() {
-            return ProtonApiReply::err(
-                400,
-                "Bad Request",
-                "server_sni is required when stored server domain is empty",
-            );
-        }
-        let sni_bare = sni.trim_start_matches('[').trim_end_matches(']');
-        if sni_bare.parse::<std::net::IpAddr>().is_ok()
-            || sni
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b'\\')
-        {
-            return ProtonApiReply::err(
-                400,
-                "Bad Request",
-                "server_sni must be a valid server DNS hostname, not an IP literal",
-            );
+        if let Err(e) = validate_local_agent_sni(sni) {
+            return ProtonApiReply::err(400, "Bad Request", format!("{e:#}"));
         }
 
         let timeout = clamp_timeout(req.timeout_ms);
@@ -966,5 +950,16 @@ mod tests {
             parse_optional_query_u64(&q, "timeout_ms").ok(),
             Some(Some(5000))
         );
+    }
+
+    #[test]
+    fn local_agent_sni_validation_matches_rustls_dns_name() {
+        assert!(validate_local_agent_sni("node-nl-01.protonvpn.net").is_ok());
+        assert!(validate_local_agent_sni("10.2.0.1").is_err());
+        assert!(validate_local_agent_sni("[::1]").is_err());
+        assert!(validate_local_agent_sni("node.protonvpn.net:65432").is_err());
+        assert!(validate_local_agent_sni("bad..host").is_err());
+        assert!(validate_local_agent_sni("invalid_host!").is_err());
+        assert!(validate_local_agent_sni("").is_err());
     }
 }

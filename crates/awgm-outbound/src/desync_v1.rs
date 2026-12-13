@@ -13,8 +13,11 @@ use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 use base64::Engine;
 
-use crate::desync2::{FlightStream, Inner, Planner, observed_ttl};
-use crate::direct::{DialOptions, bind_direct_udp, dial_tcp_stream, dial_tcp_with_hook};
+use crate::desync2::{FlightStream, Inner, Planner, observed_ttl, ttl_get, ttl_set};
+use crate::direct::{
+    DialOptions, DirectPacketStream, bind_direct_udp, dial_tcp_stream, dial_tcp_with_hook,
+};
+use awgm_desync::v1::udp::{Datagram, UdpState};
 
 pub struct DesyncV1Outbound {
     tag: String,
@@ -228,6 +231,80 @@ async fn dial(dial: &DialOptions, target: &TargetAddr, opts: Arc<Rec>) -> Result
     Ok(Box::new(FlightStream::new(inner, session, planner)))
 }
 
+struct V1Packets {
+    inner: DirectPacketStream,
+    opts: Arc<Rec>,
+    state: tokio::sync::Mutex<UdpState>,
+}
+
+async fn burst(sock: &tokio::net::UdpSocket, sa: SocketAddr, d: &Datagram) -> io::Result<()> {
+    for _ in 0..d.repeats {
+        if sock.send_to(&d.fake, sa).await? != d.fake.len() {
+            return Err(io::Error::other("desync: partial fake UDP datagram"));
+        }
+    }
+    Ok(())
+}
+
+impl V1Packets {
+    async fn send(&self, data: &[u8], sa: SocketAddr) -> io::Result<usize> {
+        let sock = self
+            .inner
+            .socket(&sa)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+        let mut state = self.state.lock().await;
+        let mut d = state
+            .plan(&self.opts, data, &sa.to_string(), &mut os_rng)
+            .map_err(io::Error::other)?;
+        if !d.fake.is_empty() {
+            if d.raw_fake {
+                return Err(io::Error::other(
+                    "desync: udp_keep_socket=false raw UDP fakes are not supported by this build yet",
+                ));
+            }
+            if d.ttl == 0 {
+                burst(sock, sa, &d).await?;
+            } else {
+                let v6 = sa.is_ipv6();
+                let original = ttl_get(sock, v6)
+                    .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
+                ttl_set(sock, v6, d.ttl)
+                    .map_err(|e| io::Error::other(format!("desync: set UDP TTL: {e}")))?;
+                let sent = burst(sock, sa, &d).await;
+                let restored = ttl_set(sock, v6, original);
+                sent?;
+                restored.map_err(|e| io::Error::other(format!("desync: restore UDP TTL: {e}")))?;
+            }
+        }
+        if sock.send_to(&d.wire, sa).await? != d.wire.len() {
+            return Err(io::Error::other("desync: partial UDP datagram"));
+        }
+        state.commit(&mut d);
+        Ok(data.len())
+    }
+}
+
+impl PacketStream for V1Packets {
+    fn send_to<'a>(
+        &'a self,
+        data: &'a [u8],
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let sa = self.inner.resolve(target).await?;
+            self.send(data, SocketAddr::new(sa.ip().to_canonical(), sa.port()))
+                .await
+        })
+    }
+
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
+        self.inner.recv_from(buf)
+    }
+}
+
 impl Outbound for DesyncV1Outbound {
     fn tag(&self) -> &str {
         &self.tag
@@ -253,7 +330,12 @@ impl Outbound for DesyncV1Outbound {
             if self.dial.detour.is_some() {
                 return crate::direct::dial_udp_via_detour(target, &self.dial).await;
             }
-            Ok(Box::new(bind_direct_udp(target, &self.dial)?) as Box<dyn PacketStream>)
+            let state = UdpState::new(&self.opts).map_err(|e| anyhow!(e))?;
+            Ok(Box::new(V1Packets {
+                inner: bind_direct_udp(target, &self.dial)?,
+                opts: Arc::clone(&self.opts),
+                state: tokio::sync::Mutex::new(state),
+            }) as Box<dyn PacketStream>)
         })
     }
 }
@@ -334,6 +416,31 @@ mod tests {
         let rest = u16::from_be_bytes([hello[3], hello[4]]) - 5;
         assert_eq!(&got[13..15], &rest.to_be_bytes());
         assert_eq!(&got[15..], &hello[10..]);
+    }
+
+    #[tokio::test]
+    async fn stun_fakes_precede_the_first_request_only() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(server.local_addr().unwrap());
+        let ob = outbound(json!({"udp_mode": "stun", "udp_repeats": 2})).unwrap();
+        let mut stun = vec![0u8; 20];
+        stun[1] = 1;
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        stun[8..20].copy_from_slice(b"transaction1");
+        let c = ob.dial_udp(&target).await.unwrap();
+        c.send_to(&stun, &target).await.unwrap();
+        c.send_to(&stun, &target).await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..4 {
+            let (n, _) = server.recv_from(&mut buf).await.unwrap();
+            got.push(buf[..n].to_vec());
+        }
+        for fake in &got[..2] {
+            assert_eq!(fake[..8], [0x01, 0x11, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+            assert_ne!(fake[8..20], stun[8..20]);
+        }
+        assert_eq!(got[2..], [stun.clone(), stun]);
     }
 
     #[test]

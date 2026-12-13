@@ -747,12 +747,12 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
-fn ttl_get(sock: &UdpSocket, v6: bool) -> io::Result<u32> {
+pub(crate) fn ttl_get(sock: &UdpSocket, v6: bool) -> io::Result<u32> {
     let s = socket2::SockRef::from(sock);
     if v6 { s.unicast_hops_v6() } else { s.ttl() }
 }
 
-fn ttl_set(sock: &UdpSocket, v6: bool, ttl: u32) -> io::Result<()> {
+pub(crate) fn ttl_set(sock: &UdpSocket, v6: bool, ttl: u32) -> io::Result<()> {
     let s = socket2::SockRef::from(sock);
     if v6 {
         s.set_unicast_hops_v6(ttl)

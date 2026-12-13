@@ -349,8 +349,8 @@ async fn handle_socks5_udp_associate(
         bail!("SOCKS5 UDP associate concurrency limit reached");
     };
     let peer = normalize_sockaddr(peer);
-    let local_ip = normalize_sockaddr(tcp_ctrl.local_addr()?).ip();
-    let udp_bind = SocketAddr::new(local_ip, 0);
+    let mut udp_bind = normalize_sockaddr(tcp_ctrl.local_addr()?);
+    udp_bind.set_port(0);
     let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
     let bound = udp_sock.local_addr()?;
 
@@ -502,6 +502,9 @@ async fn handle_socks5_udp_associate(
                 else {
                     continue;
                 };
+                if !dial_ob.supports_udp() {
+                    continue;
+                }
                 let can_mux = base_can_mux && reply_override.is_none();
                 let cache_key = if let Some(ref fake_ip) = reply_override {
                     format!(

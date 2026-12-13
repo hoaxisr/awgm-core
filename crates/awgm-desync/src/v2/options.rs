@@ -755,7 +755,7 @@ pub fn valid_blob(name: &str) -> bool {
     data.is_some_and(|d| !d.is_empty() && d.len() <= 60000)
 }
 
-fn b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
+pub(crate) fn b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     let clean: String = s.chars().filter(|c| *c != '\r' && *c != '\n').collect();
     base64::engine::general_purpose::STANDARD.decode(clean)
 }
@@ -1310,6 +1310,13 @@ fn validate_window(s: Option<&Socket>) -> Result<(), String> {
     if s.wsize == 0 && s.wscale.is_none() {
         return Ok(());
     }
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+        .map_err(|e| format!("desync: validate TCP window clamp: {}", go_errno(&e)))?;
+    set_socket_window(std::os::fd::AsRawFd::as_raw_fd(&sock), s)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_socket_window(fd: std::os::fd::RawFd, s: &Socket) -> Result<(), String> {
     let mut clamp = s.wsize;
     if let Some(scale) = s.wscale {
         let limit = 65535i64 << scale;
@@ -1320,11 +1327,8 @@ fn validate_window(s: Option<&Socket>) -> Result<(), String> {
     if clamp == 0 {
         return Ok(());
     }
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-        .map_err(|e| format!("desync: validate TCP window clamp: {}", go_errno(&e)))?;
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&sock);
     let want = clamp as libc::c_int;
-    // SAFETY: fd is a live socket owned by `sock`; the option value points at a c_int on the stack.
+    // SAFETY: the caller passes a live socket; the option value points at a c_int on the stack.
     let rc = unsafe {
         libc::setsockopt(
             fd,
@@ -1342,7 +1346,7 @@ fn validate_window(s: Option<&Socket>) -> Result<(), String> {
     }
     let mut got: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: fd is live; `got` and `len` are valid out-pointers sized for a c_int.
+    // SAFETY: the caller passes a live socket; `got` and `len` are valid out-pointers sized for a c_int.
     let rc = unsafe {
         libc::getsockopt(
             fd,

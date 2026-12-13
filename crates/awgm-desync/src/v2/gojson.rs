@@ -398,6 +398,21 @@ fn compact(v: &J, out: &mut String) {
     }
 }
 
+impl From<&serde_json::Value> for J {
+    fn from(v: &serde_json::Value) -> Self {
+        match v {
+            serde_json::Value::Null => J::Null,
+            serde_json::Value::Bool(b) => J::Bool(*b),
+            serde_json::Value::Number(n) => J::Num(n.to_string()),
+            serde_json::Value::String(s) => J::Str(s.clone()),
+            serde_json::Value::Array(a) => J::Arr(a.iter().map(J::from).collect()),
+            serde_json::Value::Object(o) => {
+                J::Obj(o.iter().map(|(k, x)| (k.clone(), J::from(x))).collect())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

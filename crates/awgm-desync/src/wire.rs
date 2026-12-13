@@ -565,7 +565,7 @@ pub fn replace_tls_record_sni(record: &[u8], decoy_sni: &str) -> Result<Vec<u8>>
 /*  STUN (RFC 5389) detection & PADDING + FINGERPRINT CRC32                   */
 /* -------------------------------------------------------------------------- */
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
         crc ^= b as u32;

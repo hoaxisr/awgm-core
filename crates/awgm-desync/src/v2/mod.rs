@@ -1,7 +1,10 @@
+pub mod flight;
 pub mod godur;
 pub mod gojson;
 pub mod options;
 pub mod presets;
+pub mod tcp;
+pub mod udp;
 
 use gojson::J;
 use options::{DErr, Options};

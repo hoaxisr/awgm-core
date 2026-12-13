@@ -213,7 +213,10 @@ impl MasqueOutbound {
             .map(str::to_string)
             .or(tls_sni)
             .unwrap_or_else(|| {
-                if protocol == DEFAULT_CF_MASQUE_PROTO {
+                let host_bare = host.trim_start_matches('[').trim_end_matches(']');
+                if l4_mode && host_bare.parse::<IpAddr>().is_err() {
+                    host.clone()
+                } else if protocol == DEFAULT_CF_MASQUE_PROTO {
                     DEFAULT_CF_MASQUE_SNI.to_string()
                 } else {
                     host.clone()
@@ -899,6 +902,7 @@ enum FragKey {
 struct FragEntry {
     member: usize,
     inserted_at: Instant,
+    seq: u64,
 }
 
 /// Deterministic 5-tuple + ICMP Echo ID flow router with bounded IPv4/IPv6 fragment affinity
@@ -906,8 +910,9 @@ struct FragEntry {
 /// fragmented datagram stay pinned to the same MASQUE session.
 struct MasqueFlowRouter {
     seed: u64,
+    next_seq: u64,
     frags: HashMap<FragKey, FragEntry>,
-    frag_order: VecDeque<(FragKey, Instant)>,
+    frag_order: VecDeque<(FragKey, Instant, u64)>,
 }
 
 impl MasqueFlowRouter {
@@ -920,16 +925,17 @@ impl MasqueFlowRouter {
     fn with_seed(seed: u64) -> Self {
         Self {
             seed,
+            next_seq: 0,
             frags: HashMap::new(),
             frag_order: VecDeque::new(),
         }
     }
 
     fn evict_expired_and_enforce_cap(&mut self, now: Instant) {
-        while let Some(&(key, ts)) = self.frag_order.front() {
+        while let Some(&(key, ts, seq)) = self.frag_order.front() {
             if now.duration_since(ts) > FRAG_TABLE_TTL {
                 self.frag_order.pop_front();
-                if self.frags.get(&key).is_some_and(|e| e.inserted_at == ts) {
+                if self.frags.get(&key).is_some_and(|e| e.seq == seq) {
                     self.frags.remove(&key);
                 }
             } else {
@@ -937,11 +943,11 @@ impl MasqueFlowRouter {
             }
         }
         while self.frags.len() >= FRAG_TABLE_MAX_ENTRIES {
-            let Some((key, ts)) = self.frag_order.pop_front() else {
+            let Some((key, _ts, seq)) = self.frag_order.pop_front() else {
                 self.frags.clear();
                 break;
             };
-            if self.frags.get(&key).is_some_and(|e| e.inserted_at == ts) {
+            if self.frags.get(&key).is_some_and(|e| e.seq == seq) {
                 self.frags.remove(&key);
             }
         }
@@ -949,20 +955,23 @@ impl MasqueFlowRouter {
         if self.frag_order.len() > FRAG_TABLE_MAX_ENTRIES * 2 {
             let frags = &self.frags;
             self.frag_order
-                .retain(|(k, ts)| frags.get(k).is_some_and(|e| e.inserted_at == *ts));
+                .retain(|(k, _ts, seq)| frags.get(k).is_some_and(|e| e.seq == *seq));
         }
     }
 
     fn record_frag(&mut self, key: FragKey, member: usize, now: Instant) {
         self.evict_expired_and_enforce_cap(now);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.frags.insert(
             key,
             FragEntry {
                 member,
                 inserted_at: now,
+                seq,
             },
         );
-        self.frag_order.push_back((key, now));
+        self.frag_order.push_back((key, now, seq));
     }
 
     fn lookup_frag(&mut self, key: FragKey, remove_on_hit: bool, now: Instant) -> Option<usize> {
@@ -3829,11 +3838,7 @@ mod tests {
         frag0[7] = 0x00;
 
         // Discover preferred slot when all members are healthy
-        let mut probe_router = MasqueFlowRouter {
-            seed: router.seed,
-            frags: HashMap::new(),
-            frag_order: VecDeque::new(),
-        };
+        let mut probe_router = MasqueFlowRouter::with_seed(router.seed);
         let preferred = probe_router.route_packet(&frag0, 3, now).unwrap();
 
         // Dispatch frag0 while `preferred` is unhealthy -> fails over to `chosen != preferred`
@@ -4004,6 +4009,83 @@ mod tests {
         drop(udp);
         drop(ob);
         srv_task.await.unwrap();
+    }
+
+    #[test]
+    fn masque_l4_default_sni_uses_domain_host_and_keeps_cf_sni_for_ip_literal() {
+        let domain_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque",
+                "tag": "h3-domain-l4",
+                "server": "proxy.example.com",
+                "server_port": 443,
+                "masque_mode": "l4"
+            }]
+        })
+        .to_string();
+        let cfg = awgm_proto::Config::from_json_str(&domain_json).unwrap();
+        let ob = MasqueOutbound::from_endpoint(&cfg.endpoints[0], DialOptions::default()).unwrap();
+        assert_eq!(ob.inner_cfg().current_target().sni, "proxy.example.com");
+
+        let ip_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque",
+                "tag": "cf-ip-l4",
+                "endpoint_v4": "162.159.198.1",
+                "endpoint_port": 443,
+                "masque_mode": "l4"
+            }]
+        })
+        .to_string();
+        let cfg_ip = awgm_proto::Config::from_json_str(&ip_json).unwrap();
+        let ob_ip =
+            MasqueOutbound::from_endpoint(&cfg_ip.endpoints[0], DialOptions::default()).unwrap();
+        assert_eq!(
+            ob_ip.inner_cfg().current_target().sni,
+            DEFAULT_CF_MASQUE_SNI
+        );
+
+        let explicit_sni_json = serde_json::json!({
+            "endpoints": [{
+                "type": "masque",
+                "tag": "h3-custom-sni-l4",
+                "server": "proxy.example.com",
+                "server_port": 443,
+                "sni": "edge.example.net",
+                "masque_mode": "l4"
+            }]
+        })
+        .to_string();
+        let cfg_sni = awgm_proto::Config::from_json_str(&explicit_sni_json).unwrap();
+        let ob_sni =
+            MasqueOutbound::from_endpoint(&cfg_sni.endpoints[0], DialOptions::default()).unwrap();
+        assert_eq!(ob_sni.inner_cfg().current_target().sni, "edge.example.net");
+    }
+
+    #[test]
+    fn flow_router_same_instant_duplicate_frags_stay_bounded() {
+        let mut router = MasqueFlowRouter::with_seed(42);
+        let now = Instant::now();
+        let key = FragKey::V4 {
+            src: [10, 0, 0, 2],
+            dst: [1, 1, 1, 1],
+            proto: 17,
+            id: 0x1234,
+        };
+        for i in 0..(FRAG_TABLE_MAX_ENTRIES * 5) {
+            router.record_frag(key, i % 4, now);
+            assert!(
+                router.frag_order.len() <= FRAG_TABLE_MAX_ENTRIES * 2 + 1,
+                "frag_order grew past bound at iter {i}: {}",
+                router.frag_order.len()
+            );
+        }
+        assert_eq!(router.frags.len(), 1);
+        assert!(router.frag_order.len() <= FRAG_TABLE_MAX_ENTRIES * 2 + 1);
+        assert_eq!(
+            router.lookup_frag(key, false, now),
+            Some((FRAG_TABLE_MAX_ENTRIES * 5 - 1) % 4)
+        );
     }
 
     trait SendDataHelper {

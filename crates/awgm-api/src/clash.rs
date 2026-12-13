@@ -928,12 +928,16 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     }
 
     match (method, path) {
-        ("GET" | "DELETE", "/desync2" | "/desync2/") => {
+        ("GET" | "DELETE", "/desync2" | "/desync2/" | "/desync" | "/desync/") => {
             let tag = query.get("outbound").filter(|t| !t.is_empty());
-            match state
-                .outbounds
-                .desync2_stats(tag.map(String::as_str), method == "DELETE")
-            {
+            let tag = tag.map(String::as_str);
+            let clear = method == "DELETE";
+            let stats = if path.starts_with("/desync2") {
+                state.outbounds.desync2_stats(tag, clear)
+            } else {
+                state.outbounds.desync_stats(tag, clear)
+            };
+            match stats {
                 Some(payload) => write_json(&mut stream, 200, "OK", &payload).await?,
                 None => {
                     write_json(

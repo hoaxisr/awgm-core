@@ -17,12 +17,17 @@ use crate::desync2::{FlightStream, Inner, Planner, observed_ttl, ttl_get, ttl_se
 use crate::direct::{
     DialOptions, DirectPacketStream, bind_direct_udp, dial_tcp_stream, dial_tcp_with_hook,
 };
+use awgm_desync::v1::adaptive::{Learner, Snapshot, strategy_id};
 use awgm_desync::v1::udp::{Datagram, UdpState};
+use awgm_desync::v2::gojson::to_compact;
+
+mod learn;
 
 pub struct DesyncV1Outbound {
     tag: String,
     opts: Arc<Rec>,
     dial: DialOptions,
+    learning: Option<Arc<learn::Learning>>,
 }
 
 impl DesyncV1Outbound {
@@ -34,10 +39,13 @@ impl DesyncV1Outbound {
         let o = options::decode_options(&J::from(&raw)).map_err(|e| anyhow!("{e}"))?;
         let o = awgm_desync::v1::normalize(o).map_err(|e| anyhow!(e))?;
         options::validate_engine(&o).map_err(|e| anyhow!(e))?;
+        let learning = (o.ob("auto_tune") == Some(true))
+            .then(|| learn::Learning::new(Learner::new(&ob.tag, &o), dial.clone()));
         Ok(Self {
             tag: ob.tag.clone(),
             opts: Arc::new(o),
             dial,
+            learning,
         })
     }
 }
@@ -319,7 +327,35 @@ impl Outbound for DesyncV1Outbound {
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
-        Box::pin(dial(&self.dial, target, Arc::clone(&self.opts)))
+        match &self.learning {
+            Some(l) => Box::pin(learn::adaptive_dial(l, target)),
+            None => Box::pin(dial(&self.dial, target, Arc::clone(&self.opts))),
+        }
+    }
+
+    fn is_desync(&self) -> bool {
+        true
+    }
+
+    fn desync_stats(&self, budget: usize) -> Option<(String, usize)> {
+        let snap = match &self.learning {
+            Some(l) => l.learner.stats(std::time::SystemTime::now()),
+            None => Snapshot::manual(strategy_id(&self.opts)),
+        };
+        let (j, used) = snap.diagnostic(budget);
+        Some((to_compact(&j), used))
+    }
+
+    fn desync_clear(&self) {
+        if let Some(l) = &self.learning {
+            l.learner.clear();
+        }
+    }
+
+    fn on_network_change(&self) {
+        if let Some(l) = &self.learning {
+            l.learner.interface_updated();
+        }
     }
 
     fn dial_udp<'a>(
@@ -441,6 +477,178 @@ mod tests {
             assert_ne!(fake[8..20], stun[8..20]);
         }
         assert_eq!(got[2..], [stun.clone(), stun]);
+    }
+
+    fn hello() -> Vec<u8> {
+        awgm_desync::v2::fake::embedded("tls_google")
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn take(s: &mut tokio::net::TcpStream, n: usize) -> Vec<u8> {
+        let mut got = vec![0u8; n];
+        s.read_exact(&mut got).await.unwrap();
+        got
+    }
+
+    fn learned(ob: &DesyncV1Outbound) -> serde_json::Value {
+        serde_json::from_str(&ob.desync_stats(1 << 20).unwrap().0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn adaptive_replays_the_hello_on_the_next_candidate() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let ob =
+            outbound(json!({"mode": "split", "auto_tune": true, "adaptive": {"max_attempts": 2}}))
+                .unwrap();
+        let ids = ob.learning.as_ref().unwrap().learner.ids.clone();
+        let hello = hello();
+        let n = hello.len();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = l.accept().await.unwrap();
+            let one = take(&mut first, n).await;
+            drop(first);
+            let (mut second, _) = l.accept().await.unwrap();
+            let two = take(&mut second, n).await;
+            second.write_all(&[22, 3, 3, 0, 1, 2]).await.unwrap();
+            let mut rest = Vec::new();
+            second.read_to_end(&mut rest).await.unwrap();
+            (one, two)
+        });
+        let mut c = ob.dial_tcp(&TargetAddr::Ip(addr)).await.unwrap();
+        c.write_all(&hello).await.unwrap();
+        let mut reply = [0u8; 6];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [22, 3, 3, 0, 1, 2]);
+        drop(c);
+        let (one, two) = server.await.unwrap();
+        assert_eq!((one.clone(), two), (hello.clone(), hello));
+        let v = learned(&ob);
+        let key = format!("host:{addr}|route:0");
+        let scores = &v["entries"][&key]["strategies"];
+        assert_eq!(scores[&ids[0]]["failure"], 1);
+        assert_eq!(scores[&ids[0]]["last_reason"], "early read: EOF");
+        assert_eq!(scores[&ids[1]]["success"], 1);
+        assert_eq!(scores[&ids[1]]["last_reason"], "server response");
+        assert_eq!(v["current"], json!(ids[1]));
+        assert_eq!(
+            v["last_switch"],
+            json!(format!("{} -> {}: server response", ids[0], ids[1]))
+        );
+        assert_eq!(v["active"], 0);
+        assert_eq!(v["entries"]["global|route:0"]["hosts"], json!([key]));
+    }
+
+    #[tokio::test]
+    async fn a_tls_alert_counts_against_the_strategy_without_replay() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let ob = outbound(json!({"mode": "split", "auto_tune": true})).unwrap();
+        let ids = ob.learning.as_ref().unwrap().learner.ids.clone();
+        let n = hello().len();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            take(&mut s, n).await;
+            s.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+            drop(s);
+            tokio::time::timeout(std::time::Duration::from_millis(300), l.accept())
+                .await
+                .is_ok()
+        });
+        let mut c = ob.dial_tcp(&TargetAddr::Ip(addr)).await.unwrap();
+        c.write_all(&hello()).await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, [21, 3, 3, 0, 2, 2, 40]);
+        assert!(!server.await.unwrap());
+        let v = learned(&ob);
+        let s = &v["entries"][format!("host:{addr}|route:0")]["strategies"][&ids[0]];
+        assert_eq!(
+            (s["success"].clone(), s["failure"].clone()),
+            (json!(0), json!(1))
+        );
+        assert_eq!(s["last_reason"], "TLS alert");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_hello_is_never_replayed() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let ob = outbound(json!({"mode": "split", "auto_tune": true})).unwrap();
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(s);
+            tokio::time::timeout(std::time::Duration::from_millis(300), l.accept())
+                .await
+                .is_ok()
+        });
+        let mut c = ob.dial_tcp(&TargetAddr::Ip(addr)).await.unwrap();
+        c.write_all(&hello()[..100]).await.unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got).await;
+        assert!(got.is_empty());
+        assert!(!server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_never_replayed() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let ob = outbound(json!({"mode": "split", "auto_tune": true})).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            take(&mut s, REQUEST.len()).await;
+            drop(s);
+            tokio::time::timeout(std::time::Duration::from_millis(300), l.accept())
+                .await
+                .is_ok()
+        });
+        let mut c = ob.dial_tcp(&TargetAddr::Ip(addr)).await.unwrap();
+        c.write_all(REQUEST).await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty());
+        assert!(!server.await.unwrap());
+    }
+
+    #[test]
+    fn the_registry_answers_desync_with_the_v1_capability() {
+        use crate::registry::OutboundRegistry;
+        let manual = outbound(json!({"mode": "split"})).unwrap();
+        let id = awgm_desync::v1::adaptive::strategy_id(&manual.opts);
+        let learn = outbound(json!({"auto_tune": true})).unwrap();
+        learn.learning.as_ref().unwrap().learner.observe(
+            &["global|route:0".to_string()],
+            0,
+            "r",
+            true,
+            std::time::Duration::ZERO,
+            std::time::SystemTime::now(),
+        );
+        let reg = OutboundRegistry::from_entries(vec![
+            ("zz".into(), Arc::new(learn) as awgm_proto::OutboundRef),
+            ("aa".into(), Arc::new(manual) as awgm_proto::OutboundRef),
+        ]);
+        let all: serde_json::Value =
+            serde_json::from_str(&reg.desync_stats(None, false).unwrap()).unwrap();
+        assert_eq!(all["capability"], "forkop-desync-v1");
+        assert_eq!(all["outbound_count"], 2);
+        assert_eq!(all["outbounds"]["aa"]["current"], json!(id));
+        assert_eq!(all["outbounds"]["aa"]["reason"], "manual strategy");
+        assert_eq!(all["outbounds"]["aa"]["entries"], json!({}));
+        assert_eq!(all["outbounds"]["zz"]["entry_count"], 1);
+        assert!(
+            reg.desync2_stats(None, false)
+                .unwrap()
+                .contains("\"outbound_count\":0")
+        );
+        assert!(reg.desync_stats(Some("nope"), false).is_none());
+        let one: serde_json::Value =
+            serde_json::from_str(&reg.desync_stats(Some("zz"), true).unwrap()).unwrap();
+        assert_eq!(one["outbounds"]["zz"]["entry_count"], 0);
+        assert_eq!(one["outbounds"]["zz"]["reason"], "cleared");
     }
 
     #[test]

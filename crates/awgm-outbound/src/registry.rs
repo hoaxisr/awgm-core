@@ -385,6 +385,36 @@ impl OutboundRegistry {
     }
 
     pub fn desync2_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
+        self.desync_family(
+            "desync2",
+            tag,
+            clear,
+            |ob| ob.is_desync2(),
+            |ob| ob.desync2_clear(),
+            |ob, budget| ob.desync2_stats(budget),
+        )
+    }
+
+    pub fn desync_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
+        self.desync_family(
+            "forkop-desync-v1",
+            tag,
+            clear,
+            |ob| ob.is_desync(),
+            |ob| ob.desync_clear(),
+            |ob, budget| ob.desync_stats(budget),
+        )
+    }
+
+    fn desync_family(
+        &self,
+        capability: &str,
+        tag: Option<&str>,
+        clear: bool,
+        member: impl Fn(&dyn awgm_proto::Outbound) -> bool,
+        wipe: impl Fn(&dyn awgm_proto::Outbound),
+        stats: impl Fn(&dyn awgm_proto::Outbound, usize) -> Option<(String, usize)>,
+    ) -> Option<String> {
         let mut parts: Vec<(String, String)> = Vec::new();
         let mut found = false;
         let mut count = 0usize;
@@ -394,20 +424,20 @@ impl OutboundRegistry {
                 continue;
             }
             let Some(ob) = self.get(name) else { continue };
-            if !ob.is_desync2() {
+            if !member(ob.as_ref()) {
                 continue;
             }
             found = true;
             count += 1;
             if clear {
-                ob.desync2_clear();
+                wipe(ob.as_ref());
             }
             if count > 32 {
                 continue;
             }
             let key = serde_json::to_string(name).unwrap_or_default();
             let budget = remaining.saturating_sub(key.len() + 2);
-            if let Some((json, size)) = ob.desync2_stats(budget)
+            if let Some((json, size)) = stats(ob.as_ref(), budget)
                 && size + key.len() + 2 <= remaining
             {
                 remaining -= size + key.len() + 2;
@@ -420,7 +450,7 @@ impl OutboundRegistry {
         parts.sort();
         let body: Vec<String> = parts.iter().map(|(k, v)| format!("{k}:{v}")).collect();
         Some(format!(
-            "{{\"capability\":\"desync2\",\"outbound_count\":{count},\"outbounds\":{{{}}},\"outbounds_truncated\":{}}}",
+            "{{\"capability\":\"{capability}\",\"outbound_count\":{count},\"outbounds\":{{{}}},\"outbounds_truncated\":{}}}",
             body.join(","),
             parts.len() < count
         ))

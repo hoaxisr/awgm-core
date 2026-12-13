@@ -243,6 +243,16 @@ pub trait Outbound: Send + Sync {
         None
     }
 
+    fn is_desync(&self) -> bool {
+        false
+    }
+
+    fn desync_stats(&self, _budget: usize) -> Option<(String, usize)> {
+        None
+    }
+
+    fn desync_clear(&self) {}
+
     fn is_desync2(&self) -> bool {
         false
     }

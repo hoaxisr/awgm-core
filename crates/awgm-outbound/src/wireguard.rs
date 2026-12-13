@@ -4268,20 +4268,16 @@ fn record_detour_dial_failure(
     failed_target: Option<SocketAddr>,
 ) {
     let is_non_mux = matches!(transport, WgTransport::Detour(det) if !det.multiplexes);
-    // On non-multiplexing detours, only charge retry budget to peers targeting `failed_target`
-    // so an unreachable primary peer cannot starve/exhaust healthy secondary peers never dialed.
-    let filter_by_target = is_non_mux
-        && failed_target.is_some_and(|t| {
-            peers
-                .iter()
-                .any(|p| p.rehandshake_on_transport && p.current_addr(transport) == Some(t))
-        });
     let mut snap_dirty = false;
     for (peer_idx, peer) in peers.iter_mut().enumerate() {
-        if !peer.rehandshake_on_transport {
+        let waiting_urgently =
+            peer.rehandshake_on_transport || !peer.staged.is_empty() || peer.rekey_requested();
+        if !waiting_urgently {
             continue;
         }
-        if filter_by_target && peer.current_addr(transport) != failed_target {
+        // On non-multiplexing detours with a known `failed_target`, strictly charge only peers
+        // currently targeting `failed_target` (never fall back to penalizing unrelated peers).
+        if is_non_mux && failed_target.is_some() && peer.current_addr(transport) != failed_target {
             continue;
         }
         if peer.hs_attempts >= peer.max_hs_attempts {
@@ -4321,24 +4317,29 @@ fn handle_detour_closed(
     obf: &AwgObfConfig,
     stream_id: u64,
 ) {
-    let (closed, was_mux) = match transport {
+    let (closed, was_mux, old_bound_target) = match transport {
         WgTransport::Detour(det) if det.stream.is_some() && det.stream_id == stream_id => {
             let mux = det.multiplexes;
+            let prev_target = det.bound_target;
             det.stream = None;
             det.bound_target = None;
             det.stream_id = det.stream_id.wrapping_add(1);
-            (true, mux)
+            (true, mux, prev_target)
         }
-        _ => (false, true),
+        _ => (false, true, None),
     };
     if !closed {
         return;
     }
-    // Any peer whose handshake initiation failed or was in flight on the dead detour stream
-    // advances its retry budget and either re-initiates once the replacement stream connects
-    // (rotating non-mux endpoints) or exhausts cleanly without an infinite redial loop.
+    // Only advance retry budget for peers whose handshake was actually active on the closed
+    // stream (skip peers already awaiting reconnect or targeting a different non-mux peer).
     for peer in peers.iter_mut() {
-        if peer.pending_hs.is_some() {
+        let active_hs_on_closed_stream = peer.pending_hs.is_some()
+            && !peer.rehandshake_on_transport
+            && (was_mux
+                || old_bound_target.is_none()
+                || peer.current_addr(transport) == old_bound_target);
+        if active_hs_on_closed_stream {
             if peer.hs_attempts >= peer.max_hs_attempts {
                 peer.exhaust_handshake(tag);
             } else {
@@ -4802,6 +4803,9 @@ async fn run_wg_control(
                                             {
                                                 break;
                                             }
+                                        }
+                                        if peers[peer_idx].staged.is_empty() {
+                                            peers[peer_idx].hs_attempts = 0;
                                         }
                                     }
                                 }
@@ -9236,5 +9240,171 @@ mod tests {
             select_non_mux_switch_target(&transport_on_ip0, &peers, now),
             Some(ip1)
         );
+    }
+
+    #[tokio::test]
+    async fn dial_failure_and_detour_close_strictly_scope_retry_budget_to_affected_peer() {
+        let local_priv = [33u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let local_mac1_key = blake2s256_pair(WG_LABEL_MAC1, &local_pub);
+        let srv0_priv = [34u8; 32];
+        let srv0_pub = PublicKey::from(&StaticSecret::from(srv0_priv)).to_bytes();
+        let srv1_pub = PublicKey::from(&StaticSecret::from([35u8; 32])).to_bytes();
+        let ip_a: SocketAddr = "198.51.100.80:51820".parse().unwrap();
+        let ip_a_old: SocketAddr = "198.51.100.82:51820".parse().unwrap();
+        let ip_b: SocketAddr = "198.51.100.81:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let make_peer = |pub_k: [u8; 32], addr: SocketAddr| {
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: TargetAddr::Ip(addr),
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(0),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        // Establish a live non-expired `current` session on peer0 (rehandshake_on_transport == false)
+        // and queue staged traffic on it while peer1 (`ip_b`) waits with `rehandshake_on_transport = true`.
+        let mut peer0 = make_peer(srv0_pub, ip_a);
+        let mut clock = Tai64nClock::new();
+        let mut init0 = peer0
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        let mock_srv0 = MockAwg31Server {
+            server_priv: srv0_priv,
+            server_pub: srv0_pub,
+            client_pub: local_pub,
+            psk: [0u8; 32],
+            obf: AwgObfConfig::default(),
+        };
+        let (resp0, _, _, _) = mock_srv0.handle_initiation(&mut init0).unwrap();
+        assert!(peer0.consume_handshake_response(&local_priv, &local_mac1_key, &resp0, &obf));
+        assert!(peer0.current.is_some());
+        assert!(!peer0.rehandshake_on_transport);
+        peer0.staged.push_back(vec![0x45; 40]);
+        peer0.max_hs_attempts = 1;
+
+        let mut peer1 = make_peer(srv1_pub, ip_b);
+        peer1.rehandshake_on_transport = true;
+        peer1.staged.push_back(vec![0x45; 40]);
+        peer1.max_hs_attempts = 1;
+
+        let mut peers = vec![peer0, peer1];
+        let disconnected = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut detour_ctrl = DetourCtrlState::new();
+        let dial_opts = DialOptions::default();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: disconnected.clone(),
+            has_reserved: false,
+            any_pending_hs: false,
+            peers: Vec::new(),
+        }));
+
+        // 1. Mid-dial DNS refresh: stale `ip_a_old` failure must NOT penalize either peer0 (`ip_a`)
+        // or peer1 (`ip_b`).
+        record_detour_dial_failure(
+            "wg-scope",
+            &disconnected,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+            Some(ip_a_old),
+        );
+        assert_eq!(peers[0].hs_attempts, 0);
+        assert_eq!(peers[1].hs_attempts, 0);
+
+        // 2. Failing `ip_a` charges peer0 (even though `rehandshake_on_transport == false`, since
+        // `!staged.is_empty()`), exhausts peer0's staged queue while preserving its non-expired
+        // `current`, and NEVER touches peer1 (`ip_b`), immediately unblocking peer1.
+        record_detour_dial_failure(
+            "wg-scope",
+            &disconnected,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+            Some(ip_a),
+        );
+        assert_eq!(peers[0].hs_attempts, 1);
+        assert_eq!(peers[1].hs_attempts, 0);
+
+        record_detour_dial_failure(
+            "wg-scope",
+            &disconnected,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+            Some(ip_a),
+        );
+        assert!(peers[0].current.is_some());
+        assert!(peers[0].staged.is_empty());
+        assert_eq!(peers[0].hs_attempts, 0);
+        assert!(peers[1].rehandshake_on_transport);
+        assert_eq!(peers[1].hs_attempts, 0);
+        assert_eq!(
+            select_detour_dial_target(&disconnected, &peers, Instant::now()),
+            Some(ip_b)
+        );
+
+        // 3. `handle_detour_closed` on stream bound to `ip_a` must NOT double-charge or cross-charge
+        // peer1 (which has `pending_hs.is_some()` + `rehandshake_on_transport == true` on `ip_b`).
+        let _ = peers[1]
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        peers[1].rehandshake_on_transport = true;
+        peers[1].hs_attempts = 1;
+        peers[1].max_hs_attempts = 1;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let stream_a: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let mut transport_a = WgTransport::Detour(DetourUdpState {
+            stream: Some(stream_a),
+            stream_id: 3,
+            multiplexes: false,
+            bound_target: Some(ip_a),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        handle_detour_closed(
+            "wg-scope",
+            &mut transport_a,
+            &mut detour_ctrl,
+            &mut peers,
+            &snap_tx,
+            &obf,
+            3,
+        );
+        assert!(peers[1].pending_hs.is_some());
+        assert!(peers[1].rehandshake_on_transport);
+        assert_eq!(peers[1].hs_attempts, 1);
     }
 }

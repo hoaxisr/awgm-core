@@ -79,12 +79,12 @@ pub struct ActiveConnection {
 
 impl ActiveConnection {
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
         self.close_notify.notify_waiters();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::SeqCst)
     }
 
     pub async fn wait_closed(&self) {

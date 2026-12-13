@@ -1673,8 +1673,8 @@ async fn dispatch_request(
                         recorded_outcome = Some(format!("{out:?}"));
                     }
                 });
-                if need_persist {
-                    let _ = state.persist_state().await;
+                if need_persist && let Err(e) = state.persist_state().await {
+                    log::warn!("autolist: failed to persist state after /v1/autolist/probe: {e:#}");
                 }
             }
             (
@@ -1715,8 +1715,8 @@ async fn dispatch_request(
                 }
                 (results, changed)
             });
-            if changed {
-                let _ = state.persist_state().await;
+            if changed && let Err(e) = state.persist_state().await {
+                log::warn!("autolist: failed to persist state after /add: {e:#}");
             }
             (200, serde_json::json!({ "results": results }))
         }
@@ -1781,8 +1781,8 @@ async fn dispatch_request(
                 }
                 (results, changed)
             });
-            if changed {
-                let _ = state.persist_state().await;
+            if changed && let Err(e) = state.persist_state().await {
+                log::warn!("autolist: failed to persist state after {path}: {e:#}");
             }
             (200, serde_json::json!({ "results": results }))
         }
@@ -1857,8 +1857,8 @@ async fn dispatch_request(
                     }
                 }
             }
-            if changed {
-                let _ = state.persist_state().await;
+            if changed && let Err(e) = state.persist_state().await {
+                log::warn!("autolist: failed to persist state after /recheck: {e:#}");
             }
             (200, serde_json::json!({ "results": results }))
         }
@@ -1934,8 +1934,12 @@ async fn dispatch_request(
             let rm_res = state.with_engine(|engine| remove_target_str(engine, &target));
             match rm_res {
                 Ok((code, val)) => {
-                    if code == 200 {
-                        let _ = state.persist_state().await;
+                    if code == 200
+                        && let Err(e) = state.persist_state().await
+                    {
+                        log::warn!(
+                            "autolist: failed to persist state after DELETE /v1/autolist: {e:#}"
+                        );
                     }
                     (code, val)
                 }

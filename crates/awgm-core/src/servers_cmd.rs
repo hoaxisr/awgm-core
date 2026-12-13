@@ -2519,6 +2519,12 @@ impl Outbound for ServerEgressOutbound {
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
+            if let Some(dns_sa) = self.dns_forward_target
+                && (target.port() == 53 || target == &TargetAddr::Ip(dns_sa))
+            {
+                let ps = self.plain_direct.dial_udp(&TargetAddr::Ip(dns_sa)).await?;
+                return Ok(self.wrap_udp_stream(ps, true, None));
+            }
             match target {
                 TargetAddr::Ip(sa) => self.dial_udp_ip(*sa, None).await,
                 TargetAddr::Domain(host, port) => {

@@ -515,11 +515,18 @@ impl IpsetClient {
     where
         F: FnMut(u8, &[u8]),
     {
-        let sent = unsafe { libc::send(self.fd, msg.as_ptr().cast(), msg.len(), 0) };
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error()).context("send ipset netlink message");
-        }
-        if (sent as usize) != msg.len() {
+        let sent = loop {
+            let n = unsafe { libc::send(self.fd, msg.as_ptr().cast(), msg.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("send ipset netlink message");
+            }
+            break n as usize;
+        };
+        if sent != msg.len() {
             bail!(
                 "short send on ipset netlink socket ({sent} != {})",
                 msg.len()

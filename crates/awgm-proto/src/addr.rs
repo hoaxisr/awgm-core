@@ -64,6 +64,12 @@ impl TargetAddr {
                     format!("invalid ipv6 host in: {s}"),
                 )
             })?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid port in: {s}"),
+                ));
+            }
             let port: u16 = port_str.parse().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port in: {s}"))
             })?;
@@ -75,10 +81,23 @@ impl TargetAddr {
                 format!("invalid target addr: {s}"),
             )
         })?;
-        if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        if host.is_empty()
+            || host.len() > 255
+            || host.bytes().any(|b| {
+                b <= 0x20
+                    || b >= 0x7f
+                    || matches!(b, b':' | b'[' | b']' | b'@' | b'/' | b'?' | b'#' | b'\\')
+            })
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid host in: {s}"),
+            ));
+        }
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid port in: {s}"),
             ));
         }
         let port: u16 = port_str.parse().map_err(|_| {
@@ -194,7 +213,14 @@ impl TargetAddr {
                         "short domain addr",
                     ));
                 }
-                let domain = std::str::from_utf8(&buf[2..2 + len])
+                let domain_bytes = &buf[2..2 + len];
+                if domain_bytes.iter().any(|&b| b <= 0x20 || b == 0x7f) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid control or space byte in socks5 domain",
+                    ));
+                }
+                let domain = std::str::from_utf8(domain_bytes)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8"))?
                     .to_string();
                 let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
@@ -241,6 +267,12 @@ impl TargetAddr {
                 }
                 let mut b = vec![0u8; len + 2];
                 reader.read_exact(&mut b).await?;
+                if b[..len].iter().any(|&c| c <= 0x20 || c == 0x7f) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid control or space byte in socks5 domain",
+                    ));
+                }
                 let domain = String::from_utf8(b[..len].to_vec()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8")
                 })?;
@@ -346,6 +378,7 @@ mod tests {
 
     #[test]
     fn parse_host_port_rejects_malformed_and_bare_ipv6() {
+        let too_long = format!("{}:443", "a".repeat(256));
         for bad in [
             "2001:db8::1",
             ":443",
@@ -354,6 +387,18 @@ mod tests {
             "[2001:db8::1]",
             "a:b:443",
             "host]:443",
+            "[2001:db8::1]:+443",
+            "1.2.3.4:+443",
+            "example.com:+443",
+            "evil.com\r\nX: y:443",
+            "evil.com/path:443",
+            "evil.com?q=1:443",
+            "evil.com#frag:443",
+            "user@evil.com:443",
+            "evil.com\\x:443",
+            "evil com:443",
+            "evil.com\0:443",
+            too_long.as_str(),
         ] {
             assert!(
                 TargetAddr::parse_host_port(bad).is_err(),
@@ -368,6 +413,34 @@ mod tests {
             TargetAddr::parse_host_port("example.com:8443").unwrap(),
             TargetAddr::Domain("example.com".to_string(), 8443)
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_control_and_space_in_domain() {
+        for bad_dom in [
+            &b"evil.com\r\n"[..],
+            b"evil com",
+            b"evil\0.com",
+            b"evil\x7f.com",
+        ] {
+            let mut wire = Vec::with_capacity(4 + bad_dom.len());
+            wire.push(0x03);
+            wire.push(bad_dom.len() as u8);
+            wire.extend_from_slice(bad_dom);
+            wire.extend_from_slice(&443u16.to_be_bytes());
+            assert_eq!(
+                TargetAddr::decode_socks5_slice(&wire).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut cursor: &[u8] = &wire;
+            assert_eq!(
+                TargetAddr::decode_socks5_async(&mut cursor)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

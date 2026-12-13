@@ -1,5 +1,6 @@
 pub mod fake;
 pub mod flight;
+pub mod frame;
 pub mod godur;
 pub mod gojson;
 pub mod options;

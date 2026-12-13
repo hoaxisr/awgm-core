@@ -354,3 +354,160 @@ fn autottl_matches_the_reference() {
         );
     }
 }
+
+#[test]
+fn raw_frames_match_the_reference() {
+    use awgm_desync::v2::frame::{self, Path, RawPacket, Seq};
+    let all: Value = serde_json::from_str(include_str!("data/desync2_frames.json")).unwrap();
+    let payload: Vec<u8> = (0..1500).map(|i| (i * 7) as u8).collect();
+    let mods = |f: &dyn Fn(&mut tcp::Mods)| {
+        let mut m = tcp::Mods::default();
+        f(&mut m);
+        Some(m)
+    };
+    let packet = |n: usize, f: &dyn Fn(&mut RawPacket)| {
+        let mut p = RawPacket {
+            payload: payload[..n].to_vec(),
+            ..RawPacket::default()
+        };
+        f(&mut p);
+        p
+    };
+    let packets = vec![
+        ("plain", packet(100, &|p| p.offset = 3)),
+        (
+            "mods",
+            packet(50, &|p| {
+                p.offset = -8;
+                p.ttl = 5;
+                p.mods = mods(&|m| {
+                    m.seq = -10000;
+                    m.ack = -66000;
+                    m.ts = -600000;
+                    m.ts_first = true;
+                    m.md5 = true;
+                    m.flags_set = 5;
+                    m.flags_unset = 16;
+                    m.badsum = true;
+                    m.zero_ipid = true;
+                });
+            }),
+        ),
+        (
+            "rndid",
+            packet(10, &|p| p.mods = mods(&|m| m.random_ipid = true)),
+        ),
+        ("big", packet(1500, &|p| p.offset = 1)),
+        (
+            "urgent",
+            packet(1300, &|p| {
+                p.urgent = true;
+                p.urgent_pointer = 1200;
+            }),
+        ),
+        ("urg0", packet(20, &|p| p.urgent = true)),
+        (
+            "frag",
+            packet(200, &|p| {
+                p.fragment = 48;
+                p.mods = mods(&|m| m.md5 = true);
+            }),
+        ),
+        (
+            "hbh",
+            packet(200, &|p| {
+                p.ipv6_ext = "hopbyhop2".into();
+                p.fragment = 64;
+            }),
+        ),
+        ("dst", packet(30, &|p| p.ipv6_ext = "destopt".into())),
+        ("ah", packet(30, &|p| p.ipv6_ext = "ah".into())),
+        (
+            "dst2frag",
+            packet(300, &|p| {
+                p.ipv6_ext = "destopt2".into();
+                p.fragment = 16;
+            }),
+        ),
+        (
+            "rndfrag",
+            packet(100, &|p| {
+                p.fragment = 48;
+                p.mods = mods(&|m| {
+                    m.random_ipid = true;
+                    m.md5 = true;
+                });
+            }),
+        ),
+        ("bigfrag", packet(280, &|p| p.fragment = 1000)),
+        ("ext1090", packet(1090, &|p| p.ipv6_ext = "destopt".into())),
+    ];
+    let v4 = (
+        Path {
+            src: "192.168.1.10:40000".parse().unwrap(),
+            dst: "1.2.3.4:443".parse().unwrap(),
+            mtu: 1500,
+            hop_limit: 63,
+        },
+        Seq {
+            send_next: 0xffff_fff0,
+            receive_next: 1000,
+            timestamp: 777,
+            timestamps: true,
+        },
+    );
+    let v6 = (
+        Path {
+            src: "[2001:db8::1]:40000".parse().unwrap(),
+            dst: "[2001:db8::2]:443".parse().unwrap(),
+            mtu: 1280,
+            hop_limit: 0,
+        },
+        Seq {
+            send_next: 5,
+            receive_next: 6,
+            ..Seq::default()
+        },
+    );
+    let small = (
+        Path {
+            mtu: 300,
+            ..Path { ..v4.0 }
+        },
+        Seq {
+            timestamps: false,
+            ..v4.1
+        },
+    );
+    let small6 = (
+        Path {
+            mtu: 1200,
+            ..Path { ..v6.0 }
+        },
+        v6.1,
+    );
+    let mut checked = 0;
+    for (env, (path, seq)) in [
+        ("v4", &v4),
+        ("v6", &v6),
+        ("small", &small),
+        ("small6", &small6),
+    ] {
+        for (name, p) in &packets {
+            let mut id = 0u32;
+            let got = match frame::frames(p, path, seq, &mut counter(), &mut || {
+                id += 1;
+                id
+            }) {
+                Ok(fs) => {
+                    let hs: Vec<String> = fs.iter().map(hex::encode).collect();
+                    format!("{}|<nil>", hs.join(" "))
+                }
+                Err(e) => format!("|{e}"),
+            };
+            assert_eq!(got, all[format!("{env}/{name}")], "{env}/{name}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 56);
+}

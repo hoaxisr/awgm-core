@@ -1538,6 +1538,8 @@ impl PeerState {
         self.previous = self.current.take();
         self.current = Some(kp);
         self.pending_hs = None;
+        self.rehandshake_on_transport = false;
+        self.rehandshake_on_dns = false;
         self.hs_attempts = 0;
         self.next_dns_retry = None;
         true
@@ -4147,6 +4149,32 @@ fn select_detour_dial_target(
         .or_else(|| peers.iter().find_map(|p| p.current_addr(transport)))
 }
 
+/// When a non-multiplexing detour stream is live (`det.stream.is_some() && !det.multiplexes`),
+/// select a different target address to switch to ONLY if no peer targeting `det.bound_target`
+/// currently has an in-flight handshake (`pending_hs.is_some()`) and another peer has urgent
+/// work (`staged`, `rehandshake_on_transport`, or `rekey_requested`).
+fn select_non_mux_switch_target(
+    transport: &WgTransport,
+    peers: &[PeerState],
+    now: Instant,
+) -> Option<SocketAddr> {
+    let WgTransport::Detour(det) = transport else {
+        return None;
+    };
+    if det.stream.is_none() || det.multiplexes {
+        return None;
+    }
+    if det.bound_target.is_some()
+        && peers
+            .iter()
+            .any(|p| p.pending_hs.is_some() && p.current_addr(transport) == det.bound_target)
+    {
+        return None;
+    }
+    select_waiting_detour_dial_target(transport, peers, false, now)
+        .filter(|&addr| det.bound_target != Some(addr))
+}
+
 fn schedule_detour_dial(
     transport: &WgTransport,
     detour_ctrl: &mut DetourCtrlState,
@@ -4171,17 +4199,10 @@ fn schedule_detour_dial(
             if det.multiplexes {
                 return;
             }
-            // Stream is already connected to a non-mux target: only switch targets when a
-            // peer has urgent traffic/handshake/rekey work for a different address (never on
-            // idle fallback or keepalive-only peers).
-            let Some(urgent_addr) = select_waiting_detour_dial_target(transport, peers, false, now)
-            else {
+            let Some(switch_addr) = select_non_mux_switch_target(transport, peers, now) else {
                 return;
             };
-            if det.bound_target == Some(urgent_addr) {
-                return;
-            }
-            Some(urgent_addr)
+            Some(switch_addr)
         }
         _ => select_detour_dial_target(transport, peers, now),
     };
@@ -5107,11 +5128,7 @@ async fn run_wg_control(
                     let need_dial = match &transport {
                         WgTransport::Detour(det) => {
                             det.stream.is_none()
-                                || (!det.multiplexes
-                                    && select_waiting_detour_dial_target(
-                                        &transport, &peers, false, now,
-                                    )
-                                    .is_some_and(|a| det.bound_target != Some(a)))
+                                || select_non_mux_switch_target(&transport, &peers, now).is_some()
                         }
                         WgTransport::Direct(_) => false,
                     };
@@ -9101,6 +9118,123 @@ mod tests {
         assert_eq!(
             select_detour_dial_target(&disconnected, &peers, Instant::now()),
             Some(ip_b)
+        );
+    }
+
+    #[test]
+    fn non_mux_switch_protects_in_flight_handshake_and_response_clears_rehandshake_flags() {
+        let local_priv = [29u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let local_mac1_key = blake2s256_pair(WG_LABEL_MAC1, &local_pub);
+        let srv0_priv = [30u8; 32];
+        let srv0_pub = PublicKey::from(&StaticSecret::from(srv0_priv)).to_bytes();
+        let srv1_pub = PublicKey::from(&StaticSecret::from([31u8; 32])).to_bytes();
+        let ip0: SocketAddr = "198.51.100.70:51820".parse().unwrap();
+        let ip1: SocketAddr = "198.51.100.71:51820".parse().unwrap();
+        let obf = AwgObfConfig::default();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+
+        let transport_on_ip0 = WgTransport::Detour(DetourUdpState {
+            stream: Some(Arc::clone(&live_stream)),
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: Some(ip0),
+            allow_v4: true,
+            allow_v6: false,
+        });
+
+        let mut peer0 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip0),
+                public_key: srv0_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+        let mut peer1 = PeerState::new(
+            &local_priv,
+            PeerConfig {
+                endpoint_target: TargetAddr::Ip(ip1),
+                public_key: srv1_pub,
+                preshared_key: [0u8; 32],
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                persistent_keepalive: UintRangeField::single(0),
+                reserved: None,
+            },
+            &obf,
+        )
+        .unwrap();
+
+        let mut clock = Tai64nClock::new();
+        let mut init0 = peer0
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        // Peer 0 has an in-flight handshake on bound ip0 with empty staged (e.g. keepalive/rekey);
+        // Peer 1 is urgently waiting with staged traffic + rehandshake_on_transport.
+        peer1.rehandshake_on_transport = true;
+        peer1.staged.push_back(vec![0x45; 40]);
+
+        let now = Instant::now();
+        // 1. Live non-mux stream MUST NOT preempt peer0's in-flight handshake (prevents 500ms ping-pong).
+        let mut peers = vec![peer0, peer1];
+        assert_eq!(
+            select_non_mux_switch_target(&transport_on_ip0, &peers, now),
+            None
+        );
+
+        // Also symmetric: when bound to ip1 and peer1 is handshaking, peer0 (index 0) cannot preempt peer1.
+        let transport_on_ip1 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_stream),
+            stream_id: 2,
+            multiplexes: false,
+            bound_target: Some(ip1),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let _ = peers[1]
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        peers[1].rehandshake_on_transport = false;
+        peers[0].rehandshake_on_transport = true;
+        peers[0].rehandshake_on_dns = true;
+        assert_eq!(
+            select_non_mux_switch_target(&transport_on_ip1, &peers, now),
+            None
+        );
+
+        // 2. When peer0's queued Handshake Response arrives after stale `rehandshake_on_transport`/
+        // `rehandshake_on_dns` flags were set, `consume_handshake_response` MUST clear both flags.
+        let mock_srv0 = MockAwg31Server {
+            server_priv: srv0_priv,
+            server_pub: srv0_pub,
+            client_pub: local_pub,
+            psk: [0u8; 32],
+            obf: AwgObfConfig::default(),
+        };
+        let (resp0, _, _, _) = mock_srv0.handle_initiation(&mut init0).unwrap();
+        assert!(peers[0].consume_handshake_response(&local_priv, &local_mac1_key, &resp0, &obf));
+        assert!(!peers[0].rehandshake_on_transport);
+        assert!(!peers[0].rehandshake_on_dns);
+        assert_eq!(peers[0].tick_hs_action(&transport_on_ip0, now), 0);
+
+        // 3. Once peer0's handshake completes (`pending_hs == None`), waiting peer1 can switch cleanly!
+        peers[1].pending_hs = None;
+        peers[1].rehandshake_on_transport = true;
+        assert_eq!(
+            select_non_mux_switch_target(&transport_on_ip0, &peers, now),
+            Some(ip1)
         );
     }
 }

@@ -6,7 +6,6 @@
 //! Proton Human Verification (`Code == 9001`) cleanly for manual user completion.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -637,13 +636,8 @@ fn resolve_detour_outbound(
                 format!("detour outbound '{tag}' not found"),
             )
         })
-    } else if let Some(direct) = outbounds.get("direct") {
-        Ok(direct)
     } else {
-        Ok(Arc::new(awgm_outbound::direct::DirectOutbound::new(
-            "direct".to_string(),
-            awgm_outbound::direct::DialOptions::default(),
-        )))
+        Ok(outbounds.default_direct_outbound())
     }
 }
 
@@ -657,9 +651,10 @@ fn filter_cached_nodes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_uppercase());
-    // Apply caller's tier/country/load filters FIRST, then deduplicate by `(entry_ip, pubkey)`
-    // so a lower-load paid logical sharing a physical host never shadows a Free-tier logical.
-    let mut dedup: HashMap<(&str, &str), &ProtonServerNode> = HashMap::new();
+    // Apply caller's tier/country/load filters FIRST, then deduplicate by
+    // `(entry_ip, pubkey, exit_country)` so lower-load paid logicals never shadow Free-tier
+    // entries and Secure Core multi-exit logicals sharing an entry host are preserved.
+    let mut dedup: HashMap<(&str, &str, String), &ProtonServerNode> = HashMap::new();
     for n in nodes {
         if filter.online_only && n.status == 0 {
             continue;
@@ -680,7 +675,11 @@ fn filter_cached_nodes(
         {
             continue;
         }
-        let key = (n.entry_ip.as_str(), n.x25519_public_key.as_str());
+        let key = (
+            n.entry_ip.as_str(),
+            n.x25519_public_key.as_str(),
+            n.exit_country.to_ascii_uppercase(),
+        );
         match dedup.get(&key) {
             Some(existing) if !is_better_server_node(n, existing) => {}
             _ => {
@@ -727,6 +726,7 @@ fn select_server_node(
 mod tests {
     use super::*;
     use awgm_proto::Config;
+    use std::sync::Arc;
 
     fn test_registry() -> Arc<OutboundRegistry> {
         let cfg: Config =
@@ -848,9 +848,20 @@ mod tests {
         assert_eq!(free_res.len(), 1);
         assert_eq!(free_res[0].name, "NL-FREE#10");
 
-        // Unfiltered deduplicates by (entry_ip, pubkey) choosing lowest load (NL#5)
+        // Unfiltered deduplicates by (entry_ip, pubkey, exit_country) choosing lowest load (NL#5)
         let all_res = filter_cached_nodes(&cache, &ProtonServerFilter::default());
         assert_eq!(all_res.len(), 1);
         assert_eq!(all_res[0].name, "NL#5");
+
+        // Secure Core entries sharing (entry_ip, pubkey) with different exit_country must both survive.
+        let mut sc_us = all_res[0].clone();
+        sc_us.name = "CH-US#1".into();
+        sc_us.entry_country = "CH".into();
+        sc_us.exit_country = "US".into();
+        let mut sc_de = sc_us.clone();
+        sc_de.name = "CH-DE#1".into();
+        sc_de.exit_country = "DE".into();
+        let sc_res = filter_cached_nodes(&[sc_us, sc_de], &ProtonServerFilter::default());
+        assert_eq!(sc_res.len(), 2);
     }
 }

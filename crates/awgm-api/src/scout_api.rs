@@ -347,7 +347,9 @@ impl ScoutController {
             }
             let mode_matches = match cfg.mode {
                 ScoutMode::Wg => matches!(ob.kind(), "WireGuard" | "AmneziaWG"),
-                ScoutMode::Masque => matches!(ob.kind(), "MASQUE-H3" | "MASQUE-H2"),
+                ScoutMode::Masque => {
+                    matches!(ob.kind(), "MASQUE-H3" | "MASQUE-H2" | "MASQUE-L4")
+                }
             };
             if !mode_matches {
                 return Err((
@@ -1155,5 +1157,32 @@ mod tests {
             )),
             "targets beyond max_candidates must not be inserted"
         );
+    }
+
+    #[tokio::test]
+    async fn masque_scout_accepts_masque_l4_auto_swap_tag() {
+        let cfg_json = r#"{
+            "endpoints": [{
+                "type": "masque",
+                "tag": "warp-l4",
+                "endpoint_v4": "162.159.198.1",
+                "transport": "h3",
+                "masque_mode": "l4"
+            }]
+        }"#;
+        let cfg = awgm_proto::Config::from_json_str(cfg_json).unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let ctrl = ScoutController::new();
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let start_body = format!(
+            r#"{{"mode":"masque","auto_swap_tag":"warp-l4","timeout_ms":1000,"masque":{{"candidates":[{{"transport":"h3-l4","endpoint":"127.0.0.1","port":{port}}}]}}}}"#
+        );
+        let started = ctrl
+            .start(start_body.as_bytes(), false, outbounds)
+            .expect("MASQUE-L4 must be accepted as auto_swap_tag for masque scout");
+        assert_eq!(started.auto_swap_tag.as_deref(), Some("warp-l4"));
+        let _ = ctrl.stop();
     }
 }

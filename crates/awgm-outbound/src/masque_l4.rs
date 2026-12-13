@@ -178,23 +178,32 @@ impl MasqueL4Pool {
     async fn acquire_session(&self, slot_idx: usize) -> Result<(Arc<H3L4Session>, bool)> {
         let slot = &self.slots[slot_idx];
         let mut guard = slot.lock().await;
-        let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
-        if let Some(existing) = guard.session.as_ref() {
-            if existing.is_usable(cur_epoch) {
-                return Ok((Arc::clone(existing), true));
+        for attempt in 0..2 {
+            let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+            if let Some(existing) = guard.session.as_ref() {
+                if existing.is_usable(cur_epoch) {
+                    return Ok((Arc::clone(existing), true));
+                }
+                if let Some(old) = guard.session.take() {
+                    spawn_graceful_drain(old, self.drain_timeout);
+                }
             }
-            if let Some(old) = guard.session.take() {
-                spawn_graceful_drain(old, self.drain_timeout);
+            let target = self.cfg.current_target();
+            let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
+            if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
+                guard.session = Some(Arc::clone(&fresh));
+                return Ok((fresh, false));
             }
-        }
-        let target = self.cfg.current_target();
-        let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
-        if self.cfg.net_epoch.load(Ordering::Acquire) == cur_epoch {
-            guard.session = Some(Arc::clone(&fresh));
-        } else {
+            // Network/endpoint epoch changed mid-handshake: drop the zero-stream stale session
+            // immediately and re-dial once on the updated epoch/target.
+            if attempt == 0 {
+                drop(fresh);
+                continue;
+            }
             spawn_graceful_drain(Arc::clone(&fresh), self.drain_timeout);
+            return Ok((fresh, false));
         }
-        Ok((fresh, false))
+        unreachable!()
     }
 
     async fn evict_session_if_same(&self, slot_idx: usize, dead: &Arc<H3L4Session>) {
@@ -643,7 +652,8 @@ pub(crate) fn build_h3_tcp_connect_headers(authority: &str, cfg: &MasqueInnerCon
     qpack_push_literal_header(&mut qpack, "user-agent", "");
 
     if let Some(auth) = &cfg.auth_header {
-        qpack_push_literal_header(&mut qpack, "authorization", auth);
+        // RFC 9110 §11.7.2: classic TCP CONNECT authenticates to the proxy via Proxy-Authorization.
+        qpack_push_literal_header(&mut qpack, "proxy-authorization", auth);
     }
     for (k, v) in &cfg.extra_headers {
         if let Ok(vs) = v.to_str() {
@@ -1025,7 +1035,7 @@ mod tests {
         let as_str = String::from_utf8_lossy(qpack);
         assert!(as_str.contains(":authority"));
         assert!(as_str.contains("example.com:443"));
-        assert!(as_str.contains("authorization"));
+        assert!(as_str.contains("proxy-authorization"));
         assert!(
             !as_str.contains(":protocol"),
             "TCP CONNECT must omit :protocol"

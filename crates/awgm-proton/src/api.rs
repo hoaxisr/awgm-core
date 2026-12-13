@@ -278,13 +278,13 @@ impl ProtonApiClient {
         })
     }
 
-    async fn send_json_with_auth(
+    async fn send_json_serialized<T: Serialize>(
         &self,
         method: &str,
         path_and_query: &str,
         auth: SessionAuth<'_>,
         hv: Option<&HumanVerificationHeaders>,
-        body: Option<&Value>,
+        body: Option<&T>,
     ) -> Result<Value, ProtonError> {
         let mut headers: Vec<(&str, String)> = vec![
             ("x-pm-appversion", DEFAULT_PROTON_APP_VERSION.to_string()),
@@ -359,7 +359,7 @@ impl ProtonApiClient {
             Some(s) => SessionAuth::Bearer(s),
             None => SessionAuth::None,
         };
-        self.send_json_with_auth(method, path_and_query, auth, hv, body)
+        self.send_json_serialized(method, path_and_query, auth, hv, body)
             .await
     }
 
@@ -368,24 +368,25 @@ impl ProtonApiClient {
         &self,
         hv: Option<&HumanVerificationHeaders>,
     ) -> Result<ProtonSession, ProtonError> {
-        let init_val = self
+        let mut init_val = self
             .send_json("POST", "/auth/v4/sessions", None, hv, Some(&json!({})))
             .await?;
         let init_uid = required_str(&init_val, "UID")?;
-        let init_access = required_str(&init_val, "AccessToken")?;
-        let init_refresh = optional_str(&init_val, "RefreshToken").unwrap_or_default();
+        let init_access = take_required_secret(&mut init_val, "AccessToken")?;
+        let init_refresh = take_optional_secret(&mut init_val, "RefreshToken")
+            .unwrap_or_else(|| Zeroizing::new(String::new()));
 
         let bootstrap_session = ProtonSession {
             uid: init_uid.clone(),
-            access_token: Zeroizing::new(init_access),
-            refresh_token: Zeroizing::new(init_refresh),
+            access_token: init_access,
+            refresh_token: init_refresh,
             is_guest: true,
             two_factor_required: false,
             two_factor_enabled_mask: 0,
             scopes: parse_scopes(&init_val),
         };
 
-        let guest_val = self
+        let mut guest_val = self
             .send_json(
                 "POST",
                 "/auth/v4/credentialless",
@@ -396,16 +397,16 @@ impl ProtonApiClient {
             .await?;
 
         let uid = optional_str(&guest_val, "UID").unwrap_or(init_uid);
-        let access_token = optional_str(&guest_val, "AccessToken")
-            .unwrap_or_else(|| bootstrap_session.access_token().to_string());
-        let refresh_token = optional_str(&guest_val, "RefreshToken")
-            .unwrap_or_else(|| bootstrap_session.refresh_token().to_string());
+        let access_token = take_optional_secret(&mut guest_val, "AccessToken")
+            .unwrap_or_else(|| bootstrap_session.access_token.clone());
+        let refresh_token = take_optional_secret(&mut guest_val, "RefreshToken")
+            .unwrap_or_else(|| bootstrap_session.refresh_token.clone());
         let scopes = parse_scopes(&guest_val);
 
         Ok(ProtonSession {
             uid,
-            access_token: Zeroizing::new(access_token),
-            refresh_token: Zeroizing::new(refresh_token),
+            access_token,
+            refresh_token,
             is_guest: true,
             two_factor_required: false,
             two_factor_enabled_mask: 0,
@@ -462,7 +463,7 @@ impl ProtonApiClient {
             "SRPSession": srp_session,
         });
 
-        let auth_val = self
+        let mut auth_val = self
             .send_json("POST", "/auth/v4", None, hv, Some(&auth_body))
             .await?;
 
@@ -472,8 +473,8 @@ impl ProtonApiClient {
             .map_err(|e| ProtonError::InvalidResponse(e.to_string()))?;
 
         let uid = required_str(&auth_val, "UID")?;
-        let access_token = required_str(&auth_val, "AccessToken")?;
-        let refresh_token = required_str(&auth_val, "RefreshToken")?;
+        let access_token = take_required_secret(&mut auth_val, "AccessToken")?;
+        let refresh_token = take_required_secret(&mut auth_val, "RefreshToken")?;
         let scopes = parse_scopes(&auth_val);
         let two_fa_enabled = auth_val
             .get("2FA")
@@ -485,8 +486,8 @@ impl ProtonApiClient {
 
         Ok(ProtonSession {
             uid,
-            access_token: Zeroizing::new(access_token),
-            refresh_token: Zeroizing::new(refresh_token),
+            access_token,
+            refresh_token,
             is_guest: false,
             two_factor_required,
             two_factor_enabled_mask: two_fa_enabled,
@@ -513,13 +514,21 @@ impl ProtonApiClient {
                 "TOTP code must be non-empty".to_string(),
             ));
         }
+        #[derive(Serialize)]
+        struct TwoFactorBody<'a> {
+            #[serde(rename = "TwoFactorCode")]
+            two_factor_code: &'a str,
+        }
+        let body = TwoFactorBody {
+            two_factor_code: code,
+        };
         let val = self
-            .send_json(
+            .send_json_serialized(
                 "POST",
                 "/auth/v4/2fa",
-                Some(session),
+                SessionAuth::Bearer(session),
                 None,
-                Some(&json!({ "TwoFactorCode": code })),
+                Some(&body),
             )
             .await?;
         let mut updated = session.clone();
@@ -540,15 +549,28 @@ impl ProtonApiClient {
         if session.refresh_token().is_empty() {
             return Err(ProtonError::SessionExpired);
         }
-        let body = json!({
-            "UID": session.uid,
-            "RefreshToken": session.refresh_token(),
-            "ResponseType": "token",
-            "GrantType": "refresh_token",
-            "RedirectURI": "https://protonvpn.com",
-        });
-        let val = self
-            .send_json_with_auth(
+        #[derive(Serialize)]
+        struct RefreshBody<'a> {
+            #[serde(rename = "UID")]
+            uid: &'a str,
+            #[serde(rename = "RefreshToken")]
+            refresh_token: &'a str,
+            #[serde(rename = "ResponseType")]
+            response_type: &'static str,
+            #[serde(rename = "GrantType")]
+            grant_type: &'static str,
+            #[serde(rename = "RedirectURI")]
+            redirect_uri: &'static str,
+        }
+        let body = RefreshBody {
+            uid: &session.uid,
+            refresh_token: session.refresh_token(),
+            response_type: "token",
+            grant_type: "refresh_token",
+            redirect_uri: "https://protonvpn.com",
+        };
+        let mut val = self
+            .send_json_serialized(
                 "POST",
                 "/auth/v4/refresh",
                 SessionAuth::UidOnly(&session.uid),
@@ -557,9 +579,9 @@ impl ProtonApiClient {
             )
             .await?;
         let uid = optional_str(&val, "UID").unwrap_or_else(|| session.uid.clone());
-        let access_token = required_str(&val, "AccessToken")?;
-        let refresh_token = optional_str(&val, "RefreshToken")
-            .unwrap_or_else(|| session.refresh_token().to_string());
+        let access_token = take_required_secret(&mut val, "AccessToken")?;
+        let refresh_token = take_optional_secret(&mut val, "RefreshToken")
+            .unwrap_or_else(|| session.refresh_token.clone());
         let scopes = {
             let s = parse_scopes(&val);
             if s.is_empty() {
@@ -570,8 +592,8 @@ impl ProtonApiClient {
         };
         Ok(ProtonSession {
             uid,
-            access_token: Zeroizing::new(access_token),
-            refresh_token: Zeroizing::new(refresh_token),
+            access_token,
+            refresh_token,
             is_guest: session.is_guest,
             two_factor_required: session.two_factor_required,
             two_factor_enabled_mask: session.two_factor_enabled_mask,
@@ -1215,6 +1237,30 @@ fn parse_proton_response(resp: &HttpResponse) -> Result<Value, ProtonError> {
     let details = val.get("Details");
     check_proton_envelope(resp.status, code, error_msg, details)?;
     Ok(val)
+}
+
+fn take_optional_secret(val: &mut Value, key: &str) -> Option<Zeroizing<String>> {
+    let raw = val.as_object_mut()?.remove(key)?;
+    let Value::String(mut s) = raw else {
+        return None;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        zeroize::Zeroize::zeroize(&mut s);
+        return None;
+    }
+    if trimmed.len() == s.len() {
+        Some(Zeroizing::new(s))
+    } else {
+        let out = Zeroizing::new(trimmed.to_string());
+        zeroize::Zeroize::zeroize(&mut s);
+        Some(out)
+    }
+}
+
+fn take_required_secret(val: &mut Value, key: &str) -> Result<Zeroizing<String>, ProtonError> {
+    take_optional_secret(val, key)
+        .ok_or_else(|| ProtonError::InvalidResponse(format!("missing or empty field '{key}'")))
 }
 
 fn required_str(val: &Value, key: &str) -> Result<String, ProtonError> {

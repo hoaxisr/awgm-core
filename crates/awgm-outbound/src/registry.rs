@@ -70,6 +70,7 @@ pub struct OutboundRegistry {
     #[cfg(feature = "desync")]
     desync_outbounds: Vec<Arc<DesyncOutbound>>,
     local_dial_opts: HashMap<String, DialOptions>,
+    default_dial_opts: DialOptions,
     domain_resolver: DomainResolverSlot,
     cache_state_path: Option<std::path::PathBuf>,
     cache_save_lock: std::sync::Mutex<()>,
@@ -99,6 +100,7 @@ impl OutboundRegistry {
             #[cfg(feature = "desync")]
             desync_outbounds: Vec::new(),
             local_dial_opts: HashMap::new(),
+            default_dial_opts: DialOptions::default(),
             domain_resolver: Arc::new(RwLock::new(None)),
             cache_state_path: None,
             cache_save_lock: std::sync::Mutex::new(()),
@@ -392,6 +394,19 @@ impl OutboundRegistry {
             }
         }
 
+        let default_dial_opts = DialOptions {
+            routing_mark: default_mark,
+            bind_interface: default_interface.clone(),
+            domain_resolver: Some(Arc::clone(&domain_resolver)),
+            domain_resolver_tag: default_resolver_ref
+                .and_then(|r| r.server())
+                .map(str::to_string),
+            domain_strategy: default_resolver_ref
+                .and_then(|r| r.strategy())
+                .map(str::to_string)
+                .or_else(|| dns_default_strategy.clone()),
+            ..DialOptions::default()
+        };
         Ok(Arc::new(Self {
             map,
             order,
@@ -400,6 +415,7 @@ impl OutboundRegistry {
             #[cfg(feature = "desync")]
             desync_outbounds,
             local_dial_opts,
+            default_dial_opts,
             domain_resolver,
             cache_state_path,
             cache_save_lock: std::sync::Mutex::new(()),
@@ -449,6 +465,27 @@ impl OutboundRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .get(tag)
             .cloned()
+    }
+
+    /// Returns the preferred direct outbound: exact `"direct"` tag if registered, otherwise the
+    /// first registered `Direct` outbound, or a fallback `DirectOutbound` inheriting this
+    /// registry's `domain_resolver`, `routing_mark`, and `bind_interface`.
+    pub fn default_direct_outbound(&self) -> OutboundRef {
+        let guard = self.map.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(ob) = guard.get("direct") {
+            return Arc::clone(ob);
+        }
+        for tag in &self.order {
+            if let Some(ob) = guard.get(tag)
+                && ob.kind().eq_ignore_ascii_case("Direct")
+            {
+                return Arc::clone(ob);
+            }
+        }
+        drop(guard);
+        let mut opts = self.default_dial_opts.clone();
+        opts.domain_resolver = Some(Arc::clone(&self.domain_resolver));
+        Arc::new(DirectOutbound::new("direct".to_string(), opts))
     }
 
     pub fn resolve_chain(&self, tag: &str) -> Vec<String> {

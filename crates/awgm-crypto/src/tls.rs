@@ -60,6 +60,7 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
         {
             let mut prov = rustls_rustcrypto::provider();
             prov.cipher_suites = crate::quic_crypto::quic_enabled_tls13_suites();
+            prov.kx_groups.insert(0, crate::pq_kx::X25519_MLKEM768);
             Arc::new(prov)
         }
     }))
@@ -1583,15 +1584,13 @@ mod tests {
             tls13_quic_count >= 3,
             "active provider must enable QUIC on all 3 TLS 1.3 suites, got {tls13_quic_count}"
         );
+        assert_eq!(
+            prov.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
         #[cfg(feature = "aws-lc")]
         {
             assert!(crate::has_hw_asm_crypto());
-            assert!(
-                prov.kx_groups
-                    .iter()
-                    .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
-                "aws-lc provider must expose post-quantum X25519MLKEM768"
-            );
         }
         #[cfg(not(feature = "aws-lc"))]
         {

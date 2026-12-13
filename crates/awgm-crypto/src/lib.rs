@@ -2,6 +2,8 @@ pub mod aead;
 pub mod chrome_quic;
 pub mod ech;
 pub mod mieru_crypto;
+#[cfg(not(feature = "aws-lc"))]
+pub mod pq_kx;
 pub mod quic_crypto;
 pub mod reality;
 pub mod tls;

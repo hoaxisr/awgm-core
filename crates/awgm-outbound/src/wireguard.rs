@@ -4175,6 +4175,54 @@ fn select_non_mux_switch_target(
         .filter(|&addr| det.bound_target != Some(addr))
 }
 
+/// Validate that a newly completed detour UDP stream is still wanted before installing it into
+/// `transport`, preventing a stale in-flight non-mux switch dial from tearing down a healthy live
+/// stream (e.g. after a delayed handshake response established the session on the old target or
+/// DNS refreshed the waiting peer to a newer IP).
+fn should_install_detour_stream(
+    transport: &WgTransport,
+    peers: &[PeerState],
+    multiplexes: bool,
+    new_bound_target: Option<SocketAddr>,
+    now: Instant,
+) -> bool {
+    let WgTransport::Detour(det) = transport else {
+        return false;
+    };
+    if det.stream.is_none() {
+        if !multiplexes
+            && new_bound_target.is_some()
+            && !peers
+                .iter()
+                .any(|p| p.current_addr(transport) == new_bound_target)
+            && select_detour_dial_target(transport, peers, now).is_some()
+        {
+            return false;
+        }
+        return true;
+    }
+    if det.multiplexes {
+        return false;
+    }
+    if multiplexes {
+        return true;
+    }
+    if det.bound_target == new_bound_target || new_bound_target.is_none() {
+        return false;
+    }
+    if det.bound_target.is_some()
+        && peers
+            .iter()
+            .any(|p| p.pending_hs.is_some() && p.current_addr(transport) == det.bound_target)
+    {
+        return false;
+    }
+    peers.iter().any(|p| {
+        p.current_addr(transport) == new_bound_target
+            && (!p.staged.is_empty() || p.rehandshake_on_transport || p.rekey_requested())
+    })
+}
+
 fn schedule_detour_dial(
     transport: &WgTransport,
     detour_ctrl: &mut DetourCtrlState,
@@ -4693,6 +4741,42 @@ async fn run_wg_control(
                         detour_ctrl.in_flight = false;
                         match res.outcome {
                             Ok((stream, multiplexes, allow_v4, allow_v6)) => {
+                                let now = Instant::now();
+                                if !should_install_detour_stream(
+                                    &transport,
+                                    &peers,
+                                    multiplexes,
+                                    res.bound_target,
+                                    now,
+                                ) {
+                                    drop(stream);
+                                    log::debug!(
+                                        "WG '{tag}': dropping stale detour UDP stream for {:?}",
+                                        res.bound_target
+                                    );
+                                    let need_follow_up = match &transport {
+                                        WgTransport::Detour(det) => {
+                                            (det.stream.is_none()
+                                                && has_active_or_waiting_peer(&peers, now))
+                                                || select_non_mux_switch_target(
+                                                    &transport, &peers, now,
+                                                )
+                                                .is_some()
+                                        }
+                                        WgTransport::Direct(_) => false,
+                                    };
+                                    if need_follow_up {
+                                        schedule_detour_dial(
+                                            &transport,
+                                            &mut detour_ctrl,
+                                            &mut peers,
+                                            &dial_opts,
+                                            &mut dns_tasks,
+                                            true,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let replaced_live_stream =
                                     if let WgTransport::Detour(det) = &mut transport {
                                         let had_stream = det.stream.is_some();
@@ -4716,14 +4800,13 @@ async fn run_wg_control(
                                         }
                                     }
                                 }
-                                detour_ctrl.connected_at = Some(Instant::now());
+                                detour_ctrl.connected_at = Some(now);
                                 detour_ctrl.next_retry = None;
                                 publish_snapshot(&snap_tx, &transport, &peers, &obf);
                                 log::debug!(
                                     "WG '{tag}': detour UDP stream connected (mux={multiplexes}, v4={allow_v4}, v6={allow_v6})"
                                 );
 
-                                let now = Instant::now();
                                 let peer_count = peers.len();
                                 for peer_idx in 0..peer_count {
                                     let want_rehs =
@@ -9406,5 +9489,126 @@ mod tests {
         assert!(peers[1].pending_hs.is_some());
         assert!(peers[1].rehandshake_on_transport);
         assert_eq!(peers[1].hs_attempts, 1);
+    }
+
+    #[test]
+    fn should_install_detour_stream_rejects_stale_non_mux_switch_dials() {
+        let local_priv = [37u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let obf = AwgObfConfig::default();
+        let a1: SocketAddr = "198.51.100.90:51820".parse().unwrap();
+        let a2: SocketAddr = "198.51.100.91:51820".parse().unwrap();
+        let b1: SocketAddr = "198.51.100.92:51820".parse().unwrap();
+        let b2: SocketAddr = "198.51.100.93:51820".parse().unwrap();
+
+        let make_peer = |seed: u8, addr: SocketAddr| {
+            let pub_k = PublicKey::from(&StaticSecret::from([seed; 32])).to_bytes();
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: TargetAddr::Ip(addr),
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(0),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+        let transport_live_a1 = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_stream),
+            stream_id: 5,
+            multiplexes: false,
+            bound_target: Some(a1),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let now = Instant::now();
+
+        // 1. Delayed handshake response on A1 established peer0 (cleared pending_hs/staged/rehandshake
+        // and roamed back to A1) before stale in-flight dial to A2 finished: MUST NOT replace stream_A1.
+        let mut peer0 = make_peer(71, a1);
+        peer0.resolved_addrs = vec![a1, a2];
+        peer0.addr_idx = 0;
+        assert!(!should_install_detour_stream(
+            &transport_live_a1,
+            std::slice::from_ref(&peer0),
+            false,
+            Some(a2),
+            now,
+        ));
+
+        // 2. Multi-peer DNS refresh B1 -> B2 during in-flight switch dial to B1: MUST NOT replace
+        // live stream_A1 with obsolete B1, and follow-up selection picks B2.
+        let mut peer1 = make_peer(72, b2);
+        peer1.staged.push_back(vec![0x45; 40]);
+        let peers = vec![peer0, peer1];
+        assert!(!should_install_detour_stream(
+            &transport_live_a1,
+            &peers,
+            false,
+            Some(b1),
+            now,
+        ));
+        assert_eq!(
+            select_non_mux_switch_target(&transport_live_a1, &peers, now),
+            Some(b2)
+        );
+        // A valid completed switch dial to B2 IS accepted.
+        assert!(should_install_detour_stream(
+            &transport_live_a1,
+            &peers,
+            false,
+            Some(b2),
+            now,
+        ));
+
+        // 3. While peer0 has an in-flight handshake on live A1, even a switch dial to B2 is deferred.
+        let mut peers_hs = peers;
+        let mut clock = Tai64nClock::new();
+        let _ = peers_hs[0]
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        assert!(!should_install_detour_stream(
+            &transport_live_a1,
+            &peers_hs,
+            false,
+            Some(b2),
+            now,
+        ));
+
+        // 4. Disconnected non-mux detour with DNS moving B1 -> B2 rejects obsolete B1 stream too.
+        let disconnected = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 6,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        assert!(!should_install_detour_stream(
+            &disconnected,
+            &peers_hs,
+            false,
+            Some(b1),
+            now,
+        ));
+        assert!(should_install_detour_stream(
+            &disconnected,
+            &peers_hs,
+            false,
+            Some(b2),
+            now,
+        ));
     }
 }

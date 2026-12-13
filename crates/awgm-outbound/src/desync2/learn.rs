@@ -21,6 +21,31 @@ use crate::direct::DialOptions;
 pub(super) struct Learning {
     pub(super) learner: Arc<Learner>,
     pub(super) candidates: Vec<Arc<Options>>,
+    pub(super) dial: DialOptions,
+    pub(super) relearn: bool,
+}
+
+impl Learning {
+    pub(super) fn observe(
+        self: &Arc<Self>,
+        keys: &[String],
+        idx: usize,
+        reason: &str,
+        outcome: Outcome,
+        latency: std::time::Duration,
+    ) {
+        let now = SystemTime::now();
+        if self
+            .learner
+            .record(keys, &self.learner.ids[idx], reason, outcome, latency, now)
+        {
+            let _ = super::relearn::schedule(self, keys, false);
+        }
+    }
+}
+
+pub(super) fn keys_now(l: &Learning, target: &TargetAddr) -> Vec<String> {
+    keys_for(target, l.learner.route_generation())
 }
 
 pub(super) fn partition(generation: u64) -> u64 {
@@ -81,13 +106,12 @@ pub(super) async fn adaptive_dial(
             Ok(Err(e)) => e,
             Err(_) => anyhow!("i/o timeout"),
         };
-        l.learner.record(
+        l.observe(
             &keys,
-            &l.learner.ids[candidates[index]],
+            candidates[index],
             &format!("connect: {err}"),
             Outcome::Failure,
             begin.elapsed(),
-            SystemTime::now(),
         );
         last = Some(err);
         if Instant::now() >= deadline {
@@ -184,13 +208,12 @@ impl AdaptiveStream {
     }
 
     fn record(&self, reason: &str, outcome: Outcome) {
-        self.l.learner.record(
+        self.l.observe(
             &self.keys,
-            &self.l.learner.ids[self.candidates[self.index]],
+            self.candidates[self.index],
             reason,
             outcome,
             self.started.elapsed(),
-            SystemTime::now(),
         );
     }
 

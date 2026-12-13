@@ -30,6 +30,7 @@ use crate::direct::{
 };
 
 mod learn;
+mod relearn;
 use learn::{Learning, adaptive_dial};
 
 const ASSEMBLY: Duration = Duration::from_millis(250);
@@ -43,10 +44,12 @@ pub struct Desync2Outbound {
     udp: Option<Arc<Learning>>,
 }
 
-fn learning(learner: Learner) -> Arc<Learning> {
+fn learning(learner: Learner, dial: &DialOptions, relearn: bool) -> Arc<Learning> {
     Arc::new(Learning {
         candidates: learner.catalog.iter().cloned().map(Arc::new).collect(),
         learner: Arc::new(learner),
+        dial: dial.clone(),
+        relearn,
     })
 }
 
@@ -64,9 +67,12 @@ impl Desync2Outbound {
             bail!("desync2: {what} is not supported by this build yet");
         }
         let tune = o.auto_tune == Some(true);
-        let learner = tune.then(|| learning(Learner::new(&o)));
-        let udp_on = o.adaptive.as_ref().and_then(|a| a.udp) != Some(false);
-        let udp = (tune && udp_on).then(|| learning(Learner::new_udp(&o)));
+        let switch = |f: fn(&options::Adaptive) -> Option<bool>| {
+            o.adaptive.as_ref().and_then(f) != Some(false)
+        };
+        let relearn = switch(|a| a.relearn);
+        let learner = tune.then(|| learning(Learner::new(&o), &dial, relearn));
+        let udp = (tune && switch(|a| a.udp)).then(|| learning(Learner::new_udp(&o), &dial, false));
         Ok(Self {
             tag: ob.tag.clone(),
             opts: Arc::new(o),
@@ -1314,6 +1320,83 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(udp_score(&ob, &target), (0, 0, 0, String::new()));
+    }
+
+    #[test]
+    fn relearn_needs_a_hostname() {
+        let ob = adaptive(json!({}));
+        let l = ob.learner.as_ref().unwrap();
+        let k = |s: &str| vec![s.to_string()];
+        assert_eq!(
+            relearn::schedule(l, &k("host:1.2.3.4:443|route:0"), true),
+            Err("background verification requires a hostname".into())
+        );
+        assert_eq!(
+            relearn::schedule(l, &k("host:[::1]:443|route:0"), true),
+            Err("background verification requires a hostname".into())
+        );
+        assert_eq!(
+            relearn::schedule(l, &k("global|route:0"), true),
+            Err("missing learning destination".into())
+        );
+        let off = adaptive(json!({"relearn": false}));
+        let off = off.learner.as_ref().unwrap();
+        assert_eq!(
+            relearn::schedule(off, &k("host:1.2.3.4:443|route:0"), false),
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relearn_that_reaches_nothing_advances_the_cursor_and_ends() {
+        let ob = adaptive(json!({"timeout": "2s"}));
+        let l = ob.learner.as_ref().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let key = format!("host:localhost:{port}|route:0");
+        let keys = std::slice::from_ref(&key);
+        assert_eq!(relearn::schedule(l, keys, false), Ok(()));
+        assert_eq!(relearn::schedule(l, keys, true), Ok(()));
+        let n = l.learner.ids.len().min(l.learner.limits.max_attempts);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while l.learner.state.lock().unwrap().relearn_active != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let s = l.learner.state.lock().unwrap();
+        assert!(!s.relearning[&key].1);
+        assert_eq!(s.entries[&key].relearn_next, n % l.learner.ids.len());
+        assert!(s.entries[&key].strategies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_connect_failures_start_a_background_relearn() {
+        let ob = adaptive(json!({"timeout": "2s"}));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let target = TargetAddr::Domain("localhost".into(), port);
+        let key = learn::keys_for_test(&target);
+        let l = ob.learner.as_ref().unwrap();
+        let relearning = || {
+            l.learner
+                .state
+                .lock()
+                .unwrap()
+                .relearning
+                .contains_key(&key)
+        };
+        assert!(ob.dial_tcp(&target).await.is_err());
+        assert!(!relearning());
+        assert!(ob.dial_tcp(&target).await.is_err());
+        assert!(relearning());
     }
 
     #[test]

@@ -1299,13 +1299,22 @@ impl PeerState {
     /// - `3`: schedule DNS resolution for waiting traffic
     /// - `4`: initiate rekey
     /// - `5`: initiate fresh handshake for queued `staged` packets once `needs_handshake()` is true
+    /// - `6`: re-emit handshake immediately when `rehandshake_on_transport` rotated onto an already-ready transport
     ///
-    /// While `rehandshake_on_transport` is set, `detour_ctrl` owns the dial/backoff lifecycle;
-    /// skipping retransmit/exhaustion prevents 500ms tick thrashing on slow non-mux dials and
-    /// prevents burning `hs_attempts` during detour reconnect backoff.
+    /// While `rehandshake_on_transport` is set and the transport is not yet ready for the peer's
+    /// current address, `detour_ctrl` owns the dial/backoff lifecycle; skipping retransmit/exhaustion
+    /// prevents 500ms tick thrashing on slow non-mux dials and prevents burning `hs_attempts` during
+    /// detour reconnect backoff.
     fn tick_hs_action(&self, transport: &WgTransport, now: Instant) -> u8 {
         if self.rehandshake_on_transport {
-            0u8
+            if self
+                .current_addr(transport)
+                .is_some_and(|a| transport.is_ready_for(a))
+            {
+                6u8
+            } else {
+                0u8
+            }
         } else if self.pending_hs.is_some()
             && let Some(last_sent) = self.last_hs_sent
             && now.duration_since(last_sent) >= self.hs_retry_delay
@@ -4235,11 +4244,23 @@ fn record_detour_dial_failure(
     dns_tasks: &mut tokio::task::JoinSet<(usize, Result<Vec<SocketAddr>>)>,
     snap_tx: &watch::Sender<Arc<DataPlaneSnapshot>>,
     obf: &AwgObfConfig,
+    failed_target: Option<SocketAddr>,
 ) {
     let is_non_mux = matches!(transport, WgTransport::Detour(det) if !det.multiplexes);
+    // On non-multiplexing detours, only charge retry budget to peers targeting `failed_target`
+    // so an unreachable primary peer cannot starve/exhaust healthy secondary peers never dialed.
+    let filter_by_target = is_non_mux
+        && failed_target.is_some_and(|t| {
+            peers
+                .iter()
+                .any(|p| p.rehandshake_on_transport && p.current_addr(transport) == Some(t))
+        });
     let mut snap_dirty = false;
     for (peer_idx, peer) in peers.iter_mut().enumerate() {
         if !peer.rehandshake_on_transport {
+            continue;
+        }
+        if filter_by_target && peer.current_addr(transport) != failed_target {
             continue;
         }
         if peer.hs_attempts >= peer.max_hs_attempts {
@@ -4650,13 +4671,28 @@ async fn run_wg_control(
                         detour_ctrl.in_flight = false;
                         match res.outcome {
                             Ok((stream, multiplexes, allow_v4, allow_v6)) => {
-                                if let WgTransport::Detour(det) = &mut transport {
-                                    det.stream = Some(Arc::from(stream));
-                                    det.stream_id = det.stream_id.wrapping_add(1);
-                                    det.bound_target = res.bound_target;
-                                    det.multiplexes = multiplexes;
-                                    det.allow_v4 = allow_v4;
-                                    det.allow_v6 = allow_v6;
+                                let replaced_live_stream =
+                                    if let WgTransport::Detour(det) = &mut transport {
+                                        let had_stream = det.stream.is_some();
+                                        det.stream = Some(Arc::from(stream));
+                                        det.stream_id = det.stream_id.wrapping_add(1);
+                                        det.bound_target = res.bound_target;
+                                        det.multiplexes = multiplexes;
+                                        det.allow_v4 = allow_v4;
+                                        det.allow_v6 = allow_v6;
+                                        had_stream
+                                    } else {
+                                        false
+                                    };
+                                if replaced_live_stream {
+                                    // Any handshake that was sent on the replaced stream (and its
+                                    // proxy source port / bound target) must be re-emitted once its
+                                    // target is served by an active stream rather than waiting 5s.
+                                    for peer in peers.iter_mut() {
+                                        if peer.pending_hs.is_some() {
+                                            peer.rehandshake_on_transport = true;
+                                        }
+                                    }
                                 }
                                 detour_ctrl.connected_at = Some(Instant::now());
                                 detour_ctrl.next_retry = None;
@@ -4760,6 +4796,7 @@ async fn run_wg_control(
                                     &mut dns_tasks,
                                     &snap_tx,
                                     &obf,
+                                    res.bound_target,
                                 );
                             }
                         }
@@ -4783,6 +4820,7 @@ async fn run_wg_control(
                                     &mut dns_tasks,
                                     &snap_tx,
                                     &obf,
+                                    None,
                                 );
                             }
                         }
@@ -5155,6 +5193,26 @@ async fn run_wg_control(
                             peers[peer_idx].hs_attempts = 0;
                             peers[peer_idx].max_hs_attempts =
                                 rng.pick_range(obf.max_handshake_attempts).max(1);
+                            let _ = initiate_peer_handshake(
+                                &tag,
+                                &mut transport,
+                                &mut detour_ctrl,
+                                peer_idx,
+                                &mut peers,
+                                &local_pub,
+                                &obf,
+                                &dial_opts,
+                                &mut clock,
+                                &cps_counter,
+                                &mut dns_tasks,
+                                &mut hs_emit_tasks,
+                                &snap_tx,
+                            )
+                            .await;
+                        }
+                        6 => {
+                            peers[peer_idx].rehandshake_on_transport = false;
+                            peers[peer_idx].prepare_transport_handshake(true, &obf, &mut rng);
                             let _ = initiate_peer_handshake(
                                 &tag,
                                 &mut transport,
@@ -5767,17 +5825,6 @@ async fn handle_staged_outbound_packet(
             peer.staged.pop_front();
         }
         peer.staged.push_back(pkt);
-        if let WgTransport::Detour(det) = transport
-            && det.stream.is_some()
-            && !det.multiplexes
-            && det.bound_target != Some(addr)
-        {
-            det.stream = None;
-            det.bound_target = None;
-            det.stream_id = det.stream_id.wrapping_add(1);
-            detour_ctrl.reset_for_redial();
-            publish_snapshot(snap_tx, transport, peers, obf);
-        }
         schedule_detour_dial(transport, detour_ctrl, peers, dial_opts, dns_tasks, false);
         return;
     }
@@ -5840,17 +5887,6 @@ async fn initiate_peer_handshake(
 
     if !transport.is_ready_for(addr) {
         peers[peer_idx].rehandshake_on_transport = true;
-        if let WgTransport::Detour(det) = transport
-            && det.stream.is_some()
-            && !det.multiplexes
-            && det.bound_target != Some(addr)
-        {
-            det.stream = None;
-            det.bound_target = None;
-            det.stream_id = det.stream_id.wrapping_add(1);
-            detour_ctrl.reset_for_redial();
-            publish_snapshot(snap_tx, transport, peers, obf);
-        }
         schedule_detour_dial(transport, detour_ctrl, peers, dial_opts, dns_tasks, false);
         return Ok(());
     }
@@ -8393,6 +8429,7 @@ mod tests {
             &mut dns_tasks,
             &snap_tx,
             &obf,
+            Some(ip1),
         );
         assert_eq!(peers[0].hs_attempts, 1);
         assert_eq!(peers[0].current_addr(&transport), Some(ip2));
@@ -8409,6 +8446,7 @@ mod tests {
             &mut dns_tasks,
             &snap_tx,
             &obf,
+            Some(ip2),
         );
         assert_eq!(peers[0].hs_attempts, 2);
         assert_eq!(peers[0].current_addr(&transport), Some(ip1));
@@ -8426,6 +8464,7 @@ mod tests {
             &mut dns_tasks,
             &snap_tx,
             &obf,
+            Some(ip1),
         );
         assert!(!peers[0].rehandshake_on_transport);
         assert!(peers[0].pending_hs.is_none());
@@ -8619,6 +8658,7 @@ mod tests {
             &mut dns_tasks,
             &snap_tx,
             &obf,
+            Some(ip1),
         );
         assert_eq!(peers[0].hs_attempts, 1);
         assert!(peers[0].rehandshake_on_transport);
@@ -8633,6 +8673,7 @@ mod tests {
             &mut dns_tasks,
             &snap_tx,
             &obf,
+            Some(ip1),
         );
         assert!(!peers[0].rehandshake_on_transport);
         assert!(peers[0].staged.is_empty());
@@ -8899,5 +8940,167 @@ mod tests {
         assert!(!detour_ctrl.in_flight);
         assert!(detour_ctrl.dial_tasks.is_empty());
         assert_eq!(detour_ctrl.dial_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn non_mux_secondary_packet_preserves_active_stream_and_failure_only_charges_dialed_target()
+     {
+        let local_priv = [25u8; 32];
+        let local_pub = PublicKey::from(&StaticSecret::from(local_priv)).to_bytes();
+        let obf = AwgObfConfig::default();
+        let ip_a: SocketAddr = "198.51.100.60:51820".parse().unwrap();
+        let ip_b: SocketAddr = "198.51.100.61:51820".parse().unwrap();
+
+        let (detour_ob, _srv_rx) = MockUdpDetourOutbound::new("nomux-r13", false);
+        let mut reg_map = std::collections::HashMap::new();
+        reg_map.insert(
+            "nomux-r13".to_string(),
+            Arc::clone(&detour_ob) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "nomux-r13".to_string(),
+                registry: Arc::new(StdRwLock::new(reg_map)),
+            }),
+            ..Default::default()
+        };
+
+        let make_peer = |seed: u8, addr: SocketAddr| {
+            let pub_k = PublicKey::from(&StaticSecret::from([seed; 32])).to_bytes();
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: TargetAddr::Ip(addr),
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(0),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mut transport = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_stream),
+            stream_id: 9,
+            multiplexes: false,
+            bound_target: Some(ip_a),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut peer0 = make_peer(61, ip_a);
+        let mut clock = Tai64nClock::new();
+        let _ = peer0
+            .build_handshake_initiation(&local_pub, &mut clock, &obf)
+            .unwrap();
+        peer0.staged.push_back(vec![0x45; 40]);
+
+        let peer1 = make_peer(62, ip_b);
+        let mut peers = vec![peer0, peer1];
+        let mut detour_ctrl = DetourCtrlState::new();
+        let cps_counter = AtomicU32::new(0);
+        let mut dns_tasks = tokio::task::JoinSet::new();
+        let mut hs_emit_tasks = tokio::task::JoinSet::new();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: transport.clone(),
+            has_reserved: false,
+            any_pending_hs: true,
+            peers: Vec::new(),
+        }));
+        let mut rng = FastCsprng::new();
+
+        // 1. Outbound packet for peer1 while peer0 owns stream #9 (ip_a) with staged work MUST NOT
+        // tear down peer0's live stream or spawn a self-defeating redial to ip_a.
+        handle_staged_outbound_packet(
+            "wg-nomux-r13",
+            &mut transport,
+            &mut detour_ctrl,
+            1,
+            &mut peers,
+            vec![0x45; 40],
+            &local_pub,
+            1220,
+            &obf,
+            &dial_opts,
+            &mut clock,
+            &mut rng,
+            &cps_counter,
+            &mut dns_tasks,
+            &mut hs_emit_tasks,
+            &snap_tx,
+            1,
+        )
+        .await;
+        assert_eq!(transport.detour_stream_id(), Some(9));
+        assert!(transport.is_ready_for(ip_a));
+        assert!(!detour_ctrl.in_flight);
+        assert!(peers[1].rehandshake_on_transport);
+
+        // 2. If `rehandshake_on_transport` peer rotates back onto an already-connected `bound_target`,
+        // `tick_hs_action` returns 6 (re-emit immediately) instead of stalling at 0.
+        peers[0].rehandshake_on_transport = true;
+        assert_eq!(peers[0].tick_hs_action(&transport, Instant::now()), 6);
+        assert_eq!(peers[1].tick_hs_action(&transport, Instant::now()), 0);
+
+        // 3. A failed non-mux dial to `ip_a` must only charge peer0's `hs_attempts` and leave
+        // secondary peer1 (`ip_b`) untouched so peer1 is never starved without being dialed.
+        peers[0].hs_attempts = 0;
+        peers[0].max_hs_attempts = 1;
+        peers[1].hs_attempts = 0;
+        peers[1].max_hs_attempts = 1;
+        let disconnected = WgTransport::Detour(DetourUdpState {
+            stream: None,
+            stream_id: 10,
+            multiplexes: false,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        record_detour_dial_failure(
+            "wg-nomux-r13",
+            &disconnected,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+            Some(ip_a),
+        );
+        assert_eq!(peers[0].hs_attempts, 1);
+        assert_eq!(peers[1].hs_attempts, 0);
+        assert!(peers[1].rehandshake_on_transport);
+
+        record_detour_dial_failure(
+            "wg-nomux-r13",
+            &disconnected,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            &snap_tx,
+            &obf,
+            Some(ip_a),
+        );
+        // Peer 0 exhausted, peer 1 still ready to be dialed with its staged packet intact.
+        assert!(!peers[0].rehandshake_on_transport);
+        assert!(peers[0].staged.is_empty());
+        assert!(peers[1].rehandshake_on_transport);
+        assert_eq!(peers[1].hs_attempts, 0);
+        assert!(!peers[1].staged.is_empty());
+        assert_eq!(
+            select_detour_dial_target(&disconnected, &peers, Instant::now()),
+            Some(ip_b)
+        );
     }
 }

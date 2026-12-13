@@ -157,8 +157,9 @@ impl ProtonManager {
         true
     }
 
-    /// Updates an existing session (e.g. after 2FA or token refresh) only if `generation`
-    /// matches and the active UID is unchanged.
+    /// Updates an existing session (e.g. after 2FA completion) only if `generation`
+    /// matches and the active UID is unchanged, bumping `generation` so concurrent stale
+    /// logins or duplicate 2FA calls cannot overwrite the verified session.
     pub async fn update_session_if_gen(&self, expected_gen: u64, updated: ProtonSession) -> bool {
         let mut st = self.state.write().await;
         if st.generation != expected_gen {
@@ -167,6 +168,7 @@ impl ProtonManager {
         if st.session.as_ref().is_none_or(|cur| cur.uid != updated.uid) {
             return false;
         }
+        st.generation = st.generation.wrapping_add(1);
         st.session = Some(updated);
         true
     }
@@ -176,8 +178,8 @@ impl ProtonManager {
             .session
             .as_ref()
             .is_none_or(|prev| prev.uid != session.uid);
+        st.generation = st.generation.wrapping_add(1);
         if uid_changed {
-            st.generation = st.generation.wrapping_add(1);
             st.cached_servers.clear();
             st.cached_servers_fetched_at = None;
             st.tunnels.clear();
@@ -369,5 +371,47 @@ mod tests {
                 .await
         );
         assert!(mgr.session().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_bumps_on_same_uid_login_and_2fa_preventing_stale_clobber() {
+        let mgr = ProtonManager::new();
+        let initial_gen = mgr.generation().await;
+
+        // Login #1 for uid-A starts at `initial_gen` while Login #2 for uid-A completes first.
+        let mut pending_2fa = ProtonSession::new_for_test("uid-A", false);
+        pending_2fa.two_factor_required = true;
+        assert!(
+            mgr.set_session_if_gen(initial_gen, pending_2fa.clone())
+                .await
+        );
+        let gen_after_login2 = mgr.generation().await;
+        assert_ne!(gen_after_login2, initial_gen);
+
+        // Concurrent slow login started at `gen_after_login2`, then 2FA completes first.
+        let mut verified = ProtonSession::new_for_test("uid-A", false);
+        verified.two_factor_required = false;
+        assert!(
+            mgr.update_session_if_gen(gen_after_login2, verified.clone())
+                .await
+        );
+        let gen_after_2fa = mgr.generation().await;
+        assert_ne!(gen_after_2fa, gen_after_login2);
+
+        // Stale slow same-UID login (or duplicate 2FA) using `gen_after_login2` MUST be rejected
+        // rather than clobbering the verified session back to `two_factor_required = true`.
+        assert!(!mgr.set_session_if_gen(gen_after_login2, pending_2fa).await);
+        assert!(!mgr.update_session_if_gen(gen_after_login2, verified).await);
+        let active = mgr.session().await.unwrap();
+        assert_eq!(active.uid, "uid-A");
+        assert!(!active.two_factor_required);
+
+        // Same-UID fresh login at current generation still succeeds, bumps generation, and keeps cache.
+        mgr.set_cached_servers(vec![]).await;
+        assert!(
+            mgr.set_session_if_gen(gen_after_2fa, ProtonSession::new_for_test("uid-A", false))
+                .await
+        );
+        assert_ne!(mgr.generation().await, gen_after_2fa);
     }
 }

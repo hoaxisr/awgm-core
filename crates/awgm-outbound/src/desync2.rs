@@ -8,6 +8,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use awgm_desync::v2::adaptive::Learner;
 use awgm_desync::v2::fake::os_rng;
 use awgm_desync::v2::flight::{
     MAX_FLIGHT, flight_complete, initial_tls_record, matching_stages, select_profile,
@@ -27,6 +28,9 @@ use crate::direct::{
     DialOptions, DirectPacketStream, bind_direct_udp, dial_tcp_stream, dial_tcp_with_hook,
 };
 
+mod learn;
+use learn::{Learning, adaptive_dial};
+
 const ASSEMBLY: Duration = Duration::from_millis(250);
 const MAX_DESTINATIONS: usize = 1024;
 
@@ -34,6 +38,7 @@ pub struct Desync2Outbound {
     tag: String,
     opts: Arc<Options>,
     dial: DialOptions,
+    learner: Option<Arc<Learning>>,
 }
 
 impl Desync2Outbound {
@@ -49,15 +54,19 @@ impl Desync2Outbound {
         if let Some(what) = tcp::unsupported(&o) {
             bail!("desync2: {what} is not supported by this build yet");
         }
+        let learner = (o.auto_tune == Some(true)).then(|| {
+            let learner = Learner::new(&o);
+            Arc::new(Learning {
+                candidates: learner.catalog.iter().cloned().map(Arc::new).collect(),
+                learner,
+            })
+        });
         Ok(Self {
             tag: ob.tag.clone(),
             opts: Arc::new(o),
             dial,
+            learner,
         })
-    }
-
-    fn profiles(&self) -> &[options::Profile] {
-        self.opts.profiles.as_deref().unwrap_or(&[])
     }
 }
 
@@ -76,52 +85,19 @@ impl Outbound for Desync2Outbound {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
-            let inner = if self.dial.detour.is_some() {
-                Inner::Other(dial_tcp_stream(target, &self.dial).await?)
-            } else {
-                let opts = Arc::clone(&self.opts);
-                let hook = move |s: &socket2::Socket, dst: SocketAddr| -> io::Result<()> {
-                    pre_syn(&opts, std::os::fd::AsRawFd::as_raw_fd(s), dst)
-                        .map_err(io::Error::other)
-                };
-                Inner::Tcp(dial_tcp_with_hook(target, &self.dial, &hook).await?)
-            };
-            if !self.profiles().iter().any(|p| p.network == "tcp") {
-                return Ok(inner.into_stream());
+            match &self.learner {
+                Some(l) => adaptive_dial(l, &self.dial, target).await,
+                None => Ok(dial_once(&self.dial, target, Arc::clone(&self.opts))
+                    .await?
+                    .into_stream()),
             }
-            let mut ipv6 = matches!(target, TargetAddr::Ip(SocketAddr::V6(_)));
-            let mut session = None;
-            let mut incoming_ttl = 0;
-            if let Inner::Tcp(t) = &inner {
-                let peer = t.peer_addr()?;
-                if tcp::needs_ttl(&self.opts) {
-                    incoming_ttl = observed_ttl(peer, t.local_addr()?).await;
-                }
-                ipv6 = peer.ip().to_canonical().is_ipv6();
-                if tcp::needs_raw(&self.opts) {
-                    session = Some(
-                        Session::new(std::os::fd::AsRawFd::as_raw_fd(t), t.local_addr()?, peer)
-                            .map_err(|e| anyhow!(e))?,
-                    );
-                }
-            } else if tcp::needs_raw(&self.opts) {
-                bail!(
-                    "tls_spoof: no established TCP connection of its own under this one (it does not work with tcp_fast_open, nor over a multiplexed transport)"
-                );
-            }
-            Ok(Box::new(FlightStream {
-                inner,
-                session,
-                ipv6,
-                incoming_ttl,
-                opts: Arc::clone(&self.opts),
-                port: target.port(),
-                state: State::Buffering {
-                    buf: Vec::new(),
-                    timer: None,
-                },
-            }) as ProxyStream)
         })
+    }
+
+    fn on_network_change(&self) {
+        if let Some(l) = &self.learner {
+            l.learner.interface_updated();
+        }
     }
 
     fn dial_udp<'a>(
@@ -140,6 +116,88 @@ impl Outbound for Desync2Outbound {
             }) as Box<dyn PacketStream>)
         })
     }
+}
+
+enum Dialed {
+    Flight(Box<FlightStream>),
+    Plain(ProxyStream),
+}
+
+impl Dialed {
+    fn into_stream(self) -> ProxyStream {
+        match self {
+            Dialed::Flight(f) => f,
+            Dialed::Plain(s) => s,
+        }
+    }
+
+    fn sent(&self) -> Option<bool> {
+        match self {
+            Dialed::Flight(f) => Some(f.sent),
+            Dialed::Plain(_) => None,
+        }
+    }
+
+    fn io(&mut self) -> Pin<&mut dyn AsyncReadWriteDyn> {
+        match self {
+            Dialed::Flight(f) => Pin::new(f.as_mut()),
+            Dialed::Plain(s) => Pin::new(s),
+        }
+    }
+}
+
+async fn dial_once(dial: &DialOptions, target: &TargetAddr, opts: Arc<Options>) -> Result<Dialed> {
+    let inner = if dial.detour.is_some() {
+        Inner::Other(dial_tcp_stream(target, dial).await?)
+    } else {
+        let hook_opts = Arc::clone(&opts);
+        let hook = move |s: &socket2::Socket, dst: SocketAddr| -> io::Result<()> {
+            pre_syn(&hook_opts, std::os::fd::AsRawFd::as_raw_fd(s), dst).map_err(io::Error::other)
+        };
+        Inner::Tcp(dial_tcp_with_hook(target, dial, &hook).await?)
+    };
+    if !opts
+        .profiles
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|p| p.network == "tcp")
+    {
+        return Ok(Dialed::Plain(inner.into_stream()));
+    }
+    let mut ipv6 = matches!(target, TargetAddr::Ip(SocketAddr::V6(_)));
+    let mut session = None;
+    let mut incoming_ttl = 0;
+    if let Inner::Tcp(t) = &inner {
+        let peer = t.peer_addr()?;
+        if tcp::needs_ttl(&opts) {
+            incoming_ttl = observed_ttl(peer, t.local_addr()?).await;
+        }
+        ipv6 = peer.ip().to_canonical().is_ipv6();
+        if tcp::needs_raw(&opts) {
+            session = Some(
+                Session::new(std::os::fd::AsRawFd::as_raw_fd(t), t.local_addr()?, peer)
+                    .map_err(|e| anyhow!(e))?,
+            );
+        }
+    } else if tcp::needs_raw(&opts) {
+        bail!(
+            "tls_spoof: no established TCP connection of its own under this one (it does not work with tcp_fast_open, nor over a multiplexed transport)"
+        );
+    }
+    Ok(Dialed::Flight(Box::new(FlightStream {
+        inner,
+        session,
+        ipv6,
+        incoming_ttl,
+        opts,
+        port: target.port(),
+        state: State::Buffering {
+            buf: Vec::new(),
+            timer: None,
+        },
+        sent: false,
+    })))
 }
 
 enum Inner {
@@ -262,9 +320,18 @@ struct FlightStream {
     opts: Arc<Options>,
     port: u16,
     state: State,
+    sent: bool,
 }
 
 impl FlightStream {
+    fn pass(&mut self, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        let r = ready!(self.inner.io().poll_write(cx, b));
+        if matches!(r, Ok(n) if n > 0) {
+            self.sent = true;
+        }
+        Poll::Ready(r)
+    }
+
     fn fail(&mut self, e: io::Error) -> io::Error {
         self.state = State::Failed(e.kind(), e.to_string());
         e
@@ -331,6 +398,7 @@ impl FlightStream {
                                     ));
                                 }
                                 Ok(n) => {
+                                    self.sent = true;
                                     let State::Flushing { steps, at, .. } = &mut self.state else {
                                         unreachable!()
                                     };
@@ -367,7 +435,9 @@ impl FlightStream {
                             let r = match step {
                                 Step::Prepare(ts) => session.prepare(ts),
                                 Step::Queue(data, urgent) => session.queue(&data, urgent),
-                                Step::Raw(p) => session.send(&p),
+                                Step::Raw(p) => session.send(&p).map(|()| {
+                                    self.sent |= p.application;
+                                }),
                                 _ => Ok(()),
                             };
                             if let Err(e) = r {
@@ -412,7 +482,7 @@ impl AsyncWrite for FlightStream {
         let this = self.get_mut();
         let State::Buffering { buf, timer } = &mut this.state else {
             ready!(this.drive(cx))?;
-            return this.inner.io().poll_write(cx, b);
+            return this.pass(cx, b);
         };
         if b.is_empty() {
             return Poll::Ready(Ok(0));
@@ -420,7 +490,7 @@ impl AsyncWrite for FlightStream {
         if buf.len() + b.len() > MAX_FLIGHT {
             this.start(false)?;
             ready!(this.drive(cx))?;
-            return this.inner.io().poll_write(cx, b);
+            return this.pass(cx, b);
         }
         if timer.is_none() {
             *timer = Some(Box::pin(tokio::time::sleep(ASSEMBLY)));
@@ -809,5 +879,237 @@ mod tests {
                 plain(b"d"),
             ]
         );
+    }
+
+    enum Serve {
+        Close,
+        Hold,
+        Reply(Vec<u8>),
+    }
+
+    async fn serve(l: TcpListener, plan: Vec<Serve>, need: usize) -> Vec<Vec<u8>> {
+        let mut seen = Vec::new();
+        let mut held = Vec::new();
+        for step in plan {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while got.len() < need {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&chunk[..n]);
+            }
+            seen.push(got);
+            match step {
+                Serve::Close => drop(s),
+                Serve::Hold => held.push(s),
+                Serve::Reply(r) => {
+                    s.write_all(&r).await.unwrap();
+                    held.push(s);
+                }
+            }
+        }
+        std::mem::forget(held);
+        seen
+    }
+
+    fn adaptive(extra: serde_json::Value) -> Desync2Outbound {
+        let mut v =
+            json!({"preset": "split", "auto_tune": true, "adaptive": {"candidates": ["tlsrec"]}});
+        if let (Some(a), Some(e)) = (v["adaptive"].as_object_mut(), extra.as_object()) {
+            a.extend(e.clone());
+        }
+        outbound(v).unwrap()
+    }
+
+    fn score(
+        ob: &Desync2Outbound,
+        target: &TargetAddr,
+        i: usize,
+    ) -> awgm_desync::v2::adaptive::Score {
+        let l = ob.learner.as_ref().unwrap();
+        let key = learn::keys_for_test(target);
+        let s = l.learner.state.lock().unwrap();
+        s.entries
+            .get(&key)
+            .and_then(|e| e.strategies.get(&l.learner.ids[i]))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_reset_client_hello_is_replayed_on_the_next_strategy() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({}));
+        let reply = vec![22, 3, 3, 0, 1, 2];
+        let server = tokio::spawn(serve(
+            l,
+            vec![Serve::Close, Serve::Reply(reply.clone())],
+            hello().len(),
+        ));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(&hello()).await.unwrap();
+        let mut got = vec![0u8; reply.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, reply);
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0], hello());
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].len() >= hello().len());
+        let first = score(&ob, &target, 0);
+        assert_eq!(first.failure, 1);
+        assert!(
+            first.last_reason.starts_with("early read: "),
+            "{}",
+            first.last_reason
+        );
+        let second = score(&ob, &target, 1);
+        assert_eq!((second.handshakes, second.failure), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_costs_one_budget_share_then_the_next_strategy_answers() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({"timeout": "2s"}));
+        let reply = vec![22, 3, 3, 0, 1, 9];
+        let server = tokio::spawn(serve(
+            l,
+            vec![Serve::Hold, Serve::Reply(reply.clone())],
+            hello().len(),
+        ));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        let begin = std::time::Instant::now();
+        c.write_all(&hello()).await.unwrap();
+        let mut got = vec![0u8; reply.len()];
+        c.read_exact(&mut got).await.unwrap();
+        let took = begin.elapsed();
+        assert_eq!(got, reply);
+        assert!(
+            took >= Duration::from_millis(900) && took < Duration::from_millis(1800),
+            "{took:?}"
+        );
+        assert_eq!(
+            score(&ob, &target, 0).last_reason,
+            "early read: i/o timeout"
+        );
+        assert_eq!(score(&ob, &target, 1).handshakes, 1);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_never_replayed() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({}));
+        let req = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n".to_vec();
+        let server = tokio::spawn(serve(l, vec![Serve::Close], req.len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(&req).await.unwrap();
+        let mut rest = Vec::new();
+        let r = c.read_to_end(&mut rest).await;
+        assert!(r.is_err() || rest.is_empty());
+        assert_eq!(server.await.unwrap().len(), 1);
+        let first = score(&ob, &target, 0);
+        assert_eq!(first.failure, 1);
+        assert_eq!(score(&ob, &target, 1), Default::default());
+    }
+
+    #[tokio::test]
+    async fn a_tls_alert_counts_as_a_failure_without_replay() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({}));
+        let alert = vec![21, 3, 3, 0, 2, 2, 40];
+        let server = tokio::spawn(serve(l, vec![Serve::Reply(alert.clone())], hello().len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(&hello()).await.unwrap();
+        let mut got = vec![0u8; alert.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, alert);
+        let first = score(&ob, &target, 0);
+        assert_eq!(
+            (first.failure, first.last_reason.as_str()),
+            (1, "TLS alert")
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_large_plain_response_verifies_the_strategy() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({}));
+        let req = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n".to_vec();
+        let body = vec![b'x'; 40000];
+        let server = tokio::spawn(serve(l, vec![Serve::Reply(body.clone())], req.len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(&req).await.unwrap();
+        let mut got = vec![0u8; body.len()];
+        c.read_exact(&mut got).await.unwrap();
+        let first = score(&ob, &target, 0);
+        assert_eq!((first.success, first.verified, first.handshakes), (1, 1, 1));
+        assert_eq!(first.last_reason, "verified transfer");
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn when_every_strategy_is_silent_the_read_times_out_at_the_budget() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({"timeout": "2s"}));
+        let server = tokio::spawn(serve(l, vec![Serve::Hold, Serve::Hold], hello().len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        let begin = std::time::Instant::now();
+        c.write_all(&hello()).await.unwrap();
+        let mut got = [0u8; 1];
+        let r = tokio::time::timeout(Duration::from_secs(5), c.read(&mut got))
+            .await
+            .expect("read must not outlive the adaptive budget");
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(
+            begin.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            begin.elapsed()
+        );
+        assert_eq!(
+            score(&ob, &target, 0).last_reason,
+            "early read: i/o timeout"
+        );
+        assert_eq!(
+            score(&ob, &target, 1).last_reason,
+            "initial probe budget exhausted"
+        );
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn plain_traffic_returns_its_probe_permit_at_once() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({"max_concurrent": 1}));
+        let req = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n".to_vec();
+        let server = tokio::spawn(serve(l, vec![Serve::Hold], req.len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        let key = learn::keys_for_test(&target);
+        let learner = &ob.learner.as_ref().unwrap().learner;
+        assert!(!learner.acquire(&key));
+        c.write_all(&req).await.unwrap();
+        assert!(learner.acquire(&key));
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_partial_client_hello_is_never_replayed() {
+        let (l, target) = listener(false).await;
+        let ob = adaptive(json!({}));
+        let half = hello()[..100].to_vec();
+        let server = tokio::spawn(serve(l, vec![Serve::Close, Serve::Hold], half.len()));
+        let mut c = ob.dial_tcp(&target).await.unwrap();
+        c.write_all(&half).await.unwrap();
+        let mut got = [0u8; 1];
+        let r = tokio::time::timeout(Duration::from_secs(3), c.read(&mut got))
+            .await
+            .unwrap();
+        assert!(matches!(r, Ok(0) | Err(_)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!server.is_finished());
+        assert_eq!(score(&ob, &target, 1), Default::default());
     }
 }

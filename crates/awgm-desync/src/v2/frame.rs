@@ -22,6 +22,7 @@ pub struct RawPacket {
     pub ipv6_ext: String,
     pub urgent: bool,
     pub urgent_pointer: usize,
+    pub application: bool,
 }
 
 struct Info {

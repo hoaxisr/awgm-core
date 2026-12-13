@@ -93,11 +93,13 @@ pub fn plan(
             let tail = RawPacket {
                 payload: wire[cut + 1..].to_vec(),
                 offset: cut as i64 + 1,
+                application: true,
                 ..RawPacket::default()
             };
             let head = RawPacket {
                 payload: wire[..=cut].to_vec(),
                 urgent: true,
+                application: true,
                 ..RawPacket::default()
             };
             let mut steps = vec![Step::Prepare(false), Step::Queue(wire, Some(cut))];
@@ -139,6 +141,7 @@ fn flush_stages(
             mods: Some(p.mods),
             fragment: p.fragment,
             ipv6_ext: p.ipv6_ext,
+            application: !p.fake,
             ..RawPacket::default()
         }));
         if !delay.is_zero() {

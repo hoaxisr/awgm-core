@@ -63,7 +63,14 @@ const MIN_FAILOVER_CANDIDATE_TIMEOUT_MS: u64 = 1000;
 const MAX_SERVERS_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_pointer_width = "32")]
+const SHARED_HTTP_MAX_CONNS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
 const SHARED_HTTP_MAX_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const SHARED_HTTP_BUF_READER_CAP: usize = 4096;
+#[cfg(not(target_pointer_width = "32"))]
+const SHARED_HTTP_BUF_READER_CAP: usize = 8192;
 #[cfg(target_pointer_width = "32")]
 const SHARED_HTTP_MAX_HEAD_PEEK: usize = 64;
 #[cfg(not(target_pointer_width = "32"))]
@@ -700,7 +707,7 @@ fn validate_servers_config(
         }
         let mut users = Vec::with_capacity(tg.users.len());
         let mut all_ids = HashSet::with_capacity(tg.users.len());
-        let mut seen_secrets: HashSet<[u8; 16]> = HashSet::with_capacity(tg.users.len());
+        let mut seen_secrets: HashSet<[u8; 32]> = HashSet::with_capacity(tg.users.len());
         let mut blocked_ids = HashSet::new();
         for b in tg.blocked_ids {
             let norm = normalize_client_id(&b);
@@ -718,7 +725,9 @@ fn validate_servers_config(
             }
             let secret_key = TelegramUserSpec::parse_secret_key(&u.secret)
                 .with_context(|| format!("invalid secret for telegram user '{norm_id}'"))?;
-            if !seen_secrets.insert(secret_key) {
+            let mut key_padded = Zeroizing::new([0u8; 32]);
+            key_padded[..16].copy_from_slice(&secret_key);
+            if !seen_secrets.insert(token_hash(&key_padded)) {
                 bail!("duplicate telegram user secret key for user '{norm_id}'");
             }
             if u.blocked {
@@ -1997,20 +2006,20 @@ struct DnatCacheState {
 }
 
 struct FircFakeIpDnatSync {
-    cache: Mutex<DnatCacheState>,
+    cache: Arc<Mutex<DnatCacheState>>,
     #[cfg(target_os = "linux")]
-    sync_mu: tokio::sync::Mutex<()>,
+    sync_mu: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FircFakeIpDnatSync {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            cache: Mutex::new(DnatCacheState {
+            cache: Arc::new(Mutex::new(DnatCacheState {
                 entries: HashMap::new(),
                 evict_epoch: 0,
-            }),
+            })),
             #[cfg(target_os = "linux")]
-            sync_mu: tokio::sync::Mutex::new(()),
+            sync_mu: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -2057,45 +2066,51 @@ impl FircFakeIpDnatSync {
         if self.is_fresh(fake_ip) {
             return true;
         }
-        let _guard = self.sync_mu.lock().await;
+        let sync_guard = Arc::clone(&self.sync_mu).lock_owned().await;
         if self.is_fresh(fake_ip) {
             return true;
         }
+        let cache = Arc::clone(&self.cache);
         let (gen_before, evict_before) = {
-            let st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let st = cache.lock().unwrap_or_else(|e| e.into_inner());
             (
                 st.entries.get(&fake_ip).map_or(0, |e| e.generation),
                 st.evict_epoch,
             )
         };
-        let ok = tokio::task::spawn_blocking(move || run_sync_fext_dnat_blocking(fake_ip))
-            .await
-            .unwrap_or(false);
-        let mut st = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let cur_gen = st.entries.get(&fake_ip).map_or(0, |e| e.generation);
-        if ok && cur_gen == gen_before && st.evict_epoch == evict_before {
-            if st.entries.len() >= DNAT_CACHE_MAX && !st.entries.contains_key(&fake_ip) {
-                let before = st.entries.len();
-                st.entries
-                    .retain(|_, e| e.synced_at.is_some_and(|t| t.elapsed() < DNAT_CACHE_TTL));
-                if st.entries.len() >= DNAT_CACHE_MAX {
-                    st.entries.clear();
+        // Move `sync_guard` and `cache` into `spawn_blocking` so caller cancellation/timeout
+        // never releases `sync_mu` while `iptables` is still executing or loses the cache update.
+        tokio::task::spawn_blocking(move || {
+            let _sync_guard = sync_guard;
+            let ok = run_sync_fext_dnat_blocking(fake_ip);
+            let mut st = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_gen = st.entries.get(&fake_ip).map_or(0, |e| e.generation);
+            if ok && cur_gen == gen_before && st.evict_epoch == evict_before {
+                if st.entries.len() >= DNAT_CACHE_MAX && !st.entries.contains_key(&fake_ip) {
+                    let before = st.entries.len();
+                    st.entries
+                        .retain(|_, e| e.synced_at.is_some_and(|t| t.elapsed() < DNAT_CACHE_TTL));
+                    if st.entries.len() >= DNAT_CACHE_MAX {
+                        st.entries.clear();
+                    }
+                    if st.entries.len() < before {
+                        st.evict_epoch = st.evict_epoch.wrapping_add(1);
+                    }
                 }
-                if st.entries.len() < before {
-                    st.evict_epoch = st.evict_epoch.wrapping_add(1);
-                }
+                st.entries.insert(
+                    fake_ip,
+                    DnatEntry {
+                        generation: cur_gen,
+                        synced_at: Some(Instant::now()),
+                    },
+                );
+            } else if !ok && let Some(entry) = st.entries.get_mut(&fake_ip) {
+                entry.synced_at = None;
             }
-            st.entries.insert(
-                fake_ip,
-                DnatEntry {
-                    generation: cur_gen,
-                    synced_at: Some(Instant::now()),
-                },
-            );
-        } else if !ok && let Some(entry) = st.entries.get_mut(&fake_ip) {
-            entry.synced_at = None;
-        }
-        ok
+            ok
+        })
+        .await
+        .unwrap_or(false)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2135,44 +2150,56 @@ fn run_iptables_capture(
     // SIGPIPE in `iptables` and matching lines at the tail of FIRC_DNAT are never truncated.
     let filter_owned = line_filter.map(str::to_string);
     let stdout_handle = if want_stdout {
-        child.stdout.take().map(|out| {
-            std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(out);
-                let mut kept = String::new();
-                let mut line_buf = Vec::with_capacity(256);
-                loop {
-                    line_buf.clear();
-                    match reader.read_until(b'\n', &mut line_buf) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            if kept.len() >= DNAT_MAX_CAPTURE {
-                                // Continue draining to EOF so the child never receives SIGPIPE.
-                                continue;
-                            }
-                            let line = String::from_utf8_lossy(&line_buf);
-                            let keep = match filter_owned.as_deref() {
-                                Some(needle) => line.contains(needle),
-                                None => true,
-                            };
-                            if keep {
-                                let rem = DNAT_MAX_CAPTURE - kept.len();
-                                if line.len() <= rem {
-                                    kept.push_str(&line);
-                                } else {
-                                    let mut end = rem;
-                                    while end > 0 && !line.is_char_boundary(end) {
-                                        end -= 1;
+        if let Some(out) = child.stdout.take() {
+            match std::thread::Builder::new()
+                .name("firc-dnat-io".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let mut reader = std::io::BufReader::new(out);
+                    let mut kept = String::new();
+                    let mut line_buf = Vec::with_capacity(256);
+                    loop {
+                        line_buf.clear();
+                        match reader.read_until(b'\n', &mut line_buf) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if kept.len() >= DNAT_MAX_CAPTURE {
+                                    // Continue draining to EOF so the child never receives SIGPIPE.
+                                    continue;
+                                }
+                                let line = String::from_utf8_lossy(&line_buf);
+                                let keep = match filter_owned.as_deref() {
+                                    Some(needle) => line.contains(needle),
+                                    None => true,
+                                };
+                                if keep {
+                                    let rem = DNAT_MAX_CAPTURE - kept.len();
+                                    if line.len() <= rem {
+                                        kept.push_str(&line);
+                                    } else {
+                                        let mut end = rem;
+                                        while end > 0 && !line.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        kept.push_str(&line[..end]);
                                     }
-                                    kept.push_str(&line[..end]);
                                 }
                             }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
+                    kept
+                }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
                 }
-                kept
-            })
-        })
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2185,6 +2212,9 @@ fn run_iptables_capture(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -2192,6 +2222,9 @@ fn run_iptables_capture(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
                 return None;
             }
         }
@@ -2665,7 +2698,11 @@ fn build_egress_outbound(tag_prefix: &str, cfg: &EgressConfig) -> Result<Outboun
             domain_resolver: resolver_slot.clone(),
             ..Default::default()
         };
-        Arc::new(SocksOutbound::from_config(&ob_cfg, opts)?)
+        let res = SocksOutbound::from_config(&ob_cfg, opts);
+        if let Some(ref mut pw) = ob_cfg.password {
+            pw.zeroize();
+        }
+        Arc::new(res?)
     } else {
         primary_is_socks = false;
         if ifaces.is_empty() {
@@ -3047,6 +3084,7 @@ async fn read_remaining_shared_http_head(
     stream: &mut TcpStream,
     pending: &mut Vec<u8>,
     head_peek_sem: &Arc<Semaphore>,
+    head_deadline: tokio::time::Instant,
     shutdown: &CancellationToken,
 ) -> Option<usize> {
     let Ok(peek_permit) = Arc::clone(head_peek_sem).try_acquire_owned() else {
@@ -3057,7 +3095,7 @@ async fn read_remaining_shared_http_head(
     let res = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return None,
-        r = timeout(SHARED_HTTP_HEAD_TIMEOUT, async {
+        r = tokio::time::timeout_at(head_deadline, async {
             let mut chunk = vec![0u8; 4096];
             loop {
                 let search_len = pending.len().min(SHARED_HTTP_HEAD_MAX_BYTES);
@@ -3118,7 +3156,8 @@ async fn dispatch_shared_vless_fp_conn(
     let mut first_req = true;
 
     loop {
-        let idle_timeout = if first_req {
+        let is_first_req = first_req;
+        let idle_timeout = if is_first_req {
             SHARED_HTTP_HEAD_TIMEOUT
         } else {
             FP_KEEPALIVE_IDLE_TIMEOUT
@@ -3134,8 +3173,12 @@ async fn dispatch_shared_vless_fp_conn(
             // or keeping a 4 KiB buffer alive across keep-alive requests, so idle pooled
             // connections can never starve pre-auth header peeking.
             let mut fast_end = None;
+            let mut first_req_deadline = None;
             if pending.is_empty() {
                 let idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                if is_first_req {
+                    first_req_deadline = Some(idle_deadline);
+                }
                 loop {
                     let ready = tokio::select! {
                         biased;
@@ -3165,10 +3208,13 @@ async fn dispatch_shared_vless_fp_conn(
             if let Some(end) = fast_end {
                 end
             } else {
+                let head_deadline = first_req_deadline
+                    .unwrap_or_else(|| tokio::time::Instant::now() + SHARED_HTTP_HEAD_TIMEOUT);
                 match read_remaining_shared_http_head(
                     &mut stream,
                     &mut pending,
                     &head_peek_sem,
+                    head_deadline,
                     &shutdown,
                 )
                 .await
@@ -3193,7 +3239,7 @@ async fn dispatch_shared_vless_fp_conn(
         // Dispatch exactly ONE FiniteProto HTTP/1.1 request, preserving any keep-alive
         // socket and pipelined bytes so subsequent requests (including pooled VLESS XHTTP
         // requests from reverse proxies like Caddy/nginx/cloudflared) re-enter sniffing.
-        let mut reader = BufReader::with_capacity(8192, rewind);
+        let mut reader = BufReader::with_capacity(SHARED_HTTP_BUF_READER_CAP, rewind);
         let keep_alive = Box::pin(fp_srv.handle_one_http_request(
             &mut reader,
             peer,
@@ -3961,8 +4007,9 @@ async fn run_servers_daemon(
 
     log::info!("shutdown signal received, stopping awgm-core servers...");
     shutdown.cancel();
+    let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     for h in handles {
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, h).await;
+        let _ = tokio::time::timeout_at(drain_deadline, h).await;
     }
     Ok(())
 }

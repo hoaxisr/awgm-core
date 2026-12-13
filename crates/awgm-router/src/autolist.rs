@@ -1090,6 +1090,129 @@ impl AutolistEngine {
         })
     }
 
+    /// Validates an [`AutolistConfig`] strictly without instantiating an engine.
+    pub fn validate_config(config: &AutolistConfig) -> Result<()> {
+        let _ = SanitizedConfig::from_config(config.clone(), true)?;
+        Ok(())
+    }
+
+    /// Reconfigures the engine in place, preserving active entries, anti-flapping cooldowns,
+    /// sliding-window suspects, hold timestamps, and cumulative counters.
+    pub fn reconfigure(&self, config: AutolistConfig) -> Result<()> {
+        let enabled = config.enabled;
+        let new_cfg = SanitizedConfig::from_config(config, true)?;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
+        // Purge expired entries BEFORE shrinking LRU capacities so expired records never evict
+        // live entries, and apply the new suspect window before pruning stale suspects.
+        g.purge_expired_domains(now_mono_ms);
+        g.purge_expired_ips(now_mono_ms);
+        g.purge_expired_cooldowns(now_mono_ms);
+        g.cfg.window_ms = new_cfg.window_ms;
+        g.purge_expired_suspects(now_mono_ms);
+
+        let pre_dom = g.active_domains.len();
+        let pre_ip = g.active_ips.len();
+        let dom_cap = NonZeroUsize::new(new_cfg.max_active_domains).unwrap();
+        let ip_cap = NonZeroUsize::new(new_cfg.max_active_ips).unwrap();
+        let sus_cap = NonZeroUsize::new(new_cfg.max_suspects).unwrap();
+        let cd_cap = NonZeroUsize::new(new_cfg.max_cooldowns).unwrap();
+        g.active_domains.resize(dom_cap);
+        g.active_ips.resize(ip_cap);
+        g.suspects.resize(sus_cap);
+        g.cooldowns.resize(cd_cap);
+        let evicted = pre_dom
+            .saturating_sub(g.active_domains.len())
+            .saturating_add(pre_ip.saturating_sub(g.active_ips.len())) as u64;
+        g.total_evictions = g.total_evictions.saturating_add(evicted);
+
+        if g.cfg.target_outbound != new_cfg.target_outbound {
+            let new_target = new_cfg.target_outbound.as_str();
+            for (_, entry) in g.active_domains.iter_mut() {
+                if entry.outbound.as_deref() == Some(new_target) {
+                    entry.outbound = None;
+                }
+            }
+            for (_, entry) in g.active_ips.iter_mut() {
+                if entry.outbound.as_deref() == Some(new_target) {
+                    entry.outbound = None;
+                }
+            }
+        }
+        g.custom_domain_keys = g
+            .active_domains
+            .iter()
+            .filter(|(_, e)| e.outbound.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        g.cfg = new_cfg;
+        self.enabled.store(enabled, Ordering::Release);
+        self.sync_counts(&g);
+        Ok(())
+    }
+
+    /// Returns lightweight status and cumulative counters without cloning or sorting active
+    /// domains, IPs, or suspects.
+    pub fn status_and_stats(&self) -> (AutolistStatus, AutolistStats) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
+        g.purge_expired_domains(now_mono_ms);
+        g.purge_expired_ips(now_mono_ms);
+        g.purge_expired_suspects(now_mono_ms);
+        g.purge_expired_cooldowns(now_mono_ms);
+        self.sync_counts(&g);
+        let status = AutolistStatus {
+            enabled: self.is_enabled(),
+            target_outbound: g.cfg.target_outbound.clone(),
+            window_secs: g.cfg.window_secs,
+            failure_threshold: g.cfg.failure_threshold,
+            dns_poison_threshold: g.cfg.dns_poison_threshold,
+            auto_ttl_secs: g.cfg.auto_ttl_secs,
+            antiflap_cooldown_secs: g.cfg.antiflap_cooldown_secs,
+            max_active_domains: g.cfg.max_active_domains,
+            max_active_ips: g.cfg.max_active_ips,
+            match_subdomains: g.cfg.match_subdomains,
+        };
+        let stats = AutolistStats {
+            active_domains: g.active_domains.len(),
+            active_ips: g.active_ips.len(),
+            tracked_suspects: g.suspects.len(),
+            active_cooldowns: g.active_cooldown_count(now_mono_ms),
+            total_failures_recorded: g.total_failures_recorded,
+            total_tcp_rst: g.total_tcp_rst,
+            total_tls_timeout: g.total_tls_timeout,
+            total_dns_poisoning: g.total_dns_poisoning,
+            total_promotions: g.total_promotions,
+            total_manual_adds: g.total_manual_adds,
+            total_removals: g.total_removals,
+            total_expirations: g.total_expirations,
+            total_evictions: g.total_evictions,
+            total_cooldown_suppressions: g.total_cooldown_suppressions,
+            total_route_hits: g.total_route_hits,
+        };
+        (status, stats)
+    }
+
+    /// Returns `true` if `domain` or `ip` is currently tracked as an unexpired sliding-window suspect.
+    pub fn has_suspect(&self, domain: Option<&str>, ip: Option<IpAddr>) -> bool {
+        let key = if let Some(raw_dom) = domain {
+            match normalize_and_validate_domain(raw_dom) {
+                Ok(d) => TargetKey::Domain(d),
+                Err(_) => return false,
+            }
+        } else if let Some(addr) = ip.map(unwrap_v4_mapped) {
+            TargetKey::Ip(addr)
+        } else {
+            return false;
+        };
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (now_mono_ms, _) = self.clock.now();
+        let cutoff = now_mono_ms.saturating_sub(g.cfg.window_ms);
+        g.suspects
+            .peek(&key)
+            .is_some_and(|st| st.events.back().is_some_and(|ev| ev.mono_ms >= cutoff))
+    }
+
     /// Creates an [`AutolistEngine`] with default settings targeting `target_outbound`.
     pub fn with_target_outbound(target_outbound: impl Into<String>) -> Self {
         Self::new(AutolistConfig {

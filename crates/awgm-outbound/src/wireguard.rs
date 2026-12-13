@@ -4072,7 +4072,10 @@ impl DetourCtrlState {
     }
 
     fn reset_for_redial(&mut self) {
-        self.dial_tasks.abort_all();
+        // Replace the JoinSet instead of only calling `abort_all()` so aborted prior-epoch tasks
+        // are detached immediately on drop and can never share `dial_tasks` with a newly spawned
+        // current-epoch dial.
+        self.dial_tasks = tokio::task::JoinSet::new();
         self.dial_epoch = self.dial_epoch.wrapping_add(1);
         self.in_flight = false;
         self.backoff = DETOUR_INITIAL_BACKOFF;
@@ -4124,6 +4127,14 @@ fn schedule_detour_dial(
     };
     let multiplexes_hint = detour.udp_multiplexes_targets();
     let resolved_addr = select_detour_dial_target(transport, peers);
+    // Avoid redundant redials when the detour stream is already connected and either multiplexes
+    // all targets or is already bound to the selected non-mux target.
+    if let WgTransport::Detour(det) = transport
+        && det.stream.is_some()
+        && (det.multiplexes || det.bound_target == resolved_addr)
+    {
+        return;
+    }
     if !multiplexes_hint && resolved_addr.is_none() {
         for (peer_idx, peer) in peers.iter_mut().enumerate() {
             if matches!(peer.cfg.endpoint_target, TargetAddr::Domain(_, _)) {
@@ -4915,14 +4926,21 @@ async fn run_wg_control(
                                         }
                                     } else if let Some(addr) = peers[peer_idx].current_addr(&transport) {
                                         if !transport.is_ready_for(addr) {
-                                            schedule_detour_dial(
-                                                &transport,
-                                                &mut detour_ctrl,
-                                                &mut peers,
-                                                &dial_opts,
-                                                &mut dns_tasks,
-                                                false,
-                                            );
+                                            if !peers[peer_idx].staged.is_empty()
+                                                || matches!(
+                                                    &transport,
+                                                    WgTransport::Detour(det) if det.stream.is_none()
+                                                )
+                                            {
+                                                schedule_detour_dial(
+                                                    &transport,
+                                                    &mut detour_ctrl,
+                                                    &mut peers,
+                                                    &dial_opts,
+                                                    &mut dns_tasks,
+                                                    false,
+                                                );
+                                            }
                                         } else {
                                             let now_sec = elapsed_sec_nonzero(start_instant);
                                             while let Some(staged_pkt) = peers[peer_idx].staged.pop_front() {
@@ -5212,14 +5230,29 @@ async fn run_wg_control(
                                 Some(now + Duration::from_secs(secs));
                         } else if let Some(addr) = peers[peer_idx].current_addr(&transport) {
                             if !transport.is_ready_for(addr) {
-                                schedule_detour_dial(
+                                if matches!(
                                     &transport,
-                                    &mut detour_ctrl,
-                                    &mut peers,
-                                    &dial_opts,
-                                    &mut dns_tasks,
-                                    false,
-                                );
+                                    WgTransport::Detour(det) if det.stream.is_some() && !det.multiplexes
+                                ) {
+                                    // Do not hijack another peer's active non-mux detour stream
+                                    // just to send an idle keepalive; reschedule for next interval.
+                                    let secs = u64::from(
+                                        rng.pick_range(peers[peer_idx].cfg.persistent_keepalive)
+                                            .max(1),
+                                    );
+                                    peers[peer_idx].persistent_ka_interval_secs = secs;
+                                    peers[peer_idx].next_persistent_keepalive =
+                                        Some(now + Duration::from_secs(secs));
+                                } else {
+                                    schedule_detour_dial(
+                                        &transport,
+                                        &mut detour_ctrl,
+                                        &mut peers,
+                                        &dial_opts,
+                                        &mut dns_tasks,
+                                        false,
+                                    );
+                                }
                             } else {
                                 if let Ok(Some(ka)) = peers[peer_idx]
                                     .encrypt_transport_with_rng(&[], mtu, &obf, &mut rng, now_sec)
@@ -8569,5 +8602,117 @@ mod tests {
             select_detour_dial_target(&transport_v4_only, &peers),
             Some(ip_waiting_v4)
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_detour_dial_skips_redundant_redial_and_reset_replaces_joinset() {
+        let local_priv = [21u8; 32];
+        let obf = AwgObfConfig::default();
+        let ip_a: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+        let ip_b: SocketAddr = "198.51.100.20:51820".parse().unwrap();
+
+        let (detour_ob, _srv_rx) = MockUdpDetourOutbound::new("nomux-mock", false);
+        let mut reg_map = std::collections::HashMap::new();
+        reg_map.insert(
+            "nomux-mock".to_string(),
+            Arc::clone(&detour_ob) as awgm_proto::OutboundRef,
+        );
+        let dial_opts = DialOptions {
+            detour: Some(crate::direct::DetourTarget {
+                tag: "nomux-mock".to_string(),
+                registry: Arc::new(StdRwLock::new(reg_map)),
+            }),
+            ..Default::default()
+        };
+
+        let make_peer = |seed: u8, addr: SocketAddr| {
+            let pub_k = PublicKey::from(&StaticSecret::from([seed; 32])).to_bytes();
+            PeerState::new(
+                &local_priv,
+                PeerConfig {
+                    endpoint_target: TargetAddr::Ip(addr),
+                    public_key: pub_k,
+                    preshared_key: [0u8; 32],
+                    allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    persistent_keepalive: UintRangeField::single(25),
+                    reserved: None,
+                },
+                &obf,
+            )
+            .unwrap()
+        };
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let live_stream: Arc<dyn PacketStream> = Arc::new(MockDetourPacketStream {
+            peer_tx: tx,
+            inbound_rx: Mutex::new(in_rx),
+            closed: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Non-mux stream already bound to Peer 0 (ip_a), neither peer needs handshake/staged:
+        // calling `schedule_detour_dial` must NOT spawn a redundant dial tearing down Peer 0's stream.
+        let transport_non_mux = WgTransport::Detour(DetourUdpState {
+            stream: Some(Arc::clone(&live_stream)),
+            stream_id: 1,
+            multiplexes: false,
+            bound_target: Some(ip_a),
+            allow_v4: true,
+            allow_v6: false,
+        });
+        let mut peers = vec![make_peer(41, ip_a), make_peer(42, ip_b)];
+        peers[0].next_persistent_keepalive = None;
+        peers[1].next_persistent_keepalive = None;
+        let mut detour_ctrl = DetourCtrlState::new();
+        let mut dns_tasks = tokio::task::JoinSet::new();
+
+        schedule_detour_dial(
+            &transport_non_mux,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            false,
+        );
+        assert!(!detour_ctrl.in_flight);
+        assert!(detour_ctrl.dial_tasks.is_empty());
+
+        // Mux detour stream already connected must also skip redundant redials.
+        let transport_mux = WgTransport::Detour(DetourUdpState {
+            stream: Some(live_stream),
+            stream_id: 1,
+            multiplexes: true,
+            bound_target: None,
+            allow_v4: true,
+            allow_v6: false,
+        });
+        schedule_detour_dial(
+            &transport_mux,
+            &mut detour_ctrl,
+            &mut peers,
+            &dial_opts,
+            &mut dns_tasks,
+            false,
+        );
+        assert!(!detour_ctrl.in_flight);
+        assert!(detour_ctrl.dial_tasks.is_empty());
+
+        // `reset_for_redial` must replace `dial_tasks` immediately so prior-epoch aborted tasks
+        // never remain queued alongside newly spawned current-epoch dials.
+        detour_ctrl.dial_tasks.spawn(async {
+            std::future::pending::<()>().await;
+            DetourDialResult {
+                dial_epoch: 0,
+                outcome: Err(anyhow::anyhow!("unreachable")),
+                bound_target: None,
+            }
+        });
+        detour_ctrl.in_flight = true;
+        assert_eq!(detour_ctrl.dial_tasks.len(), 1);
+
+        detour_ctrl.reset_for_redial();
+        assert!(!detour_ctrl.in_flight);
+        assert!(detour_ctrl.dial_tasks.is_empty());
+        assert_eq!(detour_ctrl.dial_epoch, 1);
     }
 }

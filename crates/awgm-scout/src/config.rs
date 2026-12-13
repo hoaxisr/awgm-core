@@ -117,6 +117,7 @@ impl Drop for WgTargetSpec {
 pub enum MasqueTransport {
     H3,
     H2,
+    H3L4,
 }
 
 impl MasqueTransport {
@@ -124,6 +125,7 @@ impl MasqueTransport {
         match self {
             Self::H3 => "h3",
             Self::H2 => "h2",
+            Self::H3L4 => "h3-l4",
         }
     }
 
@@ -131,8 +133,11 @@ impl MasqueTransport {
         match raw.trim().to_ascii_lowercase().as_str() {
             "h3" | "http3" => Ok(Self::H3),
             "h2" | "http2" => Ok(Self::H2),
+            "h3-l4" | "h3_l4" | "l4" => Ok(Self::H3L4),
             other => {
-                bail!("masque transport: expected 'h3'/'http3' or 'h2'/'http2', got '{other}'")
+                bail!(
+                    "masque transport: expected 'h3'/'http3', 'h2'/'http2', or 'h3-l4'/'l4', got '{other}'"
+                )
             }
         }
     }
@@ -680,7 +685,7 @@ fn parse_masque_config(root: &Map<String, Value>, max_candidates: usize) -> Resu
             let tr_raw = cfg_str(obj, "transport")?.unwrap_or("h3");
             let transport = MasqueTransport::parse(tr_raw)?;
             let default_ep = match transport {
-                MasqueTransport::H3 => MASQUE_DEFAULT_H3_ENDPOINT,
+                MasqueTransport::H3 | MasqueTransport::H3L4 => MASQUE_DEFAULT_H3_ENDPOINT,
                 MasqueTransport::H2 => MASQUE_DEFAULT_H2_ENDPOINT,
             };
             let ep_raw = cfg_str(obj, "endpoint")?.unwrap_or(default_ep);
@@ -771,7 +776,7 @@ fn parse_masque_config(root: &Map<String, Value>, max_candidates: usize) -> Resu
                         break 'outer;
                     }
                     let endpoint = match tr {
-                        MasqueTransport::H3 => h3_host.clone(),
+                        MasqueTransport::H3 | MasqueTransport::H3L4 => h3_host.clone(),
                         MasqueTransport::H2 => h2_host.clone(),
                     };
                     candidates.push(MasqueCandidate {
@@ -1620,6 +1625,16 @@ mod tests {
         assert_eq!(m.candidates[0].endpoint, MASQUE_DEFAULT_H3_ENDPOINT);
         assert_eq!(m.candidates[1].transport, MasqueTransport::H2);
         assert_eq!(m.candidates[1].endpoint, MASQUE_DEFAULT_H2_ENDPOINT);
+
+        let l4_cfg = parse_config_bytes(
+            br#"{"mode":"masque","masque":{"transport":"h3-l4","snis":["yandex.ru"]}}"#,
+        )
+        .unwrap();
+        let l4_m = l4_cfg.masque.as_ref().unwrap();
+        assert_eq!(l4_m.candidates.len(), 1);
+        assert_eq!(l4_m.candidates[0].transport, MasqueTransport::H3L4);
+        assert_eq!(l4_m.candidates[0].transport.as_str(), "h3-l4");
+        assert_eq!(l4_m.candidates[0].endpoint, MASQUE_DEFAULT_H3_ENDPOINT);
     }
 
     #[test]

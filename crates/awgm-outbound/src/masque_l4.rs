@@ -1,0 +1,1148 @@
+use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use http::Uri;
+use quinn::{
+    Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
+    TransportConfig,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Mutex, Notify};
+
+use awgm_crypto::quic_crypto::new_pure_endpoint_config_with_cid_len;
+use awgm_proto::{ProxyStream, TargetAddr};
+
+use crate::direct::{bind_udp_with_opts, resolve_target_with_opts};
+use crate::masque::{
+    CF_QUIC_CID_LEN, H3_FRAME_HEADERS, H3_FRAME_SETTINGS, H3_SETTING_QPACK_BLOCKED_STREAMS,
+    H3_SETTING_QPACK_MAX_TABLE_CAPACITY, H3_STREAM_TYPE_CONTROL, MasqueInnerConfig,
+    MasqueTargetState, decode_quic_varint, h3_connection_memory_budget, parse_h3_server_settings,
+    push_quic_varint, qpack_push_literal_header, read_h3_response_status, read_quic_varint_async,
+};
+use crate::transport::{connect_quic_with_ech_retry, resolve_dynamic_quic_crypto};
+
+const H3_FRAME_DATA: u64 = 0x00;
+const H3_FRAME_GOAWAY: u64 = 0x07;
+const L4_GOAWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const L4_DATA_CHUNK_MAX: usize = 16_384;
+const MAX_GOAWAY_PAYLOAD: u64 = 64;
+const MAX_SKIP_FRAME_STEP: usize = 4096;
+const MAX_UNI_DRAIN_TASKS: usize = 16;
+
+/// One pooled QUIC / HTTP/3 session supporting multiplexed RFC 9114 TCP `CONNECT` streams.
+struct H3L4Session {
+    _endpoint: Endpoint,
+    _ctrl: QuicSendStream,
+    conn: Connection,
+    epoch: u32,
+    draining: Arc<AtomicBool>,
+    active_streams: Arc<AtomicUsize>,
+    drain_notify: Arc<Notify>,
+    bg_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl H3L4Session {
+    fn is_usable(&self, cur_epoch: u32) -> bool {
+        self.epoch == cur_epoch
+            && !self.draining.load(Ordering::Acquire)
+            && self.conn.close_reason().is_none()
+    }
+
+    fn mark_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.drain_notify.notify_waiters();
+    }
+}
+
+impl Drop for H3L4Session {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"");
+        if let Ok(mut tasks) = self.bg_tasks.lock() {
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+struct L4CleanupGuard {
+    conn: Connection,
+    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+    armed: bool,
+}
+
+impl Drop for L4CleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.conn.close(0u32.into(), b"");
+            for h in self.bg_tasks.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+async fn await_drain_or_timeout(
+    active_streams: &AtomicUsize,
+    drain_notify: &Notify,
+    is_closed: impl Fn() -> bool,
+    drain_timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + drain_timeout;
+    loop {
+        if active_streams.load(Ordering::Acquire) == 0 || is_closed() {
+            return true;
+        }
+        let notified = drain_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if active_streams.load(Ordering::Acquire) == 0 || is_closed() {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// Gracefully drains an evicted/GOAWAY L4 QUIC session for up to `drain_timeout`, keeping
+/// in-flight TCP streams alive until they finish or the timeout expires.
+fn spawn_graceful_drain(session: Arc<H3L4Session>, drain_timeout: Duration) {
+    session.mark_draining();
+    if session.conn.close_reason().is_some() || session.active_streams.load(Ordering::Acquire) == 0
+    {
+        drop(session);
+        return;
+    }
+    tokio::spawn(async move {
+        let drained = await_drain_or_timeout(
+            &session.active_streams,
+            &session.drain_notify,
+            || session.conn.close_reason().is_some(),
+            drain_timeout,
+        )
+        .await;
+        if !drained {
+            session.conn.close(0u32.into(), b"drain timeout");
+        }
+        drop(session);
+    });
+}
+
+struct L4Slot {
+    session: Option<Arc<H3L4Session>>,
+}
+
+/// Pool of `1..=8` HTTP/3 QUIC sessions serving RFC 9114 TCP `CONNECT` streams directly
+/// without QUIC datagrams or `smoltcp` L3 stack overhead.
+pub(crate) struct MasqueL4Pool {
+    cfg: Arc<MasqueInnerConfig>,
+    slots: Vec<Arc<Mutex<L4Slot>>>,
+    rr_cursor: AtomicUsize,
+    drain_timeout: Duration,
+}
+
+impl MasqueL4Pool {
+    pub(crate) fn new(cfg: Arc<MasqueInnerConfig>) -> Self {
+        let n = usize::from(cfg.masque_connections.clamp(1, 8));
+        let slots = (0..n)
+            .map(|_| Arc::new(Mutex::new(L4Slot { session: None })))
+            .collect();
+        Self {
+            cfg,
+            slots,
+            rr_cursor: AtomicUsize::new(0),
+            drain_timeout: L4_GOAWAY_DRAIN_TIMEOUT,
+        }
+    }
+
+    /// Marks every pooled L4 session draining so subsequent `dial_tcp` calls immediately open
+    /// fresh sessions while in-flight TCP streams drain gracefully.
+    pub(crate) fn on_network_change(&self) {
+        let drain_timeout = self.drain_timeout;
+        for slot in &self.slots {
+            if let Ok(mut guard) = slot.try_lock()
+                && let Some(old) = guard.session.take()
+            {
+                spawn_graceful_drain(old, drain_timeout);
+            }
+        }
+    }
+
+    async fn acquire_session(&self, slot_idx: usize) -> Result<(Arc<H3L4Session>, bool)> {
+        let slot = &self.slots[slot_idx];
+        let mut guard = slot.lock().await;
+        let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+        if let Some(existing) = guard.session.as_ref() {
+            if existing.is_usable(cur_epoch) {
+                return Ok((Arc::clone(existing), true));
+            }
+            if let Some(old) = guard.session.take() {
+                spawn_graceful_drain(old, self.drain_timeout);
+            }
+        }
+        let target = self.cfg.current_target();
+        let fresh = Arc::new(connect_masque_h3_l4(&self.cfg, &target, cur_epoch).await?);
+        guard.session = Some(Arc::clone(&fresh));
+        Ok((fresh, false))
+    }
+
+    async fn evict_session_if_same(&self, slot_idx: usize, dead: &Arc<H3L4Session>) {
+        let mut guard = self.slots[slot_idx].lock().await;
+        if guard
+            .session
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, dead))
+            && let Some(old) = guard.session.take()
+        {
+            spawn_graceful_drain(old, self.drain_timeout);
+        }
+    }
+
+    pub(crate) async fn dial_tcp(&self, target: &TargetAddr) -> Result<ProxyStream> {
+        let authority = validate_connect_authority(target)?;
+        let hdr_frame = build_h3_tcp_connect_headers(&authority, &self.cfg);
+        let slot_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+
+        for attempt in 0..2 {
+            let (session, reused) = self.acquire_session(slot_idx).await?;
+            match open_l4_connect_stream(&self.cfg, &session, &hdr_frame).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    let conn_unhealthy =
+                        !session.is_usable(self.cfg.net_epoch.load(Ordering::Acquire));
+                    if conn_unhealthy || reused {
+                        self.evict_session_if_same(slot_idx, &session).await;
+                    }
+                    if attempt == 0 && reused {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!()
+    }
+}
+
+async fn open_l4_connect_stream(
+    cfg: &MasqueInnerConfig,
+    session: &Arc<H3L4Session>,
+    hdr_frame: &[u8],
+) -> Result<ProxyStream> {
+    let (mut send, mut recv) = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
+        let (mut send, recv) = session
+            .conn
+            .open_bi()
+            .await
+            .context("masque L4 open H3 CONNECT bidi stream")?;
+        send.write_all(hdr_frame)
+            .await
+            .context("masque L4 write H3 CONNECT headers")?;
+        Ok::<(QuicSendStream, QuicRecvStream), anyhow::Error>((send, recv))
+    })
+    .await
+    .context("masque L4 H3 CONNECT send timeout")??;
+
+    let status = tokio::time::timeout(
+        cfg.dial_opts.connect_timeout,
+        read_h3_response_status(&mut recv),
+    )
+    .await
+    .context("masque L4 H3 CONNECT response timeout")??;
+
+    if !(200..=299).contains(&status) {
+        let _ = send.reset(0u32.into());
+        bail!(
+            "masque '{}' (L4) H3 CONNECT rejected with HTTP {status}",
+            cfg.tag
+        );
+    }
+
+    Ok(Box::new(MasqueL4Stream::new(Arc::clone(session), send, recv)) as ProxyStream)
+}
+
+async fn connect_masque_h3_l4(
+    cfg: &MasqueInnerConfig,
+    target: &MasqueTargetState,
+    epoch: u32,
+) -> Result<H3L4Session> {
+    let addrs = resolve_target_with_opts(&target.server, &cfg.dial_opts).await?;
+    let mut last_err = None;
+    for &server_sa in &addrs {
+        match connect_masque_h3_l4_once(cfg, target, server_sa, epoch).await {
+            Ok(sess) => return Ok(sess),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("masque '{}' (L4) H3 connect failed", cfg.tag)))
+}
+
+async fn connect_masque_h3_l4_once(
+    cfg: &MasqueInnerConfig,
+    target: &MasqueTargetState,
+    server_sa: SocketAddr,
+    epoch: u32,
+) -> Result<H3L4Session> {
+    let quic_crypto = resolve_dynamic_quic_crypto(
+        &target.h3_quic_crypto,
+        target.h3_dynamic_ech.as_ref(),
+        &cfg.dial_opts,
+    )
+    .await?;
+
+    let mut transport = TransportConfig::default();
+    let idle = cfg.keepalive.saturating_mul(3).max(Duration::from_secs(60));
+    transport.max_idle_timeout(Some(idle.try_into()?));
+    if !cfg.keepalive.is_zero() {
+        transport.keep_alive_interval(Some(cfg.keepalive));
+    }
+    // Scale QUIC receive windows across `N + 1` slots to reserve headroom for GOAWAY-draining
+    // connections without growing global router RAM budget.
+    let (_, conn_win, stream_win) = h3_connection_memory_budget(cfg.masque_connections);
+    transport.receive_window(quinn::VarInt::from_u32(conn_win));
+    transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
+    // L4 mode carries TCP streams over QUIC bidi streams only (no QUIC datagram buffers needed).
+    transport.datagram_receive_buffer_size(None);
+    if cfg.initial_packet_size > 0 {
+        transport.initial_mtu(cfg.initial_packet_size.clamp(1200, 1500));
+        transport.mtu_discovery_config(None);
+    }
+    let transport = Arc::new(transport);
+
+    let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &cfg.dial_opts)?;
+    let std_udp = tokio_udp.into_std()?;
+    let ep_cfg = new_pure_endpoint_config_with_cid_len(CF_QUIC_CID_LEN)?;
+    let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
+
+    let label = format!("masque '{}' (L4)", cfg.tag);
+    let conn = connect_quic_with_ech_retry(
+        &endpoint,
+        &quic_crypto,
+        transport,
+        server_sa,
+        &target.sni,
+        cfg.dial_opts.connect_timeout,
+        &label,
+    )
+    .await?;
+
+    let mut cleanup = L4CleanupGuard {
+        conn: conn.clone(),
+        bg_tasks: Vec::new(),
+        armed: true,
+    };
+
+    let ctrl_frame = build_h3_l4_settings();
+    let ctrl = tokio::time::timeout(cfg.dial_opts.connect_timeout, async {
+        let mut ctrl = conn.open_uni().await.context("masque L4 open H3 ctrl")?;
+        ctrl.write_all(&ctrl_frame)
+            .await
+            .context("masque L4 write H3 ctrl")?;
+        Ok::<QuicSendStream, anyhow::Error>(ctrl)
+    })
+    .await
+    .context("masque L4 H3 ctrl setup timeout")??;
+
+    let draining = Arc::new(AtomicBool::new(false));
+    let drain_notify = Arc::new(Notify::new());
+
+    // Receive initial server SETTINGS on H3 control stream and monitor for GOAWAY (0x07).
+    tokio::time::timeout(
+        cfg.dial_opts.connect_timeout,
+        await_l4_server_settings(
+            &cfg.tag,
+            &conn,
+            Arc::clone(&draining),
+            Arc::clone(&drain_notify),
+            &mut cleanup.bg_tasks,
+        ),
+    )
+    .await
+    .context("masque L4 H3 server SETTINGS timeout")??;
+
+    // Drain any subsequent server unidirectional streams (QPACK / GREASE) with bounded concurrency.
+    let conn_uni = conn.clone();
+    cleanup.bg_tasks.push(tokio::spawn(async move {
+        let mut drain_set = tokio::task::JoinSet::new();
+        loop {
+            while drain_set.len() >= MAX_UNI_DRAIN_TASKS {
+                if drain_set.join_next().await.is_none() {
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = drain_set.join_next(), if !drain_set.is_empty() => {}
+                res = conn_uni.accept_uni() => {
+                    let Ok(mut uni) = res else {
+                        break;
+                    };
+                    drain_set.spawn(async move {
+                        let mut sink = [0u8; 512];
+                        while let Ok(Some(_)) = uni.read(&mut sink).await {}
+                    });
+                }
+            }
+        }
+    }));
+
+    log::info!(
+        "masque '{}' (L4) H3 session connected to {server_sa}",
+        cfg.tag
+    );
+
+    cleanup.armed = false;
+    let bg_tasks = std::mem::take(&mut cleanup.bg_tasks);
+    Ok(H3L4Session {
+        _endpoint: endpoint,
+        _ctrl: ctrl,
+        conn,
+        epoch,
+        draining,
+        active_streams: Arc::new(AtomicUsize::new(0)),
+        drain_notify,
+        bg_tasks: StdMutex::new(bg_tasks),
+    })
+}
+
+fn build_h3_l4_settings() -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    for (k, v) in [
+        (H3_SETTING_QPACK_MAX_TABLE_CAPACITY, 0u64),
+        (H3_SETTING_QPACK_BLOCKED_STREAMS, 0u64),
+    ] {
+        push_quic_varint(&mut payload, k);
+        push_quic_varint(&mut payload, v);
+    }
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    push_quic_varint(&mut out, H3_STREAM_TYPE_CONTROL);
+    push_quic_varint(&mut out, H3_FRAME_SETTINGS);
+    push_quic_varint(&mut out, payload.len() as u64);
+    out.extend_from_slice(&payload);
+    out
+}
+
+async fn await_l4_server_settings(
+    tag: &str,
+    conn: &Connection,
+    draining: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> Result<()> {
+    for _ in 0..16 {
+        let mut uni = conn
+            .accept_uni()
+            .await
+            .context("masque L4 H3 connection closed before server SETTINGS")?;
+        let stype = read_quic_varint_async(&mut uni)
+            .await
+            .context("masque L4 failed reading server uni stream type")?;
+        if stype == H3_STREAM_TYPE_CONTROL {
+            let ftype = read_quic_varint_async(&mut uni)
+                .await
+                .context("masque L4 failed reading control frame type")?;
+            let flen = read_quic_varint_async(&mut uni)
+                .await
+                .context("masque L4 failed reading control frame length")?;
+            if ftype != H3_FRAME_SETTINGS {
+                bail!(
+                    "masque L4 server control stream first frame is 0x{ftype:x}, expected SETTINGS (0x04)"
+                );
+            }
+            if flen > 16_384 {
+                bail!("masque L4 server SETTINGS frame too large ({flen})");
+            }
+            let mut body = vec![0u8; flen as usize];
+            tokio::io::AsyncReadExt::read_exact(&mut uni, &mut body)
+                .await
+                .context("masque L4 server SETTINGS frame truncated")?;
+            let _ = parse_h3_server_settings(&body)?;
+
+            // Continue monitoring the server control stream for RFC 9114 GOAWAY (0x07).
+            let tag_owned = tag.to_string();
+            bg_tasks.push(tokio::spawn(async move {
+                monitor_h3_control_stream(&tag_owned, uni, draining, drain_notify).await;
+            }));
+            return Ok(());
+        }
+        bg_tasks.push(tokio::spawn(async move {
+            let mut sink = [0u8; 512];
+            while let Ok(Some(_)) = uni.read(&mut sink).await {}
+        }));
+    }
+    bail!("masque L4 server did not open control stream within 16 unidirectional streams")
+}
+
+async fn monitor_h3_control_stream<R: AsyncRead + Unpin>(
+    tag: &str,
+    mut uni: R,
+    draining: Arc<AtomicBool>,
+    drain_notify: Arc<Notify>,
+) {
+    let mut skip_buf = [0u8; MAX_SKIP_FRAME_STEP];
+    loop {
+        let Ok(ftype) = read_quic_varint_async(&mut uni).await else {
+            draining.store(true, Ordering::Release);
+            drain_notify.notify_waiters();
+            return;
+        };
+        let Ok(flen) = read_quic_varint_async(&mut uni).await else {
+            draining.store(true, Ordering::Release);
+            drain_notify.notify_waiters();
+            return;
+        };
+        if ftype == H3_FRAME_GOAWAY {
+            if flen <= MAX_GOAWAY_PAYLOAD {
+                let mut payload = vec![0u8; flen as usize];
+                if tokio::io::AsyncReadExt::read_exact(&mut uni, &mut payload)
+                    .await
+                    .is_ok()
+                {
+                    let goaway_id = decode_quic_varint(&payload).map(|(id, _)| id);
+                    log::info!(
+                        "masque '{tag}' (L4) received H3 GOAWAY (id={goaway_id:?}); draining session"
+                    );
+                }
+            }
+            draining.store(true, Ordering::Release);
+            drain_notify.notify_waiters();
+            return;
+        }
+        // Skip unknown/GREASE control frames without unbounded allocation.
+        let mut rem = flen;
+        while rem > 0 {
+            let step = rem.min(skip_buf.len() as u64) as usize;
+            if tokio::io::AsyncReadExt::read_exact(&mut uni, &mut skip_buf[..step])
+                .await
+                .is_err()
+            {
+                draining.store(true, Ordering::Release);
+                drain_notify.notify_waiters();
+                return;
+            }
+            rem -= step as u64;
+        }
+    }
+}
+
+pub(crate) fn format_connect_authority(target: &TargetAddr) -> String {
+    match target {
+        TargetAddr::Ip(sa) => sa.to_string(),
+        TargetAddr::Domain(host, port) => {
+            let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if clean.parse::<Ipv6Addr>().is_ok() {
+                format!("[{clean}]:{port}")
+            } else {
+                format!("{clean}:{port}")
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_connect_authority(target: &TargetAddr) -> Result<String> {
+    let authority = format_connect_authority(target);
+    let uri = Uri::builder()
+        .authority(authority.as_str())
+        .build()
+        .with_context(|| format!("invalid MASQUE L4 CONNECT authority '{authority}'"))?;
+    let auth = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("missing MASQUE L4 CONNECT authority '{authority}'"))?;
+    if auth.host().is_empty()
+        || auth.port_u16().is_none_or(|p| p == 0)
+        || auth.as_str().contains('@')
+    {
+        bail!("invalid MASQUE L4 CONNECT authority '{authority}'");
+    }
+    Ok(authority)
+}
+
+/// Builds an RFC 9114 §4.4 HTTP/3 `HEADERS` frame for classic TCP `CONNECT`
+/// (`:method = CONNECT`, `:authority = host:port`, omitting `:scheme`, `:path`, and `:protocol`).
+pub(crate) fn build_h3_tcp_connect_headers(authority: &str, cfg: &MasqueInnerConfig) -> Vec<u8> {
+    let mut qpack = Vec::with_capacity(128);
+    // QPACK Encoded Field Section Prefix: Required Insert Count = 0, Delta Base = 0
+    qpack.push(0x00);
+    qpack.push(0x00);
+    // :method = CONNECT (QPACK static table index 15 -> 0xc0 | 15 = 0xcf)
+    qpack.push(0xc0 | 15);
+    // :authority = host:port
+    qpack_push_literal_header(&mut qpack, ":authority", authority);
+    // user-agent: ""
+    qpack_push_literal_header(&mut qpack, "user-agent", "");
+
+    if let Some(auth) = &cfg.auth_header {
+        qpack_push_literal_header(&mut qpack, "authorization", auth);
+    }
+    for (k, v) in &cfg.extra_headers {
+        if let Ok(vs) = v.to_str() {
+            qpack_push_literal_header(&mut qpack, k.as_str(), vs);
+        }
+    }
+
+    let mut frame = Vec::with_capacity(qpack.len() + 8);
+    push_quic_varint(&mut frame, H3_FRAME_HEADERS);
+    push_quic_varint(&mut frame, qpack.len() as u64);
+    frame.extend_from_slice(&qpack);
+    frame
+}
+
+// ---- RFC 9114 HTTP/3 DATA-framed Bidirectional Stream ----
+
+enum H3L4RxState {
+    ReadType {
+        buf: [u8; 8],
+        pos: usize,
+        need: Option<usize>,
+    },
+    ReadLen {
+        buf: [u8; 8],
+        pos: usize,
+        need: Option<usize>,
+    },
+    ReadData,
+    SkipFrame,
+}
+
+struct H3DataStream<S, R> {
+    send: S,
+    recv: R,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+    rx_state: H3L4RxState,
+    rx_frame_type: u64,
+    rx_frame_rem: u64,
+}
+
+impl<S, R> H3DataStream<S, R> {
+    fn new(send: S, recv: R) -> Self {
+        Self {
+            send,
+            recv,
+            tx_buf: Vec::with_capacity(L4_DATA_CHUNK_MAX + 16),
+            tx_pos: 0,
+            rx_state: H3L4RxState::ReadType {
+                buf: [0u8; 8],
+                pos: 0,
+                need: None,
+            },
+            rx_frame_type: 0,
+            rx_frame_rem: 0,
+        }
+    }
+
+    fn poll_flush_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.send).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "masque L4 H3 send stream closed",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.tx_pos += n,
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: Unpin, R: AsyncRead + Unpin> AsyncRead for H3DataStream<S, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        loop {
+            match &mut this.rx_state {
+                H3L4RxState::ReadType {
+                    buf: vbuf,
+                    pos,
+                    need,
+                } => {
+                    let want = need.unwrap_or(1);
+                    let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
+                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                if *pos == 0 {
+                                    return Poll::Ready(Ok(()));
+                                }
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated H3 frame type varint",
+                                )));
+                            }
+                            *pos += n;
+                            if need.is_none() {
+                                *need = Some(1usize << (vbuf[0] >> 6));
+                            }
+                            if *pos == need.unwrap() {
+                                this.rx_frame_type = decode_quic_varint(&vbuf[..*pos])
+                                    .map(|(v, _)| v)
+                                    .unwrap_or(0);
+                                this.rx_state = H3L4RxState::ReadLen {
+                                    buf: [0u8; 8],
+                                    pos: 0,
+                                    need: None,
+                                };
+                            }
+                        }
+                    }
+                }
+                H3L4RxState::ReadLen {
+                    buf: vbuf,
+                    pos,
+                    need,
+                } => {
+                    let want = need.unwrap_or(1);
+                    let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
+                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated H3 frame length varint",
+                                )));
+                            }
+                            *pos += n;
+                            if need.is_none() {
+                                *need = Some(1usize << (vbuf[0] >> 6));
+                            }
+                            if *pos == need.unwrap() {
+                                this.rx_frame_rem = decode_quic_varint(&vbuf[..*pos])
+                                    .map(|(v, _)| v)
+                                    .unwrap_or(0);
+                                if this.rx_frame_rem == 0 {
+                                    this.rx_state = H3L4RxState::ReadType {
+                                        buf: [0u8; 8],
+                                        pos: 0,
+                                        need: None,
+                                    };
+                                } else if this.rx_frame_type == H3_FRAME_DATA {
+                                    this.rx_state = H3L4RxState::ReadData;
+                                } else {
+                                    this.rx_state = H3L4RxState::SkipFrame;
+                                }
+                            }
+                        }
+                    }
+                }
+                H3L4RxState::ReadData => {
+                    let limit = this.rx_frame_rem.min(buf.remaining() as u64) as usize;
+                    let dst = buf.initialize_unfilled_to(limit);
+                    let mut sub = ReadBuf::new(dst);
+                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated H3 DATA frame",
+                                )));
+                            }
+                            buf.advance(n);
+                            this.rx_frame_rem -= n as u64;
+                            if this.rx_frame_rem == 0 {
+                                this.rx_state = H3L4RxState::ReadType {
+                                    buf: [0u8; 8],
+                                    pos: 0,
+                                    need: None,
+                                };
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+                H3L4RxState::SkipFrame => {
+                    let mut scratch = [0u8; 512];
+                    let limit = this.rx_frame_rem.min(scratch.len() as u64) as usize;
+                    let mut sub = ReadBuf::new(&mut scratch[..limit]);
+                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "truncated H3 non-DATA frame",
+                                )));
+                            }
+                            this.rx_frame_rem -= n as u64;
+                            if this.rx_frame_rem == 0 {
+                                this.rx_state = H3L4RxState::ReadType {
+                                    buf: [0u8; 8],
+                                    pos: 0,
+                                    need: None,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin, R: Unpin> AsyncWrite for H3DataStream<S, R> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_flush_tx(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(L4_DATA_CHUNK_MAX);
+        push_quic_varint(&mut this.tx_buf, H3_FRAME_DATA);
+        push_quic_varint(&mut this.tx_buf, take as u64);
+        this.tx_buf.extend_from_slice(&buf[..take]);
+        if let Poll::Ready(Err(e)) = this.poll_flush_tx(cx) {
+            return Poll::Ready(Err(e));
+        }
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_flush_tx(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match this.poll_flush_tx(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.send).poll_shutdown(cx)
+    }
+}
+
+struct MasqueL4Stream {
+    session: Arc<H3L4Session>,
+    inner: H3DataStream<QuicSendStream, QuicRecvStream>,
+}
+
+impl MasqueL4Stream {
+    fn new(session: Arc<H3L4Session>, send: QuicSendStream, recv: QuicRecvStream) -> Self {
+        session.active_streams.fetch_add(1, Ordering::AcqRel);
+        Self {
+            session,
+            inner: H3DataStream::new(send, recv),
+        }
+    }
+}
+
+impl Drop for MasqueL4Stream {
+    fn drop(&mut self) {
+        if self.session.active_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.session.drain_notify.notify_waiters();
+        }
+    }
+}
+
+impl AsyncRead for MasqueL4Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MasqueL4Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match this.inner.poll_flush_tx(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let _ = this.inner.send.finish();
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use awgm_proto::{EndpointSwapSpec, Outbound};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::direct::DialOptions;
+    use crate::masque::MasqueOutbound;
+
+    #[test]
+    fn builds_rfc9114_tcp_connect_headers_without_scheme_path_or_protocol() {
+        let ep = awgm_proto::config::EndpointConfig {
+            tag: "m-l4-hdr".to_string(),
+            endpoint_type: "masque".to_string(),
+            server: Some("162.159.198.1".to_string()),
+            server_port: Some(443),
+            masque_mode: Some("l4".to_string()),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            ..Default::default()
+        };
+        let ob = MasqueOutbound::from_endpoint(&ep, DialOptions::default()).unwrap();
+        let auth =
+            validate_connect_authority(&TargetAddr::Domain("example.com".into(), 443)).unwrap();
+        assert_eq!(auth, "example.com:443");
+
+        let v6_auth =
+            validate_connect_authority(&TargetAddr::Domain("2606:4700::1".into(), 8443)).unwrap();
+        assert_eq!(v6_auth, "[2606:4700::1]:8443");
+
+        assert!(
+            validate_connect_authority(&TargetAddr::Domain("user@evil.com".into(), 443)).is_err()
+        );
+        assert!(validate_connect_authority(&TargetAddr::Domain("example.com".into(), 0)).is_err());
+
+        let frame = build_h3_tcp_connect_headers(&auth, ob.inner_cfg());
+        let (ftype, n1) = decode_quic_varint(&frame).unwrap();
+        assert_eq!(ftype, H3_FRAME_HEADERS);
+        let (flen, n2) = decode_quic_varint(&frame[n1..]).unwrap();
+        let qpack = &frame[n1 + n2..n1 + n2 + flen as usize];
+        assert_eq!(&qpack[..3], &[0x00, 0x00, 0xc0 | 15]);
+        let as_str = String::from_utf8_lossy(qpack);
+        assert!(as_str.contains(":authority"));
+        assert!(as_str.contains("example.com:443"));
+        assert!(as_str.contains("authorization"));
+        assert!(
+            !as_str.contains(":protocol"),
+            "TCP CONNECT must omit :protocol"
+        );
+        assert!(!as_str.contains(":scheme"), "TCP CONNECT must omit :scheme");
+        assert!(!as_str.contains(":path"), "TCP CONNECT must omit :path");
+    }
+
+    #[tokio::test]
+    async fn masque_l4_rejects_udp_l3_and_h2_swap_and_accepts_h3_l4_swap() {
+        let cfg_json = r#"{
+            "endpoints": [{
+                "type": "masque",
+                "tag": "warp-l4",
+                "endpoint_v4": "162.159.198.1",
+                "transport": "h3",
+                "masque_mode": "l4",
+                "masque_connections": 3
+            }]
+        }"#;
+        let cfg = awgm_proto::Config::from_json_str(cfg_json).unwrap();
+        let ob = MasqueOutbound::from_endpoint(&cfg.endpoints[0], DialOptions::default()).unwrap();
+
+        assert_eq!(ob.kind(), "MASQUE-L4");
+        assert!(!ob.supports_udp());
+        assert!(!ob.supports_l3());
+        assert_eq!(ob.l3_families(), (false, false));
+
+        // Verify pool slot count & round-robin cursor across 3 connections
+        let pool = MasqueL4Pool::new(Arc::clone(ob.inner_cfg_arc()));
+        assert_eq!(pool.slots.len(), 3);
+        let seq: Vec<usize> = (0..6)
+            .map(|_| pool.rr_cursor.fetch_add(1, Ordering::Relaxed) % pool.slots.len())
+            .collect();
+        assert_eq!(seq, vec![0, 1, 2, 0, 1, 2]);
+
+        let udp_err = ob
+            .dial_udp(&TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                53,
+            )))
+            .await
+            .err()
+            .expect("L4 mode must reject dial_udp")
+            .to_string();
+        assert!(udp_err.contains("L4"));
+
+        let l3_err = ob
+            .open_l3()
+            .await
+            .err()
+            .expect("L4 mode must reject open_l3")
+            .to_string();
+        assert!(l3_err.contains("L4"));
+
+        assert!(
+            ob.swap_endpoint(&EndpointSwapSpec {
+                endpoint: "162.159.198.2:443".into(),
+                transport: Some("h2".into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        let swapped = ob
+            .swap_endpoint(&EndpointSwapSpec {
+                endpoint: "162.159.198.2:8443".into(),
+                sni: Some("yandex.ru".into()),
+                transport: Some("h3-l4".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(swapped.kind, "MASQUE-L4");
+        assert_eq!(swapped.transport.as_deref(), Some("h3-l4"));
+        assert_eq!(swapped.endpoint, "162.159.198.2:8443");
+        assert_eq!(swapped.sni.as_deref(), Some("yandex.ru"));
+    }
+
+    #[tokio::test]
+    async fn h3_data_stream_roundtrips_data_frames_and_skips_grease_frames() {
+        let (c2s_w, mut c2s_r) = tokio::io::duplex(64 * 1024);
+        let (mut s2c_w, s2c_r) = tokio::io::duplex(64 * 1024);
+        let mut client = H3DataStream::new(c2s_w, s2c_r);
+
+        client.write_all(b"hello-l4").await.unwrap();
+        client.write_all(b"-world").await.unwrap();
+        client.flush().await.unwrap();
+
+        let t1 = read_quic_varint_async(&mut c2s_r).await.unwrap();
+        let l1 = read_quic_varint_async(&mut c2s_r).await.unwrap();
+        assert_eq!((t1, l1), (H3_FRAME_DATA, 8));
+        let mut p1 = vec![0u8; 8];
+        c2s_r.read_exact(&mut p1).await.unwrap();
+        assert_eq!(&p1, b"hello-l4");
+
+        let t2 = read_quic_varint_async(&mut c2s_r).await.unwrap();
+        let l2 = read_quic_varint_async(&mut c2s_r).await.unwrap();
+        assert_eq!((t2, l2), (H3_FRAME_DATA, 6));
+        let mut p2 = vec![0u8; 6];
+        c2s_r.read_exact(&mut p2).await.unwrap();
+        assert_eq!(&p2, b"-world");
+
+        let mut wire = Vec::new();
+        push_quic_varint(&mut wire, 0x21); // GREASE frame
+        push_quic_varint(&mut wire, 4);
+        wire.extend_from_slice(b"SKIP");
+        push_quic_varint(&mut wire, H3_FRAME_DATA);
+        push_quic_varint(&mut wire, 0);
+        push_quic_varint(&mut wire, H3_FRAME_DATA);
+        push_quic_varint(&mut wire, 9);
+        wire.extend_from_slice(b"PONG-H3L4");
+        s2c_w.write_all(&wire).await.unwrap();
+        drop(s2c_w);
+
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(&got, b"PONG-H3L4");
+    }
+
+    #[tokio::test]
+    async fn h3_control_monitor_handles_grease_and_marks_session_draining_on_goaway() {
+        let (mut srv_ctrl, cli_ctrl) = tokio::io::duplex(4096);
+        let draining = Arc::new(AtomicBool::new(false));
+        let drain_notify = Arc::new(Notify::new());
+
+        let mon = tokio::spawn(monitor_h3_control_stream(
+            "test-l4",
+            cli_ctrl,
+            Arc::clone(&draining),
+            Arc::clone(&drain_notify),
+        ));
+
+        // GREASE frame must not prematurely mark session draining
+        let mut grease = Vec::new();
+        push_quic_varint(&mut grease, 0x21);
+        push_quic_varint(&mut grease, 5);
+        grease.extend_from_slice(b"12345");
+        srv_ctrl.write_all(&grease).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!draining.load(Ordering::Acquire));
+
+        // RFC 9114 GOAWAY (0x07) must mark draining and wake drain_notify
+        let notified = drain_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut goaway = Vec::new();
+        push_quic_varint(&mut goaway, H3_FRAME_GOAWAY);
+        push_quic_varint(&mut goaway, 1);
+        push_quic_varint(&mut goaway, 4);
+        srv_ctrl.write_all(&goaway).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("GOAWAY must notify drain_notify");
+        assert!(draining.load(Ordering::Acquire));
+        mon.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_completes_on_zero_streams_and_enforces_timeout() {
+        // Case 1: finishes immediately once last active stream drops
+        let active = Arc::new(AtomicUsize::new(1));
+        let notify = Arc::new(Notify::new());
+        let active_c = Arc::clone(&active);
+        let notify_c = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            await_drain_or_timeout(&active_c, &notify_c, || false, Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+        active.store(0, Ordering::Release);
+        notify.notify_waiters();
+        assert!(
+            task.await.unwrap(),
+            "drain must succeed once active_streams hits 0"
+        );
+
+        // Case 2: times out cleanly if stream stays open past drain deadline
+        let stuck = AtomicUsize::new(1);
+        let notify2 = Notify::new();
+        let drained =
+            await_drain_or_timeout(&stuck, &notify2, || false, Duration::from_millis(40)).await;
+        assert!(!drained, "drain must return false on timeout");
+    }
+}

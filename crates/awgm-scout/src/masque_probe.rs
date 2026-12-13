@@ -29,10 +29,16 @@ fn build_masque_outbound(
     idx: usize,
     dial_opts: DialOptions,
 ) -> Result<MasqueOutbound> {
+    let (transport_str, masque_mode) = match cand.transport {
+        MasqueTransport::H3 => ("h3", None),
+        MasqueTransport::H2 => ("h2", None),
+        MasqueTransport::H3L4 => ("h3", Some("l4".to_string())),
+    };
     let mut ep_cfg = EndpointConfig {
         endpoint_type: "masque".to_string(),
         tag: format!("scout-masque-{idx}"),
-        transport: Some(cand.transport.as_str().to_string()),
+        transport: Some(transport_str.to_string()),
+        masque_mode,
         server: Some(cand.endpoint.clone()),
         server_port: Some(cand.port),
         sni: Some(cand.sni.clone()),

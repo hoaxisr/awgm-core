@@ -46,13 +46,13 @@ const DEFAULT_CF_MASQUE_SNI: &str = "consumer-masque.cloudflareclient.com";
 const DEFAULT_CF_MASQUE_PROTO: &str = "cf-connect-ip";
 const DEFAULT_MASQUE_IPV4: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 2);
 const DEFAULT_MASQUE_MTU: usize = 1280;
-const CF_QUIC_CID_LEN: usize = 20;
+pub(crate) const CF_QUIC_CID_LEN: usize = 20;
 
-const H3_STREAM_TYPE_CONTROL: u64 = 0x00;
-const H3_FRAME_HEADERS: u64 = 0x01;
-const H3_FRAME_SETTINGS: u64 = 0x04;
-const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
-const H3_SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+pub(crate) const H3_STREAM_TYPE_CONTROL: u64 = 0x00;
+pub(crate) const H3_FRAME_HEADERS: u64 = 0x01;
+pub(crate) const H3_FRAME_SETTINGS: u64 = 0x04;
+pub(crate) const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+pub(crate) const H3_SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 const H3_SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 const H3_SETTING_H3_DATAGRAM: u64 = 0x33;
 const H3_SETTING_H3_DATAGRAM_DRAFT00: u64 = 0x276;
@@ -70,39 +70,39 @@ const MASQUE_H3_TOTAL_CONN_RECV_WIN: u32 = 4 * 1024 * 1024;
 const MASQUE_H3_TOTAL_STREAM_RECV_WIN: u32 = 2 * 1024 * 1024;
 const MASQUE_H3_MIN_RECV_WIN: u32 = 256 * 1024;
 
-struct MasqueTargetState {
-    server: TargetAddr,
-    sni: String,
-    use_h2: bool,
-    h2_security: StreamSecurity,
-    h3_quic_crypto: ResolvedQuicCrypto,
-    h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
+pub(crate) struct MasqueTargetState {
+    pub(crate) server: TargetAddr,
+    pub(crate) sni: String,
+    pub(crate) use_h2: bool,
+    pub(crate) h2_security: StreamSecurity,
+    pub(crate) h3_quic_crypto: ResolvedQuicCrypto,
+    pub(crate) h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
 }
 
-struct MasqueInnerConfig {
-    tag: String,
-    target: StdRwLock<Arc<MasqueTargetState>>,
-    swap_mu: StdMutex<()>,
-    tls_cfg: Option<TlsConfig>,
-    client_key: Option<P256SigningKey>,
-    pinned_spki: Option<[u8; 65]>,
-    uri_host: String,
-    uri_port: u16,
-    uri_path: String,
-    protocol: String,
-    auth_header: Option<String>,
-    extra_headers: Vec<(HeaderName, HeaderValue)>,
-    keepalive: Duration,
-    mtu: usize,
-    initial_packet_size: u16,
-    masque_connections: u8,
-    dial_opts: DialOptions,
-    net_epoch: AtomicU32,
-    net_change: Notify,
+pub(crate) struct MasqueInnerConfig {
+    pub(crate) tag: String,
+    pub(crate) target: StdRwLock<Arc<MasqueTargetState>>,
+    pub(crate) swap_mu: StdMutex<()>,
+    pub(crate) tls_cfg: Option<TlsConfig>,
+    pub(crate) client_key: Option<P256SigningKey>,
+    pub(crate) pinned_spki: Option<[u8; 65]>,
+    pub(crate) uri_host: String,
+    pub(crate) uri_port: u16,
+    pub(crate) uri_path: String,
+    pub(crate) protocol: String,
+    pub(crate) auth_header: Option<String>,
+    pub(crate) extra_headers: Vec<(HeaderName, HeaderValue)>,
+    pub(crate) keepalive: Duration,
+    pub(crate) mtu: usize,
+    pub(crate) initial_packet_size: u16,
+    pub(crate) masque_connections: u8,
+    pub(crate) dial_opts: DialOptions,
+    pub(crate) net_epoch: AtomicU32,
+    pub(crate) net_change: Notify,
 }
 
 impl MasqueInnerConfig {
-    fn current_target(&self) -> Arc<MasqueTargetState> {
+    pub(crate) fn current_target(&self) -> Arc<MasqueTargetState> {
         Arc::clone(&self.target.read().unwrap_or_else(|e| e.into_inner()))
     }
 }
@@ -121,17 +121,54 @@ impl Drop for MasqueLoopGuard {
     }
 }
 
-/// Pure-Rust MASQUE (`CONNECT-IP`, RFC 9484 + Cloudflare WARP `usque`) outbound supporting
-/// both HTTP/3 over QUIC datagrams and HTTP/2 over TCP+TLS capsules.
+/// Pure-Rust MASQUE (`CONNECT-IP`, RFC 9484 + Cloudflare WARP `usque`, and L4 HTTP/3 TCP `CONNECT`)
+/// outbound supporting HTTP/3 over QUIC datagrams, HTTP/2 over TCP+TLS capsules, and L4 H3 TCP CONNECT pools.
 pub struct MasqueOutbound {
     cfg: Arc<MasqueInnerConfig>,
     ip_cfg: VirtualIpConfig,
     runtime: Mutex<Option<Arc<MasqueRuntime>>>,
+    l4_pool: Option<Arc<crate::masque_l4::MasqueL4Pool>>,
 }
 
 impl MasqueOutbound {
+    #[cfg(test)]
+    pub(crate) fn inner_cfg(&self) -> &MasqueInnerConfig {
+        &self.cfg
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner_cfg_arc(&self) -> &Arc<MasqueInnerConfig> {
+        &self.cfg
+    }
+
     pub fn from_endpoint(ep: &EndpointConfig, dial_opts: DialOptions) -> Result<Self> {
+        if let Some(mode) = ep
+            .masque_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let valid = mode.eq_ignore_ascii_case("l3")
+                || mode.eq_ignore_ascii_case("connect-ip")
+                || mode.eq_ignore_ascii_case("l4")
+                || mode.eq_ignore_ascii_case("tcp-connect")
+                || mode.eq_ignore_ascii_case("connect");
+            if !valid {
+                bail!(
+                    "masque '{}' unsupported masque_mode '{}' (expected l3/connect-ip or l4/tcp-connect)",
+                    ep.tag,
+                    mode
+                );
+            }
+        }
+        let l4_mode = ep.masque_is_l4();
         let use_h2 = ep.masque_uses_h2();
+        if l4_mode && use_h2 {
+            bail!(
+                "masque '{}' masque_mode='l4' requires HTTP/3 (QUIC) and cannot be combined with HTTP/2",
+                ep.tag
+            );
+        }
         if !use_h2 && dial_opts.detour.is_some() {
             bail!("masque '{}' (HTTP/3) does not support detour", ep.tag);
         }
@@ -393,34 +430,44 @@ impl MasqueOutbound {
             h3_dynamic_ech,
         });
 
+        let cfg = Arc::new(MasqueInnerConfig {
+            tag: ep.tag.clone(),
+            target: StdRwLock::new(initial_target),
+            swap_mu: StdMutex::new(()),
+            tls_cfg,
+            client_key,
+            pinned_spki,
+            uri_host,
+            uri_port,
+            uri_path,
+            protocol,
+            auth_header,
+            extra_headers,
+            keepalive,
+            mtu,
+            initial_packet_size,
+            masque_connections,
+            dial_opts,
+            net_epoch: AtomicU32::new(0),
+            net_change: Notify::new(),
+        });
+        let l4_pool = if l4_mode {
+            Some(Arc::new(crate::masque_l4::MasqueL4Pool::new(Arc::clone(
+                &cfg,
+            ))))
+        } else {
+            None
+        };
+
         Ok(Self {
-            cfg: Arc::new(MasqueInnerConfig {
-                tag: ep.tag.clone(),
-                target: StdRwLock::new(initial_target),
-                swap_mu: StdMutex::new(()),
-                tls_cfg,
-                client_key,
-                pinned_spki,
-                uri_host,
-                uri_port,
-                uri_path,
-                protocol,
-                auth_header,
-                extra_headers,
-                keepalive,
-                mtu,
-                initial_packet_size,
-                masque_connections,
-                dial_opts,
-                net_epoch: AtomicU32::new(0),
-                net_change: Notify::new(),
-            }),
+            cfg,
             ip_cfg: VirtualIpConfig {
                 local_v4,
                 local_v6,
                 mtu,
             },
             runtime: Mutex::new(None),
+            l4_pool,
         })
     }
 
@@ -463,7 +510,9 @@ impl Outbound for MasqueOutbound {
     }
 
     fn kind(&self) -> &'static str {
-        if self.cfg.current_target().use_h2 {
+        if self.l4_pool.is_some() {
+            "MASQUE-L4"
+        } else if self.cfg.current_target().use_h2 {
             "MASQUE-H2"
         } else {
             "MASQUE-H3"
@@ -471,14 +520,17 @@ impl Outbound for MasqueOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        true
+        self.l4_pool.is_none()
     }
 
     fn supports_l3(&self) -> bool {
-        true
+        self.l4_pool.is_none()
     }
 
     fn l3_families(&self) -> (bool, bool) {
+        if self.l4_pool.is_some() {
+            return (false, false);
+        }
         (
             self.ip_cfg.local_v4.is_some(),
             self.ip_cfg.local_v6.is_some(),
@@ -487,6 +539,12 @@ impl Outbound for MasqueOutbound {
 
     fn open_l3<'a>(&'a self) -> BoxFuture<'a, Result<L3Channel>> {
         Box::pin(async move {
+            if self.l4_pool.is_some() {
+                bail!(
+                    "masque '{}' (L4 mode) does not support L3 tunnel attachment",
+                    self.cfg.tag
+                );
+            }
             let rt = self.get_or_start_runtime().await?;
             rt.l3_hub.attach()
         })
@@ -498,6 +556,9 @@ impl Outbound for MasqueOutbound {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
+            if let Some(pool) = &self.l4_pool {
+                return pool.dial_tcp(target).await;
+            }
             let rt = self.get_or_start_runtime().await?;
             rt.stack.dial_tcp(target, &self.cfg.dial_opts).await
         })
@@ -508,6 +569,12 @@ impl Outbound for MasqueOutbound {
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
+            if self.l4_pool.is_some() {
+                bail!(
+                    "masque '{}' (L4 mode) does not support UDP (HTTP/3 TCP CONNECT only)",
+                    self.cfg.tag
+                );
+            }
             let rt = self.get_or_start_runtime().await?;
             rt.stack.dial_udp(self.cfg.dial_opts.clone()).await
         })
@@ -516,6 +583,9 @@ impl Outbound for MasqueOutbound {
     fn on_network_change(&self) {
         self.cfg.net_epoch.fetch_add(1, Ordering::AcqRel);
         self.cfg.net_change.notify_waiters();
+        if let Some(pool) = &self.l4_pool {
+            pool.on_network_change();
+        }
     }
 
     fn supports_endpoint_swap(&self) -> bool {
@@ -552,8 +622,23 @@ impl Outbound for MasqueOutbound {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(tr) if tr.eq_ignore_ascii_case("h2") || tr.eq_ignore_ascii_case("http2") => true,
-            Some(tr) if tr.eq_ignore_ascii_case("h3") || tr.eq_ignore_ascii_case("http3") => false,
+            Some(tr) if tr.eq_ignore_ascii_case("h2") || tr.eq_ignore_ascii_case("http2") => {
+                if self.l4_pool.is_some() {
+                    bail!(
+                        "masque '{}' (L4 mode) requires HTTP/3 transport and cannot swap to HTTP/2",
+                        self.cfg.tag
+                    );
+                }
+                true
+            }
+            Some(tr)
+                if tr.eq_ignore_ascii_case("h3")
+                    || tr.eq_ignore_ascii_case("http3")
+                    || (self.l4_pool.is_some()
+                        && (tr.eq_ignore_ascii_case("h3-l4") || tr.eq_ignore_ascii_case("l4"))) =>
+            {
+                false
+            }
             Some(other) => bail!(
                 "masque '{}': invalid swap transport '{other}' (expected h3/http3 or h2/http2)",
                 self.cfg.tag
@@ -620,9 +705,17 @@ impl Outbound for MasqueOutbound {
         }
         self.cfg.net_epoch.fetch_add(1, Ordering::AcqRel);
         self.cfg.net_change.notify_waiters();
+        if let Some(pool) = &self.l4_pool {
+            pool.on_network_change();
+        }
 
-        let tr_str = if new_use_h2 { "h2" } else { "h3" };
-        let kind_str = if new_use_h2 { "MASQUE-H2" } else { "MASQUE-H3" };
+        let (tr_str, kind_str) = if self.l4_pool.is_some() {
+            ("h3-l4", "MASQUE-L4")
+        } else if new_use_h2 {
+            ("h2", "MASQUE-H2")
+        } else {
+            ("h3", "MASQUE-H3")
+        };
         log::info!(
             "masque '{}' ({tr_str}): live endpoint swapped to {new_server} (sni={new_sni})",
             self.cfg.tag
@@ -2037,7 +2130,7 @@ fn is_plausible_ip_packet(pkt: &[u8]) -> bool {
 
 // ---- QUIC Varint + HTTP/3 SETTINGS & QPACK Helpers ----
 
-fn push_quic_varint(out: &mut Vec<u8>, v: u64) {
+pub(crate) fn push_quic_varint(out: &mut Vec<u8>, v: u64) {
     if v < (1 << 6) {
         out.push(v as u8);
     } else if v < (1 << 14) {
@@ -2049,7 +2142,7 @@ fn push_quic_varint(out: &mut Vec<u8>, v: u64) {
     }
 }
 
-fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
     let len = 1usize << (first >> 6);
     if buf.len() < len {
@@ -2062,7 +2155,9 @@ fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
-async fn read_quic_varint_async<R: tokio::io::AsyncRead + Unpin>(recv: &mut R) -> Result<u64> {
+pub(crate) async fn read_quic_varint_async<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+) -> Result<u64> {
     let mut b0 = [0u8; 1];
     tokio::io::AsyncReadExt::read_exact(recv, &mut b0)
         .await
@@ -2082,12 +2177,12 @@ async fn read_quic_varint_async<R: tokio::io::AsyncRead + Unpin>(recv: &mut R) -
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct H3ServerSettings {
-    enable_connect_protocol: bool,
-    h3_datagram: bool,
+pub(crate) struct H3ServerSettings {
+    pub(crate) enable_connect_protocol: bool,
+    pub(crate) h3_datagram: bool,
 }
 
-fn parse_h3_server_settings(payload: &[u8]) -> Result<H3ServerSettings> {
+pub(crate) fn parse_h3_server_settings(payload: &[u8]) -> Result<H3ServerSettings> {
     let mut out = H3ServerSettings::default();
     let mut pos = 0usize;
     while pos < payload.len() {
@@ -2193,7 +2288,7 @@ fn qpack_push_prefixed_int(out: &mut Vec<u8>, first_mask: u8, prefix_bits: u8, m
     }
 }
 
-fn qpack_push_literal_header(out: &mut Vec<u8>, name_lower: &str, value: &str) {
+pub(crate) fn qpack_push_literal_header(out: &mut Vec<u8>, name_lower: &str, value: &str) {
     // RFC 9204 §4.5.6: Literal Field Line With Literal Name (`001NHxxx`, N=0, H=0, 3-bit prefix)
     qpack_push_prefixed_int(out, 0x20, 3, name_lower.len());
     out.extend_from_slice(name_lower.as_bytes());
@@ -2249,7 +2344,9 @@ fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
     frame
 }
 
-async fn read_h3_response_status<R: tokio::io::AsyncRead + Unpin>(recv: &mut R) -> Result<u16> {
+pub(crate) async fn read_h3_response_status<R: tokio::io::AsyncRead + Unpin>(
+    recv: &mut R,
+) -> Result<u16> {
     let mut interim_count = 0usize;
     loop {
         let ftype = read_quic_varint_async(recv).await?;

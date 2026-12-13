@@ -8,6 +8,7 @@ pub mod group;
 pub mod hysteria2;
 pub mod ip_stack;
 pub mod masque;
+pub mod masque_l4;
 pub mod mieru;
 pub mod multiplex;
 pub mod naive;

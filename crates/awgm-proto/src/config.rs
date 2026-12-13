@@ -730,6 +730,8 @@ pub struct OutboundConfig {
     pub initial_packet_size: Option<u16>,
     #[serde(default, alias = "connections")]
     pub masque_connections: Option<u8>,
+    #[serde(default)]
+    pub masque_mode: Option<String>,
     // Selector / URLTest / Fallback
     #[serde(default)]
     pub outbounds: Vec<String>,
@@ -906,6 +908,7 @@ impl OutboundConfig {
             keepalive: self.keepalive.clone(),
             initial_packet_size: self.initial_packet_size,
             masque_connections: self.masque_connections,
+            masque_mode: self.masque_mode.clone().or_else(|| self.mode.clone()),
             extra_headers: self.extra_headers.clone(),
             username: self.username.clone(),
             password: self.password.clone(),
@@ -1064,6 +1067,8 @@ pub struct EndpointConfig {
     pub initial_packet_size: Option<u16>,
     #[serde(default, alias = "connections")]
     pub masque_connections: Option<u8>,
+    #[serde(default, alias = "mode")]
+    pub masque_mode: Option<String>,
     #[serde(default, alias = "extra-headers")]
     pub extra_headers: HashMap<String, String>,
     #[serde(default)]
@@ -1082,6 +1087,15 @@ impl EndpointConfig {
             .as_deref()
             .map(str::trim)
             .is_some_and(|t| t.eq_ignore_ascii_case("h2") || t.eq_ignore_ascii_case("http2"))
+    }
+
+    /// Returns true when a MASQUE endpoint is configured for L4 HTTP/3 TCP `CONNECT` mode.
+    pub fn masque_is_l4(&self) -> bool {
+        self.masque_mode.as_deref().map(str::trim).is_some_and(|m| {
+            m.eq_ignore_ascii_case("l4")
+                || m.eq_ignore_ascii_case("tcp-connect")
+                || m.eq_ignore_ascii_case("connect")
+        })
     }
 }
 
@@ -2019,6 +2033,31 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
                     ep.tag
                 );
             }
+            if let Some(mode) = ep
+                .masque_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let valid = mode.eq_ignore_ascii_case("l3")
+                    || mode.eq_ignore_ascii_case("connect-ip")
+                    || mode.eq_ignore_ascii_case("l4")
+                    || mode.eq_ignore_ascii_case("tcp-connect")
+                    || mode.eq_ignore_ascii_case("connect");
+                if !valid {
+                    bail!(
+                        "masque '{}' unsupported masque_mode '{}' (expected l3/connect-ip or l4/tcp-connect)",
+                        ep.tag,
+                        mode
+                    );
+                }
+            }
+            if ep.masque_is_l4() && h2 {
+                bail!(
+                    "masque '{}' masque_mode='l4' requires HTTP/3 (QUIC) and cannot be combined with HTTP/2",
+                    ep.tag
+                );
+            }
         }
         other => bail!("unsupported endpoint type '{}' (tag '{}')", other, ep.tag),
     }
@@ -2580,10 +2619,16 @@ impl Config {
                     );
                 }
                 if matches!(ob.outbound_type.as_str(), "wireguard" | "awg")
-                    && self.outbounds.iter().any(|target| {
+                    && (self.outbounds.iter().any(|target| {
                         target.tag == detour
-                            && matches!(target.outbound_type.as_str(), "http" | "block")
-                    })
+                            && (matches!(target.outbound_type.as_str(), "http" | "block")
+                                || (target.outbound_type == "masque"
+                                    && target.to_endpoint_config().masque_is_l4()))
+                    }) || self.endpoints.iter().any(|target| {
+                        target.tag == detour
+                            && target.endpoint_type == "masque"
+                            && target.masque_is_l4()
+                    }))
                 {
                     bail!(
                         "outbound '{}' ({}) detour '{}' does not support UDP",
@@ -2650,10 +2695,16 @@ impl Config {
                     );
                 }
                 if matches!(ep.endpoint_type.as_str(), "wireguard" | "awg")
-                    && self.outbounds.iter().any(|target| {
+                    && (self.outbounds.iter().any(|target| {
                         target.tag == detour
-                            && matches!(target.outbound_type.as_str(), "http" | "block")
-                    })
+                            && (matches!(target.outbound_type.as_str(), "http" | "block")
+                                || (target.outbound_type == "masque"
+                                    && target.to_endpoint_config().masque_is_l4()))
+                    }) || self.endpoints.iter().any(|target| {
+                        target.tag == detour
+                            && target.endpoint_type == "masque"
+                            && target.masque_is_l4()
+                    }))
                 {
                     bail!(
                         "endpoint '{}' ({}) detour '{}' does not support UDP",
@@ -3443,8 +3494,25 @@ mod tests {
         for bad_json in [
             r#"{"endpoints":[{"type":"masque","tag":"m0","endpoint_v4":"162.159.198.1","masque_connections":0}]}"#,
             r#"{"endpoints":[{"type":"masque","tag":"m9","endpoint_v4":"162.159.198.1","masque_connections":9}]}"#,
+            r#"{"endpoints":[{"type":"masque","tag":"m-l4-h2","endpoint_v4":"162.159.198.1","transport":"h2","masque_mode":"l4"}]}"#,
+            r#"{"endpoints":[{"type":"masque","tag":"m-bad-mode","endpoint_v4":"162.159.198.1","masque_mode":"l5"}]}"#,
         ] {
             assert!(Config::from_json_str(bad_json).is_err());
         }
+
+        // MASQUE L4 accepted on H3, and WireGuard detour to MASQUE L4 rejected (TCP-only)
+        let l4_ok = r#"{"endpoints":[{"type":"masque","tag":"m-l4","endpoint_v4":"162.159.198.1","masque_mode":"l4","masque_connections":3}]}"#;
+        let l4_cfg = Config::from_json_str(l4_ok).unwrap();
+        assert!(l4_cfg.endpoints[0].masque_is_l4());
+
+        let wg_over_l4 = format!(
+            r#"{{
+            "endpoints": [
+                {{"type":"masque","tag":"m-l4","endpoint_v4":"162.159.198.1","masque_mode":"l4"}},
+                {{"type":"wireguard","tag":"wg-l4","address":["10.2.0.2/32"],"private_key":"{valid_key}","detour":"m-l4","peers":[{{"address":"1.2.3.4","port":51820,"public_key":"{valid_key}"}}]}}
+            ]
+        }}"#
+        );
+        assert!(Config::from_json_str(&wg_over_l4).is_err());
     }
 }

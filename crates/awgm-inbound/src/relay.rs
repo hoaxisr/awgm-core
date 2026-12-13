@@ -299,7 +299,7 @@ pub(crate) fn canonicalize_inbound_target(target: TargetAddr) -> Result<TargetAd
 /// Returns `true` when `orig_dst` targets a local address of the transparent/redirect listener
 /// itself (including cross-interface router IPs when bound to `0.0.0.0` / `[::]`), preventing
 /// recursive self-dial loops until FD exhaustion.
-pub(crate) fn is_self_listen_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
+pub fn is_self_listen_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> bool {
     if orig_dst.port() != bind_addr.port() {
         return false;
     }

@@ -2075,13 +2075,14 @@ async fn select_active_nodes(
     max_active: usize,
     timeout_s: u64,
     no_probe: bool,
+    probe_single: bool,
     probe_urls: &[String],
     probe_match: ProbeMatchMode,
 ) -> Vec<usize> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    if no_probe || candidates.len() == 1 {
+    if no_probe || (!probe_single && candidates.len() == 1) {
         return select_unique_index_prefix(candidates, max_active);
     }
     let timeout_ms = timeout_s * 1000;
@@ -2516,6 +2517,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             cfg.active,
             cfg.timeout_s,
             cfg.no_probe,
+            cfg.no_retry,
             &probe_urls,
             cfg.probe_match,
         )
@@ -2556,7 +2558,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     let bound_tcp_port = if let Some(port) = cfg.tcp_port {
         match TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await {
             Ok(listener) => {
-                let actual_port = listener.local_addr()?.port();
+                let listen_bind_addr = listener.local_addr()?;
+                let actual_port = listen_bind_addr.port();
                 let rt_c = Arc::clone(&tcp_rt);
                 let map_c = Arc::clone(&ctl_map);
                 let flows_c = Arc::clone(&tcp_flows);
@@ -2601,8 +2604,12 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                 return;
                             };
                             let orig = normalize_sockaddr(orig_raw);
-                            // Self-loop guard: drop connections whose original destination is this listener socket.
-                            if orig == normalize_sockaddr(local_raw) {
+                            let local = normalize_sockaddr(local_raw);
+                            // Self-loop guard: drop connections targeting this listener (including
+                            // cross-interface router IPs, loopback, or unspecified on `actual_port`).
+                            if orig == local
+                                || awgm_inbound::relay::is_self_listen_target(orig, listen_bind_addr)
+                            {
                                 log::debug!(
                                     "firc-worker ignoring self-looped tcp-port connection to {orig}"
                                 );
@@ -2615,8 +2622,20 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                     let Some(real_ip) = map_t.resolve(orig.ip(), &emit_t).await else {
                                         return;
                                     };
+                                    let resolved_dst = normalize_sockaddr(SocketAddr::new(real_ip, orig.port()));
+                                    if resolved_dst == local
+                                        || awgm_inbound::relay::is_self_listen_target(
+                                            resolved_dst,
+                                            listen_bind_addr,
+                                        )
+                                    {
+                                        log::debug!(
+                                            "firc-worker ignoring self-looped mapped tcp-port target {resolved_dst}"
+                                        );
+                                        return;
+                                    }
                                     flow_handle.set_real_ip(real_ip);
-                                    let target = TargetAddr::Ip(SocketAddr::new(real_ip, orig.port()));
+                                    let target = TargetAddr::Ip(resolved_dst);
                                     let _ = relay_tcp_forced(
                                         rt_t,
                                         "firc-tcp",
@@ -2768,6 +2787,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                     max_act,
                     timeout_s,
                     false,
+                    false,
                     &probe_urls,
                     probe_match,
                 )
@@ -2883,11 +2903,12 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             _ = stats_tick.tick() => {
                 if cfg.control {
                     // Report `--tcp-port` byte deltas separately from TUN's internal counter.
+                    // Advance baselines by the emitted u32 delta so bursts > 4 GiB carry over cleanly.
                     let (tcp_up, tcp_down) = tcp_stats.totals();
                     let tcp_tx_d = tcp_up.saturating_sub(last_tcp_tx).min(u32::MAX as u64) as u32;
                     let tcp_rx_d = tcp_down.saturating_sub(last_tcp_rx).min(u32::MAX as u64) as u32;
-                    last_tcp_tx = tcp_up;
-                    last_tcp_rx = tcp_down;
+                    last_tcp_tx = last_tcp_tx.saturating_add(u64::from(tcp_tx_d));
+                    last_tcp_rx = last_tcp_rx.saturating_add(u64::from(tcp_rx_d));
                     if tcp_rx_d > 0 || tcp_tx_d > 0 {
                         emitter.emit(&FircEvent::Bytes {
                             rx: tcp_rx_d,
@@ -2899,8 +2920,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         let (up, down) = ib.stats.totals();
                         let tx_d = up.saturating_sub(ib.last_tx).min(u32::MAX as u64) as u32;
                         let rx_d = down.saturating_sub(ib.last_rx).min(u32::MAX as u64) as u32;
-                        ib.last_tx = up;
-                        ib.last_rx = down;
+                        ib.last_tx = ib.last_tx.saturating_add(u64::from(tx_d));
+                        ib.last_rx = ib.last_rx.saturating_add(u64::from(rx_d));
                         if rx_d > 0 || tx_d > 0 {
                             emitter.emit(&FircEvent::Ibytes { port, rx: rx_d, tx: tx_d });
                         }
@@ -2909,7 +2930,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             }
             _ = retry_tick.tick() => {
                 let (cand_len, active_len) = pool.counts();
-                if cand_len > 0 && active_len == 0 && probe_task.is_none() {
+                if !cfg.no_probe && cand_len > 0 && active_len == 0 && probe_task.is_none() {
                     let (cands, act) = pool.snapshot_candidates();
                     let cfg_c = cfg.clone();
                     let generation = probe_gen;
@@ -2923,7 +2944,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             }
             _ = health_tick.tick() => {
                 let (cand_len, _) = pool.counts();
-                if cand_len > 0 && probe_task.is_none() {
+                if !cfg.no_probe && cand_len > 0 && probe_task.is_none() {
                     let (cands, act) = pool.snapshot_candidates();
                     let cfg_c = cfg.clone();
                     let generation = probe_gen;
@@ -3006,6 +3027,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                         max_act,
                                         timeout_s,
                                         false,
+                                        false,
                                         &probe_urls,
                                         probe_match,
                                     )
@@ -3051,7 +3073,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                     }
                     Some(CtlCmd::Wake(keys)) => {
                         let (cand_len, _) = pool.counts();
-                        if cand_len > 0 {
+                        if !cfg.no_probe && cand_len > 0 {
                             let was_select = probe_task.as_ref().is_some_and(|p| p.is_select);
                             if let Some(old) = probe_task.take() {
                                 old.handle.abort();
@@ -3073,6 +3095,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                             &cands,
                                             max_act,
                                             timeout_s,
+                                            false,
                                             false,
                                             &probe_urls,
                                             probe_match,
@@ -3170,7 +3193,7 @@ async fn run_health_check_bg(
 
     // 1. Verify currently active nodes
     let mut surviving = Vec::with_capacity(active.len());
-    let mut failed_active = HashSet::new();
+    let mut failed_probes = HashSet::new();
     for idx in active.drain(..) {
         let Some(node) = candidates.get(idx) else {
             changed = true;
@@ -3187,7 +3210,7 @@ async fn run_health_check_bg(
             Ok(_) => surviving.push(idx),
             Err(e) => {
                 changed = true;
-                failed_active.insert(idx);
+                failed_probes.insert(idx);
                 events.push(build_bounded_node_down_event(
                     &node.name,
                     node.index,
@@ -3202,14 +3225,14 @@ async fn run_health_check_bg(
         .filter_map(|&pos| candidates.get(pos).map(|n| n.index))
         .collect();
 
-    // 1b. If explicit `wake` keys were provided, probe those nodes first (skipping just-failed
-    // actives and keeping at most one active slot per distinct `node.index`).
+    // 1b. If explicit `wake` keys were provided, probe those nodes first (skipping already-failed
+    // candidates and keeping at most one active slot per distinct `node.index`).
     if let Some(keys) = wake_keys.as_deref()
         && surviving.len() < cfg.active
     {
         for (idx, node) in candidates.iter().enumerate() {
             if surviving.contains(&idx)
-                || failed_active.contains(&idx)
+                || failed_probes.contains(&idx)
                 || active_indices.contains(&node.index)
                 || !keys.iter().any(|k| k == &node.key || k == &node.name)
             {
@@ -3231,6 +3254,8 @@ async fn run_health_check_bg(
                 if surviving.len() >= cfg.active {
                     break;
                 }
+            } else {
+                failed_probes.insert(idx);
             }
         }
     }
@@ -3239,7 +3264,7 @@ async fn run_health_check_bg(
     if cfg.failback && !surviving.is_empty() {
         let worst_active = *surviving.iter().max().unwrap_or(&0);
         for idx in 0..worst_active {
-            if surviving.contains(&idx) || failed_active.contains(&idx) {
+            if surviving.contains(&idx) || failed_probes.contains(&idx) {
                 continue;
             }
             let Some(node) = candidates.get(idx) else {
@@ -3281,16 +3306,18 @@ async fn run_health_check_bg(
                 changed = true;
                 events.push(build_bounded_node_up_event(&node.name, node.index));
                 break;
+            } else {
+                failed_probes.insert(idx);
             }
         }
     }
 
-    // 3. Refill missing active slots from healthy standbys (skipping just-failed actives and
-    // duplicate `node.index` siblings of already-active links).
+    // 3. Refill missing active slots from healthy standbys (skipping already-failed candidates
+    // and duplicate `node.index` siblings of already-active links).
     if surviving.len() < cfg.active {
         for (idx, node) in candidates.iter().enumerate() {
             if surviving.contains(&idx)
-                || failed_active.contains(&idx)
+                || failed_probes.contains(&idx)
                 || active_indices.contains(&node.index)
             {
                 continue;
@@ -4279,5 +4306,186 @@ mod tests {
         assert!(!validate_desync_stats_dest(&link.join("out.json")));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn select_active_nodes_probes_single_candidate_when_probe_single_is_true() {
+        struct FailDialOutbound;
+        impl Outbound for FailDialOutbound {
+            fn tag(&self) -> &str {
+                "dead-node"
+            }
+            fn kind(&self) -> &'static str {
+                "MockFail"
+            }
+            fn dial_tcp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<awgm_proto::ProxyStream>> {
+                Box::pin(async { anyhow::bail!("dead node") })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<Box<dyn awgm_proto::PacketStream>>> {
+                Box::pin(async { anyhow::bail!("dead node") })
+            }
+        }
+        let cands = vec![PoolNode {
+            index: 1,
+            key: "dead".to_string(),
+            name: "dead-node".to_string(),
+            kind: "MockFail",
+            server: "127.0.0.1:1".to_string(),
+            outbound: Arc::new(FailDialOutbound) as OutboundRef,
+            v6: false,
+        }];
+        let urls = vec!["http://127.0.0.1:1/generate_204".to_string()];
+        // Without probe_single, single candidate skips probing.
+        assert_eq!(
+            select_active_nodes(&cands, 1, 1, false, false, &urls, ProbeMatchMode::Any).await,
+            vec![0]
+        );
+        // With probe_single (--no-retry) and no_probe=false, single dead candidate fails probe.
+        assert!(
+            select_active_nodes(&cands, 1, 1, false, true, &urls, ProbeMatchMode::Any)
+                .await
+                .is_empty()
+        );
+        // With no_probe=true, single candidate still skips probing even when probe_single=true.
+        assert_eq!(
+            select_active_nodes(&cands, 1, 1, true, true, &urls, ProbeMatchMode::Any).await,
+            vec![0]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_health_check_bg_probes_each_dead_candidate_at_most_once_per_pass() {
+        struct CountingFailOutbound {
+            tag: String,
+            dials: Arc<AtomicU64>,
+        }
+        impl Outbound for CountingFailOutbound {
+            fn tag(&self) -> &str {
+                &self.tag
+            }
+            fn kind(&self) -> &'static str {
+                "MockCountFail"
+            }
+            fn dial_tcp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<awgm_proto::ProxyStream>> {
+                self.dials.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { anyhow::bail!("dead") })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<Box<dyn awgm_proto::PacketStream>>> {
+                Box::pin(async { anyhow::bail!("dead") })
+            }
+        }
+        struct Ok204Outbound;
+        impl Outbound for Ok204Outbound {
+            fn tag(&self) -> &str {
+                "ok-node"
+            }
+            fn kind(&self) -> &'static str {
+                "MockOk204"
+            }
+            fn dial_tcp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<awgm_proto::ProxyStream>> {
+                Box::pin(async {
+                    let (client, mut server) = tokio::io::duplex(256);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        let _ = tokio::io::AsyncReadExt::read(&mut server, &mut buf).await;
+                        let _ = tokio::io::AsyncWriteExt::write_all(
+                            &mut server,
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    });
+                    Ok(Box::new(client) as awgm_proto::ProxyStream)
+                })
+            }
+            fn dial_udp<'a>(
+                &'a self,
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, Result<Box<dyn awgm_proto::PacketStream>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+
+        let dead0_dials = Arc::new(AtomicU64::new(0));
+        let dead1_dials = Arc::new(AtomicU64::new(0));
+        let candidates = vec![
+            PoolNode {
+                index: 1,
+                key: "dead0".to_string(),
+                name: "dead0".to_string(),
+                kind: "MockCountFail",
+                server: "127.0.0.1:1".to_string(),
+                outbound: Arc::new(CountingFailOutbound {
+                    tag: "dead0".to_string(),
+                    dials: Arc::clone(&dead0_dials),
+                }) as OutboundRef,
+                v6: false,
+            },
+            PoolNode {
+                index: 2,
+                key: "dead1".to_string(),
+                name: "dead1".to_string(),
+                kind: "MockCountFail",
+                server: "127.0.0.1:2".to_string(),
+                outbound: Arc::new(CountingFailOutbound {
+                    tag: "dead1".to_string(),
+                    dials: Arc::clone(&dead1_dials),
+                }) as OutboundRef,
+                v6: false,
+            },
+            PoolNode {
+                index: 3,
+                key: "ok".to_string(),
+                name: "ok".to_string(),
+                kind: "MockOk204",
+                server: "127.0.0.1:3".to_string(),
+                outbound: Arc::new(Ok204Outbound) as OutboundRef,
+                v6: false,
+            },
+        ];
+        let cfg = FircArgs::parse(&[
+            "--control".to_string(),
+            "--active".to_string(),
+            "2".to_string(),
+            "--failback".to_string(),
+            "--timeout".to_string(),
+            "1".to_string(),
+            "--probe-url".to_string(),
+            "http://127.0.0.1:80/generate_204".to_string(),
+        ])
+        .unwrap();
+        let _ = run_health_check_bg(
+            candidates,
+            vec![2],
+            &cfg,
+            Some(vec!["dead0".to_string()]),
+            1,
+            false,
+        )
+        .await;
+        assert_eq!(
+            dead0_dials.load(Ordering::Relaxed),
+            1,
+            "dead wake candidate must not be re-probed in failback or refill stages"
+        );
+        assert_eq!(
+            dead1_dials.load(Ordering::Relaxed),
+            1,
+            "dead failback candidate must not be re-probed in refill stage"
+        );
     }
 }

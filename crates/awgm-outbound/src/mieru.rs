@@ -1175,7 +1175,8 @@ impl TcpUnderlay {
     {
         let now = unix_now_secs();
         let keys = derive_time_keys(&hashed_password, now);
-        let tx_cipher = MieruCipher::new(keys[1], username.clone(), true);
+        let tx_cipher =
+            MieruCipher::new(keys[1], username.clone(), true).with_nonce_hook(shape.nonce_hook());
         let (writer_tx, writer_rx) = mpsc::channel::<TcpOutFrame>(512);
         let sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -1789,6 +1790,7 @@ struct UdpUnderlay {
     hashed_password: [u8; 32],
     mtu: usize,
     shape: Arc<crate::mieru_tp::Shape>,
+    nonce_applied: AtomicBool,
     key_cache: std::sync::Mutex<CachedEpochKeys>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
@@ -2004,6 +2006,7 @@ impl UdpUnderlay {
             hashed_password,
             mtu,
             shape,
+            nonce_applied: AtomicBool::new(false),
             key_cache,
             sessions,
             alive,
@@ -2053,13 +2056,23 @@ impl UdpUnderlay {
         guard.keys[1]
     }
 
+    fn tx_cipher(&self) -> MieruCipher {
+        let first = !self.nonce_applied.swap(true, Ordering::AcqRel);
+        let hook = if first || self.shape.nonce_all_udp() {
+            self.shape.nonce_hook()
+        } else {
+            None
+        };
+        MieruCipher::new(self.current_tx_key(), self.username.clone(), false).with_nonce_hook(hook)
+    }
+
     async fn send_session_seg(&self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
         let pad = self.shape.session_padding(Some(self.mtu), payload.len());
         meta.payload_len = payload.len() as u16;
         meta.suffix_len = pad.len() as u8;
         let plain_meta = meta.marshal();
 
-        let mut cipher = MieruCipher::new(self.current_tx_key(), self.username.clone(), false);
+        let mut cipher = self.tx_cipher();
         let mut wire = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad.len());
         let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
         if !payload.is_empty() {
@@ -2078,7 +2091,7 @@ impl UdpUnderlay {
         meta.suffix_len = pad2.len() as u8;
         let plain_meta = meta.marshal();
 
-        let mut cipher = MieruCipher::new(self.current_tx_key(), self.username.clone(), false);
+        let mut cipher = self.tx_cipher();
         let mut wire =
             Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad1.len() + pad2.len());
         let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
@@ -3137,6 +3150,85 @@ mod tests {
             longest = longest.max(n);
         }
         assert!(longest > bare + 48 + 48, "{longest}");
+    }
+
+    fn nonce_shape(ty: i32, all_udp: bool, hex: &[&str]) -> Arc<crate::mieru_tp::Shape> {
+        Arc::new(crate::mieru_tp::Shape::new(
+            crate::mieru_tp::Pattern {
+                nonce_type: Some(ty),
+                nonce_min: Some(12),
+                nonce_max: Some(12),
+                nonce_all_udp: Some(all_udp),
+                nonce_hex: hex.iter().map(|h| h.to_string()).collect(),
+                ..Default::default()
+            },
+            "alice",
+        ))
+    }
+
+    async fn first_tcp_nonce(shape: Arc<crate::mieru_tp::Shape>) -> Vec<u8> {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let mut w = TcpUnderlayWriter {
+            tx: a,
+            cipher: MieruCipher::new([7; 32], "alice".into(), true)
+                .with_nonce_hook(shape.nonce_hook()),
+            shape,
+        };
+        let sm = SessionMeta {
+            protocol: PROTO_OPEN_SESSION_REQ,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            status_code: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        w.write_session_seg(sm, b"x").await.unwrap();
+        let mut n = vec![0u8; MIERU_NONCE_LEN];
+        b.read_exact(&mut n).await.unwrap();
+        n
+    }
+
+    #[tokio::test]
+    async fn tcp_nonce_follows_the_nonce_pattern() {
+        use crate::mieru_tp::{COMMON64, NONCE_FIXED, NONCE_PRINTABLE, NONCE_PRINTABLE_SUBSET};
+        for _ in 0..20 {
+            let n = first_tcp_nonce(nonce_shape(NONCE_PRINTABLE, false, &[])).await;
+            assert!(n[..12].iter().all(|c| (0x20..=0x7e).contains(c)), "{n:?}");
+            let n = first_tcp_nonce(nonce_shape(NONCE_PRINTABLE_SUBSET, false, &[])).await;
+            assert!(n[..12].iter().all(|c| COMMON64.contains(c)), "{n:?}");
+            let n = first_tcp_nonce(nonce_shape(NONCE_FIXED, false, &["00010203"])).await;
+            assert_eq!(&n[..4], &[0, 1, 2, 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_nonce_pattern_covers_the_first_packet_unless_all_packets_are_asked() {
+        let printable = |n: &[u8]| n[..12].iter().all(|c| (0x20..=0x7e).contains(c));
+        for all in [false, true] {
+            let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            cli.connect(srv.local_addr().unwrap()).await.unwrap();
+            let shape = nonce_shape(crate::mieru_tp::NONCE_PRINTABLE, all, &[]);
+            let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+            let sm = SessionMeta {
+                protocol: PROTO_OPEN_SESSION_REQ,
+                timestamp: 0,
+                session_id: 1,
+                seq: 0,
+                status_code: 0,
+                payload_len: 0,
+                suffix_len: 0,
+            };
+            let mut shaped = Vec::new();
+            for _ in 0..3 {
+                u.send_session_seg(sm, b"x").await.unwrap();
+                let mut buf = [0u8; 2048];
+                srv.recv(&mut buf).await.unwrap();
+                shaped.push(printable(&buf));
+            }
+            assert_eq!(shaped, vec![true, all, all]);
+        }
     }
 
     #[tokio::test]

@@ -440,6 +440,7 @@ pub enum Position {
 
 pub struct Shape {
     pub pattern: Pattern,
+    hook: Option<awgm_crypto::mieru_crypto::NonceHook>,
     ascii_session: bool,
     ascii_min: usize,
 }
@@ -447,6 +448,7 @@ pub struct Shape {
 impl Shape {
     pub fn new(pattern: Pattern, username: &str) -> Self {
         Self {
+            hook: Self::build_hook(&pattern),
             pattern,
             ascii_session: fixed_int_v(2, username) == 0,
             ascii_min: 24 + fixed_int_vh(17) as usize,
@@ -482,6 +484,39 @@ impl Shape {
         }
     }
 
+    pub fn nonce_all_udp(&self) -> bool {
+        self.pattern.nonce_all_udp.unwrap_or(false)
+    }
+
+    pub fn nonce_hook(&self) -> Option<awgm_crypto::mieru_crypto::NonceHook> {
+        self.hook.clone()
+    }
+
+    fn build_hook(p: &Pattern) -> Option<awgm_crypto::mieru_crypto::NonceHook> {
+        let max = p.nonce_max.unwrap_or(0).clamp(0, 24) as usize;
+        let min = (p.nonce_min.unwrap_or(0).max(0) as usize).min(max);
+        let span = move || min + uniform(max - min + 1);
+        match p.nonce_type.unwrap_or(NONCE_RANDOM) {
+            NONCE_PRINTABLE => Some(std::sync::Arc::new(move |n: &mut [u8; 24]| {
+                let len = span();
+                to_printable(n, 0, len)
+            })),
+            NONCE_PRINTABLE_SUBSET => Some(std::sync::Arc::new(move |n: &mut [u8; 24]| {
+                let len = span();
+                to_common64(n, 0, len)
+            })),
+            NONCE_FIXED if !p.nonce_hex.is_empty() => {
+                let prefixes: Vec<Vec<u8>> = p.nonce_hex.iter().map(|h| decode_hex(h)).collect();
+                Some(std::sync::Arc::new(move |n: &mut [u8; 24]| {
+                    let pre = &prefixes[uniform(prefixes.len())];
+                    let k = pre.len().min(n.len());
+                    n[..k].copy_from_slice(&pre[..k]);
+                }))
+            }
+            _ => None,
+        }
+    }
+
     pub fn session_padding(&self, mtu: Option<usize>, payload: usize) -> Vec<u8> {
         let max = self.max_padding(mtu, payload, 0, Position::End);
         if self.ascii_session {
@@ -503,6 +538,12 @@ impl Shape {
         let p2 = ascii_padding(self.max_padding(mtu, payload, p1.len(), Position::End), 0);
         (p1, p2)
     }
+}
+
+fn decode_hex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok())
+        .collect()
 }
 
 const STREAM_OVERHEAD: usize = 32 + 16 * 2;

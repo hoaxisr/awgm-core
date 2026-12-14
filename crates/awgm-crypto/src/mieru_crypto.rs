@@ -93,6 +93,8 @@ pub fn increase_nonce_be(nonce: &mut [u8; MIERU_NONCE_LEN]) {
 
 /// Mieru v3 XChaCha20-Poly1305 block cipher supporting both TCP stateful (`implicit_nonce = true`)
 /// and UDP stateless (`implicit_nonce = false`) modes.
+pub type NonceHook = std::sync::Arc<dyn Fn(&mut [u8; MIERU_NONCE_LEN]) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct MieruCipher {
     key: [u8; MIERU_KEY_LEN],
@@ -100,6 +102,7 @@ pub struct MieruCipher {
     username: String,
     implicit_nonce_mode: bool,
     implicit_nonce: Option<[u8; MIERU_NONCE_LEN]>,
+    nonce_hook: Option<NonceHook>,
 }
 
 impl MieruCipher {
@@ -111,7 +114,13 @@ impl MieruCipher {
             username,
             implicit_nonce_mode,
             implicit_nonce: None,
+            nonce_hook: None,
         }
+    }
+
+    pub fn with_nonce_hook(mut self, hook: Option<NonceHook>) -> Self {
+        self.nonce_hook = hook;
+        self
     }
 
     pub fn key(&self) -> &[u8; MIERU_KEY_LEN] {
@@ -139,6 +148,9 @@ impl MieruCipher {
                 None => {
                     let mut n = [0u8; MIERU_NONCE_LEN];
                     random_bytes(&mut n)?;
+                    if let Some(h) = &self.nonce_hook {
+                        h(&mut n);
+                    }
                     apply_user_hint(&self.username, &mut n);
                     self.implicit_nonce = Some(n);
                     n
@@ -151,6 +163,9 @@ impl MieruCipher {
         } else {
             let mut n = [0u8; MIERU_NONCE_LEN];
             random_bytes(&mut n)?;
+            if let Some(h) = &self.nonce_hook {
+                h(&mut n);
+            }
             apply_user_hint(&self.username, &mut n);
             n
         };

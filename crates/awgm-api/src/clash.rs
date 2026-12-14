@@ -201,6 +201,71 @@ fn log_level_rank(level: &str) -> u8 {
     }
 }
 
+const DELAY_NOT_FOUND: &str = r#"{"message":"Resource not found"}"#;
+const DELAY_BAD_REQUEST: &str = r#"{"message":"Body invalid"}"#;
+const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
+
+fn delay_url(query: &HashMap<String, String>) -> &str {
+    match query.get("url").map(String::as_str) {
+        Some(u) if !u.is_empty() && !u.starts_with("http://") => u,
+        _ => DEFAULT_DELAY_URL,
+    }
+}
+
+async fn proxy_delay(
+    state: &ClashApiState,
+    name: &str,
+    query: &HashMap<String, String>,
+) -> (u16, &'static str, String) {
+    if state.outbounds.get(name).is_none() {
+        return (404, "Not Found", DELAY_NOT_FOUND.into());
+    }
+    let Some(timeout) = query.get("timeout").and_then(|t| t.parse::<i16>().ok()) else {
+        return (400, "Bad Request", DELAY_BAD_REQUEST.into());
+    };
+    let ms = timeout.max(0) as u64;
+    let probe = state
+        .outbounds
+        .test_delay(name, delay_url(query), ms.saturating_add(1000));
+    match tokio::time::timeout(Duration::from_millis(ms), probe).await {
+        Err(_) => (504, "Gateway Timeout", r#"{"message":"Timeout"}"#.into()),
+        Ok(Ok(delay)) if delay > 0 => (200, "OK", format!(r#"{{"delay":{delay}}}"#)),
+        Ok(_) => (
+            503,
+            "Service Unavailable",
+            r#"{"message":"An error occurred in the delay test"}"#.into(),
+        ),
+    }
+}
+
+async fn group_delay(
+    state: &ClashApiState,
+    name: &str,
+    query: &HashMap<String, String>,
+) -> (u16, &'static str, String) {
+    if state
+        .outbounds
+        .get(name)
+        .and_then(|o| o.all_members())
+        .is_none()
+    {
+        return (404, "Not Found", DELAY_NOT_FOUND.into());
+    }
+    let Some(timeout) = query.get("timeout").and_then(|t| t.parse::<i32>().ok()) else {
+        return (400, "Bad Request", DELAY_BAD_REQUEST.into());
+    };
+    let delays = state
+        .outbounds
+        .test_group_delay(name, delay_url(query), timeout.max(0) as u64)
+        .await
+        .unwrap_or_default();
+    (
+        200,
+        "OK",
+        serde_json::to_string(&delays).unwrap_or_else(|_| "{}".into()),
+    )
+}
+
 fn extract_proxy_delay_name(path: &str) -> Option<String> {
     extract_proxy_action(path, "/delay")
 }
@@ -764,25 +829,20 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     if method == "GET"
         && let Some(name) = extract_proxy_delay_name(path)
     {
-        let url = query
-            .get("url")
-            .map(|s| s.as_str())
-            .unwrap_or("http://www.gstatic.com/generate_204");
-        let timeout_ms = query
-            .get("timeout")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(5000);
-        match state.outbounds.test_delay(&name, url, timeout_ms).await {
-            Ok(delay) => {
-                let payload = serde_json::to_string(&serde_json::json!({ "delay": delay }))?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
-            }
-            Err(e) => {
-                let payload =
-                    serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                write_json(&mut stream, 504, "Gateway Timeout", &payload).await?;
-            }
-        }
+        let (code, reason, body) = proxy_delay(&state, &name, &query).await;
+        write_json(&mut stream, code, reason, &body).await?;
+        return Ok(());
+    }
+
+    if method == "GET"
+        && let Some(name) = path
+            .strip_prefix("/group/")
+            .and_then(|p| p.strip_suffix("/delay"))
+            .filter(|p| !p.is_empty())
+            .map(percent_decode_path)
+    {
+        let (code, reason, body) = group_delay(&state, &name, &query).await;
+        write_json(&mut stream, code, reason, &body).await?;
         return Ok(());
     }
 
@@ -2087,6 +2147,80 @@ mod tests {
         let mut resp = Vec::new();
         cli.read_to_end(&mut resp).await.unwrap();
         String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn delay_routes_answer_with_the_reference_codes() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let cfg: Config = serde_json::from_str(&format!(
+            r#"{{"outbounds":[
+                {{"type":"direct","tag":"a"}},
+                {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+                {{"type":"selector","tag":"g","outbounds":["dead"]}}
+            ]}}"#
+        ))
+        .unwrap();
+        let state = Arc::new(ClashApiState::new(
+            "t".to_string(),
+            None,
+            OutboundRegistry::from_config(&cfg).unwrap(),
+            Arc::new(Router::from_config(&cfg, None).unwrap()),
+            StatsRegistry::new(),
+            LogBroadcaster::new(8),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_http_conn(s, st).await;
+                });
+            }
+        });
+        let get = |path: &'static str| async move {
+            let r = http_roundtrip(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            let code = r[9..12].to_string();
+            let body = r.split_once("\r\n\r\n").unwrap().1.to_string();
+            (code, body)
+        };
+        let nf = r#"{"message":"Resource not found"}"#;
+        let bad = r#"{"message":"Body invalid"}"#;
+        assert_eq!(
+            get("/group/g/delay?timeout=2000").await,
+            ("200".into(), "{}".into())
+        );
+        assert_eq!(
+            get("/group/a/delay?timeout=2000").await,
+            ("404".into(), nf.into())
+        );
+        assert_eq!(
+            get("/group/nope/delay?timeout=2000").await,
+            ("404".into(), nf.into())
+        );
+        assert_eq!(get("/group/g/delay").await, ("400".into(), bad.into()));
+        assert_eq!(
+            get("/proxies/nope/delay?timeout=100").await,
+            ("404".into(), nf.into())
+        );
+        assert_eq!(get("/proxies/a/delay").await, ("400".into(), bad.into()));
+        assert_eq!(
+            get("/proxies/a/delay?timeout=40000").await,
+            ("400".into(), bad.into())
+        );
+        assert_eq!(
+            get("/proxies/dead/delay?timeout=2000").await,
+            (
+                "503".into(),
+                r#"{"message":"An error occurred in the delay test"}"#.into()
+            )
+        );
     }
 
     #[tokio::test]

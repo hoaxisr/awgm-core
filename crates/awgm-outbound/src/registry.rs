@@ -463,6 +463,45 @@ impl OutboundRegistry {
         )
     }
 
+    pub async fn test_group_delay(
+        &self,
+        tag: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Option<HashMap<String, u32>> {
+        let members = self.get(tag)?.all_members()?;
+        let budget = Duration::from_millis(timeout_ms);
+        if let Some(g) = self
+            .auto_groups
+            .iter()
+            .find(|g| awgm_proto::traits::Outbound::tag(g.as_ref()) == tag)
+        {
+            let _ = tokio::time::timeout(budget, g.probe_once()).await;
+            return Some(g.member_delays());
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(10));
+        let mut probes = tokio::task::JoinSet::new();
+        for m in members {
+            let Some(ob) = self.get(&m) else { continue };
+            let (sem, url) = (Arc::clone(&sem), url.to_string());
+            probes.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                (m, probe_outbound_delay(ob, &url, timeout_ms).await)
+            });
+        }
+        let mut out = HashMap::new();
+        let _ = tokio::time::timeout(budget, async {
+            while let Some(r) = probes.join_next().await {
+                if let Ok((m, Ok(ms))) = r {
+                    record_delay_history(&self.history, &m, ms);
+                    out.insert(m, ms);
+                }
+            }
+        })
+        .await;
+        Some(out)
+    }
+
     pub async fn test_delay(&self, tag: &str, url: &str, timeout_ms: u64) -> Result<u32> {
         let ob = self
             .get(tag)
@@ -950,6 +989,43 @@ mod tests {
         let (r, seen) = probe_with(vec![Step::DialErr]).await;
         assert!(r.is_err());
         assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_delay_maps_only_the_members_that_answered() {
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = web.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = web.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let cfg: Config = serde_json::from_str(&format!(
+            r#"{{"outbounds":[
+                {{"type":"direct","tag":"a"}},
+                {{"type":"direct","tag":"b"}},
+                {{"type":"socks","tag":"dead","server":"127.0.0.1","server_port":{dead_port}}},
+                {{"type":"selector","tag":"g","outbounds":["a","b","dead"]}}
+            ]}}"#
+        ))
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let url = format!("http://127.0.0.1:{web_port}/generate_204");
+        let got = reg.test_group_delay("g", &url, 3000).await.unwrap();
+        let mut keys: Vec<&str> = got.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["a", "b"]);
+        assert!(reg.test_group_delay("a", &url, 3000).await.is_none());
+        assert!(reg.test_group_delay("nope", &url, 3000).await.is_none());
     }
 
     #[tokio::test]

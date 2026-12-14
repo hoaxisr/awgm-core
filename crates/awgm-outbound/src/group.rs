@@ -786,6 +786,14 @@ impl AutoGroupOutbound {
     }
 
     /// Spawns the periodic background health-check task for this `urltest`/`fallback` group.
+    pub fn member_delays(&self) -> HashMap<String, u32> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .delays
+            .clone()
+    }
+
     pub fn spawn_background(self: &Arc<Self>) -> JoinHandle<()> {
         struct AbortOnDrop(Option<JoinHandle<()>>);
         impl Drop for AbortOnDrop {

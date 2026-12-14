@@ -517,7 +517,7 @@ pub struct DnsServer {
     /// preserving backward compatibility with minimal configs.
     legacy_fakeip_all: bool,
     outbounds: Option<Weak<dyn OutboundLookup>>,
-    default_mark: Option<u32>,
+    default_mark: SockMark,
     default_strategy: Option<String>,
     default_client_subnet: Option<EdnsClientSubnet>,
     cache: Option<DnsCache>,
@@ -678,7 +678,10 @@ impl DnsServer {
             fakeip,
             legacy_fakeip_all,
             outbounds,
-            default_mark,
+            default_mark: SockMark {
+                mark: default_mark,
+                iface: None,
+            },
             default_strategy: cfg
                 .strategy
                 .as_deref()
@@ -690,6 +693,11 @@ impl DnsServer {
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
             net_epoch: AtomicU32::new(0),
         })
+    }
+
+    pub fn with_default_interface(mut self, iface: Option<String>) -> Self {
+        self.default_mark.iface = iface;
+        self
     }
 
     pub fn default_for_hijack(fakeip: Option<Arc<FakeIpPool>>, default_mark: Option<u32>) -> Self {
@@ -714,7 +722,10 @@ impl DnsServer {
             fakeip,
             legacy_fakeip_all,
             outbounds: None,
-            default_mark,
+            default_mark: SockMark {
+                mark: default_mark,
+                iface: None,
+            },
             default_strategy: None,
             default_client_subnet: None,
             cache: Some(Mutex::new(LruCache::new(
@@ -754,7 +765,7 @@ impl DnsServer {
             self.rules.len(),
             self.fakeip.is_some(),
             self.cache.is_some(),
-            self.default_mark
+            self.default_mark.mark
         );
 
         let mut buf = [0u8; 4096];
@@ -961,7 +972,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                 )
                 .await
@@ -971,7 +982,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                 )
                 .await?;
@@ -987,7 +998,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                 )
                 .await?;
@@ -1017,7 +1028,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                 )
                 .await?;
@@ -1047,7 +1058,7 @@ impl DnsServer {
                     quic_cfg,
                     pool,
                     &self.net_epoch,
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                     query,
                 )
@@ -1069,7 +1080,7 @@ impl DnsServer {
                     quic_cfg,
                     pool,
                     &self.net_epoch,
-                    self.default_mark,
+                    &self.default_mark,
                     self.listen_addr,
                     query,
                 )
@@ -1078,7 +1089,7 @@ impl DnsServer {
             DnsUpstream::Local => {
                 let mut last_err = None;
                 for sa in read_system_resolv_conf_excluding(self.listen_addr) {
-                    match forward_raw_udp_dns(query, sa, self.default_mark).await {
+                    match forward_raw_udp_dns(query, sa, &self.default_mark).await {
                         Ok(resp) => return Ok(resp),
                         Err(e) => last_err = Some(e),
                     }
@@ -1902,24 +1913,33 @@ fn read_system_resolv_conf_excluding(listen_addr: Option<SocketAddr>) -> Vec<Soc
     read_system_resolv_conf_info(listen_addr).0
 }
 
+#[derive(Debug, Clone, Default)]
+struct SockMark {
+    mark: Option<u32>,
+    iface: Option<String>,
+}
+
 #[cfg(target_os = "linux")]
-fn apply_mark(sock: &Socket, mark: Option<u32>) -> std::io::Result<()> {
-    if let Some(m) = mark
+fn apply_mark(sock: &Socket, opts: &SockMark) -> std::io::Result<()> {
+    if let Some(m) = opts.mark
         && m != 0
     {
         sock.set_mark(m)?;
+    }
+    if let Some(iface) = opts.iface.as_deref() {
+        sock.bind_device(Some(iface.as_bytes()))?;
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_mark(_sock: &Socket, _mark: Option<u32>) -> std::io::Result<()> {
+fn apply_mark(_sock: &Socket, _opts: &SockMark) -> std::io::Result<()> {
     Ok(())
 }
 
 async fn resolve_dns_target(
     target: &TargetAddr,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
 ) -> Result<Vec<SocketAddr>> {
     match target {
@@ -1951,21 +1971,16 @@ async fn resolve_dns_target(
                     }
                     let per_try = (deadline - now).min(Duration::from_secs(2));
                     let txid = next_dns_txid();
-                    if let Ok(q) = build_dns_query_packet(txid, clean, qtype) {
-                        let mark = if is_loopback_ip(sa.ip()) {
-                            None
-                        } else {
-                            default_mark
-                        };
-                        if let Ok(resp) = forward_raw_udp_dns_timeout(&q, *sa, mark, per_try).await
-                        {
-                            let ips = extract_dns_answer_ips(&resp, qtype);
-                            if !ips.is_empty() {
-                                return Ok(ips
-                                    .into_iter()
-                                    .map(|ip| SocketAddr::new(ip, *port))
-                                    .collect());
-                            }
+                    if let Ok(q) = build_dns_query_packet(txid, clean, qtype)
+                        && let Ok(resp) =
+                            forward_raw_udp_dns_timeout(&q, *sa, default_mark, per_try).await
+                    {
+                        let ips = extract_dns_answer_ips(&resp, qtype);
+                        if !ips.is_empty() {
+                            return Ok(ips
+                                .into_iter()
+                                .map(|ip| SocketAddr::new(ip, *port))
+                                .collect());
                         }
                     }
                 }
@@ -2032,7 +2047,7 @@ async fn dial_dns_tcp(
     target: &TargetAddr,
     detour: Option<&str>,
     outbounds: Option<&dyn OutboundLookup>,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
 ) -> Result<ProxyStream> {
     if let Some(detour_tag) = detour {
@@ -2286,7 +2301,7 @@ async fn get_or_connect_quic_dns(
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
     pool: &QuicDnsPool,
     net_epoch: &AtomicU32,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
     is_h3: bool,
 ) -> Result<Arc<QuicDnsConn>> {
@@ -2453,7 +2468,7 @@ async fn forward_doq_dns(
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
     pool: &QuicDnsPool,
     net_epoch: &AtomicU32,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
     query: &[u8],
 ) -> Result<Vec<u8>> {
@@ -2558,7 +2573,7 @@ async fn forward_doh3_dns(
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
     pool: &QuicDnsPool,
     net_epoch: &AtomicU32,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
     query: &[u8],
 ) -> Result<Vec<u8>> {
@@ -2958,7 +2973,7 @@ async fn forward_udp_dns(
     target: &TargetAddr,
     detour: Option<&str>,
     outbounds: Option<&dyn OutboundLookup>,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     listen_addr: Option<SocketAddr>,
 ) -> Result<Vec<u8>> {
     if let Some(detour_tag) = detour {
@@ -3010,7 +3025,7 @@ async fn forward_udp_dns(
 async fn forward_raw_udp_dns(
     query: &[u8],
     upstream: SocketAddr,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
 ) -> Result<Vec<u8>> {
     forward_raw_udp_dns_timeout(query, upstream, default_mark, Duration::from_secs(3)).await
 }
@@ -3018,7 +3033,7 @@ async fn forward_raw_udp_dns(
 async fn forward_raw_udp_dns_timeout(
     query: &[u8],
     upstream: SocketAddr,
-    default_mark: Option<u32>,
+    default_mark: &SockMark,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let domain = if upstream.is_ipv6() {
@@ -3427,8 +3442,13 @@ pub async fn fetch_https_ech_via_cloudflare_doh(domain: &str) -> Result<Option<V
                 let ip_str = rest.split_whitespace().next().unwrap_or("");
                 if let Ok(ip) = ip_str.parse::<IpAddr>() {
                     let target = SocketAddr::new(ip, 53);
-                    if let Ok(reply) =
-                        forward_raw_udp_dns_timeout(&query, target, None, doh_timeout).await
+                    if let Ok(reply) = forward_raw_udp_dns_timeout(
+                        &query,
+                        target,
+                        &SockMark::default(),
+                        doh_timeout,
+                    )
+                    .await
                     {
                         if (reply[2] & 0x02) != 0 {
                             last_err = Some(anyhow::anyhow!(
@@ -3871,9 +3891,16 @@ mod tests {
             ],
         });
         let lookup = SingleLookup(ob);
-        let got = forward_udp_dns(&q, &target, Some("det"), Some(&lookup), None, None)
-            .await
-            .unwrap();
+        let got = forward_udp_dns(
+            &q,
+            &target,
+            Some("det"),
+            Some(&lookup),
+            &SockMark::default(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(got, real);
 
         // When detour does not support UDP, falls back to TCP DNS
@@ -3881,9 +3908,16 @@ mod tests {
             udp: false,
             replies: vec![],
         }));
-        let got_tcp = forward_udp_dns(&q, &target, Some("det"), Some(&tcp_only), None, None)
-            .await
-            .unwrap();
+        let got_tcp = forward_udp_dns(
+            &q,
+            &target,
+            Some("det"),
+            Some(&tcp_only),
+            &SockMark::default(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(&got_tcp[got_tcp.len() - 4..], &[4, 3, 2, 1]);
     }
 
@@ -4500,6 +4534,24 @@ mod tests {
         assert_eq!(
             fakeip.lookup_domain(IpAddr::V4(mapped_ip)).as_deref(),
             Some("stay.example.com")
+        );
+    }
+
+    #[test]
+    fn dns_sockets_follow_the_route_default_interface() {
+        let sock = || Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        let bound = |iface: &str| SockMark {
+            mark: None,
+            iface: Some(iface.to_string()),
+        };
+        assert!(apply_mark(&sock(), &bound("awgm-nope0")).is_err());
+        assert!(apply_mark(&sock(), &bound("lo")).is_ok());
+        assert!(apply_mark(&sock(), &SockMark::default()).is_ok());
+        let srv = DnsServer::default_for_hijack(None, Some(7))
+            .with_default_interface(Some("ppp0".into()));
+        assert_eq!(
+            (srv.default_mark.mark, srv.default_mark.iface.as_deref()),
+            (Some(7), Some("ppp0"))
         );
     }
 }

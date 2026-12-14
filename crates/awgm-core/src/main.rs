@@ -954,6 +954,7 @@ async fn start_instance(cfg: Config) -> Result<()> {
 
     let mut bg_tasks = Vec::new();
     let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
+    let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
     let has_hijack_dns = cfg.route.as_ref().is_some_and(|r| {
         r.rules.iter().any(|rule| {
             rule.action
@@ -964,13 +965,16 @@ async fn start_instance(cfg: Config) -> Result<()> {
     });
     let dns: Option<Arc<DnsServer>> = if let Some(dns_cfg) = &cfg.dns {
         let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-        let srv = Arc::new(DnsServer::from_config_with_deps(
-            dns_cfg,
-            fakeip,
-            default_mark,
-            router.rule_sets(),
-            Some(Arc::downgrade(&ob_lookup)),
-        )?);
+        let srv = Arc::new(
+            DnsServer::from_config_with_deps(
+                dns_cfg,
+                fakeip,
+                default_mark,
+                router.rule_sets(),
+                Some(Arc::downgrade(&ob_lookup)),
+            )?
+            .with_default_interface(default_interface.clone()),
+        );
         // Attach pure-Rust DomainResolver BEFORE starting background probes so `urltest`/`fallback`
         // and all outbounds honor `domain_resolver` / `default_domain_resolver` from the first probe.
         outbounds.set_domain_resolver(Arc::clone(&srv) as Arc<dyn DomainResolver>);
@@ -986,10 +990,10 @@ async fn start_instance(cfg: Config) -> Result<()> {
     } else if has_hijack_dns {
         // Do NOT hijack outbound DNS to hardcoded 1.1.1.1 when `cfg.dns` is omitted;
         // outbounds keep using pure-Rust `/etc/resolv.conf` resolution.
-        Some(Arc::new(DnsServer::default_for_hijack(
-            fakeip,
-            default_mark,
-        )))
+        Some(Arc::new(
+            DnsServer::default_for_hijack(fakeip, default_mark)
+                .with_default_interface(default_interface.clone()),
+        ))
     } else {
         None
     };

@@ -323,6 +323,191 @@ pub fn effective(original: &Pattern, host_seed: i64) -> Pattern {
     e
 }
 
+const PRINTABLE_SUB: u8 = 0x20;
+const PRINTABLE_SUP: u8 = 0x7e;
+const PRINTABLE_LEN: u32 = (PRINTABLE_SUP - PRINTABLE_SUB + 1) as u32;
+const PRINTABLE_U16_LIMIT: u32 = 65536 - 65536 % PRINTABLE_LEN;
+pub const COMMON64: &[u8; 64] = b"CCOzB3KKr9NDAgVnJcCn9ib37T1JH6vRSVx8YaNnXbfo6yFU1EHPy2r3D5LM1Qi4";
+const TARGET_PROBABILITY: f64 = 0.325;
+
+fn rand_u64() -> u64 {
+    use rand_core::RngCore;
+    rand_core::OsRng.next_u64()
+}
+
+fn fill(b: &mut [u8]) {
+    use rand_core::RngCore;
+    rand_core::OsRng.fill_bytes(b);
+}
+
+pub fn uniform(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (rand_u64() % n as u64) as usize
+    }
+}
+
+fn scaled(n: usize) -> usize {
+    let u = (rand_u64() >> 11) as f64 / (1u64 << 53) as f64;
+    (uniform(n + 1) as f64 * (u * u * u).sqrt()) as usize
+}
+
+pub fn to_printable(b: &mut [u8], begin: usize, end: usize) {
+    let mut count = 0;
+    for c in &mut b[begin..end] {
+        if !(PRINTABLE_SUB..=PRINTABLE_SUP).contains(c) {
+            let low = *c & 0x7f;
+            if *c & 0x80 != 0 && (PRINTABLE_SUB..=PRINTABLE_SUP).contains(&low) {
+                *c = low;
+                continue;
+            }
+            count += 1;
+        }
+    }
+    let mut next = begin;
+    let mut r = [0u8; 2];
+    while count > 0 {
+        fill(&mut r);
+        let v = (r[0] as u32) << 8 | r[1] as u32;
+        if v >= PRINTABLE_U16_LIMIT {
+            continue;
+        }
+        while (PRINTABLE_SUB..=PRINTABLE_SUP).contains(&b[next]) {
+            next += 1;
+        }
+        b[next] = (v % PRINTABLE_LEN) as u8 + PRINTABLE_SUB;
+        next += 1;
+        count -= 1;
+    }
+}
+
+pub fn to_common64(b: &mut [u8], begin: usize, end: usize) {
+    for c in &mut b[begin..end] {
+        *c = COMMON64[(*c & 0x3f) as usize];
+    }
+}
+
+pub fn ascii_padding(max_len: usize, min_ascii: usize) -> Vec<u8> {
+    let len = scaled(max_len - min_ascii + 1) + min_ascii;
+    let mut p = vec![0u8; len];
+    fill(&mut p);
+    let begin = if len > min_ascii {
+        uniform(len - min_ascii)
+    } else {
+        0
+    };
+    to_printable(&mut p, begin, begin + min_ascii);
+    p
+}
+
+pub fn entropy_padding(max_len: usize, existing: &[u8]) -> Vec<u8> {
+    let ones: usize = existing.iter().map(|b| b.count_ones() as usize).sum();
+    let bits = existing.len() * 8;
+    let zeros = bits - ones;
+    let (lower_is_one, lower) = if existing.is_empty() || ones >= zeros {
+        (false, zeros)
+    } else {
+        (true, ones)
+    };
+    let min_bits = ((lower as f64 / TARGET_PROBABILITY - bits as f64) as i64).max(0) as usize;
+    let min_bytes = min_bits.div_ceil(8);
+    let len = if min_bytes >= max_len {
+        max_len
+    } else {
+        scaled(max_len - min_bytes + 1) + min_bytes
+    };
+    let flip = ((((bits + len * 8) as f64 * TARGET_PROBABILITY) as i64 - lower as i64).max(0)
+        as usize)
+        .min(len * 8);
+    let mut p = vec![if lower_is_one { 0x00 } else { 0xff }; len];
+    for _ in 0..flip {
+        let j = uniform(len * 8);
+        if lower_is_one {
+            p[j / 8] |= 1 << (j % 8);
+        } else {
+            p[j / 8] &= !(1 << (j % 8));
+        }
+    }
+    p
+}
+
+#[derive(Clone, Copy)]
+pub enum Position {
+    Middle,
+    End,
+}
+
+pub struct Shape {
+    pub pattern: Pattern,
+    ascii_session: bool,
+    ascii_min: usize,
+}
+
+impl Shape {
+    pub fn new(pattern: Pattern, username: &str) -> Self {
+        Self {
+            pattern,
+            ascii_session: fixed_int_v(2, username) == 0,
+            ascii_min: 24 + fixed_int_vh(17) as usize,
+        }
+    }
+
+    pub fn max_padding(
+        &self,
+        mtu: Option<usize>,
+        payload: usize,
+        existing: usize,
+        pos: Position,
+    ) -> usize {
+        let base = match mtu {
+            None => 255,
+            Some(mtu) => {
+                let res = mtu as i64 - payload as i64 - PACKET_OVERHEAD as i64;
+                if res <= existing as i64 {
+                    0
+                } else {
+                    ((res - existing as i64) as usize).min(255)
+                }
+            }
+        };
+        let configured = match pos {
+            Position::Middle => self.pattern.pad_middle,
+            Position::End => self.pattern.pad_end,
+        };
+        match configured {
+            None => base,
+            Some(c) if c < 0 => 0,
+            Some(c) => base.min(c as usize),
+        }
+    }
+
+    pub fn session_padding(&self, mtu: Option<usize>, payload: usize) -> Vec<u8> {
+        let max = self.max_padding(mtu, payload, 0, Position::End);
+        if self.ascii_session {
+            ascii_padding(max, max.min(self.ascii_min))
+        } else {
+            let overhead = if mtu.is_some() {
+                PACKET_OVERHEAD
+            } else {
+                STREAM_OVERHEAD
+            };
+            let mut existing = vec![0u8; overhead + payload];
+            fill(&mut existing);
+            entropy_padding(max, &existing)
+        }
+    }
+
+    pub fn data_padding(&self, mtu: Option<usize>, payload: usize) -> (Vec<u8>, Vec<u8>) {
+        let p1 = ascii_padding(self.max_padding(mtu, payload, 0, Position::Middle), 0);
+        let p2 = ascii_padding(self.max_padding(mtu, payload, p1.len(), Position::End), 0);
+        (p1, p2)
+    }
+}
+
+const STREAM_OVERHEAD: usize = 32 + 16 * 2;
+const PACKET_OVERHEAD: usize = 24 + 32 + 16 * 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +651,93 @@ mod tests {
                 && !rotation_known(256)
                 && !rotation_known(17)
         );
+    }
+
+    fn printable(c: u8) -> bool {
+        (0x20..=0x7e).contains(&c)
+    }
+
+    #[test]
+    fn printable_rewrite_keeps_printables_folds_high_bit_and_stays_in_range() {
+        let mut b = vec![0x00, 0x41, 0xc1, 0x80, 0x7f, 0x20, 0xff, 0x05];
+        to_printable(&mut b, 1, 7);
+        assert_eq!(b[0], 0x00);
+        assert_eq!(b[7], 0x05);
+        assert_eq!(&b[1..3], &[0x41, 0x41]);
+        assert_eq!(b[5], 0x20);
+        assert!(b[1..7].iter().all(|&c| printable(c)), "{b:?}");
+    }
+
+    #[test]
+    fn common64_maps_the_low_six_bits() {
+        let mut b = vec![0, 63, 64, 0xc5];
+        to_common64(&mut b, 0, 3);
+        assert_eq!(b, vec![b'C', b'4', b'C', 0xc5]);
+    }
+
+    #[test]
+    fn ascii_padding_respects_bounds_and_carries_a_printable_run() {
+        for _ in 0..200 {
+            let p = ascii_padding(60, 30);
+            assert!((30..=60).contains(&p.len()));
+            let run = p.split(|c| !printable(*c)).map(<[u8]>::len).max().unwrap();
+            assert!(run >= 30, "{p:?}");
+        }
+        assert_eq!(ascii_padding(25, 25).len(), 25);
+        assert!(ascii_padding(0, 0).is_empty());
+        let lens: Vec<usize> = (0..2000).map(|_| ascii_padding(255, 0).len()).collect();
+        assert!(lens.iter().all(|&l| l <= 255));
+        let low = lens.iter().filter(|&&l| l < 128).count();
+        assert!(low > 1400, "scaled lengths lean to zero: {low}");
+    }
+
+    #[test]
+    fn entropy_padding_follows_the_target_probability() {
+        assert_eq!(entropy_padding(10, &[0x0f; 100]), vec![0xff; 10]);
+        assert!(entropy_padding(0, &[0; 8]).is_empty());
+        let p = entropy_padding(200, &[0; 100]);
+        assert!(p.len() <= 200);
+        let ones: u32 = p.iter().map(|b| b.count_ones()).sum();
+        let flip = (((800 + p.len() * 8) as f64 * 0.325) as usize).min(p.len() * 8);
+        assert!(ones as usize <= flip && ones > 0, "{ones} {flip}");
+    }
+
+    #[test]
+    fn padding_limits_follow_transport_mtu_and_pattern() {
+        let shape = |mid: Option<i32>, end: Option<i32>| {
+            Shape::new(
+                Pattern {
+                    pad_middle: mid,
+                    pad_end: end,
+                    ..Default::default()
+                },
+                "testhost",
+            )
+        };
+        let s = shape(None, None);
+        assert_eq!(s.max_padding(None, 5000, 0, Position::End), 255);
+        assert_eq!(s.max_padding(Some(1400), 1300, 0, Position::End), 12);
+        assert_eq!(s.max_padding(Some(1400), 1300, 5, Position::End), 7);
+        assert_eq!(s.max_padding(Some(1400), 1300, 12, Position::End), 0);
+        assert_eq!(s.max_padding(Some(1400), 1000, 0, Position::Middle), 255);
+        let s = shape(Some(7), Some(0));
+        assert_eq!(s.max_padding(None, 10, 0, Position::Middle), 7);
+        assert_eq!(s.max_padding(None, 10, 0, Position::End), 0);
+        assert!(s.session_padding(None, 10).is_empty());
+        assert!(s.data_padding(Some(1400), 10).1.is_empty());
+        assert!(s.data_padding(None, 10).0.len() <= 7);
+    }
+
+    #[test]
+    fn session_padding_strategy_comes_from_the_username() {
+        assert!(Shape::new(Pattern::default(), "testhost").ascii_session);
+        assert!(!Shape::new(Pattern::default(), "alice").ascii_session);
+        let s = Shape::new(Pattern::default(), "testhost");
+        assert!((24..=40).contains(&s.ascii_min));
+        for _ in 0..50 {
+            let p = s.session_padding(None, 100);
+            let run = p.split(|c| !printable(*c)).map(<[u8]>::len).max().unwrap();
+            assert!(p.len() >= s.ascii_min && run >= s.ascii_min);
+        }
     }
 }

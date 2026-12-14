@@ -126,6 +126,7 @@ pub struct MieruOutbound {
     hashed_password: [u8; 32],
     max_sessions_per_underlay: usize,
     mtu: usize,
+    shape: Arc<crate::mieru_tp::Shape>,
     dial_opts: DialOptions,
     tcp_underlays: Mutex<Vec<Arc<TcpUnderlay>>>,
     udp_underlays: Mutex<Vec<Arc<UdpUnderlay>>>,
@@ -251,14 +252,15 @@ impl MieruOutbound {
             _ => 16, // MULTIPLEXING_LOW / DEFAULT
         };
 
+        let mut pattern = crate::mieru_tp::Pattern::default();
         if let Some(tp) = cfg.traffic_pattern.as_deref().filter(|s| !s.is_empty()) {
-            let p = crate::mieru_tp::decode(tp).map_err(|e| {
+            pattern = crate::mieru_tp::decode(tp).map_err(|e| {
                 anyhow::anyhow!(
                     "mieru '{}': failed to decode traffic pattern {tp:?}: {e}",
                     cfg.tag
                 )
             })?;
-            crate::mieru_tp::validate(&p).map_err(|e| {
+            crate::mieru_tp::validate(&pattern).map_err(|e| {
                 anyhow::anyhow!("mieru '{}': invalid traffic pattern {tp:?}: {e}", cfg.tag)
             })?;
         }
@@ -267,6 +269,10 @@ impl MieruOutbound {
         let _ = random_bytes(&mut init_sid);
         let seed_sid = u32::from_be_bytes(init_sid).max(1);
 
+        let shape = Arc::new(crate::mieru_tp::Shape::new(
+            crate::mieru_tp::effective(&pattern, crate::mieru_tp::fixed_int_vh(i32::MAX as i64)),
+            &username,
+        ));
         Ok(Self {
             tag: cfg.tag.clone(),
             host,
@@ -276,6 +282,7 @@ impl MieruOutbound {
             hashed_password,
             max_sessions_per_underlay,
             mtu,
+            shape,
             dial_opts,
             tcp_underlays: Mutex::new(Vec::new()),
             udp_underlays: Mutex::new(Vec::new()),
@@ -324,6 +331,7 @@ impl MieruOutbound {
                 &self.dial_opts,
                 self.username.clone(),
                 self.hashed_password,
+                Arc::clone(&self.shape),
                 dial_epoch,
             )
             .await?
@@ -363,6 +371,7 @@ impl MieruOutbound {
                     &self.dial_opts,
                     self.username.clone(),
                     self.hashed_password,
+                    Arc::clone(&self.shape),
                     dial_epoch,
                 )
                 .await?;
@@ -409,6 +418,7 @@ impl MieruOutbound {
                 self.username.clone(),
                 self.hashed_password,
                 self.mtu,
+                Arc::clone(&self.shape),
                 dial_epoch,
             )
             .await?
@@ -448,6 +458,7 @@ impl MieruOutbound {
                     self.username.clone(),
                     self.hashed_password,
                     self.mtu,
+                    Arc::clone(&self.shape),
                     dial_epoch,
                 )
                 .await?;
@@ -980,24 +991,6 @@ fn decode_low_entropy_encrypted_payload(wire: &[u8], das: &DataAckMeta) -> Resul
     Ok(out)
 }
 
-fn gen_ascii_padding(max_len: usize) -> Vec<u8> {
-    if max_len == 0 {
-        return Vec::new();
-    }
-    let mut r = [0u8; 1];
-    let _ = random_bytes(&mut r);
-    let len = (r[0] as usize) % (max_len.min(255) + 1);
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u8; len];
-    let _ = random_bytes(&mut buf);
-    for b in &mut buf {
-        *b = 0x20 + (*b % 95); // printable ASCII 0x20..=0x7e
-    }
-    buf
-}
-
 // ---- TCP Stream Underlay & Multiplexed Sessions ----
 
 enum TcpOutFrame {
@@ -1009,11 +1002,12 @@ enum TcpOutFrame {
 struct TcpUnderlayWriter<W = WriteHalf<tokio::net::TcpStream>> {
     tx: W,
     cipher: MieruCipher,
+    shape: Arc<crate::mieru_tp::Shape>,
 }
 
 impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
     async fn write_session_seg(&mut self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
-        let pad = gen_ascii_padding(48);
+        let pad = self.shape.session_padding(None, payload.len());
         meta.payload_len = payload.len() as u16;
         meta.suffix_len = pad.len() as u8;
         let plain_meta = meta.marshal();
@@ -1037,8 +1031,7 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
     }
 
     async fn write_data_seg(&mut self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
-        let pad1 = gen_ascii_padding(24);
-        let pad2 = gen_ascii_padding(24);
+        let (pad1, pad2) = self.shape.data_padding(None, payload.len());
         meta.prefix_len = pad1.len() as u8;
         meta.payload_len = payload.len() as u16;
         meta.suffix_len = pad2.len() as u8;
@@ -1143,6 +1136,7 @@ impl TcpUnderlay {
         dial_opts: &DialOptions,
         username: String,
         hashed_password: [u8; 32],
+        shape: Arc<crate::mieru_tp::Shape>,
         epoch: u32,
     ) -> Result<Arc<Self>> {
         let tcp = dial_tcp_stream(server, dial_opts).await?;
@@ -1152,6 +1146,7 @@ impl TcpUnderlay {
             tx,
             username,
             hashed_password,
+            shape,
             epoch,
         ))
     }
@@ -1162,7 +1157,8 @@ impl TcpUnderlay {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_io_with_epoch(rx, tx, username, hashed_password, 0)
+        let shape = Arc::new(test_shape(&username));
+        Self::from_io_with_epoch(rx, tx, username, hashed_password, shape, 0)
     }
 
     fn from_io_with_epoch<R, W>(
@@ -1170,6 +1166,7 @@ impl TcpUnderlay {
         tx: W,
         username: String,
         hashed_password: [u8; 32],
+        shape: Arc<crate::mieru_tp::Shape>,
         epoch: u32,
     ) -> Arc<Self>
     where
@@ -1192,6 +1189,7 @@ impl TcpUnderlay {
             TcpUnderlayWriter {
                 tx,
                 cipher: tx_cipher,
+                shape,
             },
             writer_rx,
             Arc::clone(&alive),
@@ -1790,6 +1788,7 @@ struct UdpUnderlay {
     username: String,
     hashed_password: [u8; 32],
     mtu: usize,
+    shape: Arc<crate::mieru_tp::Shape>,
     key_cache: std::sync::Mutex<CachedEpochKeys>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
@@ -1812,6 +1811,7 @@ impl UdpUnderlay {
         username: String,
         hashed_password: [u8; 32],
         mtu: usize,
+        shape: Arc<crate::mieru_tp::Shape>,
         epoch: u32,
     ) -> Result<Arc<Self>> {
         let (sock, _) = connect_udp_with_fallback(server, dial_opts).await?;
@@ -1823,6 +1823,7 @@ impl UdpUnderlay {
             username,
             hashed_password,
             mtu,
+            shape,
             epoch,
         ))
     }
@@ -1834,7 +1835,8 @@ impl UdpUnderlay {
         hashed_password: [u8; 32],
         mtu: usize,
     ) -> Arc<Self> {
-        Self::from_socket_with_epoch(sock, username, hashed_password, mtu, 0)
+        let shape = Arc::new(test_shape(&username));
+        Self::from_socket_with_epoch(sock, username, hashed_password, mtu, shape, 0)
     }
 
     fn from_socket_with_epoch(
@@ -1842,6 +1844,7 @@ impl UdpUnderlay {
         username: String,
         hashed_password: [u8; 32],
         mtu: usize,
+        shape: Arc<crate::mieru_tp::Shape>,
         epoch: u32,
     ) -> Arc<Self> {
         let sock = Arc::new(sock);
@@ -2000,6 +2003,7 @@ impl UdpUnderlay {
             username,
             hashed_password,
             mtu,
+            shape,
             key_cache,
             sessions,
             alive,
@@ -2050,11 +2054,7 @@ impl UdpUnderlay {
     }
 
     async fn send_session_seg(&self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
-        let max_pad = self
-            .mtu
-            .saturating_sub(PACKET_OVERHEAD + payload.len())
-            .min(48);
-        let pad = gen_ascii_padding(max_pad);
+        let pad = self.shape.session_padding(Some(self.mtu), payload.len());
         meta.payload_len = payload.len() as u16;
         meta.suffix_len = pad.len() as u8;
         let plain_meta = meta.marshal();
@@ -2072,9 +2072,7 @@ impl UdpUnderlay {
     }
 
     async fn send_data_ack_seg(&self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
-        let budget = self.mtu.saturating_sub(PACKET_OVERHEAD + payload.len());
-        let pad1 = gen_ascii_padding((budget / 2).min(24));
-        let pad2 = gen_ascii_padding(budget.saturating_sub(pad1.len()).min(24));
+        let (pad1, pad2) = self.shape.data_padding(Some(self.mtu), payload.len());
         meta.prefix_len = pad1.len() as u8;
         meta.payload_len = payload.len() as u16;
         meta.suffix_len = pad2.len() as u8;
@@ -3050,6 +3048,11 @@ impl AsyncWrite for MieruUdpSession {
 }
 
 #[cfg(test)]
+fn test_shape(username: &str) -> crate::mieru_tp::Shape {
+    crate::mieru_tp::Shape::new(crate::mieru_tp::effective(&Default::default(), 0), username)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3072,6 +3075,97 @@ mod tests {
         assert_eq!(pext64(0x8000_0000_0000_0000, 0x8000_0000_0000_0000), 1);
         assert_eq!(pext64(u64::MAX, 0xF0F0), 0xFF);
         assert_eq!(pext64(u64::MAX, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn tcp_writer_pads_by_the_traffic_pattern() {
+        let shape = |mid, end| {
+            Arc::new(crate::mieru_tp::Shape::new(
+                crate::mieru_tp::Pattern {
+                    pad_middle: Some(mid),
+                    pad_end: Some(end),
+                    ..Default::default()
+                },
+                "alice",
+            ))
+        };
+        let sm = SessionMeta {
+            protocol: PROTO_OPEN_SESSION_REQ,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            status_code: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        let dm = DataAckMeta {
+            protocol: PROTO_DATA_C2S,
+            low_entropy_mode: 0,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            unack_seq: 0,
+            window_size: 256,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 0,
+            suffix_len: 0,
+            low_entropy_mask: 0,
+            extracted_payload_len: 0,
+            low_entropy_mask_rotation: 0,
+        };
+        let run = |mid, end| async move {
+            let (a, mut b) = tokio::io::duplex(1 << 16);
+            let mut w = TcpUnderlayWriter {
+                tx: a,
+                cipher: MieruCipher::new([7; 32], "alice".into(), true),
+                shape: shape(mid, end),
+            };
+            w.write_session_seg(sm, b"open").await.unwrap();
+            w.write_data_seg(dm, b"data").await.unwrap();
+            drop(w);
+            let mut wire = Vec::new();
+            b.read_to_end(&mut wire).await.unwrap();
+            wire.len()
+        };
+        let bare = MIERU_NONCE_LEN + 2 * (METADATA_LEN + MIERU_TAG_LEN + 4 + MIERU_TAG_LEN);
+        assert_eq!(run(0, 0).await, bare);
+        let mut longest = 0;
+        for _ in 0..40 {
+            let n = run(255, 255).await;
+            assert!(n <= bare + 3 * 255);
+            longest = longest.max(n);
+        }
+        assert!(longest > bare + 48 + 48, "{longest}");
+    }
+
+    #[tokio::test]
+    async fn udp_writer_pads_by_the_traffic_pattern() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli.connect(srv.local_addr().unwrap()).await.unwrap();
+        let shape = Arc::new(crate::mieru_tp::Shape::new(
+            crate::mieru_tp::Pattern {
+                pad_middle: Some(0),
+                pad_end: Some(0),
+                ..Default::default()
+            },
+            "bob",
+        ));
+        let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+        let sm = SessionMeta {
+            protocol: PROTO_OPEN_SESSION_REQ,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            status_code: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        u.send_session_seg(sm, b"open").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = srv.recv(&mut buf).await.unwrap();
+        assert_eq!(n, PACKET_OVERHEAD + 4);
     }
 
     #[test]

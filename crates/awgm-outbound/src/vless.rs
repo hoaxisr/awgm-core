@@ -44,12 +44,7 @@ impl VlessOutbound {
             .ok_or_else(|| anyhow::anyhow!("vless '{}' missing server_port", cfg.tag))?;
         let server = TargetAddr::from_host_port(host, port);
 
-        let uuid_str = cfg
-            .uuid
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("vless '{}' missing uuid", cfg.tag))?;
-        let parsed_uuid = uuid::Uuid::parse_str(uuid_str)
-            .with_context(|| format!("vless '{}' invalid uuid '{}'", cfg.tag, uuid_str))?;
+        let parsed_uuid = awgm_proto::config::user_uuid(cfg.uuid.as_deref().unwrap_or(""));
 
         let flow = cfg.flow.as_deref().unwrap_or("");
         let mut vision = flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443";
@@ -560,6 +555,35 @@ mod tests {
         );
         ok["flow"] = "xtls-rprx-vision".into();
         assert!(build(ok).unwrap().vision);
+    }
+
+    #[test]
+    fn non_uuid_user_ids_become_uuid_v5_of_the_string_like_the_reference() {
+        let build = |u: Option<&str>| {
+            let mut v = serde_json::json!({"type": "vless", "tag": "u", "server": "127.0.0.1", "server_port": 443});
+            if let Some(u) = u {
+                v["uuid"] = u.into();
+            }
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            cfg.validate().unwrap();
+            VlessOutbound::from_config(&cfg, DialOptions::default())
+                .unwrap()
+                .uuid
+        };
+        let want = |s: &str| *uuid::Uuid::parse_str(s).unwrap().as_bytes();
+        assert_eq!(
+            build(Some("hello")),
+            want("b7502f40-1152-59f2-ba10-69aeed522cdf")
+        );
+        assert_eq!(
+            build(Some("")),
+            want("e129f27c-5103-5c5c-844b-cdf0a15e160d")
+        );
+        assert_eq!(build(None), want("e129f27c-5103-5c5c-844b-cdf0a15e160d"));
+        assert_eq!(
+            build(Some("{B7502F40-1152-59F2-BA10-69AEED522CDF}")),
+            want("b7502f40-1152-59f2-ba10-69aeed522cdf")
+        );
     }
 
     fn vision_outbound(extra: serde_json::Value) -> VlessOutbound {

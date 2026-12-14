@@ -1602,12 +1602,7 @@ impl VmessOutbound {
         let port = cfg
             .server_port
             .ok_or_else(|| anyhow::anyhow!("vmess '{}' missing server_port", cfg.tag))?;
-        let uuid_str = cfg
-            .uuid
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("vmess '{}' missing uuid", cfg.tag))?;
-        let parsed_uuid = uuid::Uuid::parse_str(uuid_str)
-            .with_context(|| format!("vmess '{}' invalid uuid '{uuid_str}'", cfg.tag))?;
+        let parsed_uuid = awgm_proto::config::user_uuid(cfg.uuid.as_deref().unwrap_or(""));
         if cfg.alter_id.unwrap_or(0) != 0 {
             bail!(
                 "vmess '{}' legacy alter_id != 0 is unsupported; configure AEAD (alter_id = 0)",
@@ -1818,6 +1813,19 @@ impl Outbound for VmessOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_uuid_user_id_keys_the_vmess_cmd_key_with_uuid_v5() {
+        let build = |u: &str| {
+            let cfg: OutboundConfig = serde_json::from_value(serde_json::json!({"type": "vmess", "tag": "u", "server": "127.0.0.1", "server_port": 443, "uuid": u})).unwrap();
+            cfg.validate().unwrap();
+            VmessOutbound::from_config(&cfg, DialOptions::default())
+                .unwrap()
+                .cmd_key
+        };
+        let v5 = uuid::Uuid::parse_str("bf10f7ad-50c0-5708-a337-042d46a03861").unwrap();
+        assert_eq!(build("my-user-1"), vmess_cmd_key(v5.as_bytes()));
+    }
 
     fn decrypt_auth_id(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> (u64, [u8; 4], u32) {
         use aes::cipher::BlockDecrypt;

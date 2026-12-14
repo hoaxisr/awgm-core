@@ -584,9 +584,6 @@ fn parse_vmess_uri_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLi
         Some((scy, id)) => (Some(scy.trim()), id.trim()),
         None => (None, userinfo.trim()),
     };
-    if uuid::Uuid::parse_str(uuid_raw).is_err() {
-        bail!("vmess link has invalid UUID '{uuid_raw}'");
-    }
     let uuid = uuid_raw.to_string();
     let name = if u.fragment.is_empty() {
         format!("{}:{}", u.host, u.port)
@@ -764,9 +761,6 @@ fn parse_vmess_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
         bail!("vmess link missing valid 'port'");
     }
     let uuid = v.id.as_deref().unwrap_or("").trim().to_string();
-    if uuid::Uuid::parse_str(&uuid).is_err() {
-        bail!("vmess link has invalid UUID '{uuid}'");
-    }
     let aid = v
         .aid
         .as_ref()
@@ -2193,6 +2187,12 @@ mod tests {
             format!("{e:#}").contains("finalmask: mask \"header-custom\" is not supported"),
             "{e:#}"
         );
+    }
+
+    #[test]
+    fn vmess_uri_link_accepts_a_non_uuid_id_like_the_reference() {
+        let p = parse_proxy_link("vmess://auto:my-user-1@10.0.0.1:443?type=tcp#n", None).unwrap();
+        assert_eq!(p[0].outbound.uuid.as_deref(), Some("my-user-1"));
     }
 
     #[test]

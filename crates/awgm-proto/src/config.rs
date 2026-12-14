@@ -2051,6 +2051,11 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
     Ok(())
 }
 
+pub fn user_uuid(s: &str) -> uuid::Uuid {
+    uuid::Uuid::parse_str(s)
+        .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::nil(), s.as_bytes()))
+}
+
 impl OutboundConfig {
     pub fn validate(&self) -> Result<()> {
         let ob = self;
@@ -2081,10 +2086,6 @@ impl OutboundConfig {
                 }
                 if ob.server_port.unwrap_or(0) == 0 {
                     bail!("vless outbound '{}' missing server_port", ob.tag);
-                }
-                let u = ob.uuid.as_deref().unwrap_or("");
-                if uuid::Uuid::parse_str(u).is_err() {
-                    bail!("vless outbound '{}' has invalid uuid '{}'", ob.tag, u);
                 }
                 if let Some(tf) = &ob.transport
                     && tf.as_config().is_none()
@@ -2126,10 +2127,6 @@ impl OutboundConfig {
                 }
                 if ob.server_port.unwrap_or(0) == 0 {
                     bail!("vmess outbound '{}' missing server_port", ob.tag);
-                }
-                let u = ob.uuid.as_deref().unwrap_or("");
-                if uuid::Uuid::parse_str(u).is_err() {
-                    bail!("vmess outbound '{}' has invalid uuid '{}'", ob.tag, u);
                 }
                 if ob.alter_id.unwrap_or(0) != 0 {
                     bail!(

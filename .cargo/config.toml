@@ -10,12 +10,12 @@ rustflags = [
 
 [target.mipsel-unknown-linux-musl]
 rustflags = [
-    "-C", "target-feature=+crt-static,+soft-float",
+    "-C", "target-feature=+crt-static",
     "-C", "link-self-contained=no",
 ]
 
 [target.mips-unknown-linux-musl]
 rustflags = [
-    "-C", "target-feature=+crt-static,+soft-float",
+    "-C", "target-feature=+crt-static",
     "-C", "link-self-contained=no",
 ]

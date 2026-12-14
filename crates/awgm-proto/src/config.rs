@@ -403,6 +403,16 @@ pub struct DnsRuleConfig {
     pub action: Option<String>,
     #[serde(default)]
     pub client_subnet: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub rcode: Option<serde_json::Value>,
+    #[serde(default)]
+    pub answer: StringOrVec,
+    #[serde(default)]
+    pub ns: StringOrVec,
+    #[serde(default)]
+    pub extra: StringOrVec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

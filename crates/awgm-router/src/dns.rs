@@ -381,7 +381,222 @@ struct NamedDnsServer {
 enum DnsRuleAction {
     Server(String),
     Reject(u8),
+    Drop,
+    Predefined(Arc<Predefined>),
     Return,
+}
+
+#[derive(Debug)]
+struct Predefined {
+    rcode: u8,
+    sections: [Vec<Record>; 3],
+}
+
+#[derive(Debug)]
+struct Record {
+    owner: String,
+    rtype: u16,
+    class: u16,
+    ttl: u32,
+    rdata: Vec<u8>,
+}
+
+const RCODE_NAMES: &[&str] = &[
+    "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
+    "NXRRSET", "NOTAUTH", "NOTZONE",
+];
+
+fn parse_rcode(v: Option<&serde_json::Value>) -> Result<u8> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(0),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| *n < 16)
+            .ok_or_else(|| anyhow::anyhow!("unsupported rcode: {n}")),
+        Some(serde_json::Value::String(name)) => RCODE_NAMES
+            .iter()
+            .position(|r| r == name)
+            .map(|i| i as u8)
+            .ok_or_else(|| anyhow::anyhow!("unknown rcode: {name}")),
+        Some(other) => bail!("unknown rcode: {other}"),
+    }
+}
+
+fn record_tokens(text: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut chars = text.trim().chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+        } else if c == '"' {
+            chars.next();
+            let mut t = String::from("\"");
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some('\\') => t.extend(chars.next()),
+                    Some(ch) => t.push(ch),
+                    None => bail!("unterminated quoted string"),
+                }
+            }
+            out.push(t);
+        } else {
+            let mut t = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                t.push(ch);
+                chars.next();
+            }
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+fn push_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
+    let name = name.trim_end_matches('.');
+    if !name.is_empty() {
+        for label in name.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                bail!("bad domain name: {name}");
+            }
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+    }
+    out.push(0);
+    Ok(())
+}
+
+fn fqdn(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
+fn parse_record(text: &str) -> Result<Record> {
+    let tokens = record_tokens(text)?;
+    let mut it = tokens.iter().map(String::as_str);
+    let owner = it
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty DNS record"))?;
+    let (mut ttl, mut class) = (3600u32, 1u16);
+    let rtype_name = loop {
+        let t = it
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("bad DNS record: {text}"))?;
+        if let Ok(n) = t.parse::<u32>() {
+            ttl = n;
+        } else if t.eq_ignore_ascii_case("IN") {
+            class = 1;
+        } else {
+            break t.to_ascii_uppercase();
+        }
+    };
+    let rest: Vec<&str> = it.collect();
+    let one = || -> Result<&str> {
+        match rest.as_slice() {
+            [v] => Ok(v),
+            _ => bail!("bad {rtype_name} record: {text}"),
+        }
+    };
+    let mut rdata = Vec::new();
+    let rtype = match rtype_name.as_str() {
+        "A" => {
+            let ip: Ipv4Addr = one()?.parse()?;
+            rdata.extend_from_slice(&ip.octets());
+            QTYPE_A
+        }
+        "AAAA" => {
+            let ip: Ipv6Addr = one()?.parse()?;
+            rdata.extend_from_slice(&ip.octets());
+            QTYPE_AAAA
+        }
+        "CNAME" | "NS" | "PTR" => {
+            push_name(&mut rdata, one()?)?;
+            match rtype_name.as_str() {
+                "CNAME" => 5,
+                "NS" => 2,
+                _ => 12,
+            }
+        }
+        "MX" => {
+            let [pref, host] = rest.as_slice() else {
+                bail!("bad MX record: {text}");
+            };
+            rdata.extend_from_slice(&pref.parse::<u16>()?.to_be_bytes());
+            push_name(&mut rdata, host)?;
+            15
+        }
+        "TXT" => {
+            for part in &rest {
+                let part = part.strip_prefix('"').unwrap_or(part).as_bytes();
+                for chunk in part.chunks(255) {
+                    rdata.push(chunk.len() as u8);
+                    rdata.extend_from_slice(chunk);
+                }
+            }
+            16
+        }
+        other => bail!("unsupported DNS record type: {other}"),
+    };
+    Ok(Record {
+        owner: fqdn(owner),
+        rtype,
+        class,
+        ttl,
+        rdata,
+    })
+}
+
+fn raw_question_name(query: &[u8]) -> String {
+    let mut out = String::new();
+    let mut pos = 12;
+    while let Some(&len) = query.get(pos) {
+        if len == 0 || len & 0xC0 != 0 {
+            break;
+        }
+        let Some(label) = query.get(pos + 1..pos + 1 + len as usize) else {
+            break;
+        };
+        out.push_str(&String::from_utf8_lossy(label));
+        out.push('.');
+        pos += 1 + len as usize;
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+fn build_predefined_response(query: &[u8], qend: usize, p: &Predefined) -> Vec<u8> {
+    let mut out = Vec::with_capacity(qend + 64);
+    out.extend_from_slice(&query[..qend]);
+    out[2] = 0x80 | 0x04 | 0x01;
+    out[3] = 0x80 | (p.rcode & 0x0F);
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    let qname = raw_question_name(query);
+    for (i, records) in p.sections.iter().enumerate() {
+        out[6 + 2 * i..8 + 2 * i].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for r in records {
+            let owner = match r.owner.strip_prefix('*') {
+                Some(tail) if qname.ends_with(tail) => qname.as_str(),
+                _ => r.owner.as_str(),
+            };
+            let _ = push_name(&mut out, owner);
+            out.extend_from_slice(&r.rtype.to_be_bytes());
+            out.extend_from_slice(&r.class.to_be_bytes());
+            out.extend_from_slice(&r.ttl.to_be_bytes());
+            out.extend_from_slice(&(r.rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&r.rdata);
+        }
+    }
+    out
 }
 
 struct CompiledDnsRule {
@@ -424,7 +639,21 @@ impl CompiledDnsRule {
             .map(|s| s.to_ascii_lowercase())
             .as_deref()
         {
-            Some("reject") => DnsRuleAction::Reject(RCODE_REFUSED),
+            Some("reject") => match r.method.as_deref().unwrap_or("") {
+                "" | "default" => DnsRuleAction::Reject(RCODE_REFUSED),
+                "drop" => DnsRuleAction::Drop,
+                "reply" => bail!("reject method `reply` is not supported for DNS rules"),
+                other => bail!("unknown reject method: {other}"),
+            },
+            Some("predefined") => {
+                let parse = |v: &awgm_proto::config::StringOrVec| -> Result<Vec<Record>> {
+                    v.0.iter().map(|t| parse_record(t)).collect()
+                };
+                DnsRuleAction::Predefined(Arc::new(Predefined {
+                    rcode: parse_rcode(r.rcode.as_ref())?,
+                    sections: [parse(&r.answer)?, parse(&r.ns)?, parse(&r.extra)?],
+                }))
+            }
             Some("return") => DnsRuleAction::Return,
             _ => match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(srv) => DnsRuleAction::Server(srv.to_string()),
@@ -616,7 +845,7 @@ impl DnsServer {
 
         let mut rules = Vec::with_capacity(cfg.rules.len());
         let mut outbound_any_server_idx = None;
-        for r in &cfg.rules {
+        for (rule_index, r) in cfg.rules.iter().enumerate() {
             let is_route_action = r
                 .action
                 .as_deref()
@@ -639,7 +868,9 @@ impl DnsServer {
             {
                 outbound_any_server_idx = Some(idx);
             }
-            rules.push(CompiledDnsRule::compile(r)?);
+            rules.push(
+                CompiledDnsRule::compile(r).with_context(|| format!("dns.rules[{rule_index}]"))?,
+            );
         }
         if has_explicit_fakeip_server && fakeip.is_none() {
             bail!(
@@ -813,6 +1044,10 @@ impl DnsServer {
                     match &rule.action {
                         DnsRuleAction::Reject(rcode) => {
                             return Some(build_empty_rcode_response(query, qend, *rcode));
+                        }
+                        DnsRuleAction::Drop => return None,
+                        DnsRuleAction::Predefined(p) => {
+                            return Some(build_predefined_response(query, qend, p));
                         }
                         DnsRuleAction::Return => {
                             chosen_ecs = rule.client_subnet.clone();
@@ -4552,6 +4787,134 @@ mod tests {
         assert_eq!(
             (srv.default_mark.mark, srv.default_mark.iface.as_deref()),
             (Some(7), Some("ppp0"))
+        );
+    }
+
+    fn rules_server(rules: serde_json::Value) -> Result<DnsServer> {
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "up", "server": "127.0.0.1", "server_port": 1}],
+            "rules": rules
+        }))
+        .unwrap();
+        DnsServer::from_config(&cfg, None, None)
+    }
+
+    fn name_wire(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for l in name.trim_end_matches('.').split('.') {
+            out.push(l.len() as u8);
+            out.extend_from_slice(l.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn expect_reply(q: &[u8], rcode: u8, answers: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        let mut out = q.to_vec();
+        out[2] = 0x85;
+        out[3] = 0x80 | rcode;
+        out[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
+        for (owner, rtype, rdata) in answers {
+            out.extend(name_wire(owner));
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&3600u32.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn predefined_rules_answer_like_the_reference() {
+        let srv = rules_server(serde_json::json!([
+            {"domain": ["host.lan"], "query_type": ["A"], "action": "predefined",
+             "answer": ["host.lan. IN A 10.0.0.7"]},
+            {"domain": ["host.lan"], "query_type": ["AAAA"], "action": "predefined"},
+            {"domain_suffix": ["example.com"], "action": "predefined",
+             "answer": ["*.example.com. IN A 1.1.1.1", "x.example.com. IN AAAA ::1"]},
+            {"domain": ["gone.lan"], "action": "predefined", "rcode": "NXDOMAIN"},
+            {"domain": ["fail.lan"], "action": "predefined", "rcode": 2}
+        ]))
+        .unwrap();
+        let q = make_query(0x1234, "host.lan", QTYPE_A);
+        assert_eq!(
+            srv.handle_query(&q).await.unwrap(),
+            expect_reply(&q, 0, &[("host.lan", QTYPE_A, &[10, 0, 0, 7])])
+        );
+        let q = make_query(0x1235, "host.lan", QTYPE_AAAA);
+        assert_eq!(
+            srv.handle_query(&q).await.unwrap(),
+            expect_reply(&q, 0, &[])
+        );
+        let q = make_query(0x1236, "Mixed.example.com", QTYPE_A);
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(
+            srv.handle_query(&q).await.unwrap(),
+            expect_reply(
+                &q,
+                0,
+                &[
+                    ("Mixed.example.com", QTYPE_A, &[1, 1, 1, 1]),
+                    ("x.example.com", QTYPE_AAAA, &v6)
+                ]
+            )
+        );
+        let q = make_query(0x1237, "gone.lan", QTYPE_A);
+        assert_eq!(
+            srv.handle_query(&q).await.unwrap(),
+            expect_reply(&q, 3, &[])
+        );
+        let q = make_query(0x1238, "fail.lan", QTYPE_A);
+        assert_eq!(
+            srv.handle_query(&q).await.unwrap(),
+            expect_reply(&q, 2, &[])
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_drop_sends_no_reply() {
+        let srv = rules_server(serde_json::json!([
+            {"domain": ["quiet.lan"], "action": "reject", "method": "drop"},
+            {"domain": ["loud.lan"], "action": "reject", "method": "default"}
+        ]))
+        .unwrap();
+        assert!(
+            srv.handle_query(&make_query(1, "quiet.lan", QTYPE_A))
+                .await
+                .is_none()
+        );
+        let r = srv
+            .handle_query(&make_query(2, "loud.lan", QTYPE_A))
+            .await
+            .unwrap();
+        assert_eq!(r[3] & 0x0F, RCODE_REFUSED);
+    }
+
+    #[test]
+    fn bad_predefined_and_reject_options_fail_the_config() {
+        let err = |rule: serde_json::Value| {
+            rules_server(serde_json::json!([rule]))
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        assert!(
+            err(serde_json::json!({"action": "predefined", "answer": ["bogus"]}))
+                .contains("dns.rules[0]")
+        );
+        assert!(
+            err(serde_json::json!({"action": "reject", "method": "nope"}))
+                .ends_with("unknown reject method: nope")
+        );
+        assert!(
+            err(serde_json::json!({"action": "reject", "method": "reply"}))
+                .ends_with("reject method `reply` is not supported for DNS rules")
+        );
+        assert!(
+            err(serde_json::json!({"action": "predefined", "rcode": "BOGUS"}))
+                .ends_with("unknown rcode: BOGUS")
         );
     }
 }

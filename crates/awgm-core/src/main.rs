@@ -1167,7 +1167,7 @@ fn is_direct_warpscout_invocation(argv0: &str) -> bool {
         .is_some_and(|n| n.to_ascii_lowercase().contains("warpscout"))
 }
 
-const AWGM_BOX_BUILD: u16 = 27;
+const AWGM_BOX_BUILD: u16 = 28;
 
 fn strip_global_flags(args: Vec<String>) -> Vec<String> {
     args.into_iter()
@@ -1485,13 +1485,13 @@ mod tests {
     }
 
     #[test]
-    fn awgm_box_version_is_parsed_by_awg_manager_as_build_27() {
+    fn awgm_box_version_is_parsed_by_awg_manager_as_build_28() {
         let text = awgm_box_version_text(false);
         let first = text.lines().next().unwrap();
         let v = first.strip_prefix("awgm-box version ").unwrap();
-        assert_eq!(v, format!("{}-awgm.27", env!("CARGO_PKG_VERSION")));
+        assert_eq!(v, format!("{}-awgm.28", env!("CARGO_PKG_VERSION")));
         let build: u16 = v.rsplit("-awgm.").next().unwrap().parse().unwrap();
-        assert!(build < 28);
+        assert!((28..44).contains(&build));
         assert_eq!(awgm_box_version_text(true), format!("{v}\n"));
     }
 

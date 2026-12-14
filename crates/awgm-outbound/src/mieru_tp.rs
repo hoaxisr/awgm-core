@@ -785,11 +785,16 @@ mod tests {
     fn entropy_padding_follows_the_target_probability() {
         assert_eq!(entropy_padding(10, &[0x0f; 100]), vec![0xff; 10]);
         assert!(entropy_padding(0, &[0; 8]).is_empty());
-        let p = entropy_padding(200, &[0; 100]);
-        assert!(p.len() <= 200);
-        let ones: u32 = p.iter().map(|b| b.count_ones()).sum();
-        let flip = (((800 + p.len() * 8) as f64 * 0.325) as usize).min(p.len() * 8);
-        assert!(ones as usize <= flip && ones > 0, "{ones} {flip}");
+        let mut any_ones = false;
+        for _ in 0..100 {
+            let p = entropy_padding(200, &[0; 100]);
+            assert!(p.len() <= 200);
+            let ones: u32 = p.iter().map(|b| b.count_ones()).sum();
+            let flip = (((800 + p.len() * 8) as f64 * 0.325) as usize).min(p.len() * 8);
+            assert!(ones as usize <= flip, "{ones} {flip}");
+            any_ones |= ones > 0;
+        }
+        assert!(any_ones);
     }
 
     #[test]

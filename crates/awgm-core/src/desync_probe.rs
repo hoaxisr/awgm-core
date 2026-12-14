@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -579,7 +578,7 @@ fn resolver(p: &Plan) -> Result<Resolver> {
         &cfg,
         None,
         p.mark,
-        Arc::new(HashMap::new()),
+        Arc::new(awgm_router::ruleset::RuleSets::default()),
         lookup.as_ref().map(Arc::downgrade),
     )?;
     Ok(Resolver {

@@ -20,7 +20,7 @@ use awgm_proto::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, parse_ip_or_
 use awgm_proto::{BoxFuture, DomainResolver, OutboundLookup, ProxyStream, TargetAddr};
 
 use crate::fakeip::FakeIpPool;
-use crate::ruleset::{RuleSetData, matches_suffix_set, normalize_host, normalize_suffix};
+use crate::ruleset::{RuleSetMap, RuleSets, matches_suffix_set, normalize_host, normalize_suffix};
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
@@ -451,7 +451,7 @@ impl CompiledDnsRule {
         })
     }
 
-    fn matches(&self, qname: &str, qtype: u16, rule_sets: &HashMap<String, RuleSetData>) -> bool {
+    fn matches(&self, qname: &str, qtype: u16, rule_sets: &RuleSetMap) -> bool {
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
         // outbound address resolution, never regular client DNS queries.
         if self.has_outbound_cond {
@@ -511,7 +511,7 @@ pub struct DnsServer {
     /// Optional server index selected by a legacy sing-box `{"outbound": "any", "server": "..."}` DNS rule.
     outbound_any_server_idx: Option<usize>,
     rules: Vec<CompiledDnsRule>,
-    rule_sets: Arc<HashMap<String, RuleSetData>>,
+    rule_sets: Arc<RuleSets>,
     fakeip: Option<Arc<FakeIpPool>>,
     /// True only when `fakeip` is enabled and no explicit `dns.rules` or `fakeip` server exist,
     /// preserving backward compatibility with minimal configs.
@@ -531,14 +531,20 @@ impl DnsServer {
         fakeip: Option<Arc<FakeIpPool>>,
         default_mark: Option<u32>,
     ) -> Result<Self> {
-        Self::from_config_with_deps(cfg, fakeip, default_mark, Arc::new(HashMap::new()), None)
+        Self::from_config_with_deps(
+            cfg,
+            fakeip,
+            default_mark,
+            Arc::new(RuleSets::default()),
+            None,
+        )
     }
 
     pub fn from_config_with_deps(
         cfg: &DnsConfig,
         fakeip: Option<Arc<FakeIpPool>>,
         default_mark: Option<u32>,
-        rule_sets: Arc<HashMap<String, RuleSetData>>,
+        rule_sets: Arc<RuleSets>,
         outbounds: Option<Weak<dyn OutboundLookup>>,
     ) -> Result<Self> {
         let listen_addr = if let Some(port) = cfg.listen_port {
@@ -704,7 +710,7 @@ impl DnsServer {
             final_idx: 0,
             outbound_any_server_idx: None,
             rules: Vec::new(),
-            rule_sets: Arc::new(HashMap::new()),
+            rule_sets: Arc::new(RuleSets::default()),
             fakeip,
             legacy_fakeip_all,
             outbounds: None,
@@ -790,8 +796,9 @@ impl DnsServer {
             let norm_name = normalize_host(qname);
             let mut chosen: Option<usize> = None;
             let mut chosen_ecs: Option<EdnsClientSubnet> = None;
+            let sets = self.rule_sets.snapshot();
             for rule in &self.rules {
-                if rule.matches(&norm_name, qtype, &self.rule_sets) {
+                if rule.matches(&norm_name, qtype, &sets) {
                     match &rule.action {
                         DnsRuleAction::Reject(rcode) => {
                             return Some(build_empty_rcode_response(query, qend, *rcode));
@@ -4187,7 +4194,7 @@ mod tests {
                 &cfg,
                 None,
                 None,
-                Arc::new(HashMap::new()),
+                Arc::new(RuleSets::default()),
                 Some(Arc::downgrade(&lookup)),
             )
             .unwrap(),
@@ -4249,7 +4256,7 @@ mod tests {
                 &cyc_cfg,
                 None,
                 None,
-                Arc::new(HashMap::new()),
+                Arc::new(RuleSets::default()),
                 Some(Arc::downgrade(&cyc_lookup)),
             )
             .unwrap(),

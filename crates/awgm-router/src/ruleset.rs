@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -375,6 +375,28 @@ impl SourceRuleEntry {
     }
 }
 
+pub type RuleSetMap = HashMap<String, std::sync::Arc<RuleSetData>>;
+
+#[derive(Default)]
+pub struct RuleSets(std::sync::RwLock<std::sync::Arc<RuleSetMap>>);
+
+impl RuleSets {
+    pub fn new(map: RuleSetMap) -> Self {
+        Self(std::sync::RwLock::new(std::sync::Arc::new(map)))
+    }
+
+    pub fn snapshot(&self) -> std::sync::Arc<RuleSetMap> {
+        std::sync::Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn replace(&self, tag: &str, data: RuleSetData) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**g).clone();
+        next.insert(tag.to_string(), std::sync::Arc::new(data));
+        *g = std::sync::Arc::new(next);
+    }
+}
+
 impl RuleSetData {
     pub fn from_config(cfg: &RuleSetConfig) -> Result<Self> {
         let mut data = Self::default();
@@ -392,70 +414,31 @@ impl RuleSetData {
                 let bytes = fs::read(path).with_context(|| {
                     format!("failed to read rule_set '{}' at '{}'", cfg.tag, path)
                 })?;
-                if cfg.format == "binary" || path.ends_with(".srs") || bytes.starts_with(b"SRS") {
-                    data.parse_srs(&bytes)
-                        .with_context(|| format!("failed to parse .srs rule_set '{}'", cfg.tag))?;
+                let format = if path.ends_with(".srs") {
+                    "binary"
                 } else {
-                    let parsed: SourceRuleSetFile = serde_json::from_slice(&bytes)
-                        .with_context(|| format!("failed to parse JSON rule_set '{}'", cfg.tag))?;
-                    for entry in &parsed.rules {
-                        let (r, _) = entry.to_rule(0)?;
-                        data.rules.push(r);
-                    }
-                }
+                    cfg.format.as_str()
+                };
+                data = Self::from_bytes(&cfg.tag, format, &bytes)?;
             }
-            "remote" => {
-                if let Some(path) = cfg.path.as_deref() {
-                    match fs::read(path) {
-                        Ok(bytes) => {
-                            if cfg.format == "binary"
-                                || path.ends_with(".srs")
-                                || bytes.starts_with(b"SRS")
-                            {
-                                data.parse_srs(&bytes).with_context(|| {
-                                    format!(
-                                        "failed to parse cached remote .srs rule_set '{}'",
-                                        cfg.tag
-                                    )
-                                })?;
-                            } else {
-                                let parsed: SourceRuleSetFile = serde_json::from_slice(&bytes)
-                                    .with_context(|| {
-                                        format!(
-                                            "failed to parse cached remote JSON rule_set '{}'",
-                                            cfg.tag
-                                        )
-                                    })?;
-                                for entry in &parsed.rules {
-                                    let (r, _) = entry.to_rule(0)?;
-                                    data.rules.push(r);
-                                }
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            log::warn!(
-                                "remote rule_set '{}' cache '{}' not present; skipping offline",
-                                cfg.tag,
-                                path
-                            );
-                        }
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "failed to read remote rule_set '{}' at '{}'",
-                                    cfg.tag, path
-                                )
-                            });
-                        }
-                    }
-                } else {
-                    log::warn!(
-                        "remote rule_set '{}' has no local cache path; skipping offline",
-                        cfg.tag
-                    );
-                }
-            }
+            "remote" => {}
             other => bail!("unsupported rule_set type '{}' for '{}'", other, cfg.tag),
+        }
+        Ok(data)
+    }
+
+    pub fn from_bytes(tag: &str, format: &str, bytes: &[u8]) -> Result<Self> {
+        let mut data = Self::default();
+        if format == "binary" || bytes.starts_with(b"SRS") {
+            data.parse_srs(bytes)
+                .with_context(|| format!("failed to parse .srs rule_set '{tag}'"))?;
+        } else {
+            let parsed: SourceRuleSetFile = serde_json::from_slice(bytes)
+                .with_context(|| format!("failed to parse JSON rule_set '{tag}'"))?;
+            for entry in &parsed.rules {
+                let (r, _) = entry.to_rule(0)?;
+                data.rules.push(r);
+            }
         }
         Ok(data)
     }
@@ -2418,34 +2401,14 @@ mod tests {
                 .is_err()
         );
 
-        // Remote cached JSON rule-set with invalid/malformed rule must fail closed (not drop silently),
-        // while a missing cache file still succeeds offline.
-        let bad_remote_path = std::env::temp_dir().join("awgm_bad_remote_ruleset.json");
-        std::fs::write(
-            &bad_remote_path,
-            br#"{"version":2,"rules":[{"invert":true,"network":["tcp"],"domain":["a.com"]}]}"#,
-        )
-        .unwrap();
-        let cfg_bad = RuleSetConfig {
-            tag: "remote-bad".into(),
-            source_type: "remote".into(),
-            format: "source".into(),
-            path: Some(bad_remote_path.to_string_lossy().into_owned()),
-            url: None,
-            rules: vec![],
-        };
-        assert!(RuleSetData::from_config(&cfg_bad).is_err());
-        let _ = std::fs::remove_file(&bad_remote_path);
-
-        let cfg_missing = RuleSetConfig {
-            tag: "remote-missing".into(),
-            source_type: "remote".into(),
-            format: "source".into(),
-            path: Some(bad_remote_path.to_string_lossy().into_owned()),
-            url: None,
-            rules: vec![],
-        };
-        assert!(RuleSetData::from_config(&cfg_missing).is_ok());
+        assert!(
+            RuleSetData::from_bytes(
+                "remote-bad",
+                "source",
+                br#"{"version":2,"rules":[{"invert":true,"network":["tcp"],"domain":["a.com"]}]}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

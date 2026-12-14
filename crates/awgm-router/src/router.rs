@@ -14,8 +14,8 @@ use awgm_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, matches_suffix_set, normalize_host, normalize_suffix, parse_ip_or_cidr,
-    parse_port_range,
+    RuleSetData, RuleSetMap, RuleSets, matches_suffix_set, normalize_host, normalize_suffix,
+    parse_ip_or_cidr, parse_port_range,
 };
 
 #[derive(Debug, Clone)]
@@ -418,7 +418,7 @@ impl CompiledRule {
         domain: Option<&str>,
         route_ip: Option<IpAddr>,
         socket_ip: Option<IpAddr>,
-        rule_sets: &HashMap<String, RuleSetData>,
+        rule_sets: &RuleSetMap,
     ) -> bool {
         let matched = match &self.predicate {
             RulePredicate::Logical { mode, rules } => match mode {
@@ -609,7 +609,7 @@ fn infer_autolist_outbound(cfg: &Config, fallback_outbound: &str) -> String {
 
 pub struct Router {
     rules: Vec<CompiledRule>,
-    rule_sets: Arc<HashMap<String, RuleSetData>>,
+    rule_sets: Arc<RuleSets>,
     block_outbounds: HashSet<String>,
     final_outbound: String,
     default_mark: Option<u32>,
@@ -631,7 +631,7 @@ impl Router {
         let mut rule_sets = HashMap::new();
         for rs_cfg in &route_cfg.rule_set {
             let data = RuleSetData::from_config(rs_cfg)?;
-            rule_sets.insert(rs_cfg.tag.clone(), data);
+            rule_sets.insert(rs_cfg.tag.clone(), Arc::new(data));
         }
 
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
@@ -655,7 +655,7 @@ impl Router {
 
         Ok(Self {
             rules,
-            rule_sets: Arc::new(rule_sets),
+            rule_sets: Arc::new(RuleSets::new(rule_sets)),
             block_outbounds,
             final_outbound: fallback_outbound,
             default_mark: route_cfg.default_mark,
@@ -684,7 +684,7 @@ impl Router {
         self.default_mark
     }
 
-    pub fn rule_sets(&self) -> Arc<HashMap<String, RuleSetData>> {
+    pub fn rule_sets(&self) -> Arc<RuleSets> {
         Arc::clone(&self.rule_sets)
     }
 
@@ -752,17 +752,12 @@ impl Router {
 
         let mut udp_timeout = start.udp_timeout;
         let mut static_decision: Option<RouteDecision> = None;
+        let sets = self.rule_sets.snapshot();
         for (index, rule) in self.rules.iter().enumerate().skip(start.index) {
             if let Some((sniffers, timeout)) = &rule.sniff {
                 if stop_at_sniff
                     && ctx.protocol.is_none()
-                    && rule.matches(
-                        ctx,
-                        domain_owned.as_deref(),
-                        route_ip,
-                        socket_ip,
-                        &self.rule_sets,
-                    )
+                    && rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets)
                 {
                     return RouteStep::Sniff(SniffRequest {
                         resume: Resume {
@@ -775,13 +770,7 @@ impl Router {
                 }
                 continue;
             }
-            let matched = rule.matches(
-                ctx,
-                domain_owned.as_deref(),
-                route_ip,
-                socket_ip,
-                &self.rule_sets,
-            );
+            let matched = rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets);
             if rule.options {
                 if matched && rule.udp_timeout.is_some() {
                     udp_timeout = rule.udp_timeout;

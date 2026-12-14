@@ -274,7 +274,11 @@ impl MasqueOutbound {
             DEFAULT_MASQUE_MTU as u32
         };
         let mtu = ep.mtu.unwrap_or(default_mtu).clamp(576, 9000) as usize;
-        let keepalive = parse_duration_opt(ep.keepalive.as_deref(), Duration::from_secs(30));
+        let keepalive = parse_duration_opt(
+            ep.keepalive.as_deref(),
+            Duration::from_secs(30),
+            "keepalive",
+        )?;
 
         let initial_target = Arc::new(MasqueTargetState {
             server: TargetAddr::from_host_port(&host, port),

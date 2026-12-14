@@ -139,27 +139,13 @@ impl DialOptions {
 
 pub use awgm_proto::duration::parse_go_duration_strict;
 
-pub fn parse_duration_opt(s: Option<&str>, default: Duration) -> Duration {
-    let Some(raw) = s else {
-        return default;
-    };
-    let trimmed = raw.trim();
-    if let Some(ms) = trimmed.strip_suffix("ms") {
-        if let Ok(v) = ms.parse::<u64>() {
-            return Duration::from_millis(v);
-        }
-    } else if let Some(sec) = trimmed.strip_suffix('s') {
-        if let Ok(v) = sec.parse::<u64>() {
-            return Duration::from_secs(v);
-        }
-    } else if let Some(min) = trimmed.strip_suffix('m') {
-        if let Ok(v) = min.parse::<u64>() {
-            return Duration::from_secs(v.saturating_mul(60));
-        }
-    } else if let Ok(v) = trimmed.parse::<u64>() {
-        return Duration::from_secs(v);
-    }
-    default
+pub fn parse_duration_opt(s: Option<&str>, default: Duration, field: &str) -> Result<Duration> {
+    Ok(match s {
+        None => default,
+        Some(raw) => Some(parse_go_duration_strict(raw, field)?)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(default),
+    })
 }
 
 #[cfg(target_os = "linux")]

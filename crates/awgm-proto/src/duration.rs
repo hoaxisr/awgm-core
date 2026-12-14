@@ -90,6 +90,9 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
             .and_then(|v| v.checked_add(frac_ns))
             .ok_or_else(|| anyhow!("{field}: duration overflow in '{raw}'"))?;
     }
+    if total_ns > i64::MAX as u128 {
+        bail!("{field}: duration overflow in '{raw}'");
+    }
     let secs = u64::try_from(total_ns / 1_000_000_000)
         .map_err(|_| anyhow!("{field}: duration overflow in '{raw}'"))?;
     let subsec_ns = (total_ns % 1_000_000_000) as u32;
@@ -99,6 +102,21 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_past_the_go_limit_are_rejected() {
+        assert_eq!(
+            parse_go_duration_strict("9223372036854775807ns", "t").unwrap(),
+            Duration::new(9_223_372_036, 854_775_807)
+        );
+        for bad in [
+            "9223372036854775808ns",
+            "99999999999999s",
+            "18446744073709551615s",
+        ] {
+            assert!(parse_go_duration_strict(bad, "t").is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_bare_number_needs_a_unit_except_zero() {

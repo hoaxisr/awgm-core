@@ -144,7 +144,8 @@ impl OutboundRegistry {
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
                     Duration::from_secs(10),
-                ),
+                    "connect_timeout",
+                )?,
                 tcp_fast_open: ep.tcp_fast_open,
                 detour,
                 domain_resolver: Some(Arc::clone(&domain_resolver)),
@@ -188,7 +189,8 @@ impl OutboundRegistry {
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
                     Duration::from_secs(10),
-                ),
+                    "connect_timeout",
+                )?,
                 tcp_fast_open: ob.tcp_fast_open,
                 detour,
                 domain_resolver: Some(Arc::clone(&domain_resolver)),
@@ -228,8 +230,11 @@ impl OutboundRegistry {
                                 .unwrap_or(DEFAULT_TOLERANCE_MS),
                         }
                     };
-                    let interval =
-                        parse_duration_opt(ob.interval.as_deref(), DEFAULT_PROBE_INTERVAL);
+                    let interval = parse_duration_opt(
+                        ob.interval.as_deref(),
+                        DEFAULT_PROBE_INTERVAL,
+                        "interval",
+                    )?;
                     let grp = Arc::new(
                         AutoGroupOutbound::new(
                             ob.tag.clone(),
@@ -1036,6 +1041,42 @@ mod tests {
             .await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn durations_parse_like_the_reference() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { while l.accept().await.is_ok() {} });
+        let reg = |extra: &str| {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"d"{extra}}}]}}"#
+            ))
+            .unwrap();
+            OutboundRegistry::from_config(&cfg).map_err(|e| format!("{e:#}"))
+        };
+        let ob = reg(r#","connect_timeout":"0s""#).unwrap().get("d").unwrap();
+        assert!(
+            ob.dial_tcp(&TargetAddr::from_host_port("localhost", port))
+                .await
+                .is_ok()
+        );
+        for bad in ["99999999999999s", "bogus", "5"] {
+            let err = reg(&format!(r#","connect_timeout":"{bad}""#))
+                .err()
+                .unwrap_or_default();
+            assert!(err.contains("connect_timeout"), "{bad}: {err}");
+        }
+        assert!(reg(r#","connect_timeout":"1m30s""#).is_ok());
+        let cfg: Config = serde_json::from_str(
+            r#"{"outbounds":[{"type":"direct","tag":"d"},
+                {"type":"urltest","tag":"g","outbounds":["d"],"interval":"bogus"}]}"#,
+        )
+        .unwrap();
+        let err = OutboundRegistry::from_config(&cfg)
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(err.unwrap_or_default().contains("interval"));
     }
 
     #[tokio::test]

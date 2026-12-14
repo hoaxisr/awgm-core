@@ -227,7 +227,8 @@ impl AnytlsOutbound {
         let idle_timeout_secs = parse_duration_opt(
             cfg.idle_session_timeout.as_deref(),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
-        )
+            "idle_session_timeout",
+        )?
         .as_secs()
         .max(5);
         let min_idle_session = cfg.min_idle_session.unwrap_or(0).min(8);

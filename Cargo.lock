@@ -332,6 +332,7 @@ dependencies = [
  "awgm-proto",
  "bytes",
  "flate2",
+ "futures-util",
  "ipnet",
  "log",
  "lru",

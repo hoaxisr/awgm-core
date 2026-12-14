@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use lru::LruCache;
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -384,7 +386,38 @@ enum DnsRuleAction {
     Reject(u8),
     Drop,
     Predefined(Arc<Predefined>),
-    Return,
+    Evaluate { server: String, tag: Option<String> },
+    Respond,
+    Continue,
+}
+
+enum Outcome {
+    Reply(Vec<u8>),
+    NoReply,
+    Exchange(usize, Option<EdnsClientSubnet>),
+}
+
+struct WalkCtx<'a> {
+    query: &'a [u8],
+    qend: usize,
+    name: &'a str,
+    qtype: u16,
+    client: Option<IpAddr>,
+    sets: &'a RuleSetMap,
+}
+
+struct Armed {
+    rule: usize,
+    slot: Option<usize>,
+}
+
+type Slots = Vec<Option<Option<Vec<u8>>>>;
+type Pending<'a> = FuturesUnordered<BoxFuture<'a, (usize, Option<Vec<u8>>)>>;
+
+fn response_addresses(resp: &[u8]) -> Vec<IpAddr> {
+    let mut ips = extract_dns_answer_ips(resp, QTYPE_A);
+    ips.extend(extract_dns_answer_ips(resp, QTYPE_AAAA));
+    ips
 }
 
 #[derive(Debug)]
@@ -608,6 +641,10 @@ struct CompiledDnsRule {
     source_ip_cidrs: Vec<ipnet::IpNet>,
     rule_sets: Vec<String>,
     match_source: bool,
+    match_response: Option<Option<String>>,
+    ip_cidrs: Vec<ipnet::IpNet>,
+    response_rcode: Option<u8>,
+    race: bool,
     query_types: HashSet<u16>,
     has_outbound_cond: bool,
     invert: bool,
@@ -637,12 +674,30 @@ impl CompiledDnsRule {
                 .ok_or_else(|| anyhow::anyhow!("unsupported DNS rule query_type '{qt}'"))?;
             query_types.insert(code);
         }
+        if r.race
+            && !matches!(
+                &r.match_response,
+                Some(serde_json::Value::Bool(true) | serde_json::Value::String(_))
+            )
+        {
+            bail!("`race` requires `match_response`");
+        }
         let action = match r
             .action
             .as_deref()
             .map(|s| s.to_ascii_lowercase())
             .as_deref()
         {
+            Some("evaluate") => DnsRuleAction::Evaluate {
+                server: r
+                    .server
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("missing server field"))?,
+                tag: r.tag.clone().filter(|t| !t.is_empty()),
+            },
+            Some("respond") => DnsRuleAction::Respond,
+            Some("route-options") => DnsRuleAction::Continue,
             Some("reject") => match r.method.as_deref().unwrap_or("") {
                 "" | "default" => DnsRuleAction::Reject(RCODE_REFUSED),
                 "drop" => DnsRuleAction::Drop,
@@ -658,11 +713,13 @@ impl CompiledDnsRule {
                     sections: [parse(&r.answer)?, parse(&r.ns)?, parse(&r.extra)?],
                 }))
             }
-            Some("return") => DnsRuleAction::Return,
-            _ => match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(srv) => DnsRuleAction::Server(srv.to_string()),
-                None => DnsRuleAction::Return,
-            },
+            None | Some("") | Some("route") => {
+                match r.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(srv) => DnsRuleAction::Server(srv.to_string()),
+                    None => bail!("missing server field"),
+                }
+            }
+            Some(other) => bail!("unknown DNS rule action: {other}"),
         };
         let client_subnet = r
             .client_subnet
@@ -689,6 +746,27 @@ impl CompiledDnsRule {
                 .collect::<Result<_>>()?,
             rule_sets: r.rule_set.0.clone(),
             match_source: r.rule_set_ip_cidr_match_source,
+            match_response: match &r.match_response {
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => None,
+                Some(serde_json::Value::Bool(true)) => Some(None),
+                Some(serde_json::Value::String(t)) if t.is_empty() => {
+                    bail!("empty match_response tag")
+                }
+                Some(serde_json::Value::String(t)) => Some(Some(t.clone())),
+                Some(_) => bail!("invalid match_response value"),
+            },
+            ip_cidrs: r
+                .ip_cidr
+                .0
+                .iter()
+                .map(|c| crate::ruleset::parse_ip_or_cidr(c))
+                .collect::<Result<_>>()?,
+            response_rcode: r
+                .response_rcode
+                .as_ref()
+                .map(|v| parse_rcode(Some(v)))
+                .transpose()?,
+            race: r.race,
             query_types,
             has_outbound_cond: !r.outbound.0.is_empty(),
             invert: r.invert,
@@ -703,7 +781,11 @@ impl CompiledDnsRule {
         qtype: u16,
         client: Option<IpAddr>,
         rule_sets: &RuleSetMap,
+        response: Option<&[u8]>,
     ) -> bool {
+        if self.match_response.is_some() && response.is_none() {
+            return self.invert;
+        }
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
         // outbound address resolution, never regular client DNS queries.
         if self.has_outbound_cond {
@@ -713,7 +795,8 @@ impl CompiledDnsRule {
         let has_domain_cond = !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
             || !self.domain_keywords.is_empty()
-            || !self.domain_regexes.is_empty();
+            || !self.domain_regexes.is_empty()
+            || !self.ip_cidrs.is_empty();
         if has_domain_cond {
             let d_ok = self.domains.contains(qname)
                 || (!self.domain_suffixes.is_empty()
@@ -722,7 +805,13 @@ impl CompiledDnsRule {
                     .domain_keywords
                     .iter()
                     .any(|kw| qname.contains(kw.as_str()))
-                || self.domain_regexes.iter().any(|re| re.is_match(qname));
+                || self.domain_regexes.iter().any(|re| re.is_match(qname))
+                || (!self.ip_cidrs.is_empty()
+                    && response.is_some_and(|r| {
+                        response_addresses(r)
+                            .iter()
+                            .any(|ip| self.ip_cidrs.iter().any(|n| n.contains(ip)))
+                    }));
             if !d_ok {
                 matched = false;
             }
@@ -730,6 +819,12 @@ impl CompiledDnsRule {
         if matched
             && !self.source_ip_cidrs.is_empty()
             && !client.is_some_and(|ip| self.source_ip_cidrs.iter().any(|n| n.contains(&ip)))
+        {
+            matched = false;
+        }
+        if matched
+            && let Some(rc) = self.response_rcode
+            && !response.is_some_and(|r| r.len() >= 12 && r[3] & 0x0F == rc)
         {
             matched = false;
         }
@@ -1070,41 +1165,206 @@ impl DnsServer {
             }
         }
 
-        // Select upstream server + optional EDNS0 Client Subnet via dns.rules -> final_server
-        let (server_idx, rule_ecs) = if let Some((ref qname, qtype, qend)) = parsed {
-            let norm_name = normalize_host(qname);
-            let mut chosen: Option<usize> = None;
-            let mut chosen_ecs: Option<EdnsClientSubnet> = None;
-            let sets = self.rule_sets.snapshot();
-            for rule in &self.rules {
-                if rule.matches(&norm_name, qtype, client, &sets) {
-                    match &rule.action {
-                        DnsRuleAction::Reject(rcode) => {
-                            return Some(build_empty_rcode_response(query, qend, *rcode));
-                        }
-                        DnsRuleAction::Drop => return None,
-                        DnsRuleAction::Predefined(p) => {
-                            return Some(build_predefined_response(query, qend, p));
-                        }
-                        DnsRuleAction::Return => {
-                            chosen_ecs = rule.client_subnet.clone();
-                            break;
-                        }
-                        DnsRuleAction::Server(tag) => {
-                            if let Some(&idx) = self.servers_by_tag.get(tag) {
-                                chosen = Some(idx);
+        let (server_idx, rule_ecs) = match &parsed {
+            Some((qname, qtype, qend)) => {
+                let c = WalkCtx {
+                    query,
+                    qend: *qend,
+                    name: &normalize_host(qname),
+                    qtype: *qtype,
+                    client,
+                    sets: &self.rule_sets.snapshot(),
+                };
+                match self.walk(&c, &parsed).await {
+                    Outcome::Reply(r) => return Some(r),
+                    Outcome::NoReply => return None,
+                    Outcome::Exchange(idx, ecs) => (idx, ecs),
+                }
+            }
+            None => (self.final_idx, None),
+        };
+        self.exchange(query, parsed, server_idx, rule_ecs).await
+    }
+
+    fn terminal(
+        &self,
+        rule: &CompiledDnsRule,
+        c: &WalkCtx<'_>,
+        resp: Option<&[u8]>,
+    ) -> Option<Outcome> {
+        Some(match &rule.action {
+            DnsRuleAction::Respond => resp.map_or(Outcome::NoReply, |r| Outcome::Reply(r.to_vec())),
+            DnsRuleAction::Server(tag) => {
+                Outcome::Exchange(*self.servers_by_tag.get(tag)?, rule.client_subnet.clone())
+            }
+            DnsRuleAction::Reject(rcode) => {
+                Outcome::Reply(build_empty_rcode_response(c.query, c.qend, *rcode))
+            }
+            DnsRuleAction::Drop => Outcome::NoReply,
+            DnsRuleAction::Predefined(p) => {
+                Outcome::Reply(build_predefined_response(c.query, c.qend, p))
+            }
+            DnsRuleAction::Evaluate { .. } | DnsRuleAction::Continue => return None,
+        })
+    }
+
+    fn sweep(&self, c: &WalkCtx<'_>, slots: &Slots, armed: &mut Vec<Armed>) -> Option<Outcome> {
+        let mut k = 0;
+        while k < armed.len() {
+            if armed[k].slot.is_some_and(|s| slots[s].is_none()) {
+                k += 1;
+                continue;
+            }
+            let a = armed.remove(k);
+            let rule = &self.rules[a.rule];
+            let resp = a
+                .slot
+                .and_then(|s| slots[s].as_ref())
+                .and_then(|r| r.as_deref());
+            if rule.matches(c.name, c.qtype, c.client, c.sets, resp)
+                && let Some(o) = self.terminal(rule, c, resp)
+            {
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    async fn drain<'a>(
+        &'a self,
+        c: &WalkCtx<'_>,
+        pending: &mut Pending<'a>,
+        slots: &mut Slots,
+        armed: &mut Vec<Armed>,
+    ) -> Option<Outcome> {
+        loop {
+            if let Some(o) = self.sweep(c, slots, armed) {
+                return Some(o);
+            }
+            if armed.is_empty() {
+                return None;
+            }
+            match pending.next().await {
+                Some((s, r)) => slots[s] = Some(r),
+                None => {
+                    armed.clear();
+                    return None;
+                }
+            }
+        }
+    }
+
+    async fn walk<'a>(&'a self, c: &WalkCtx<'a>, parsed: &Option<(String, u16, usize)>) -> Outcome {
+        let mut slots: Slots = Vec::new();
+        let mut named: HashMap<&str, usize> = HashMap::new();
+        let mut anon: Option<usize> = None;
+        let mut armed: Vec<Armed> = Vec::new();
+        let mut pending: Pending<'a> = FuturesUnordered::new();
+        let mut i = 0;
+        loop {
+            let Some(rule) = self.rules.get(i) else {
+                if !armed.is_empty()
+                    && let Some(o) = self.drain(c, &mut pending, &mut slots, &mut armed).await
+                {
+                    return o;
+                }
+                return Outcome::Exchange(self.final_idx, None);
+            };
+            let bound = match &rule.match_response {
+                Some(Some(tag)) => named.get(tag.as_str()).copied(),
+                Some(None) => anon,
+                None => None,
+            };
+            if rule.match_response.is_some() {
+                if rule.race {
+                    armed.push(Armed {
+                        rule: i,
+                        slot: bound,
+                    });
+                    if bound.is_none_or(|s| slots[s].is_some())
+                        && let Some(o) = self.sweep(c, &slots, &mut armed)
+                    {
+                        return o;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if bound.is_some_and(|s| slots[s].is_none()) {
+                    if let Some((s, r)) = pending.next().await {
+                        slots[s] = Some(r);
+                    }
+                    continue;
+                }
+            }
+            let resp = bound
+                .and_then(|s| slots[s].as_ref())
+                .and_then(|r| r.as_deref());
+            if !rule.matches(c.name, c.qtype, c.client, c.sets, resp) {
+                i += 1;
+                continue;
+            }
+            if matches!(rule.action, DnsRuleAction::Continue) {
+                i += 1;
+                continue;
+            }
+            if !armed.is_empty() {
+                if let Some(o) = self.drain(c, &mut pending, &mut slots, &mut armed).await {
+                    return o;
+                }
+                continue;
+            }
+            match &rule.action {
+                DnsRuleAction::Evaluate { server, tag } => match self.servers_by_tag.get(server) {
+                    Some(&idx) => {
+                        let s = slots.len();
+                        slots.push(None);
+                        let (p, ecs, q) = (parsed.clone(), rule.client_subnet.clone(), c.query);
+                        pending.push(Box::pin(
+                            async move { (s, self.exchange(q, p, idx, ecs).await) },
+                        ));
+                        match tag {
+                            Some(t) => {
+                                named.insert(t.as_str(), s);
                             }
-                            chosen_ecs = rule.client_subnet.clone();
-                            break;
+                            None => anon = Some(s),
                         }
+                    }
+                    None if tag.is_none() => anon = None,
+                    None => {}
+                },
+                DnsRuleAction::Respond => {
+                    let slot = match &rule.match_response {
+                        Some(Some(_)) => bound,
+                        _ => anon,
+                    };
+                    if slot.is_some_and(|s| slots[s].is_none()) {
+                        if let Some((s, r)) = pending.next().await {
+                            slots[s] = Some(r);
+                        }
+                        continue;
+                    }
+                    let resp = slot
+                        .and_then(|s| slots[s].as_ref())
+                        .and_then(|r| r.as_deref());
+                    return resp.map_or(Outcome::NoReply, |r| Outcome::Reply(r.to_vec()));
+                }
+                _ => {
+                    if let Some(o) = self.terminal(rule, c, resp) {
+                        return o;
                     }
                 }
             }
-            (chosen.unwrap_or(self.final_idx), chosen_ecs)
-        } else {
-            (self.final_idx, None)
-        };
+            i += 1;
+        }
+    }
 
+    async fn exchange(
+        &self,
+        query: &[u8],
+        parsed: Option<(String, u16, usize)>,
+        server_idx: usize,
+        rule_ecs: Option<EdnsClientSubnet>,
+    ) -> Option<Vec<u8>> {
         let srv = self.servers.get(server_idx)?;
         let configured_ecs = rule_ecs
             .or_else(|| srv.client_subnet.clone())
@@ -5000,5 +5260,199 @@ mod tests {
         assert_eq!(rcode("big.example.org", Some("192.168.90.10")).await, 2);
         assert_eq!(rcode("example.org", Some("192.168.90.10")).await, 2);
         assert_eq!(rcode("x.lan", Some("10.7.3.3")).await, 5);
+    }
+
+    async fn upstream(
+        delay_ms: u64,
+        answer: impl Fn(&str) -> Option<[u8; 4]> + Send + Sync + 'static,
+    ) -> u16 {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = sock.local_addr().unwrap().port();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let pkt = buf[..n].to_vec();
+                let (sock, answer) = (Arc::clone(&sock), Arc::clone(&answer));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let Some((name, qtype, qend)) = parse_dns_question(&pkt) else {
+                        return;
+                    };
+                    let reply = match answer(&name) {
+                        Some(ip) => build_fakeip_response(&pkt, qend, qtype, &ip),
+                        None => build_empty_rcode_response(&pkt, qend, RCODE_NXDOMAIN),
+                    };
+                    let _ = sock.send_to(&reply, peer).await;
+                });
+            }
+        });
+        port
+    }
+
+    fn chain_server(ports: &[(&str, u16)], rules: serde_json::Value) -> Result<DnsServer> {
+        let servers: Vec<_> = ports
+            .iter()
+            .map(|(tag, port)| {
+                serde_json::json!({"type": "udp", "tag": tag, "server": "127.0.0.1", "server_port": port})
+            })
+            .collect();
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": servers,
+            "rules": rules,
+            "final": ports[0].0
+        }))
+        .unwrap();
+        DnsServer::from_config(&cfg, None, None)
+    }
+
+    async fn answer_of(srv: &DnsServer, name: &str) -> Option<(u8, Vec<u8>)> {
+        let q = make_query(7, name, QTYPE_A);
+        let r = tokio::time::timeout(Duration::from_secs(5), srv.handle_query(&q, None))
+            .await
+            .expect("query hung")?;
+        let rcode = r[3] & 0x0F;
+        let ancount = u16::from_be_bytes([r[6], r[7]]);
+        Some((
+            rcode,
+            if ancount > 0 {
+                r[r.len() - 4..].to_vec()
+            } else {
+                vec![]
+            },
+        ))
+    }
+
+    async fn dead_port() -> u16 {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.local_addr().unwrap().port()
+    }
+
+    fn antipoison_rules() -> serde_json::Value {
+        serde_json::json!([
+            {"action": "evaluate", "server": "direct", "tag": "awgm-dns-ap"},
+            {"match_response": "awgm-dns-ap", "ip_cidr": ["0.0.0.0/32", "10.10.34.34/32"],
+             "action": "route", "server": "proxy"},
+            {"match_response": "awgm-dns-ap", "action": "respond"},
+            {"action": "evaluate", "server": "proxy", "tag": "awgm-dns-apf"},
+            {"match_response": "awgm-dns-apf", "action": "respond"}
+        ])
+    }
+
+    #[tokio::test]
+    async fn antipoison_chain_reasks_the_proxy_only_for_poisoned_answers() {
+        let direct = upstream(0, |n| match n {
+            "bad.test" => Some([0, 0, 0, 0]),
+            "gone.test" => None,
+            _ => Some([1, 2, 3, 4]),
+        })
+        .await;
+        let proxy = upstream(0, |_| Some([5, 6, 7, 8])).await;
+        let srv =
+            chain_server(&[("direct", direct), ("proxy", proxy)], antipoison_rules()).unwrap();
+        assert_eq!(
+            answer_of(&srv, "good.test").await,
+            Some((0, vec![1, 2, 3, 4]))
+        );
+        assert_eq!(
+            answer_of(&srv, "bad.test").await,
+            Some((0, vec![5, 6, 7, 8]))
+        );
+        assert_eq!(answer_of(&srv, "gone.test").await, Some((3, vec![])));
+        let anon = chain_server(
+            &[("proxy", proxy), ("direct", direct)],
+            serde_json::json!([
+                {"server": "nope"},
+                {"action": "evaluate", "server": "direct"},
+                {"action": "respond"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            answer_of(&anon, "good.test").await,
+            Some((0, vec![1, 2, 3, 4]))
+        );
+
+        let srv = chain_server(
+            &[("direct", dead_port().await), ("proxy", proxy)],
+            antipoison_rules(),
+        )
+        .unwrap();
+        assert_eq!(
+            answer_of(&srv, "good.test").await,
+            Some((0, vec![5, 6, 7, 8]))
+        );
+    }
+
+    fn resilient_rules() -> serde_json::Value {
+        serde_json::json!([
+            {"action": "evaluate", "server": "direct", "tag": "awgm-dns-rd"},
+            {"action": "evaluate", "server": "proxy", "tag": "awgm-dns-rp"},
+            {"match_response": "awgm-dns-rd", "response_rcode": "NOERROR", "race": true, "action": "respond"},
+            {"match_response": "awgm-dns-rp", "response_rcode": "NOERROR", "race": true, "action": "respond"}
+        ])
+    }
+
+    #[tokio::test]
+    async fn resilient_chain_answers_with_the_first_good_response() {
+        let fast_ok = upstream(0, |_| Some([1, 1, 1, 1])).await;
+        let slow_ok = upstream(300, |_| Some([2, 2, 2, 2])).await;
+        let fast_nx = upstream(0, |_| None).await;
+
+        let srv = chain_server(
+            &[("direct", slow_ok), ("proxy", fast_ok)],
+            resilient_rules(),
+        )
+        .unwrap();
+        let t = Instant::now();
+        assert_eq!(answer_of(&srv, "a.test").await, Some((0, vec![1, 1, 1, 1])));
+        assert!(t.elapsed() < Duration::from_millis(250));
+
+        let srv = chain_server(
+            &[("direct", fast_ok), ("proxy", slow_ok)],
+            resilient_rules(),
+        )
+        .unwrap();
+        assert_eq!(answer_of(&srv, "a.test").await, Some((0, vec![1, 1, 1, 1])));
+
+        let srv = chain_server(
+            &[("direct", fast_nx), ("proxy", slow_ok)],
+            resilient_rules(),
+        )
+        .unwrap();
+        assert_eq!(answer_of(&srv, "a.test").await, Some((0, vec![2, 2, 2, 2])));
+
+        let mut rules = resilient_rules();
+        rules
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"action": "predefined", "rcode": "REFUSED"}));
+        let srv = chain_server(&[("direct", slow_ok), ("proxy", fast_nx)], rules).unwrap();
+        assert_eq!(answer_of(&srv, "a.test").await, Some((0, vec![2, 2, 2, 2])));
+
+        let srv = chain_server(
+            &[("direct", fast_nx), ("proxy", dead_port().await)],
+            resilient_rules(),
+        )
+        .unwrap();
+        assert_eq!(answer_of(&srv, "a.test").await, Some((3, vec![])));
+    }
+
+    #[test]
+    fn bad_chain_rules_fail_the_config() {
+        let err = |rule: serde_json::Value| {
+            chain_server(&[("direct", 1)], serde_json::json!([rule]))
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        assert!(
+            err(serde_json::json!({"race": true, "action": "respond"}))
+                .ends_with("`race` requires `match_response`")
+        );
+        assert!(err(serde_json::json!({"action": "evaluate"})).ends_with("missing server field"));
+        assert!(
+            err(serde_json::json!({"action": "nope"})).ends_with("unknown DNS rule action: nope")
+        );
     }
 }

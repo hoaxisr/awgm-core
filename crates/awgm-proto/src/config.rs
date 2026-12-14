@@ -410,6 +410,16 @@ pub struct DnsRuleConfig {
     #[serde(default)]
     pub client_subnet: Option<String>,
     #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub match_response: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ip_cidr: StringOrVec,
+    #[serde(default)]
+    pub response_rcode: Option<serde_json::Value>,
+    #[serde(default)]
+    pub race: bool,
+    #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
     pub rcode: Option<serde_json::Value>,

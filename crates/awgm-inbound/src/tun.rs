@@ -1329,14 +1329,16 @@ fn open_linux_tun(
         .collect();
     let actual_name = String::from_utf8_lossy(&actual_bytes).into_owned();
 
-    if !external_configuration {
-        let _ = configure_tun_interface(&actual_name, mtu, addrs);
-    }
+    let _ = if external_configuration {
+        configure_tun_interface(&actual_name, mtu, &[], false)
+    } else {
+        configure_tun_interface(&actual_name, mtu, addrs, true)
+    };
     Ok((fd, actual_name))
 }
 
 #[cfg(target_os = "linux")]
-fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<()> {
+fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String], txqlen: bool) -> Result<()> {
     let ctl = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if ctl < 0 {
         return Err(io::Error::last_os_error().into());
@@ -1357,7 +1359,7 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
     ifr.ifr_ifru.ifru_mtu = mtu as libc::c_int;
     unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) };
     ifr.ifr_ifru.ifru_metric = TUN_TXQLEN;
-    if unsafe { libc::ioctl(ctl, SIOCSIFTXQLEN as _, &ifr) } != 0 {
+    if txqlen && unsafe { libc::ioctl(ctl, SIOCSIFTXQLEN as _, &ifr) } != 0 {
         log::info!(
             "{name}: queue length left at the kernel default (asked {TUN_TXQLEN}: {})",
             io::Error::last_os_error()
@@ -1503,6 +1505,29 @@ fn write_fd_nonblock(fd: libc::c_int, buf: &[u8]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_configuration_brings_the_tun_up_with_its_mtu_and_no_address() {
+        if std::env::var_os("AWGM_TUN_TESTS").is_none() {
+            return;
+        }
+        let (fd, name) = open_linux_tun("awgmext0", 1400, &["192.0.2.1/30".into()], true).unwrap();
+        let ip = |args: &[&str]| {
+            let out = std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let link = ip(&["-o", "link", "show", "dev", &name]);
+        let addrs = ip(&["-4", "addr", "show", "dev", &name]);
+        unsafe { libc::close(fd) };
+        let flags = link.split(['<', '>']).nth(1).unwrap_or_default();
+        assert!(flags.split(',').any(|f| f == "UP"), "{link}");
+        assert!(link.contains(" mtu 1400 "), "{link}");
+        assert!(!addrs.contains("inet "), "{addrs}");
+    }
+
     use super::*;
 
     #[test]

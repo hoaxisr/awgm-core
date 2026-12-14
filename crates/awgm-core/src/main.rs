@@ -3,6 +3,7 @@ mod desync_cmd;
 #[cfg(feature = "desync")]
 mod desync_probe;
 mod netlink;
+mod remote_rule_set;
 #[cfg(feature = "scout")]
 mod scout_cmd;
 #[cfg(feature = "servers")]
@@ -995,6 +996,10 @@ async fn start_instance(cfg: Config) -> Result<()> {
 
     // Start background health probes for urltest/fallback groups after DNS resolver is wired
     bg_tasks.extend(outbounds.start_background_tasks());
+
+    if let Some(updater) = remote_rule_set::start(&cfg, router.rule_sets(), &outbounds).await? {
+        bg_tasks.push(updater);
+    }
 
     // Start Clash REST API if configured
     if let Some(exp) = &cfg.experimental

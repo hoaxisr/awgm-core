@@ -217,6 +217,31 @@ pub struct Config {
     pub route: Option<RouteConfig>,
     #[serde(default)]
     pub experimental: Option<ExperimentalConfig>,
+    #[serde(default)]
+    pub http_clients: Vec<HttpClientConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HttpClientConfig {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HttpClientRef {
+    Tag(String),
+    Inline(HttpClientConfig),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1434,6 +1459,8 @@ pub struct RouteConfig {
     pub default_mark: Option<u32>,
     #[serde(default)]
     pub default_domain_resolver: Option<DomainResolverField>,
+    #[serde(default)]
+    pub default_http_client: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1501,6 +1528,14 @@ pub struct RuleSetConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub rules: Vec<InlineRuleSetEntry>,
+    #[serde(default)]
+    pub update_interval: Option<String>,
+    #[serde(default)]
+    pub download_detour: Option<String>,
+    #[serde(default)]
+    pub http_client: Option<HttpClientRef>,
+    #[serde(default)]
+    pub initial_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1525,6 +1560,8 @@ pub struct InlineRuleSetEntry {
 pub struct ExperimentalConfig {
     #[serde(default)]
     pub clash_api: Option<ClashApiConfig>,
+    #[serde(default)]
+    pub cache_file: Option<CacheFileConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

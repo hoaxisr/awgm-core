@@ -28,6 +28,7 @@ uuid.workspace = true
 zeroize.workspace = true
 ipnet.workspace = true
 portable-atomic.workspace = true
+sha2.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
 tokio-rustls = { workspace = true, optional = true }

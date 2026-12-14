@@ -383,6 +383,87 @@ impl Doc {
     }
 }
 
+const UNMODELLED_EVERYWHERE: &[&str] = &[
+    "auth_user",
+    "clash_mode",
+    "default_interface_address",
+    "dns_search_domain",
+    "dns_server_address",
+    "geoip",
+    "geosite",
+    "interface_address",
+    "network_interface_address",
+    "network_is_constrained",
+    "network_is_expensive",
+    "network_type",
+    "package_name",
+    "package_name_regex",
+    "preferred_by",
+    "process_name",
+    "process_path",
+    "process_path_regex",
+    "rule_set_ipcidr_match_source",
+    "source_geoip",
+    "source_hostname",
+    "source_ip_is_private",
+    "source_mac_address",
+    "source_port",
+    "source_port_range",
+    "user",
+    "user_id",
+    "wifi_bssid",
+    "wifi_ssid",
+];
+
+const UNMODELLED_ROUTE: &[&str] = &["rule_set_ip_cidr_match_source"];
+
+const UNMODELLED_DNS: &[&str] = &[
+    "inbound",
+    "ip_accept_any",
+    "ip_is_private",
+    "ip_version",
+    "network",
+    "port",
+    "port_range",
+    "protocol",
+    "query_client_subnet",
+    "query_dnssec",
+    "rule_set_ip_cidr_accept_empty",
+];
+
+fn unmodelled_in(rules: Option<&Value>, path: &str, extra: &[&str], dns: bool) -> Option<String> {
+    rules?.as_array()?.iter().enumerate().find_map(|(i, rule)| {
+        let rule = rule.as_object()?;
+        rule.iter()
+            .find(|(k, v)| {
+                UNMODELLED_EVERYWHERE.contains(&k.as_str())
+                    || extra.contains(&k.as_str())
+                    || (dns
+                        && *k == "type"
+                        && v.as_str().is_some_and(|t| !t.is_empty() && t != "default"))
+            })
+            .map(|(k, _)| format!("{path}[{i}].{k}: not supported by this build"))
+            .or_else(|| unmodelled_in(rule.get("rules"), &format!("{path}[{i}].rules"), extra, dns))
+    })
+}
+
+pub fn unsupported_matcher(root: &Value) -> Option<String> {
+    unmodelled_in(
+        root.pointer("/route/rules"),
+        "route.rules",
+        UNMODELLED_ROUTE,
+        false,
+    )
+    .or_else(|| {
+        unmodelled_in(
+            root.pointer("/dns/rules"),
+            "dns.rules",
+            UNMODELLED_DNS,
+            true,
+        )
+    })
+}
+
 pub fn unknown_key(raw: &str) -> Option<String> {
     let mut doc: Doc = serde_json::from_str(raw).ok()?;
     doc.prune();
@@ -391,7 +472,38 @@ pub fn unknown_key(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::unknown_key;
+    use super::{unknown_key, unsupported_matcher};
+
+    #[test]
+    fn rule_matchers_this_build_lacks_fail_the_config() {
+        let check = |raw: &str| unsupported_matcher(&serde_json::from_str(raw).unwrap());
+        assert_eq!(
+            check(r#"{"route":{"rules":[{"domain":["a"],"outbound":"d"},{"source_port":[53],"outbound":"block"}]}}"#)
+                .as_deref(),
+            Some("route.rules[1].source_port: not supported by this build")
+        );
+        assert_eq!(
+            check(r#"{"route":{"rules":[{"type":"logical","mode":"and","rules":[{"domain":["a"]},{"process_name":["x"]}],"outbound":"d"}]}}"#)
+                .as_deref(),
+            Some("route.rules[0].rules[1].process_name: not supported by this build")
+        );
+        assert_eq!(
+            check(r#"{"dns":{"rules":[{"port":[53],"server":"s"}]}}"#).as_deref(),
+            Some("dns.rules[0].port: not supported by this build")
+        );
+        assert_eq!(
+            check(r#"{"dns":{"rules":[{"type":"logical","mode":"or","rules":[{"domain":["a"]}],"server":"s"}]}}"#)
+                .as_deref(),
+            Some("dns.rules[0].type: not supported by this build")
+        );
+        for ok in [
+            r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{"port":[53]}],"outbound":"d"}]}}"#,
+            r#"{"dns":{"rules":[{"type":"default","domain":["a"],"server":"s"},{"match_response":true,"response_answer":["a. IN A 1.1.1.1"],"action":"respond"}]}}"#,
+            r#"{"route":{"rule_set":[{"type":"inline","tag":"t","rules":[{"process_name":["x"]}]}]}}"#,
+        ] {
+            assert_eq!(check(ok), None, "{ok}");
+        }
+    }
 
     fn rejects(raw: &str, want: &str) {
         assert_eq!(unknown_key(raw).as_deref(), Some(want), "{raw}");

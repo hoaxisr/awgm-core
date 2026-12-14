@@ -352,6 +352,9 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         }
         let mut val = val;
         awgm_proto::keys::prune_empty(&mut val);
+        if let Some(e) = awgm_proto::keys::unsupported_matcher(&val) {
+            bail!("decode config at {}: {e}", path.display());
+        }
         let Value::Object(obj) = val else {
             bail!(
                 "config file '{}' must contain a JSON object",
@@ -1468,6 +1471,22 @@ mod tests {
         let want = format!(
             "decode config at {}: log.zz: json: unknown field \"zz\"",
             dir.join("10-b.json").display()
+        );
+        assert_eq!(err, want);
+    }
+
+    #[test]
+    fn unmodelled_rule_matchers_are_attributed_to_their_file() {
+        let (dir, err) = load_err(
+            "matcher",
+            &[(
+                "10-r.json",
+                r#"{"route":{"rules":[{"rule_set_ip_cidr_match_source":true,"outbound":"d"}]}}"#,
+            )],
+        );
+        let want = format!(
+            "decode config at {}: route.rules[0].rule_set_ip_cidr_match_source: not supported by this build",
+            dir.join("10-r.json").display()
         );
         assert_eq!(err, want);
     }

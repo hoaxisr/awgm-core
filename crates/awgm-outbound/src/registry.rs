@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 use awgm_proto::TargetAddr;
+use awgm_proto::cache_file::CacheFile;
 use awgm_proto::config::{Config, EndpointConfig, OutboundConfig};
 use awgm_proto::traits::{
     DomainResolver, EndpointSwapResult, EndpointSwapSpec, OutboundLookup, OutboundRef,
@@ -65,7 +66,10 @@ pub struct OutboundRegistry {
     history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>>,
     auto_groups: Vec<Arc<AutoGroupOutbound>>,
     domain_resolver: DomainResolverSlot,
+    cache: Option<Arc<CacheFile>>,
 }
+
+const SELECTED_BUCKET: &str = "selected";
 
 impl Drop for OutboundRegistry {
     fn drop(&mut self) {
@@ -95,6 +99,7 @@ impl OutboundRegistry {
             history: Arc::new(RwLock::new(HashMap::new())),
             auto_groups: Vec::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
+            cache: None,
         })
     }
 
@@ -274,12 +279,28 @@ impl OutboundRegistry {
             }
         }
 
+        let cache = CacheFile::from_config(cfg).map(Arc::new);
+        if let Some(cache) = &cache {
+            for ob in cfg
+                .outbounds
+                .iter()
+                .filter(|o| o.outbound_type == "selector")
+            {
+                if let Some(member) = cache.get(SELECTED_BUCKET, &ob.tag)
+                    && let Ok(member) = String::from_utf8(member)
+                    && let Some(grp) = map.read().unwrap_or_else(|e| e.into_inner()).get(&ob.tag)
+                {
+                    let _ = grp.select(&member);
+                }
+            }
+        }
         Ok(Arc::new(Self {
             map,
             order,
             history,
             auto_groups,
             domain_resolver,
+            cache,
         }))
     }
 
@@ -351,7 +372,19 @@ impl OutboundRegistry {
         let ob = self
             .get(group_tag)
             .ok_or_else(|| anyhow::anyhow!("proxy '{group_tag}' not found"))?;
-        ob.select(member)
+        let before = ob.selected();
+        ob.select(member)?;
+        if let Some(cache) = &self.cache
+            && before.as_deref() != Some(member)
+            && let Err(e) = cache.put(SELECTED_BUCKET, group_tag, member.as_bytes())
+        {
+            log::error!("store selected: {e}");
+        }
+        Ok(())
+    }
+
+    pub fn cache_file(&self) -> Option<Arc<CacheFile>> {
+        self.cache.clone()
     }
 
     /// Hot-swaps the upstream endpoint on a running tunnel outbound (`wireguard`, `awg`, `masque`)
@@ -1053,6 +1086,42 @@ mod tests {
             .await,
             Ok(())
         );
+    }
+
+    #[test]
+    fn selector_choice_survives_a_rebuild_through_the_cache_file() {
+        let dir = std::env::temp_dir().join(format!("awgm-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let cfg = |cache: bool| -> Config {
+            serde_json::from_str(&format!(
+                r#"{{"outbounds":[
+                    {{"type":"direct","tag":"a"}},{{"type":"direct","tag":"b"}},
+                    {{"type":"selector","tag":"sel","outbounds":["a","b"],"default":"a"}}
+                ],"experimental":{{"cache_file":{{"enabled":{cache},"path":"{}"}}}}}}"#,
+                path.display()
+            ))
+            .unwrap()
+        };
+        let selected = |reg: &OutboundRegistry| reg.get("sel").unwrap().selected();
+        let reg = OutboundRegistry::from_config(&cfg(true)).unwrap();
+        assert_eq!(selected(&reg).as_deref(), Some("a"));
+        reg.select("sel", "b").unwrap();
+        drop(reg);
+        let reg = OutboundRegistry::from_config(&cfg(true)).unwrap();
+        assert_eq!(selected(&reg).as_deref(), Some("b"));
+        drop(reg);
+        let reg = OutboundRegistry::from_config(&cfg(false)).unwrap();
+        assert_eq!(selected(&reg).as_deref(), Some("a"));
+        reg.select("sel", "b").unwrap();
+        drop(reg);
+        awgm_proto::cache_file::CacheFile::new(&path)
+            .put("selected", "sel", b"gone")
+            .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg(true)).unwrap();
+        assert_eq!(selected(&reg).as_deref(), Some("a"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

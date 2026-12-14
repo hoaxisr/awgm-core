@@ -277,19 +277,7 @@ pub async fn start(
     if list.is_empty() {
         return Ok(None);
     }
-    let cache = cfg
-        .experimental
-        .as_ref()
-        .and_then(|e| e.cache_file.as_ref())
-        .filter(|c| c.enabled)
-        .map(|c| {
-            Arc::new(CacheFile::new(
-                c.path
-                    .clone()
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "cache.db".into()),
-            ))
-        });
+    let cache = outbounds.cache_file();
     let gate = Arc::new(tokio::sync::Semaphore::new(START_CONCURRENCY));
     let mut starting = tokio::task::JoinSet::new();
     for mut r in list {

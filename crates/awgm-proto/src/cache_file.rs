@@ -19,6 +19,18 @@ impl CacheFile {
         }
     }
 
+    pub fn from_config(cfg: &crate::config::Config) -> Option<Self> {
+        let c = cfg.experimental.as_ref()?.cache_file.as_ref()?;
+        c.enabled.then(|| {
+            Self::new(
+                c.path
+                    .clone()
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "cache.db".into()),
+            )
+        })
+    }
+
     pub fn get(&self, bucket: &str, key: &str) -> Option<Vec<u8>> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.load()

@@ -67,6 +67,12 @@ pub struct OutboundRegistry {
     domain_resolver: DomainResolverSlot,
 }
 
+impl Drop for OutboundRegistry {
+    fn drop(&mut self) {
+        self.map.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 impl OutboundLookup for OutboundRegistry {
     fn get_outbound(&self, tag: &str) -> Option<OutboundRef> {
         self.get(tag)
@@ -93,6 +99,13 @@ impl OutboundRegistry {
     }
 
     pub fn from_config(cfg: &Config) -> Result<Arc<Self>> {
+        let map: Arc<RwLock<HashMap<String, OutboundRef>>> = Arc::new(RwLock::new(HashMap::new()));
+        Self::build(cfg, Arc::clone(&map)).inspect_err(|_| {
+            map.write().unwrap_or_else(|e| e.into_inner()).clear();
+        })
+    }
+
+    fn build(cfg: &Config, map: Arc<RwLock<HashMap<String, OutboundRef>>>) -> Result<Arc<Self>> {
         let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
         let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
         let default_resolver_ref = cfg
@@ -106,7 +119,6 @@ impl OutboundRegistry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let map: Arc<RwLock<HashMap<String, OutboundRef>>> = Arc::new(RwLock::new(HashMap::new()));
         let history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let domain_resolver: DomainResolverSlot = Arc::new(RwLock::new(None));
@@ -1041,6 +1053,25 @@ mod tests {
             .await,
             Ok(())
         );
+    }
+
+    #[test]
+    fn dropping_the_registry_frees_grouped_and_detoured_outbounds() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"outbounds":[
+                {"type":"direct","tag":"leaf"},
+                {"type":"direct","tag":"hop","detour":"leaf"},
+                {"type":"selector","tag":"sel","outbounds":["leaf","hop"]},
+                {"type":"urltest","tag":"auto","outbounds":["leaf"]}
+            ]}"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let weak: Vec<_> = ["leaf", "hop", "sel", "auto"]
+            .map(|t| Arc::downgrade(&reg.get(t).unwrap()))
+            .into();
+        drop(reg);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
     }
 
     #[tokio::test]

@@ -111,4 +111,8 @@ AWGM_PROFILE=lite ./scripts/build-keenetic.sh all
 
 ## Лицензия
 
-[MIT](LICENSE)
+[GPL-3.0-or-later](LICENSE).
+
+Код первого превью распространялся под MIT, его уведомление сохранено в
+[LICENSE-MIT](LICENSE-MIT). `vendor/quinn-proto` остаётся под своей лицензией
+(MIT OR Apache-2.0).

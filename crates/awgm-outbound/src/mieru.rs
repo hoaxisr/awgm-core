@@ -1025,8 +1025,30 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
             self.cipher.encrypt(payload, &mut wire)?;
         }
         wire.extend_from_slice(&pad);
-        self.tx.write_all(&wire).await?;
-        self.tx.flush().await?;
+        self.write_fragmented(&wire).await
+    }
+
+    async fn write_fragmented(&mut self, wire: &[u8]) -> Result<()> {
+        let p = &self.shape.pattern;
+        if !p.frag_enable.unwrap_or(false) {
+            self.tx.write_all(wire).await?;
+            self.tx.flush().await?;
+            return Ok(());
+        }
+        let sleep = p.frag_sleep_ms.unwrap_or(0).max(0) as usize;
+        let min = (wire.len() as f64).sqrt() as usize + 1;
+        let max = min.max(wire.len() / 2);
+        let mut rest = wire;
+        while !rest.is_empty() {
+            let n = (crate::mieru_tp::uniform(max - min + 1) + min).min(rest.len());
+            self.tx.write_all(&rest[..n]).await?;
+            self.tx.flush().await?;
+            if sleep > 0 {
+                let ms = crate::mieru_tp::uniform(sleep + 1) as u64;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            rest = &rest[n..];
+        }
         Ok(())
     }
 
@@ -3228,6 +3250,67 @@ mod tests {
                 shaped.push(printable(&buf));
             }
             assert_eq!(shaped, vec![true, all, all]);
+        }
+    }
+
+    struct Chunks(Vec<usize>);
+
+    impl AsyncWrite for Chunks {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(b.len());
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_segments_are_split_when_tcp_fragment_is_on() {
+        let sm = SessionMeta {
+            protocol: PROTO_OPEN_SESSION_REQ,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            status_code: 0,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        let write = |enable| async move {
+            let shape = Arc::new(crate::mieru_tp::Shape::new(
+                crate::mieru_tp::Pattern {
+                    frag_enable: Some(enable),
+                    pad_end: Some(0),
+                    ..Default::default()
+                },
+                "alice",
+            ));
+            let mut w = TcpUnderlayWriter {
+                tx: Chunks(Vec::new()),
+                cipher: MieruCipher::new([7; 32], "alice".into(), true),
+                shape,
+            };
+            w.write_session_seg(sm, &[9; 900]).await.unwrap();
+            w.tx.0
+        };
+        let total = MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN + 900 + MIERU_TAG_LEN;
+        assert_eq!(write(false).await, vec![total]);
+        let min = (total as f64).sqrt() as usize + 1;
+        for _ in 0..20 {
+            let c = write(true).await;
+            assert_eq!(c.iter().sum::<usize>(), total);
+            assert!(c.len() >= 2, "{c:?}");
+            assert!(
+                c[..c.len() - 1].iter().all(|&n| n >= min && n <= total / 2),
+                "{c:?}"
+            );
         }
     }
 

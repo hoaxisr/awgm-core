@@ -19,6 +19,7 @@ use awgm_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config
 use awgm_proto::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr};
 use awgm_proto::{BoxFuture, DomainResolver, OutboundLookup, ProxyStream, TargetAddr};
 
+use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{RuleSetMap, RuleSets, matches_suffix_set, normalize_host, normalize_suffix};
 
@@ -603,7 +604,10 @@ struct CompiledDnsRule {
     domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
+    domain_regexes: Vec<regex_lite::Regex>,
+    source_ip_cidrs: Vec<ipnet::IpNet>,
     rule_sets: Vec<String>,
+    match_source: bool,
     query_types: HashSet<u16>,
     has_outbound_cond: bool,
     invert: bool,
@@ -671,7 +675,20 @@ impl CompiledDnsRule {
             domains,
             domain_suffixes,
             domain_keywords,
+            domain_regexes: r
+                .domain_regex
+                .0
+                .iter()
+                .map(|p| crate::ruleset::compile_domain_regex(p))
+                .collect::<Result<_>>()?,
+            source_ip_cidrs: r
+                .source_ip_cidr
+                .0
+                .iter()
+                .map(|c| crate::ruleset::parse_ip_or_cidr(c))
+                .collect::<Result<_>>()?,
             rule_sets: r.rule_set.0.clone(),
+            match_source: r.rule_set_ip_cidr_match_source,
             query_types,
             has_outbound_cond: !r.outbound.0.is_empty(),
             invert: r.invert,
@@ -680,7 +697,13 @@ impl CompiledDnsRule {
         })
     }
 
-    fn matches(&self, qname: &str, qtype: u16, rule_sets: &RuleSetMap) -> bool {
+    fn matches(
+        &self,
+        qname: &str,
+        qtype: u16,
+        client: Option<IpAddr>,
+        rule_sets: &RuleSetMap,
+    ) -> bool {
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
         // outbound address resolution, never regular client DNS queries.
         if self.has_outbound_cond {
@@ -689,7 +712,8 @@ impl CompiledDnsRule {
         let mut matched = true;
         let has_domain_cond = !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
-            || !self.domain_keywords.is_empty();
+            || !self.domain_keywords.is_empty()
+            || !self.domain_regexes.is_empty();
         if has_domain_cond {
             let d_ok = self.domains.contains(qname)
                 || (!self.domain_suffixes.is_empty()
@@ -697,10 +721,17 @@ impl CompiledDnsRule {
                 || self
                     .domain_keywords
                     .iter()
-                    .any(|kw| qname.contains(kw.as_str()));
+                    .any(|kw| qname.contains(kw.as_str()))
+                || self.domain_regexes.iter().any(|re| re.is_match(qname));
             if !d_ok {
                 matched = false;
             }
+        }
+        if matched
+            && !self.source_ip_cidrs.is_empty()
+            && !client.is_some_and(|ip| self.source_ip_cidrs.iter().any(|n| n.contains(&ip)))
+        {
+            matched = false;
         }
         if matched && !self.query_types.is_empty() && !self.query_types.contains(&qtype) {
             matched = false;
@@ -709,7 +740,10 @@ impl CompiledDnsRule {
             let rs_ok = self.rule_sets.iter().any(|tag| {
                 rule_sets
                     .get(tag)
-                    .map(|rs| rs.matches(Some(qname), None, 0))
+                    .map(|rs| {
+                        let ip = if self.match_source { client } else { None };
+                        rs.matches(Some(qname), ip, 0)
+                    })
                     .unwrap_or(false)
             });
             if !rs_ok {
@@ -855,6 +889,8 @@ impl DnsServer {
             let has_other_predicates = !r.domain.0.is_empty()
                 || !r.domain_suffix.0.is_empty()
                 || !r.domain_keyword.0.is_empty()
+                || !r.domain_regex.0.is_empty()
+                || !r.source_ip_cidr.0.is_empty()
                 || !r.rule_set.0.is_empty()
                 || !r.query_type.0.is_empty();
             if outbound_any_server_idx.is_none()
@@ -1006,14 +1042,15 @@ impl DnsServer {
             let this = Arc::clone(&self);
             let s = Arc::clone(&sock);
             tokio::spawn(async move {
-                if let Some(reply) = this.handle_query(&packet).await {
+                if let Some(reply) = this.handle_query(&packet, Some(peer.ip())).await {
                     let _ = s.send_to(&reply, peer).await;
                 }
             });
         }
     }
 
-    pub async fn handle_query(&self, query: &[u8]) -> Option<Vec<u8>> {
+    pub async fn handle_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
+        let client = client.map(unwrap_v4_mapped);
         if query.len() < 12 {
             return None;
         }
@@ -1040,7 +1077,7 @@ impl DnsServer {
             let mut chosen_ecs: Option<EdnsClientSubnet> = None;
             let sets = self.rule_sets.snapshot();
             for rule in &self.rules {
-                if rule.matches(&norm_name, qtype, &sets) {
+                if rule.matches(&norm_name, qtype, client, &sets) {
                     match &rule.action {
                         DnsRuleAction::Reject(rcode) => {
                             return Some(build_empty_rcode_response(query, qend, *rcode));
@@ -3742,6 +3779,7 @@ fn build_fakeip_response(query: &[u8], qend: usize, qtype: u16, rdata: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ruleset::RuleSetData;
     use awgm_proto::config::{
         DnsRuleConfig, DnsServerConfig, FakeIpConfig, QueryTypeOrVec, StringOrVec,
     };
@@ -3880,7 +3918,7 @@ mod tests {
 
         // 1. `.ru` query routes to local UDP server, NOT FakeIP!
         let q1 = make_query(0x1111, "ya.ru", QTYPE_A);
-        let r1 = srv.handle_query(&q1).await.unwrap();
+        let r1 = srv.handle_query(&q1, None).await.unwrap();
         assert_eq!(&r1[0..2], &[0x11, 0x11]);
         assert_eq!(&r1[r1.len() - 4..], &[93, 184, 216, 34]);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
@@ -3889,7 +3927,7 @@ mod tests {
         // and preserves the query's Question section byte-for-byte
         let q2 = make_query(0x2222, "Ya.Ru", QTYPE_A);
         let (_, _, q2_end) = parse_dns_question(&q2).unwrap();
-        let r2 = srv.handle_query(&q2).await.unwrap();
+        let r2 = srv.handle_query(&q2, None).await.unwrap();
         assert_eq!(&r2[0..2], &[0x22, 0x22]);
         assert_eq!(&r2[12..q2_end], &q2[12..q2_end]);
         assert_eq!(&r2[r2.len() - 4..], &[93, 184, 216, 34]);
@@ -3897,12 +3935,12 @@ mod tests {
 
         // 3. `ads.blocked` rejected with REFUSED (RCODE=5)
         let q3 = make_query(0x3333, "ads.blocked", QTYPE_A);
-        let r3 = srv.handle_query(&q3).await.unwrap();
+        let r3 = srv.handle_query(&q3, None).await.unwrap();
         assert_eq!(r3[3] & 0x0F, RCODE_REFUSED);
 
         // 4. `google.com` A query routes to FakeIP (198.18.x.x)
         let q4 = make_query(0x4444, "google.com", QTYPE_A);
-        let r4 = srv.handle_query(&q4).await.unwrap();
+        let r4 = srv.handle_query(&q4, None).await.unwrap();
         assert_eq!(r4[r4.len() - 4], 198);
         assert!(r4[r4.len() - 3] == 18 || r4[r4.len() - 3] == 19);
 
@@ -4472,7 +4510,7 @@ mod tests {
 
         let q = make_query(0x4242, "app.test", QTYPE_A);
         let reply = srv
-            .handle_query(&q)
+            .handle_query(&q, None)
             .await
             .expect("non-cyclic detoured chain should succeed");
         assert_eq!(
@@ -4531,7 +4569,7 @@ mod tests {
             .unwrap(),
         );
         let _ = cyc_slot.set(Arc::clone(&cyc_srv));
-        assert!(cyc_srv.handle_query(&q).await.is_none());
+        assert!(cyc_srv.handle_query(&q, None).await.is_none());
 
         // 3. Self-loop filter excludes listener loopback / unspecified port-53 aliases
         assert!(is_self_dns_resolver(
@@ -4839,19 +4877,19 @@ mod tests {
         .unwrap();
         let q = make_query(0x1234, "host.lan", QTYPE_A);
         assert_eq!(
-            srv.handle_query(&q).await.unwrap(),
+            srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 0, &[("host.lan", QTYPE_A, &[10, 0, 0, 7])])
         );
         let q = make_query(0x1235, "host.lan", QTYPE_AAAA);
         assert_eq!(
-            srv.handle_query(&q).await.unwrap(),
+            srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 0, &[])
         );
         let q = make_query(0x1236, "Mixed.example.com", QTYPE_A);
         let mut v6 = [0u8; 16];
         v6[15] = 1;
         assert_eq!(
-            srv.handle_query(&q).await.unwrap(),
+            srv.handle_query(&q, None).await.unwrap(),
             expect_reply(
                 &q,
                 0,
@@ -4863,12 +4901,12 @@ mod tests {
         );
         let q = make_query(0x1237, "gone.lan", QTYPE_A);
         assert_eq!(
-            srv.handle_query(&q).await.unwrap(),
+            srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 3, &[])
         );
         let q = make_query(0x1238, "fail.lan", QTYPE_A);
         assert_eq!(
-            srv.handle_query(&q).await.unwrap(),
+            srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 2, &[])
         );
     }
@@ -4881,12 +4919,12 @@ mod tests {
         ]))
         .unwrap();
         assert!(
-            srv.handle_query(&make_query(1, "quiet.lan", QTYPE_A))
+            srv.handle_query(&make_query(1, "quiet.lan", QTYPE_A), None)
                 .await
                 .is_none()
         );
         let r = srv
-            .handle_query(&make_query(2, "loud.lan", QTYPE_A))
+            .handle_query(&make_query(2, "loud.lan", QTYPE_A), None)
             .await
             .unwrap();
         assert_eq!(r[3] & 0x0F, RCODE_REFUSED);
@@ -4916,5 +4954,51 @@ mod tests {
             err(serde_json::json!({"action": "predefined", "rcode": "BOGUS"}))
                 .ends_with("unknown rcode: BOGUS")
         );
+    }
+
+    #[tokio::test]
+    async fn dns_rules_match_client_address_and_domain_regex() {
+        let lan = RuleSetData::from_bytes(
+            "lan",
+            "source",
+            br#"{"version":2,"rules":[{"ip_cidr":["10.7.0.0/16"]}]}"#,
+        )
+        .unwrap();
+        let sets = Arc::new(RuleSets::new(HashMap::from([(
+            "lan".to_string(),
+            Arc::new(lan),
+        )])));
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "up", "server": "127.0.0.1", "server_port": 1}],
+            "rules": [
+                {"source_ip_cidr": ["192.168.50.0/24"], "action": "predefined", "rcode": 3},
+                {"domain_regex": ["^ads\\."], "action": "predefined", "rcode": 4},
+                {"domain_regex": ["^Big\\."], "action": "predefined", "rcode": 4},
+                {"rule_set": ["lan"], "action": "predefined", "rcode": 1},
+                {"rule_set": ["lan"], "rule_set_ip_cidr_match_source": true,
+                 "action": "predefined", "rcode": 5},
+                {"action": "predefined", "rcode": 2}
+            ]
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config_with_deps(&cfg, None, None, sets, None).unwrap();
+        let rcode = |name: &'static str, client: Option<&'static str>| {
+            let srv = &srv;
+            async move {
+                let q = make_query(9, name, QTYPE_A);
+                srv.handle_query(&q, client.map(|c| c.parse().unwrap()))
+                    .await
+                    .unwrap()[3]
+                    & 0x0F
+            }
+        };
+        assert_eq!(rcode("x.lan", Some("192.168.50.7")).await, 3);
+        assert_eq!(rcode("x.lan", Some("::ffff:192.168.50.7")).await, 3);
+        assert_eq!(rcode("x.lan", Some("192.168.90.10")).await, 2);
+        assert_eq!(rcode("x.lan", None).await, 2);
+        assert_eq!(rcode("ads.example.org", Some("192.168.90.10")).await, 4);
+        assert_eq!(rcode("big.example.org", Some("192.168.90.10")).await, 2);
+        assert_eq!(rcode("example.org", Some("192.168.90.10")).await, 2);
+        assert_eq!(rcode("x.lan", Some("10.7.3.3")).await, 5);
     }
 }

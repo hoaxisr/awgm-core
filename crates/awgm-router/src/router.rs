@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
-use regex_lite::{Regex, RegexBuilder};
+use regex_lite::Regex;
 use serde::Serialize;
 
 use awgm_proto::config::{Config, RouteConfig, RouteRuleConfig};
@@ -323,14 +323,12 @@ impl CompiledRule {
                 .map(|k| k.trim().to_ascii_lowercase())
                 .filter(|k| !k.is_empty())
                 .collect();
-            let mut domain_regexes = Vec::with_capacity(r.domain_regex.0.len());
-            for pat in &r.domain_regex.0 {
-                let re = RegexBuilder::new(pat)
-                    .case_insensitive(true)
-                    .build()
-                    .with_context(|| format!("invalid route domain_regex '{pat}'"))?;
-                domain_regexes.push(re);
-            }
+            let domain_regexes = r
+                .domain_regex
+                .0
+                .iter()
+                .map(|p| crate::ruleset::compile_domain_regex(p))
+                .collect::<Result<Vec<_>>>()?;
 
             let mut ip_cidrs = Vec::new();
             for c in &r.ip_cidr.0 {

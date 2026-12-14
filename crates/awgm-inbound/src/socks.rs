@@ -245,7 +245,7 @@ async fn handle_socks5_udp_associate(
                         let reply_target = target.clone();
                         let sock_tx = Arc::clone(&udp_sock);
                         tokio::spawn(async move {
-                            if let Some(reply) = dns.handle_query(&query).await {
+                            if let Some(reply) = dns.handle_query(&query, Some(peer.ip())).await {
                                 let mut frame = Vec::with_capacity(32 + reply.len());
                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
                                 if reply_target.encode_socks5(&mut frame).is_ok() {

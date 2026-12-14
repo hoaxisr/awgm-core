@@ -264,7 +264,7 @@ async fn run_tproxy_udp(
                         }
                     };
                     last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                    if let Some(reply) = dns.handle_query(&pkt).await
+                    if let Some(reply) = dns.handle_query(&pkt, Some(peer.ip())).await
                         && reply_sock.send(&reply).await.is_err()
                     {
                         break;

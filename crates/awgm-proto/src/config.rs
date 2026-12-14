@@ -390,7 +390,13 @@ pub struct DnsRuleConfig {
     #[serde(default)]
     pub domain_keyword: StringOrVec,
     #[serde(default)]
+    pub domain_regex: StringOrVec,
+    #[serde(default)]
+    pub source_ip_cidr: StringOrVec,
+    #[serde(default)]
     pub rule_set: StringOrVec,
+    #[serde(default)]
+    pub rule_set_ip_cidr_match_source: bool,
     #[serde(default)]
     pub query_type: QueryTypeOrVec,
     #[serde(default)]

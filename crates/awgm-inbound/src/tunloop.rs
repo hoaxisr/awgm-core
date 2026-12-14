@@ -703,7 +703,7 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
         Ok(Planned::Ready(TcpPlan::Dns(dns))) => {
             let (ours, theirs) = tokio::io::duplex(UP_CAP);
             tokio::spawn(async move {
-                let _ = handle_hijacked_tcp_dns(theirs, Vec::new(), &dns).await;
+                let _ = handle_hijacked_tcp_dns(theirs, Vec::new(), &dns, peer.ip()).await;
             });
             Dial::Go(Conn::Dialing(Box::pin(async move {
                 Ok(Box::new(ours) as ProxyStream)

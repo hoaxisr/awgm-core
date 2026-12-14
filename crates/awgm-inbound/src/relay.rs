@@ -345,7 +345,7 @@ where
     };
     match plan {
         TcpPlan::Reject => Ok(()),
-        TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns).await,
+        TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns, peer_addr.ip()).await,
         TcpPlan::Dial(dial) => {
             relay_tcp_inner(
                 rt,
@@ -711,6 +711,7 @@ pub(crate) async fn handle_hijacked_tcp_dns<S>(
     mut client: S,
     mut buf: Vec<u8>,
     dns: &DnsServer,
+    client_ip: IpAddr,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -727,7 +728,7 @@ where
             }
             let query = buf[2..2 + msg_len].to_vec();
             buf.drain(..2 + msg_len);
-            if let Some(reply) = dns.handle_query(&query).await
+            if let Some(reply) = dns.handle_query(&query, Some(client_ip)).await
                 && reply.len() <= u16::MAX as usize
             {
                 let mut frame = Vec::with_capacity(2 + reply.len());

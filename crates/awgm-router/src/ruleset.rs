@@ -1407,6 +1407,10 @@ pub fn matches_strict_subdomain_set(suffixes: &HashSet<String>, domain: &str) ->
     false
 }
 
+pub fn compile_domain_regex(pat: &str) -> Result<regex_lite::Regex> {
+    regex_lite::Regex::new(pat).with_context(|| format!("invalid domain_regex '{pat}'"))
+}
+
 pub fn parse_ip_or_cidr(s: &str) -> Result<IpNet> {
     let trimmed = s.trim();
     if let Ok(net) = trimmed.parse::<IpNet>() {

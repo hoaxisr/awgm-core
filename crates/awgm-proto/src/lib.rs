@@ -1,5 +1,6 @@
 pub mod addr;
 pub mod bytes;
+pub mod cache_file;
 pub mod config;
 pub mod duration;
 pub mod finalmask;

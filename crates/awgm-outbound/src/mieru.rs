@@ -239,17 +239,11 @@ impl MieruOutbound {
         }
         let hashed_password = hash_password(password.as_bytes(), username.as_bytes());
 
-        let max_sessions_per_underlay = match cfg
-            .multiplexing
-            .as_deref()
-            .unwrap_or("MULTIPLEXING_LOW")
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "MULTIPLEXING_OFF" | "OFF" | "NONE" => 1,
-            "MULTIPLEXING_MIDDLE" | "MIDDLE" | "MEDIUM" => 32,
-            "MULTIPLEXING_HIGH" | "HIGH" => 64,
-            _ => 16, // MULTIPLEXING_LOW / DEFAULT
+        let max_sessions_per_underlay = match cfg.multiplexing.as_deref() {
+            Some("MULTIPLEXING_OFF") => 1,
+            Some("MULTIPLEXING_MIDDLE") => 32,
+            Some("MULTIPLEXING_HIGH") => 64,
+            _ => 16,
         };
 
         let mut pattern = crate::mieru_tp::Pattern::default();

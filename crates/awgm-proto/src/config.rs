@@ -2250,6 +2250,18 @@ impl OutboundConfig {
                 if ob.password.as_deref().unwrap_or("").is_empty() {
                     bail!("mieru outbound '{}' missing password", ob.tag);
                 }
+                if let Some(level) = ob.multiplexing.as_deref().filter(|l| !l.is_empty())
+                    && !matches!(
+                        level,
+                        "MULTIPLEXING_DEFAULT"
+                            | "MULTIPLEXING_OFF"
+                            | "MULTIPLEXING_LOW"
+                            | "MULTIPLEXING_MIDDLE"
+                            | "MULTIPLEXING_HIGH"
+                    )
+                {
+                    bail!("invalid multiplexing level: {level}");
+                }
                 if let Some(tf) = &ob.transport {
                     let tname = tf.as_name().ok_or_else(|| {
                         anyhow::anyhow!(
@@ -2945,6 +2957,32 @@ mod tests {
         }"#;
         let err = Config::from_json_str(raw).unwrap_err().to_string();
         assert!(err.contains("cycle"), "expected cycle error, got: {err}");
+    }
+
+    #[test]
+    fn mieru_multiplexing_accepts_only_the_reference_levels() {
+        let cfg = |level: &str| {
+            Config::from_json_str(&format!(
+                r#"{{"outbounds":[{{"type":"mieru","tag":"m","server":"a","server_port":1,"transport":"TCP","username":"u","password":"p","multiplexing":"{level}"}}]}}"#
+            ))
+        };
+        for ok in [
+            "",
+            "MULTIPLEXING_DEFAULT",
+            "MULTIPLEXING_OFF",
+            "MULTIPLEXING_LOW",
+            "MULTIPLEXING_MIDDLE",
+            "MULTIPLEXING_HIGH",
+        ] {
+            assert!(cfg(ok).is_ok(), "{ok}");
+        }
+        for bad in ["HIGH", "medium", "OFF", "multiplexing_high"] {
+            let err = format!("{:#}", cfg(bad).unwrap_err());
+            assert!(
+                err.contains(&format!("invalid multiplexing level: {bad}")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

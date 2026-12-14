@@ -630,6 +630,8 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub multiplexing: Option<String>,
     #[serde(default)]
+    pub traffic_pattern: Option<String>,
+    #[serde(default)]
     pub mtu: Option<u32>,
 
     // VLESS / VMess / TUIC

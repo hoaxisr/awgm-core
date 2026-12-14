@@ -251,6 +251,17 @@ impl MieruOutbound {
             _ => 16, // MULTIPLEXING_LOW / DEFAULT
         };
 
+        if let Some(tp) = cfg.traffic_pattern.as_deref().filter(|s| !s.is_empty()) {
+            let p = crate::mieru_tp::decode(tp).map_err(|e| {
+                anyhow::anyhow!(
+                    "mieru '{}': failed to decode traffic pattern {tp:?}: {e}",
+                    cfg.tag
+                )
+            })?;
+            crate::mieru_tp::validate(&p).map_err(|e| {
+                anyhow::anyhow!("mieru '{}': invalid traffic pattern {tp:?}: {e}", cfg.tag)
+            })?;
+        }
         let mtu = cfg.mtu.unwrap_or(1400).clamp(576, 1500) as usize;
         let mut init_sid = [0u8; 4];
         let _ = random_bytes(&mut init_sid);
@@ -3824,6 +3835,25 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn mieru_traffic_pattern_is_decoded_and_validated_like_the_reference() {
+        let build = |tp: &str| {
+            let v = serde_json::json!({"type": "mieru", "tag": "m", "server": "203.0.113.10", "server_port": 443, "transport": "TCP", "username": "u", "password": "p", "traffic_pattern": tp});
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            MieruOutbound::from_config(&cfg, DialOptions::default()).map(|_| ())
+        };
+        build("").unwrap();
+        build("CAE=").unwrap();
+        assert_eq!(
+            build("GgIQZQ==").unwrap_err().to_string(),
+            "mieru 'm': invalid traffic pattern \"GgIQZQ==\": TCPFragment maxSleepMs 101 exceeds maximum value 100"
+        );
+        assert_eq!(
+            build("CgE=").unwrap_err().to_string(),
+            "mieru 'm': failed to decode traffic pattern \"CgE=\": proto.Unmarshal() failed: proto: cannot parse invalid wire-format data"
+        );
     }
 
     #[test]

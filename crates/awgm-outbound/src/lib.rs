@@ -15,6 +15,7 @@ pub mod hysteria2;
 pub mod ip_stack;
 pub mod masque;
 pub mod mieru;
+pub mod mieru_tp;
 pub mod multiplex;
 pub mod naive;
 pub mod registry;

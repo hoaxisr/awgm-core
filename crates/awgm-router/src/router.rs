@@ -632,6 +632,22 @@ impl Router {
             rule_sets.insert(rs_cfg.tag.clone(), Arc::new(data));
         }
 
+        fn missing_set<'a>(
+            r: &'a RouteRuleConfig,
+            sets: &HashMap<String, Arc<RuleSetData>>,
+        ) -> Option<&'a str> {
+            r.rule_set
+                .0
+                .iter()
+                .find(|t| !sets.contains_key(*t))
+                .map(String::as_str)
+                .or_else(|| r.rules.iter().find_map(|c| missing_set(c, sets)))
+        }
+        for (i, r) in route_cfg.rules.iter().enumerate() {
+            if let Some(tag) = missing_set(r, &rule_sets) {
+                bail!("initialize rule[{i}]: rule-set not found: {tag}");
+            }
+        }
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
         for (i, r) in route_cfg.rules.iter().enumerate() {
             if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)
@@ -904,6 +920,32 @@ mod tests {
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
+    }
+
+    #[test]
+    fn unknown_rule_set_tags_fail_the_config() {
+        let err = |rules: &str| {
+            let cfg = Config::from_json_str(&format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{
+                    "rule_set":[{{"type":"inline","tag":"known","rules":[{{"domain":["a.test"]}}]}}],
+                    "rules":{rules}}}}}"#
+            ))
+            .unwrap();
+            Router::from_config(&cfg, None)
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        assert_eq!(err(r#"[{"rule_set":["known"],"outbound":"direct"}]"#), None);
+        assert_eq!(
+            err(r#"[{"domain":["x"],"outbound":"direct"},{"rule_set":["typo"],"invert":true,"outbound":"direct"}]"#)
+                .as_deref(),
+            Some("initialize rule[1]: rule-set not found: typo")
+        );
+        assert_eq!(
+            err(r#"[{"type":"logical","mode":"or","rules":[{"rule_set":["known"]},{"rule_set":["nested"]}],"outbound":"direct"}]"#)
+                .as_deref(),
+            Some("initialize rule[0]: rule-set not found: nested")
+        );
     }
 
     #[test]

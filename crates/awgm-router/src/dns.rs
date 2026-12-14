@@ -974,6 +974,12 @@ impl DnsServer {
 
         let mut rules = Vec::with_capacity(cfg.rules.len());
         let mut outbound_any_server_idx = None;
+        let known_sets = rule_sets.snapshot();
+        for (i, r) in cfg.rules.iter().enumerate() {
+            if let Some(tag) = r.rule_set.0.iter().find(|t| !known_sets.contains_key(*t)) {
+                bail!("dns rule[{i}]: rule-set not found: {tag}");
+            }
+        }
         for (rule_index, r) in cfg.rules.iter().enumerate() {
             let is_route_action = r
                 .action
@@ -5453,6 +5459,20 @@ mod tests {
         assert!(err(serde_json::json!({"action": "evaluate"})).ends_with("missing server field"));
         assert!(
             err(serde_json::json!({"action": "nope"})).ends_with("unknown DNS rule action: nope")
+        );
+    }
+
+    #[test]
+    fn unknown_dns_rule_set_tags_fail_the_config() {
+        let err = rules_server(serde_json::json!([
+            {"domain": ["a.test"], "server": "up"},
+            {"rule_set": ["typo"], "server": "up"}
+        ]))
+        .err()
+        .map(|e| format!("{e:#}"));
+        assert_eq!(
+            err.as_deref(),
+            Some("dns rule[1]: rule-set not found: typo")
         );
     }
 }

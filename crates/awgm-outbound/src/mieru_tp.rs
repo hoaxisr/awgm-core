@@ -442,6 +442,7 @@ pub struct Shape {
     pub pattern: Pattern,
     hook: Option<awgm_crypto::mieru_crypto::NonceHook>,
     ascii_session: bool,
+    le_pad_bit: u8,
     ascii_min: usize,
 }
 
@@ -452,7 +453,34 @@ impl Shape {
             pattern,
             ascii_session: fixed_int_v(2, username) == 0,
             ascii_min: 24 + fixed_int_vh(17) as usize,
+            le_pad_bit: fixed_int_vh(2) as u8,
         }
+    }
+
+    pub fn low_entropy(&self) -> Option<LowEntropy> {
+        let mode = self.pattern.le_mode.unwrap_or(0);
+        let bytes = match mode {
+            1..=4 => mode as usize + 3,
+            _ => return None,
+        };
+        Some(LowEntropy {
+            mode: mode as u8,
+            rotation: self.pattern.le_rotation.unwrap_or(0) as u8,
+            bytes,
+            pad_bit: self.le_pad_bit,
+        })
+    }
+
+    pub fn tcp_chunk(&self, pdu: usize) -> usize {
+        match self.low_entropy() {
+            Some(le) => pdu.min(u16::MAX as usize / 8 * le.bytes),
+            None => pdu,
+        }
+    }
+
+    pub fn udp_chunk(&self, mtu: usize) -> Option<usize> {
+        self.low_entropy()
+            .map(|le| mtu.saturating_sub(PACKET_OVERHEAD) / 8 * le.bytes)
     }
 
     pub fn max_padding(
@@ -537,6 +565,27 @@ impl Shape {
         let p1 = ascii_padding(self.max_padding(mtu, payload, 0, Position::Middle), 0);
         let p2 = ascii_padding(self.max_padding(mtu, payload, p1.len(), Position::End), 0);
         (p1, p2)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LowEntropy {
+    pub mode: u8,
+    pub rotation: u8,
+    pub bytes: usize,
+    pub pad_bit: u8,
+}
+
+impl LowEntropy {
+    pub fn half_mask(&self) -> u32 {
+        let mut pos: [u32; 32] = std::array::from_fn(|i| i as u32);
+        let mut r = 0u32;
+        for i in 0..self.bytes * 4 {
+            let j = i + uniform(32 - i);
+            pos.swap(i, j);
+            r |= 1 << pos[i];
+        }
+        r
     }
 }
 

@@ -908,6 +908,71 @@ fn pext64(src: u64, mut mask: u64) -> u64 {
     res
 }
 
+fn low_entropy_chunk_mask(initial: u64, rot: u8, idx: usize) -> u64 {
+    if rot == 0 || idx == 0 {
+        initial
+    } else if rot <= 15 {
+        initial.rotate_right(((idx % 64) * rot as usize) as u32)
+    } else {
+        initial.rotate_left(((idx % 64) * (rot / 16) as usize) as u32)
+    }
+}
+
+fn low_bits(n: usize) -> u64 {
+    if n >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (n * 8)) - 1
+    }
+}
+
+fn encode_low_entropy(src: &[u8], le: &crate::mieru_tp::LowEntropy, half: u32) -> Vec<u8> {
+    let initial = ((half as u64) << 32) | half as u64;
+    let mut out = Vec::with_capacity(src.len().div_ceil(le.bytes) * 8);
+    for (idx, part) in src.chunks(le.bytes).enumerate() {
+        let mut scratch = [0u8; 8];
+        scratch[8 - part.len()..].copy_from_slice(part);
+        let mask = low_entropy_chunk_mask(initial, le.rotation, idx);
+        let mut chunk = pdep64(u64::from_be_bytes(scratch), mask);
+        if le.pad_bit == 1 {
+            chunk |= !pdep64(low_bits(part.len()), mask);
+        }
+        out.extend_from_slice(&chunk.to_be_bytes());
+    }
+    out
+}
+
+fn shape_low_entropy(
+    shape: &crate::mieru_tp::Shape,
+    meta: &mut DataAckMeta,
+    payload: &[u8],
+) -> Option<(crate::mieru_tp::LowEntropy, u32)> {
+    let le = shape.low_entropy()?;
+    if meta.protocol != PROTO_DATA_C2S || payload.is_empty() {
+        return None;
+    }
+    let half = le.half_mask();
+    meta.protocol = PROTO_DATA_C2S_LOW_ENTROPY;
+    meta.low_entropy_mode = le.mode;
+    meta.low_entropy_mask = half;
+    meta.low_entropy_mask_rotation = le.rotation;
+    meta.extracted_payload_len = payload.len() as u16;
+    meta.payload_len = (payload.len().div_ceil(le.bytes) * 8) as u16;
+    Some((le, half))
+}
+
+fn encode_low_entropy_ciphertext(
+    ct: &mut Vec<u8>,
+    from: usize,
+    le: Option<(crate::mieru_tp::LowEntropy, u32)>,
+) {
+    if let Some((le, half)) = le {
+        let tag = ct.len() - MIERU_TAG_LEN;
+        let body = encode_low_entropy(&ct[from..tag], &le, half);
+        ct.splice(from..tag, body);
+    }
+}
+
 /// Decodes a `dataServerToClientLowEntropy` wire payload (`encoded_body || tag(16)`) back into
 /// standard `ciphertext_body || tag(16)` for XChaCha20-Poly1305 decryption.
 fn decode_low_entropy_encrypted_payload(wire: &[u8], das: &DataAckMeta) -> Result<Vec<u8>> {
@@ -954,19 +1019,8 @@ fn decode_low_entropy_encrypted_payload(wire: &[u8], das: &DataAckMeta) -> Resul
     for (chunk_idx, chunk_bytes) in body.as_chunks::<8>().0.iter().enumerate() {
         let src_len = src_bytes_per_chunk.min(extracted_len - out.len());
         let chunk = u64::from_be_bytes(*chunk_bytes);
-        let chunk_mask = if rot == 0 || chunk_idx == 0 {
-            initial_mask
-        } else if rot <= 15 {
-            initial_mask.rotate_right(((chunk_idx % 64) * (rot as usize)) as u32)
-        } else {
-            initial_mask.rotate_left(((chunk_idx % 64) * ((rot / 16) as usize)) as u32)
-        };
-        let low_bits = if src_len * 8 >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << (src_len * 8)) - 1
-        };
-        let data_mask = pdep64(low_bits, chunk_mask);
+        let chunk_mask = low_entropy_chunk_mask(initial_mask, rot, chunk_idx);
+        let data_mask = pdep64(low_bits(src_len), chunk_mask);
         let pad_mask = !data_mask;
         let pad_val = chunk & pad_mask;
         match pad_bit {
@@ -1053,9 +1107,10 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
     }
 
     async fn write_data_seg(&mut self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
-        let (pad1, pad2) = self.shape.data_padding(None, payload.len());
-        meta.prefix_len = pad1.len() as u8;
         meta.payload_len = payload.len() as u16;
+        let le = shape_low_entropy(&self.shape, &mut meta, payload);
+        let (pad1, pad2) = self.shape.data_padding(None, meta.payload_len as usize);
+        meta.prefix_len = pad1.len() as u8;
         meta.suffix_len = pad2.len() as u8;
         let plain_meta = meta.marshal();
 
@@ -1071,7 +1126,9 @@ impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
         self.cipher.encrypt(&plain_meta, &mut wire)?;
         wire.extend_from_slice(&pad1);
         if !payload.is_empty() {
+            let from = wire.len();
             self.cipher.encrypt(payload, &mut wire)?;
+            encode_low_entropy_ciphertext(&mut wire, from, le);
         }
         wire.extend_from_slice(&pad2);
         self.tx.write_all(&wire).await?;
@@ -1133,6 +1190,7 @@ impl Drop for SessionRegGuard {
 
 struct TcpUnderlay {
     epoch: u32,
+    max_chunk: usize,
     writer_tx: mpsc::Sender<TcpOutFrame>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
@@ -1199,6 +1257,7 @@ impl TcpUnderlay {
         let keys = derive_time_keys(&hashed_password, now);
         let tx_cipher =
             MieruCipher::new(keys[1], username.clone(), true).with_nonce_hook(shape.nonce_hook());
+        let max_chunk = shape.tcp_chunk(MAX_TCP_PDU);
         let (writer_tx, writer_rx) = mpsc::channel::<TcpOutFrame>(512);
         let sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -1244,6 +1303,7 @@ impl TcpUnderlay {
 
         Arc::new(Self {
             epoch,
+            max_chunk,
             writer_tx,
             sessions,
             alive,
@@ -1328,7 +1388,7 @@ impl TcpUnderlay {
                 .map_err(|_| anyhow::anyhow!("mieru TCP underlay writer closed"))?;
 
             let mut seq = 1u32;
-            for chunk in rest.chunks(MAX_TCP_PDU) {
+            for chunk in rest.chunks(self.max_chunk) {
                 self.writer_tx
                     .send(TcpOutFrame::Data(
                         DataAckMeta {
@@ -1707,7 +1767,7 @@ impl AsyncWrite for MieruTcpSession {
                 // Invalidate any stale pre-write flush barrier (cancel-safety).
                 this.flush_reserve_fut = None;
                 this.flush_rx = None;
-                let take = buf.len().min(MAX_TCP_PDU);
+                let take = buf.len().min(this.underlay.max_chunk);
                 let seq = this.next_seq;
                 this.next_seq = this.next_seq.wrapping_add(1);
                 permit.send(TcpOutFrame::Data(
@@ -2107,9 +2167,12 @@ impl UdpUnderlay {
     }
 
     async fn send_data_ack_seg(&self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
-        let (pad1, pad2) = self.shape.data_padding(Some(self.mtu), payload.len());
-        meta.prefix_len = pad1.len() as u8;
         meta.payload_len = payload.len() as u16;
+        let le = shape_low_entropy(&self.shape, &mut meta, payload);
+        let (pad1, pad2) = self
+            .shape
+            .data_padding(Some(self.mtu), meta.payload_len as usize);
+        meta.prefix_len = pad1.len() as u8;
         meta.suffix_len = pad2.len() as u8;
         let plain_meta = meta.marshal();
 
@@ -2119,7 +2182,9 @@ impl UdpUnderlay {
         let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
         wire.extend_from_slice(&pad1);
         if !payload.is_empty() {
+            let from = wire.len();
             cipher.encrypt_with_nonce(&nonce, payload, &mut wire)?;
+            encode_low_entropy_ciphertext(&mut wire, from, le);
         }
         wire.extend_from_slice(&pad2);
         self.sock.send(&wire).await?;
@@ -2142,7 +2207,10 @@ impl UdpUnderlay {
         let tx_failed = Arc::new(AtomicBool::new(false));
         let tx_failed_bg = Arc::clone(&tx_failed);
         let underlay_c = Arc::clone(self);
-        let max_frag = self.mtu.saturating_sub(PACKET_OVERHEAD + 32).max(256);
+        let max_frag = self
+            .shape
+            .udp_chunk(self.mtu)
+            .unwrap_or_else(|| self.mtu.saturating_sub(PACKET_OVERHEAD + 32).max(256));
 
         tokio::spawn(async move {
             // Keep `app_rx_tx` owned here so `tx_failed_bg` is ALWAYS stored with Release
@@ -3311,6 +3379,155 @@ mod tests {
                 c[..c.len() - 1].iter().all(|&n| n >= min && n <= total / 2),
                 "{c:?}"
             );
+        }
+    }
+
+    fn le(mode: u8, rotation: u8, pad_bit: u8) -> crate::mieru_tp::LowEntropy {
+        crate::mieru_tp::LowEntropy {
+            mode,
+            rotation,
+            bytes: mode as usize + 3,
+            pad_bit,
+        }
+    }
+
+    #[test]
+    fn low_entropy_encoding_deposits_bits_under_the_rotated_mask() {
+        let src = [0x12, 0x34, 0x56, 0x78, 0x9a];
+        let one = encode_low_entropy(&src, &le(1, 1, 1), 0x0000_ffff);
+        assert_eq!(
+            one,
+            [
+                0xff, 0xff, 0x12, 0x34, 0xff, 0xff, 0x56, 0x78, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0x9a
+            ]
+        );
+        let zero = encode_low_entropy(&src, &le(1, 1, 0), 0x0000_ffff);
+        assert_eq!(
+            zero,
+            [
+                0, 0, 0x12, 0x34, 0, 0, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0x9a
+            ]
+        );
+        let left = encode_low_entropy(&[0, 0, 0, 0, 1], &le(1, 16, 0), 0x0000_ffff);
+        assert_eq!(&left[8..], &[0, 0, 0, 0, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn low_entropy_half_mask_has_four_ones_per_source_byte() {
+        for mode in 1..=4u8 {
+            for _ in 0..50 {
+                assert_eq!(
+                    le(mode, 0, 0).half_mask().count_ones(),
+                    4 * (mode as u32 + 3)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn low_entropy_send_roundtrips_through_the_decoder() {
+        let shape = crate::mieru_tp::Shape::new(
+            crate::mieru_tp::Pattern {
+                le_mode: Some(2),
+                le_rotation: Some(48),
+                ..Default::default()
+            },
+            "alice",
+        );
+        let payload: Vec<u8> = (0..=255u8).cycle().take(1001).collect();
+        let mut meta = DataAckMeta {
+            protocol: PROTO_DATA_C2S,
+            low_entropy_mode: 0,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            unack_seq: 0,
+            window_size: 256,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 1001,
+            suffix_len: 0,
+            low_entropy_mask: 0,
+            extracted_payload_len: 0,
+            low_entropy_mask_rotation: 0,
+        };
+        let got = shape_low_entropy(&shape, &mut meta, &payload);
+        assert!(got.is_some());
+        assert_eq!(meta.protocol, PROTO_DATA_C2S_LOW_ENTROPY);
+        assert_eq!(meta.extracted_payload_len, 1001);
+        assert_eq!(meta.payload_len, 201 * 8);
+        assert_eq!(meta.low_entropy_mask.count_ones(), 20);
+        let mut ct = payload.clone();
+        ct.extend_from_slice(&[0xab; MIERU_TAG_LEN]);
+        encode_low_entropy_ciphertext(&mut ct, 0, got);
+        assert_eq!(ct.len(), 201 * 8 + MIERU_TAG_LEN);
+        let back = decode_low_entropy_encrypted_payload(&ct, &meta).unwrap();
+        assert_eq!(&back[..1001], &payload[..]);
+        assert_eq!(&back[1001..], &[0xab; MIERU_TAG_LEN]);
+
+        let mut ack = meta;
+        ack.protocol = PROTO_ACK_C2S;
+        assert!(shape_low_entropy(&shape, &mut ack, &payload).is_none());
+        assert_eq!(ack.protocol, PROTO_ACK_C2S);
+    }
+
+    #[test]
+    fn low_entropy_caps_fragments_to_what_the_metadata_can_carry() {
+        let shape = |mode| {
+            crate::mieru_tp::Shape::new(
+                crate::mieru_tp::Pattern {
+                    le_mode: Some(mode),
+                    ..Default::default()
+                },
+                "alice",
+            )
+        };
+        assert_eq!(shape(0).tcp_chunk(MAX_TCP_PDU), MAX_TCP_PDU);
+        assert_eq!(shape(1).tcp_chunk(MAX_TCP_PDU), 8191 * 4);
+        assert_eq!(shape(4).tcp_chunk(MAX_TCP_PDU), MAX_TCP_PDU);
+        assert_eq!(shape(0).udp_chunk(1400), None);
+        assert_eq!(shape(3).udp_chunk(1400), Some(164 * 6));
+    }
+
+    #[tokio::test]
+    async fn udp_low_entropy_packets_with_padding_stay_within_the_mtu() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli.connect(srv.local_addr().unwrap()).await.unwrap();
+        let shape = Arc::new(crate::mieru_tp::Shape::new(
+            crate::mieru_tp::Pattern {
+                le_mode: Some(1),
+                pad_middle: Some(255),
+                pad_end: Some(255),
+                ..Default::default()
+            },
+            "bob",
+        ));
+        let chunk = shape.udp_chunk(1400).unwrap();
+        let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+        let dm = DataAckMeta {
+            protocol: PROTO_DATA_C2S,
+            low_entropy_mode: 0,
+            timestamp: 0,
+            session_id: 1,
+            seq: 0,
+            unack_seq: 0,
+            window_size: 256,
+            fragment: 0,
+            prefix_len: 0,
+            payload_len: 0,
+            suffix_len: 0,
+            low_entropy_mask: 0,
+            extracted_payload_len: 0,
+            low_entropy_mask_rotation: 0,
+        };
+        let payload = vec![5u8; chunk];
+        for _ in 0..40 {
+            u.send_data_ack_seg(dm, &payload).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = srv.recv(&mut buf).await.unwrap();
+            assert!(n >= PACKET_OVERHEAD + chunk * 2 && n <= 1400, "{n}");
         }
     }
 

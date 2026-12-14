@@ -2788,14 +2788,10 @@ impl Config {
             }
         }
 
-        for ob in &self.outbounds {
+        for (i, ob) in self.outbounds.iter().enumerate() {
             if let Some(dr_tag) = ob.domain_resolver.as_ref().and_then(|r| r.server()) {
                 if !dns_server_tags.contains(dr_tag) {
-                    bail!(
-                        "outbound '{}' domain_resolver references unknown dns server '{}'",
-                        ob.tag,
-                        dr_tag
-                    );
+                    bail!("initialize outbound[{i}]: domain resolver not found: {dr_tag}");
                 }
                 if !forwarding_dns_tags.contains(dr_tag) {
                     bail!(
@@ -2806,14 +2802,10 @@ impl Config {
                 }
             }
         }
-        for ep in &self.endpoints {
+        for (i, ep) in self.endpoints.iter().enumerate() {
             if let Some(dr_tag) = ep.domain_resolver.as_ref().and_then(|r| r.server()) {
                 if !dns_server_tags.contains(dr_tag) {
-                    bail!(
-                        "endpoint '{}' domain_resolver references unknown dns server '{}'",
-                        ep.tag,
-                        dr_tag
-                    );
+                    bail!("initialize endpoint[{i}]: domain resolver not found: {dr_tag}");
                 }
                 if !forwarding_dns_tags.contains(dr_tag) {
                     bail!(

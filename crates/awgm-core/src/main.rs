@@ -1461,6 +1461,49 @@ mod tests {
         assert_eq!(err, want);
     }
 
+    fn check_err(name: &str, bad: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("awgm-init-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("10-a.json"),
+            r#"{"dns":{"servers":[{"type":"udp","tag":"dns","server":"1.1.1.1"}]},"outbounds":[{"type":"direct","tag":"d0"},{"type":"direct","tag":"d1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("20-b.json"),
+            format!(r#"{{"outbounds":[{{"type":"direct","tag":"d2"}},{bad}]}}"#),
+        )
+        .unwrap();
+        let paths = vec![dir.join("10-a.json"), dir.join("20-b.json")];
+        let err = load_config_files(&paths)
+            .and_then(|c| check_config(&c))
+            .unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        format!("{err:#}")
+    }
+
+    #[test]
+    fn outbound_build_errors_carry_the_merged_index() {
+        let err = check_err(
+            "ss",
+            r#"{"type":"shadowsocks","tag":"x","server":"a","server_port":1,"method":"bogus","password":"p"}"#,
+        );
+        assert!(err.starts_with("initialize outbound[3]: "), "{err}");
+    }
+
+    #[test]
+    fn unknown_domain_resolver_is_reported_like_the_reference() {
+        let err = check_err(
+            "dr",
+            r#"{"type":"direct","tag":"x","domain_resolver":"nosuch"}"#,
+        );
+        assert_eq!(
+            err,
+            "initialize outbound[3]: domain resolver not found: nosuch"
+        );
+    }
+
     #[test]
     fn invalid_json_is_attributed_to_file() {
         let (dir, err) = load_err("json", &[("00-a.json", r#"{"outbounds":["#)]);

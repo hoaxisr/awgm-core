@@ -113,7 +113,7 @@ impl OutboundRegistry {
         let mut auto_groups = Vec::new();
 
         // Pass 1a: instantiate top-level sing-box 1.11+ endpoints (`wireguard`, `awg`, `masque`)
-        for ep in &cfg.endpoints {
+        for (i, ep) in cfg.endpoints.iter().enumerate() {
             order.push(ep.tag.clone());
             let detour = ep
                 .detour
@@ -151,12 +151,13 @@ impl OutboundRegistry {
                 domain_strategy,
                 finalmask: None,
             };
-            let built = build_endpoint_outbound(ep, dial_opts)?;
+            let built = build_endpoint_outbound(ep, dial_opts)
+                .with_context(|| format!("initialize endpoint[{i}]"))?;
             map.write().unwrap().insert(ep.tag.clone(), built);
         }
 
         // Pass 1b: instantiate leaf outbounds
-        for ob in &cfg.outbounds {
+        for (i, ob) in cfg.outbounds.iter().enumerate() {
             order.push(ob.tag.clone());
             let detour = ob
                 .detour
@@ -194,7 +195,8 @@ impl OutboundRegistry {
                 domain_strategy,
                 finalmask: None,
             };
-            let built = build_leaf_outbound(ob, dial_opts)?;
+            let built = build_leaf_outbound(ob, dial_opts)
+                .with_context(|| format!("initialize outbound[{i}]"))?;
             if let Some(b) = built {
                 map.write().unwrap().insert(ob.tag.clone(), b);
             }

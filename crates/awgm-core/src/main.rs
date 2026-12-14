@@ -349,6 +349,8 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         if let Some(e) = awgm_proto::keys::unknown_key(&raw) {
             bail!("decode config at {}: {e}", path.display());
         }
+        let mut val = val;
+        awgm_proto::keys::prune_empty(&mut val);
         let Value::Object(obj) = val else {
             bail!(
                 "config file '{}' must contain a JSON object",
@@ -1541,6 +1543,31 @@ mod tests {
         }
         check_with("fp-off", &vless("true", "false", "bogus")).unwrap();
         check_with("fp-notls", &vless("false", "true", "bogus")).unwrap();
+    }
+
+    #[test]
+    fn empty_values_in_outbounds_are_dropped_before_decoding() {
+        check_with(
+            "empty",
+            r#"{"type":"vless","tag":"x","server":"a","server_port":1,"uuid":"6c2d4a4e-7b58-4a3c-9a1f-2f6b1f0c9e11","transport":{"headers":{}},"finalmask":{"tcp":[{"settings":{}}]}}"#,
+        )
+        .unwrap();
+        check_with(
+            "empty-tfo",
+            r#"{"type":"direct","tag":"x","tcp_fast_open":true,"finalmask":{"quicParams":{}}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_finalmask_holding_only_nulls_still_conflicts_with_tcp_fast_open() {
+        assert_eq!(
+            check_err(
+                "null-tfo",
+                r#"{"type":"direct","tag":"x","tcp_fast_open":true,"finalmask":{"udp":null}}"#,
+            ),
+            "initialize outbound[3]: finalmask is not compatible with tcp_fast_open"
+        );
     }
 
     #[test]

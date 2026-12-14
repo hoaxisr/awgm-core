@@ -285,8 +285,107 @@ fn check_node(
     None
 }
 
+const UNION_ARRAYS: &[&str] = &[
+    "outbounds",
+    "inbounds",
+    "endpoints",
+    "services",
+    "certificate_providers",
+    "http_clients",
+    "network_namespaces",
+];
+
+fn value_empty(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.values().all(value_empty),
+        Value::Array(a) => a.iter().all(value_empty),
+        _ => false,
+    }
+}
+
+fn strip_value(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|_, x| !value_empty(x));
+            m.values_mut().for_each(strip_value);
+        }
+        Value::Array(a) => a.iter_mut().for_each(strip_value),
+        _ => {}
+    }
+}
+
+fn strip_elements(v: Option<&mut Value>) {
+    if let Some(Value::Array(a)) = v {
+        a.iter_mut().for_each(strip_value);
+    }
+}
+
+pub fn prune_empty(root: &mut Value) {
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+    for k in UNION_ARRAYS {
+        strip_elements(obj.get_mut(*k));
+    }
+    if let Some(route) = obj.get_mut("route").and_then(Value::as_object_mut) {
+        strip_elements(route.get_mut("rules"));
+        strip_elements(route.get_mut("rule_set"));
+    }
+    if let Some(dns) = obj.get_mut("dns") {
+        strip_value(dns);
+    }
+}
+
+impl Doc {
+    fn empty(&self) -> bool {
+        match self {
+            Doc::Obj(kv) => kv.iter().all(|(_, v)| v.empty()),
+            Doc::Arr(a) => a.iter().all(Doc::empty),
+            Doc::Scalar(_) => false,
+        }
+    }
+
+    fn strip(&mut self) {
+        match self {
+            Doc::Obj(kv) => {
+                kv.retain(|(_, v)| !v.empty());
+                kv.iter_mut().for_each(|(_, v)| v.strip());
+            }
+            Doc::Arr(a) => a.iter_mut().for_each(Doc::strip),
+            Doc::Scalar(_) => {}
+        }
+    }
+
+    fn strip_elements(&mut self) {
+        if let Doc::Arr(a) = self {
+            a.iter_mut().for_each(Doc::strip);
+        }
+    }
+
+    fn prune(&mut self) {
+        let Doc::Obj(kv) = self else { return };
+        for (k, v) in kv.iter_mut() {
+            match k.as_str() {
+                "dns" => v.strip(),
+                "route" => {
+                    if let Doc::Obj(route) = v {
+                        for (rk, rv) in route.iter_mut() {
+                            if rk == "rules" || rk == "rule_set" {
+                                rv.strip_elements();
+                            }
+                        }
+                    }
+                }
+                k if UNION_ARRAYS.contains(&k) => v.strip_elements(),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub fn unknown_key(raw: &str) -> Option<String> {
-    let doc: Doc = serde_json::from_str(raw).ok()?;
+    let mut doc: Doc = serde_json::from_str(raw).ok()?;
+    doc.prune();
     check(&table::N0, &doc, "", false).map(|(p, k)| format!("{p}: json: unknown field \"{k}\""))
 }
 
@@ -418,6 +517,47 @@ mod tests {
         rejects(
             r#"{"outbounds":[{"type":"desync","tag":"d","adaptive":{"ZZ":1}}]}"#,
             r#"outbounds[0]: json: unknown field "ZZ""#,
+        );
+    }
+
+    #[test]
+    fn empty_values_are_dropped_inside_union_entries_only() {
+        accepts(r#"{"outbounds":[{"type":"direct","tag":"d","zz":{}}]}"#);
+        accepts(r#"{"outbounds":[{"type":"direct","tag":"d","zz":[{},[]]}]}"#);
+        accepts(r#"{"inbounds":[{"type":"socks","tag":"s","listen_port":1080,"zz":{"a":{}}}]}"#);
+        accepts(r#"{"dns":{"zz":{}}}"#);
+        accepts(
+            r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{"inbound":["x"],"zz":{}}],"outbound":"d"}]}}"#,
+        );
+        rejects(
+            r#"{"outbounds":[{"type":"direct","tag":"d","zz":null}]}"#,
+            r#"outbounds[0].zz: json: unknown field "zz""#,
+        );
+        rejects(
+            r#"{"outbounds":[{"type":"direct","tag":"d","zz":{"a":null}}]}"#,
+            r#"outbounds[0].zz: json: unknown field "zz""#,
+        );
+        rejects(
+            r#"{"log":{"zz":{}}}"#,
+            r#"log.zz: json: unknown field "zz""#,
+        );
+        rejects(
+            r#"{"route":{"zz":{}}}"#,
+            r#"route.zz: json: unknown field "zz""#,
+        );
+        rejects(r#"{"zz":{}}"#, r#"zz: json: unknown field "zz""#);
+    }
+
+    #[test]
+    fn prune_drops_deep_empty_entries_at_union_sites() {
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"log":{"a":{}},"outbounds":[{"type":"vless","transport":{"headers":{}},"tls":{"alpn":[]},"finalmask":{"tcp":[{}],"udp":null},"x":[{},{"k":1}]}],"route":{"b":{},"rules":[{"c":[]}]}}"#,
+        )
+        .unwrap();
+        super::prune_empty(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({"log":{"a":{}},"outbounds":[{"type":"vless","finalmask":{"udp":null},"x":[{},{"k":1}]}],"route":{"b":{},"rules":[{}]}})
         );
     }
 

@@ -23,9 +23,6 @@ pub type Masks = Arc<[Fragment]>;
 
 pub fn compile(cfg: Option<&FinalMaskConfig>, tcp_fast_open: bool) -> Result<Option<Masks>> {
     let Some(cfg) = cfg else { return Ok(None) };
-    if cfg.tcp.is_empty() && cfg.quic_params.as_ref().is_none_or(hollow) {
-        return Ok(None);
-    }
     if tcp_fast_open {
         bail!("finalmask is not compatible with tcp_fast_open");
     }
@@ -47,14 +44,6 @@ pub fn compile(cfg: Option<&FinalMaskConfig>, tcp_fast_open: bool) -> Result<Opt
         });
     }
     Ok(Some(out.into()))
-}
-
-fn hollow(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Object(m) => m.values().all(hollow),
-        serde_json::Value::Array(a) => a.iter().all(hollow),
-        _ => false,
-    }
 }
 
 pub fn wrap(mut stream: ProxyStream, masks: &Masks) -> ProxyStream {
@@ -554,19 +543,13 @@ mod tests {
     }
 
     #[test]
-    fn hollow_finalmask_counts_as_absent_even_with_tcp_fast_open() {
-        for v in [
-            serde_json::json!({}),
-            serde_json::json!({"tcp": []}),
-            serde_json::json!({"udp": []}),
-            serde_json::json!({"quicParams": {}}),
-            serde_json::json!({"quicParams": {"a": {}, "b": []}}),
-        ] {
-            assert!(
-                compile(Some(&fm(v.clone())), true).unwrap().is_none(),
-                "{v}"
-            );
-        }
+    fn any_present_finalmask_conflicts_with_tcp_fast_open() {
+        assert!(compile(Some(&fm(serde_json::json!({}))), true).is_err());
+        assert!(
+            compile(Some(&fm(serde_json::json!({}))), false)
+                .unwrap()
+                .is_none()
+        );
         assert!(compile(None, true).unwrap().is_none());
     }
 }

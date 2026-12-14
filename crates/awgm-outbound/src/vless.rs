@@ -56,9 +56,6 @@ impl VlessOutbound {
         let encryption =
             awgm_crypto::vless_enc::Client::parse(cfg.encryption.as_deref().unwrap_or(""))
                 .map_err(|e| anyhow::anyhow!("vless encryption: {e}"))?;
-        if encryption.is_some() && !flow.is_empty() {
-            bail!("vless encryption with flow is not supported by this build");
-        }
 
         let transport_cfg = match &cfg.transport {
             None => None,
@@ -72,11 +69,14 @@ impl VlessOutbound {
             cfg.tls.as_ref(),
             host,
             &transport,
-            vision && transport.is_none(),
+            vision && transport.is_none() && encryption.is_none(),
         )
         .with_context(|| format!("vless '{}' TLS/REALITY config invalid", cfg.tag))?;
 
-        if vision && (matches!(security, StreamSecurity::None) || !transport.is_none()) {
+        if vision
+            && encryption.is_none()
+            && (matches!(security, StreamSecurity::None) || !transport.is_none())
+        {
             log::warn!(
                 "vless '{}': xtls-rprx-vision requires TLS or REALITY without transport; disabling flow addon",
                 cfg.tag
@@ -158,7 +158,7 @@ impl VlessOutbound {
         let hs_timeout = self.dial_opts.connect_timeout;
 
         let label = format!("vless '{}'", self.tag);
-        if use_vision {
+        if use_vision && self.encryption.is_none() {
             let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
                 .await
                 .with_context(|| format!("{label} dial server {}", self.server))?;
@@ -182,11 +182,18 @@ impl VlessOutbound {
             Some(c) => {
                 let hs =
                     tokio::time::timeout(std::time::Duration::from_secs(15), c.handshake(stream));
-                match hs.await {
-                    Ok(Ok(s)) => Box::new(s),
+                let enc = match hs.await {
+                    Ok(Ok(s)) => s,
                     Ok(Err(e)) => bail!("vless encryption handshake: {e}"),
                     Err(_) => bail!("vless encryption handshake: context deadline exceeded"),
+                };
+                if use_vision {
+                    let may_direct = cmd == VLESS_CMD_TCP;
+                    return Ok(Box::new(VisionTls13Stream::new(
+                        enc, self.uuid, req_hdr, may_direct,
+                    )));
                 }
+                Box::new(enc)
             }
             None => stream,
         };
@@ -531,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn encryption_is_parsed_rejected_with_flow_and_reported_like_the_reference() {
+    fn encryption_is_parsed_keeps_vision_without_tls_and_reports_like_the_reference() {
         let key = "yxMvCENUgclMPYjCWKjgaxLlMHPc1cMgbr5nPa8qnB0";
         let build = |v: serde_json::Value| {
             let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
@@ -552,11 +559,7 @@ mod tests {
             "vless encryption: unsupported encryption: aes-128-gcm"
         );
         ok["flow"] = "xtls-rprx-vision".into();
-        let e = build(ok).err().unwrap();
-        assert_eq!(
-            format!("{e:#}"),
-            "vless encryption with flow is not supported by this build"
-        );
+        assert!(build(ok).unwrap().vision);
     }
 
     fn vision_outbound(extra: serde_json::Value) -> VlessOutbound {

@@ -544,6 +544,8 @@ pub struct EncStream<S> {
     ppos: usize,
     wbuf: Vec<u8>,
     wpos: usize,
+    read_direct: bool,
+    write_direct: bool,
 }
 
 impl<S> EncStream<S> {
@@ -571,6 +573,8 @@ impl<S> EncStream<S> {
             ppos: 0,
             wbuf: Vec::new(),
             wpos: 0,
+            read_direct: false,
+            write_direct: false,
         }
     }
 
@@ -677,6 +681,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for EncStream<S> {
                 this.ppos += n;
                 return Poll::Ready(Ok(()));
             }
+            if this.read_direct {
+                if this.clean > 0 {
+                    let n = buf.remaining().min(this.clean);
+                    let b = this.take(n);
+                    buf.put_slice(&b);
+                    return Poll::Ready(Ok(()));
+                }
+                let start = buf.filled().len();
+                ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+                if let Some(x) = &mut this.xor {
+                    x.unmask(&mut buf.filled_mut()[start..]);
+                }
+                return Poll::Ready(Ok(()));
+            }
             if this.parse()? {
                 continue;
             }
@@ -705,6 +723,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EncStream<S> {
         ready!(this.poll_drain(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if this.write_direct {
+            let mut out = buf.to_vec();
+            if let Some(x) = &mut this.xor {
+                x.mask(&mut out);
+            }
+            this.wbuf = out;
+            if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+                return Poll::Ready(Err(e));
+            }
+            return Poll::Ready(Ok(buf.len()));
         }
         let n = buf.len().min(8192);
         let mut record = header(n + 16).to_vec();
@@ -738,6 +767,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EncStream<S> {
         let this = self.get_mut();
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> crate::vision::DirectIo for EncStream<S> {
+    fn set_batch_read(&mut self, _: bool) {}
+    fn enable_read_direct(&mut self) {
+        self.read_direct = true;
+    }
+    fn enable_write_direct(&mut self) {
+        self.write_direct = true;
+    }
+    fn is_read_direct(&self) -> bool {
+        self.read_direct
     }
 }
 
@@ -934,5 +976,35 @@ mod tests {
             assert_eq!(inn.unmask(chunk), chunk.len());
         }
         assert_eq!(back, stream);
+    }
+
+    #[tokio::test]
+    async fn direct_mode_masks_record_headers_and_drains_buffered_bytes_first() {
+        use crate::vision::DirectIo;
+        let key = pat(32, 1);
+        let (a, mut b) = tokio::io::duplex(4096);
+        let xor = Xor::new(new_ctr(&key, &[1; 16]), Some(new_ctr(&key, &[2; 16])), 0, 0);
+        let aead = Aead::new(b"c", b"k", false);
+        let peer = Aead::new(b"p", b"k", false);
+        let mut s = EncStream::new(a, false, key.clone(), aead, Some(peer), Some(xor));
+        s.rbuf = b"left".to_vec();
+        s.clean = 4;
+        s.enable_write_direct();
+        s.enable_read_direct();
+        let mut rec = header(20).to_vec();
+        rec.extend(pat(20, 3));
+        s.write_all(&rec).await.unwrap();
+        let mut raw = vec![0u8; 25];
+        b.read_exact(&mut raw).await.unwrap();
+        assert_ne!(raw[..5], rec[..5]);
+        new_ctr(&key, &[1; 16]).apply_keystream(&mut raw[..5]);
+        assert_eq!(raw, rec);
+        let mut masked = rec.clone();
+        new_ctr(&key, &[2; 16]).apply_keystream(&mut masked[..5]);
+        b.write_all(&masked).await.unwrap();
+        let mut got = vec![0u8; 29];
+        s.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..4], b"left");
+        assert_eq!(got[4..], rec[..]);
     }
 }

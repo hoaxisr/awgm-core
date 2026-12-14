@@ -390,8 +390,30 @@ impl VisionState {
 /// AsyncRead/AsyncWrite wrapper implementing `xtls-rprx-vision` over `Tls13Stream<S>`,
 /// including VLESS request header prepending on first write, VLESS response header stripping on first read,
 /// and zero-copy direct-copy handoff to raw underlying I/O when inner TLS 1.3 is detected.
-pub struct VisionTls13Stream<S = TcpStream> {
-    inner: Tls13Stream<S>,
+pub trait DirectIo: AsyncRead + AsyncWrite + Unpin {
+    fn set_batch_read(&mut self, enabled: bool);
+    fn enable_read_direct(&mut self);
+    fn enable_write_direct(&mut self);
+    fn is_read_direct(&self) -> bool;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> DirectIo for Tls13Stream<S> {
+    fn set_batch_read(&mut self, enabled: bool) {
+        Tls13Stream::set_batch_read(self, enabled)
+    }
+    fn enable_read_direct(&mut self) {
+        Tls13Stream::enable_read_direct(self)
+    }
+    fn enable_write_direct(&mut self) {
+        Tls13Stream::enable_write_direct(self)
+    }
+    fn is_read_direct(&self) -> bool {
+        Tls13Stream::is_read_direct(self)
+    }
+}
+
+pub struct VisionTls13Stream<T = Tls13Stream<TcpStream>> {
+    inner: T,
     state: VisionState,
     pending_vless_req: Option<Vec<u8>>,
     vless_resp_parsed: bool,
@@ -404,13 +426,8 @@ pub struct VisionTls13Stream<S = TcpStream> {
     may_direct: bool,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
-    pub fn new(
-        mut inner: Tls13Stream<S>,
-        uuid: [u8; 16],
-        vless_req_header: Vec<u8>,
-        may_direct: bool,
-    ) -> Self {
+impl<T: DirectIo> VisionTls13Stream<T> {
+    pub fn new(mut inner: T, uuid: [u8; 16], vless_req_header: Vec<u8>, may_direct: bool) -> Self {
         // Disable multi-record batching while Vision RX is active so a coalesced
         // `VISION_CMD_DIRECT` outer record + first raw inner TLS record never get decrypted
         // with the outer REALITY cipher before `enable_read_direct()` runs.
@@ -461,7 +478,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
+impl<T: DirectIo> AsyncRead for VisionTls13Stream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -591,7 +608,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
+impl<T: DirectIo> AsyncWrite for VisionTls13Stream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

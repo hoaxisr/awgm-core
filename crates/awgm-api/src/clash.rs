@@ -123,8 +123,20 @@ impl ClashApiServer {
             Content-Length: 49\r\n\
             Connection: close\r\n\r\n\
             {\"message\":\"too many concurrent API connections\"}";
+        let mut retry = Duration::ZERO;
         loop {
-            let (stream, _peer) = listener.accept().await?;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => {
+                    retry = Duration::ZERO;
+                    stream
+                }
+                Err(e) => {
+                    retry = (retry * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
+                    log::error!("Clash API accept error: {e}; retrying in {retry:?}");
+                    tokio::time::sleep(retry).await;
+                    continue;
+                }
+            };
             let _ = stream.set_nodelay(true);
             enable_api_keepalive(&stream);
             let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {

@@ -134,6 +134,7 @@ dependencies = [
  "awgm-scout",
  "base64",
  "bytes",
+ "libc",
  "log",
  "serde",
  "serde_json",

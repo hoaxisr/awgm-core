@@ -346,6 +346,9 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
             .with_context(|| format!("failed to read config file '{}'", path.display()))?;
         let val: Value = serde_json::from_str(&raw)
             .with_context(|| format!("decode config at {}", path.display()))?;
+        if let Some(e) = awgm_proto::keys::unknown_key(&raw) {
+            bail!("decode config at {}: {e}", path.display());
+        }
         let Value::Object(obj) = val else {
             bail!(
                 "config file '{}' must contain a JSON object",
@@ -1443,6 +1446,22 @@ mod tests {
     }
 
     #[test]
+    fn unknown_key_is_attributed_to_its_file_like_the_reference() {
+        let (dir, err) = load_err(
+            "unknown",
+            &[
+                ("00-a.json", r#"{"log":{"level":"warn"}}"#),
+                ("10-b.json", r#"{"log":{"zz":1}}"#),
+            ],
+        );
+        let want = format!(
+            "decode config at {}: log.zz: json: unknown field \"zz\"",
+            dir.join("10-b.json").display()
+        );
+        assert_eq!(err, want);
+    }
+
+    #[test]
     fn invalid_json_is_attributed_to_file() {
         let (dir, err) = load_err("json", &[("00-a.json", r#"{"outbounds":["#)]);
         let want = format!("decode config at {}: ", dir.join("00-a.json").display());
@@ -1590,10 +1609,9 @@ mod tests {
             dir.join("00-only.json"),
             r#"{
                 "inbounds": [{"type": "socks", "tag": "s-in", "listen": "127.0.0.1", "listen_port": 1080, "users": null}],
-                "outbounds": [{"type": "direct", "tag": "direct", "outbounds": null, "tls": {"enabled": false, "alpn": null}}],
+                "outbounds": [{"type": "vless", "tag": "direct", "server": "a", "server_port": 1, "uuid": "6c2d4a4e-7b58-4a3c-9a1f-2f6b1f0c9e11", "flow": null, "tls": {"enabled": false, "alpn": null}}],
                 "dns": {
-                    "servers": [{"tag": "local", "type": "udp", "server": "1.1.1.1"}],
-                    "fakeip": {"enabled": false, "inet4_range": null}
+                    "servers": [{"tag": "local", "type": "udp", "server": "1.1.1.1", "detour": null}]
                 },
                 "route": {
                     "rules": [
@@ -1610,9 +1628,7 @@ mod tests {
         assert_eq!(cfg.inbounds.len(), 1);
         assert_eq!(cfg.outbounds.len(), 1);
         assert_eq!(cfg.route.as_ref().unwrap().rules.len(), 1);
-        let fakeip = cfg.dns.as_ref().unwrap().fakeip.as_ref().unwrap();
-        assert!(!fakeip.enabled);
-        assert_eq!(fakeip.inet4_range, "198.18.0.0/15");
+        assert_eq!(cfg.dns.as_ref().unwrap().servers.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

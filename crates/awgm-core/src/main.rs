@@ -1461,7 +1461,7 @@ mod tests {
         assert_eq!(err, want);
     }
 
-    fn check_err(name: &str, bad: &str) -> String {
+    fn check_with(name: &str, bad: &str) -> Result<()> {
         let dir = std::env::temp_dir().join(format!("awgm-init-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1476,11 +1476,13 @@ mod tests {
         )
         .unwrap();
         let paths = vec![dir.join("10-a.json"), dir.join("20-b.json")];
-        let err = load_config_files(&paths)
-            .and_then(|c| check_config(&c))
-            .unwrap_err();
+        let res = load_config_files(&paths).and_then(|c| check_config(&c));
         let _ = std::fs::remove_dir_all(&dir);
-        format!("{err:#}")
+        res
+    }
+
+    fn check_err(name: &str, bad: &str) -> String {
+        format!("{:#}", check_with(name, bad).unwrap_err())
     }
 
     #[test]
@@ -1490,6 +1492,55 @@ mod tests {
             r#"{"type":"shadowsocks","tag":"x","server":"a","server_port":1,"method":"bogus","password":"p"}"#,
         );
         assert!(err.starts_with("initialize outbound[3]: "), "{err}");
+    }
+
+    #[test]
+    fn tls_only_outbounds_require_tls_like_the_reference() {
+        for fields in [
+            r#""type":"hysteria2","password":"p""#,
+            r#""type":"tuic","uuid":"6c2d4a4e-7b58-4a3c-9a1f-2f6b1f0c9e11""#,
+            r#""type":"anytls","password":"p""#,
+        ] {
+            let err = check_err(
+                "tls",
+                &format!(
+                    r#"{{{fields},"tag":"x","server":"a","server_port":1,"tls":{{"enabled":false}}}}"#
+                ),
+            );
+            assert_eq!(err, "initialize outbound[3]: TLS required", "{fields}");
+        }
+    }
+
+    #[test]
+    fn vless_flow_is_limited_to_vision() {
+        let vless = |flow: &str| {
+            format!(
+                r#"{{"type":"vless","tag":"x","server":"a","server_port":1,"uuid":"6c2d4a4e-7b58-4a3c-9a1f-2f6b1f0c9e11","flow":"{flow}"}}"#
+            )
+        };
+        assert_eq!(
+            check_err("flow", &vless("xtls-rprx-vision-udp443")),
+            "initialize outbound[3]: unsupported flow: xtls-rprx-vision-udp443"
+        );
+        check_with("flow-ok", &vless("xtls-rprx-vision")).unwrap();
+    }
+
+    #[test]
+    fn utls_fingerprint_names_match_the_reference_exactly() {
+        let vless = |tls: &str, utls: &str, fp: &str| {
+            format!(
+                r#"{{"type":"vless","tag":"x","server":"a","server_port":1,"uuid":"6c2d4a4e-7b58-4a3c-9a1f-2f6b1f0c9e11","tls":{{"enabled":{tls},"server_name":"s","utls":{{"enabled":{utls},"fingerprint":"{fp}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            check_err("fp", &vless("true", "true", "Chrome")),
+            "initialize outbound[3]: unknown uTLS fingerprint: Chrome"
+        );
+        for fp in ["", "chrome_pq_psk", "360", "android", "randomized"] {
+            check_with("fp-ok", &vless("true", "true", fp)).unwrap();
+        }
+        check_with("fp-off", &vless("true", "false", "bogus")).unwrap();
+        check_with("fp-notls", &vless("false", "true", "bogus")).unwrap();
     }
 
     #[test]

@@ -195,7 +195,8 @@ impl OutboundRegistry {
                 domain_strategy,
                 finalmask: None,
             };
-            let built = build_leaf_outbound(ob, dial_opts)
+            let built = check_like_reference(ob)
+                .and_then(|()| build_leaf_outbound(ob, dial_opts))
                 .with_context(|| format!("initialize outbound[{i}]"))?;
             if let Some(b) = built {
                 map.write().unwrap().insert(ob.tag.clone(), b);
@@ -490,6 +491,44 @@ pub(crate) fn record_delay_history(
 }
 
 /// Builds any single leaf outbound (returns `None` for group types `selector`/`urltest`/`fallback`).
+const UTLS_FINGERPRINTS: &[&str] = &[
+    "",
+    "chrome",
+    "chrome_psk",
+    "chrome_psk_shuffle",
+    "chrome_padding_psk_shuffle",
+    "chrome_pq",
+    "chrome_pq_psk",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+];
+
+fn check_like_reference(ob: &OutboundConfig) -> Result<()> {
+    let tls = ob.tls.as_ref().filter(|t| t.enabled);
+    if tls.is_none() && matches!(ob.outbound_type.as_str(), "hysteria2" | "tuic" | "anytls") {
+        bail!("TLS required");
+    }
+    if ob.outbound_type == "vless"
+        && let Some(flow) = ob.flow.as_deref()
+        && !matches!(flow, "" | "xtls-rprx-vision")
+    {
+        bail!("unsupported flow: {flow}");
+    }
+    if let Some(utls) = tls.and_then(|t| t.utls.as_ref()).filter(|u| u.enabled)
+        && !UTLS_FINGERPRINTS.contains(&utls.fingerprint.as_str())
+    {
+        bail!("unknown uTLS fingerprint: {}", utls.fingerprint);
+    }
+    Ok(())
+}
+
 pub fn build_leaf_outbound(
     ob: &OutboundConfig,
     mut dial_opts: DialOptions,

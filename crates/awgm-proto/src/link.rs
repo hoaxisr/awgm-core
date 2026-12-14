@@ -518,6 +518,26 @@ fn transport_from_params(
     Ok(t)
 }
 
+fn vless_encryption(raw: &str) -> Result<Option<String>> {
+    let junk = [
+        "",
+        "none",
+        "auto",
+        "zero",
+        "aes-128-gcm",
+        "aes-256-gcm",
+        "aes-128-cfb",
+        "chacha20-poly1305",
+    ];
+    if junk.contains(&raw.trim().to_ascii_lowercase().as_str()) {
+        return Ok(None);
+    }
+    if !raw.starts_with("mlkem768x25519plus.") {
+        bail!("vless link has unsupported encryption '{raw}'");
+    }
+    Ok(Some(raw.to_string()))
+}
+
 fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> {
     let u = split_uri(rest, 443)?;
     let uuid = percent_decode(u.userinfo);
@@ -532,6 +552,7 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
     let tls = link_tls(&u.params, default_fp)?;
 
     let flow = param(&u.params, "flow").map(str::to_string);
+    let encryption = vless_encryption(param(&u.params, "encryption").unwrap_or(""))?;
     let transport = transport_from_params(&u.params, default_fp)?;
     let finalmask = match param(&u.params, "fm") {
         Some(raw) => serde_json::from_str(raw).context("invalid fm")?,
@@ -547,6 +568,7 @@ fn parse_vless_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
             server_port: Some(u.port),
             uuid: Some(uuid),
             flow,
+            encryption,
             tls,
             transport,
             finalmask,
@@ -2169,6 +2191,30 @@ mod tests {
         let e = parse_proxy_link(&format!("{VL}&fm={fm}#n"), None).unwrap_err();
         assert!(
             format!("{e:#}").contains("finalmask: mask \"header-custom\" is not supported"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn vless_link_keeps_mlkem_encryption_and_drops_junk() {
+        let enc = "mlkem768x25519plus.native.0rtt.yxMvCENUgclMPYjCWKjgaxLlMHPc1cMgbr5nPa8qnB0";
+        let p = parse_proxy_link(&format!("{VL}&encryption={enc}#n"), None).unwrap();
+        assert_eq!(p[0].outbound.encryption.as_deref(), Some(enc));
+        for junk in [
+            "none",
+            "NONE",
+            "auto",
+            "zero",
+            "aes-128-gcm",
+            "chacha20-poly1305",
+            "",
+        ] {
+            let p = parse_proxy_link(&format!("{VL}&encryption={junk}#n"), None).unwrap();
+            assert!(p[0].outbound.encryption.is_none(), "{junk}");
+        }
+        let e = parse_proxy_link(&format!("{VL}&encryption=bogus#n"), None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("unsupported encryption 'bogus'"),
             "{e:#}"
         );
     }

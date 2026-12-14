@@ -9,6 +9,7 @@ pub mod reality;
 pub mod tls;
 pub mod utls;
 pub mod vision;
+pub mod vless_enc;
 
 use anyhow::Result;
 use base64::Engine;

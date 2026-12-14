@@ -30,6 +30,7 @@ pub struct VlessOutbound {
     transport: StreamTransport,
     dial_opts: DialOptions,
     mux: Option<Arc<MuxPool>>,
+    encryption: Option<Arc<awgm_crypto::vless_enc::Client>>,
 }
 
 impl VlessOutbound {
@@ -52,6 +53,12 @@ impl VlessOutbound {
 
         let flow = cfg.flow.as_deref().unwrap_or("");
         let mut vision = flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443";
+        let encryption =
+            awgm_crypto::vless_enc::Client::parse(cfg.encryption.as_deref().unwrap_or(""))
+                .map_err(|e| anyhow::anyhow!("vless encryption: {e}"))?;
+        if encryption.is_some() && !flow.is_empty() {
+            bail!("vless encryption with flow is not supported by this build");
+        }
 
         let transport_cfg = match &cfg.transport {
             None => None,
@@ -116,6 +123,7 @@ impl VlessOutbound {
             transport,
             dial_opts,
             mux,
+            encryption,
         })
     }
 
@@ -165,16 +173,23 @@ impl VlessOutbound {
             )));
         }
 
+        let early = self.encryption.is_none().then_some(req_hdr.as_slice());
         let (stream, consumed) = self
             .transport
-            .dial(
-                &self.server,
-                &self.security,
-                &self.dial_opts,
-                &label,
-                Some(&req_hdr),
-            )
+            .dial(&self.server, &self.security, &self.dial_opts, &label, early)
             .await?;
+        let stream: ProxyStream = match &self.encryption {
+            Some(c) => {
+                let hs =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), c.handshake(stream));
+                match hs.await {
+                    Ok(Ok(s)) => Box::new(s),
+                    Ok(Err(e)) => bail!("vless encryption handshake: {e}"),
+                    Err(_) => bail!("vless encryption handshake: context deadline exceeded"),
+                }
+            }
+            None => stream,
+        };
         let remaining_hdr = req_hdr[consumed..].to_vec();
         Ok(Box::new(VlessPlainStream::new(stream, remaining_hdr)))
     }
@@ -513,6 +528,35 @@ mod tests {
         stream.read_to_end(&mut got).await.unwrap();
         writer.await.unwrap();
         assert_eq!(got, vec![0x00, 0x05, b'h', b'e', b'l', b'l', b'o']);
+    }
+
+    #[test]
+    fn encryption_is_parsed_rejected_with_flow_and_reported_like_the_reference() {
+        let key = "yxMvCENUgclMPYjCWKjgaxLlMHPc1cMgbr5nPa8qnB0";
+        let build = |v: serde_json::Value| {
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            VlessOutbound::from_config(&cfg, DialOptions::default())
+        };
+        let base = serde_json::json!({"type": "vless", "tag": "e", "server": "127.0.0.1", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555"});
+        let mut ok = base.clone();
+        ok["encryption"] = format!("mlkem768x25519plus.xorpub.1rtt.{key}").into();
+        assert!(build(ok.clone()).unwrap().encryption.is_some());
+        let mut none = base.clone();
+        none["encryption"] = "none".into();
+        assert!(build(none).unwrap().encryption.is_none());
+        let mut bad = base.clone();
+        bad["encryption"] = "aes-128-gcm".into();
+        let e = build(bad).err().unwrap();
+        assert_eq!(
+            format!("{e:#}"),
+            "vless encryption: unsupported encryption: aes-128-gcm"
+        );
+        ok["flow"] = "xtls-rprx-vision".into();
+        let e = build(ok).err().unwrap();
+        assert_eq!(
+            format!("{e:#}"),
+            "vless encryption with flow is not supported by this build"
+        );
     }
 
     fn vision_outbound(extra: serde_json::Value) -> VlessOutbound {

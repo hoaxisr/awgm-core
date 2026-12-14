@@ -638,6 +638,8 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub flow: Option<String>,
     #[serde(default)]
+    pub encryption: Option<String>,
+    #[serde(default)]
     pub packet_encoding: Option<String>,
     #[serde(default)]
     pub security: Option<String>,

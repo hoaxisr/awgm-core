@@ -1051,7 +1051,7 @@ async fn start_instance(cfg: Config) -> Result<()> {
         stats,
         dns: dns.clone(),
     });
-    let inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt))?;
+    let inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt)).await?;
 
     // Spawn zero-idle-CPU rtnetlink WAN monitor AFTER inbounds/TUNs are initialized.
     let ob_wan = Arc::clone(&outbounds);

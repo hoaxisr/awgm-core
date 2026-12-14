@@ -23,6 +23,7 @@ pub async fn run_http_or_mixed_inbound(
     cfg: InboundConfig,
     rt: Arc<InboundRuntime>,
     mixed: bool,
+    ready: crate::manager::Ready,
 ) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
     let port = cfg
@@ -33,6 +34,7 @@ pub async fn run_http_or_mixed_inbound(
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("bind inbound '{}' on {}", cfg.tag, bind_addr))?;
+    ready.done();
     serve_http_or_mixed_listener(listener, cfg, rt, mixed).await
 }
 

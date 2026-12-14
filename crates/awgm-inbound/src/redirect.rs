@@ -11,7 +11,11 @@ use awgm_proto::config::InboundConfig;
 
 use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
 
-pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
+pub async fn run_redirect_inbound(
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    ready: crate::manager::Ready,
+) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
     let port = cfg
         .listen_port
@@ -21,6 +25,7 @@ pub async fn run_redirect_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("bind redirect inbound '{}' on {}", cfg.tag, bind_addr))?;
+    ready.done();
     log::info!("Redirect inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);

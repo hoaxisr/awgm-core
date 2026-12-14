@@ -19,7 +19,11 @@ use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 64;
 
-pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
+pub async fn run_socks_inbound(
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    ready: crate::manager::Ready,
+) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
     let port = cfg
         .listen_port
@@ -29,6 +33,7 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("bind socks inbound {} on {}", cfg.tag, bind_addr))?;
+    ready.done();
     log::info!("SOCKS5 inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);

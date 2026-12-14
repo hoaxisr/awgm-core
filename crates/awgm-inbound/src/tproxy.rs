@@ -18,7 +18,11 @@ use crate::relay::{InboundRuntime, UdpInbox, normalize_sockaddr, parse_listen_ad
 
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
 
-pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
+pub async fn run_tproxy_inbound(
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    ready: crate::manager::Ready,
+) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
     let port = cfg
         .listen_port
@@ -43,24 +47,41 @@ pub async fn run_tproxy_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> 
     }
 
     let cfg = Arc::new(cfg);
-    match (want_tcp, want_udp) {
-        (true, true) => {
-            tokio::try_join!(
-                run_tproxy_tcp(bind_addr, Arc::clone(&cfg), Arc::clone(&rt)),
-                run_tproxy_udp(bind_addr, cfg, rt),
-            )?;
-            Ok(())
+    let (tcp_bound, tcp_rx) = tokio::sync::oneshot::channel();
+    let (udp_bound, udp_rx) = tokio::sync::oneshot::channel();
+    let signal = async move {
+        if tcp_rx.await.is_ok() && udp_rx.await.is_ok() {
+            ready.done();
         }
-        (true, false) => run_tproxy_tcp(bind_addr, cfg, rt).await,
-        (false, true) => run_tproxy_udp(bind_addr, cfg, rt).await,
-        (false, false) => unreachable!(),
-    }
+        Ok::<(), anyhow::Error>(())
+    };
+    let tcp = async {
+        match want_tcp {
+            true => run_tproxy_tcp(bind_addr, Arc::clone(&cfg), Arc::clone(&rt), tcp_bound).await,
+            false => {
+                let _ = tcp_bound.send(());
+                Ok(())
+            }
+        }
+    };
+    let udp = async {
+        match want_udp {
+            true => run_tproxy_udp(bind_addr, Arc::clone(&cfg), Arc::clone(&rt), udp_bound).await,
+            false => {
+                let _ = udp_bound.send(());
+                Ok(())
+            }
+        }
+    };
+    tokio::try_join!(tcp, udp, signal)?;
+    Ok(())
 }
 
 async fn run_tproxy_tcp(
     bind_addr: SocketAddr,
     cfg: Arc<InboundConfig>,
     rt: Arc<InboundRuntime>,
+    bound: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     let domain = if bind_addr.is_ipv6() {
         Domain::IPV6
@@ -76,6 +97,7 @@ async fn run_tproxy_tcp(
 
     let std_listener: std::net::TcpListener = sock.into();
     let listener = TcpListener::from_std(std_listener)?;
+    let _ = bound.send(());
     log::info!(
         "TPROXY TCP inbound '{}' listening on {}",
         cfg.tag,
@@ -125,6 +147,7 @@ async fn run_tproxy_udp(
     bind_addr: SocketAddr,
     cfg: Arc<InboundConfig>,
     rt: Arc<InboundRuntime>,
+    bound: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     use tokio::io::Interest;
@@ -149,6 +172,7 @@ async fn run_tproxy_udp(
 
     let std_udp: std::net::UdpSocket = sock.into();
     let listener = UdpSocket::from_std(std_udp)?;
+    let _ = bound.send(());
     let reply_mark = cfg.routing_mark.or_else(|| rt.router.default_mark());
     log::info!(
         "TPROXY UDP inbound '{}' listening on {} (reply_mark={:?})",
@@ -365,6 +389,7 @@ async fn run_tproxy_udp(
     _bind_addr: SocketAddr,
     _cfg: Arc<InboundConfig>,
     _rt: Arc<InboundRuntime>,
+    _bound: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
     bail!("TPROXY UDP is only supported on Linux")
 }

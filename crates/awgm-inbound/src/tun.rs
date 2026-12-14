@@ -47,7 +47,11 @@ const VNET_HDR_LEN: usize = 10;
 pub const DEFAULT_TUN_INTERFACE_NAME: &str = "awgm0";
 
 /// Launches a single `sing-box` `"type": "tun"` inbound.
-pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Result<()> {
+pub async fn run_tun_inbound(
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+    ready: crate::manager::Ready,
+) -> Result<()> {
     let iface_name = cfg
         .interface_name
         .clone()
@@ -71,7 +75,7 @@ pub async fn run_tun_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> Res
             },
         },
         rt,
-        None,
+        ready.take(),
     )
     .await
 }
@@ -1330,11 +1334,15 @@ fn open_linux_tun(
         .collect();
     let actual_name = String::from_utf8_lossy(&actual_bytes).into_owned();
 
-    let _ = if external_configuration {
+    let configured = if external_configuration {
         configure_tun_interface(&actual_name, mtu, &[], false)
     } else {
         configure_tun_interface(&actual_name, mtu, addrs, true)
     };
+    if let Err(e) = configured {
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
     Ok((fd, actual_name))
 }
 
@@ -1357,8 +1365,20 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String], txqlen: boo
         ifr.ifr_name[i] = b as libc::c_char;
     }
 
+    let check = |rc: libc::c_int, what: &str, tolerated: libc::c_int| -> Result<()> {
+        let err = io::Error::last_os_error();
+        match rc {
+            0 => Ok(()),
+            _ if err.raw_os_error() == Some(tolerated) => Ok(()),
+            _ => Err(anyhow::anyhow!("{what}: {err}")),
+        }
+    };
     ifr.ifr_ifru.ifru_mtu = mtu as libc::c_int;
-    unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) };
+    check(
+        unsafe { libc::ioctl(ctl, libc::SIOCSIFMTU as _, &ifr) },
+        "set tun mtu",
+        libc::EPERM,
+    )?;
     ifr.ifr_ifru.ifru_metric = TUN_TXQLEN;
     if txqlen && unsafe { libc::ioctl(ctl, SIOCSIFTXQLEN as _, &ifr) } != 0 {
         log::info!(
@@ -1378,8 +1398,12 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String], txqlen: boo
                     (&mut ifr.ifr_ifru.ifru_addr as *mut libc::sockaddr).cast::<u8>(),
                     std::mem::size_of::<libc::sockaddr_in>(),
                 );
-                libc::ioctl(ctl, libc::SIOCSIFADDR as _, &ifr);
             }
+            check(
+                unsafe { libc::ioctl(ctl, libc::SIOCSIFADDR as _, &ifr) },
+                "set tun address",
+                libc::EEXIST,
+            )?;
 
             let mut mask_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             mask_sa.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -1390,18 +1414,27 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String], txqlen: boo
                     (&mut ifr.ifr_ifru.ifru_addr as *mut libc::sockaddr).cast::<u8>(),
                     std::mem::size_of::<libc::sockaddr_in>(),
                 );
-                libc::ioctl(ctl, libc::SIOCSIFNETMASK as _, &ifr);
             }
+            check(
+                unsafe { libc::ioctl(ctl, libc::SIOCSIFNETMASK as _, &ifr) },
+                "set tun netmask",
+                libc::EEXIST,
+            )?;
             break;
         }
     }
 
-    unsafe {
-        if libc::ioctl(ctl, libc::SIOCGIFFLAGS as _, &mut ifr) == 0 {
-            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-            libc::ioctl(ctl, libc::SIOCSIFFLAGS as _, &ifr);
-        }
-    }
+    check(
+        unsafe { libc::ioctl(ctl, libc::SIOCGIFFLAGS as _, &mut ifr) },
+        "get tun flags",
+        0,
+    )?;
+    unsafe { ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short };
+    check(
+        unsafe { libc::ioctl(ctl, libc::SIOCSIFFLAGS as _, &ifr) },
+        "set tun up",
+        0,
+    )?;
 
     // Configure IPv6 address(es) on the TUN interface via AF_INET6 SIOCSIFADDR (`in6_ifreq`)
     let has_v6 = addrs.iter().any(|s| s.parse::<ipnet::Ipv6Net>().is_ok());
@@ -1512,6 +1545,14 @@ mod tests {
         if std::env::var_os("AWGM_TUN_TESTS").is_none() {
             return;
         }
+        let err = open_linux_tun("awgmbad0", 70000, &[], true)
+            .err()
+            .map(|e| format!("{e:#}"));
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.starts_with("set tun mtu: ")),
+            "{err:?}"
+        );
         let (fd, name) = open_linux_tun("awgmext0", 1400, &["192.0.2.1/30".into()], true).unwrap();
         let ip = |args: &[&str]| {
             let out = std::process::Command::new("ip")

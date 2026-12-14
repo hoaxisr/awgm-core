@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use awgm_proto::config::InboundConfig;
@@ -12,31 +13,121 @@ use crate::socks::run_socks_inbound;
 use crate::tproxy::run_tproxy_inbound;
 use crate::tun::run_tun_inbound;
 
-pub fn start_inbounds(
+type ReadyTx = oneshot::Sender<Result<String>>;
+
+#[derive(Clone)]
+pub struct Ready(Arc<Mutex<Option<ReadyTx>>>);
+
+impl Ready {
+    pub fn take(&self) -> Option<ReadyTx> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn done(&self) {
+        if let Some(tx) = self.take() {
+            let _ = tx.send(Ok(String::new()));
+        }
+    }
+}
+
+pub async fn start_inbounds(
     inbounds: &[InboundConfig],
     rt: Arc<InboundRuntime>,
 ) -> Result<Vec<JoinHandle<()>>> {
     let mut handles = Vec::with_capacity(inbounds.len());
+    let mut waits = Vec::with_capacity(inbounds.len());
     for ib in inbounds {
         let cfg = ib.clone();
         let rt_c = Arc::clone(&rt);
-        let tag = cfg.tag.clone();
-        let kind = cfg.inbound_type.clone();
+        let name = format!("inbound/{}[{}]", cfg.inbound_type, cfg.tag);
+        let (tx, rx) = oneshot::channel();
+        let ready = Ready(Arc::new(Mutex::new(Some(tx))));
+        let r = ready.clone();
+        let task_name = name.clone();
         let h = tokio::spawn(async move {
             let res = match cfg.inbound_type.as_str() {
-                "socks" | "socks5" => run_socks_inbound(cfg, rt_c).await,
-                "http" => run_http_or_mixed_inbound(cfg, rt_c, false).await,
-                "mixed" => run_http_or_mixed_inbound(cfg, rt_c, true).await,
-                "redirect" => run_redirect_inbound(cfg, rt_c).await,
-                "tproxy" => run_tproxy_inbound(cfg, rt_c).await,
-                "tun" => run_tun_inbound(cfg, rt_c).await,
+                "socks" | "socks5" => run_socks_inbound(cfg, rt_c, r).await,
+                "http" => run_http_or_mixed_inbound(cfg, rt_c, false, r).await,
+                "mixed" => run_http_or_mixed_inbound(cfg, rt_c, true, r).await,
+                "redirect" => run_redirect_inbound(cfg, rt_c, r).await,
+                "tproxy" => run_tproxy_inbound(cfg, rt_c, r).await,
+                "tun" => run_tun_inbound(cfg, rt_c, r).await,
                 other => Err(anyhow::anyhow!("unsupported inbound type '{other}'")),
             };
-            if let Err(e) = res {
-                log::error!("inbound '{}' ({}) stopped with error: {e:#}", tag, kind);
+            match (res, ready.take()) {
+                (Err(e), Some(tx)) => {
+                    let _ = tx.send(Err(e));
+                }
+                (Err(e), None) => log::error!("{task_name} stopped with error: {e:#}"),
+                (Ok(()), Some(tx)) => {
+                    let _ = tx.send(Ok(String::new()));
+                }
+                (Ok(()), None) => {}
             }
         });
         handles.push(h);
+        waits.push((name, rx));
+    }
+    for (name, rx) in waits {
+        let res = rx
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("inbound task ended before starting")));
+        if let Err(e) = res {
+            handles.iter().for_each(JoinHandle::abort);
+            return Err(e.context(format!("start {name}")));
+        }
     }
     Ok(handles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> Arc<InboundRuntime> {
+        let ac = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        })
+    }
+
+    fn inbound(kind: &str, port: u16) -> InboundConfig {
+        serde_json::from_str(&format!(
+            r#"{{"type":"{kind}","tag":"in","listen":"127.0.0.1","listen_port":{port}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_bind_fails_the_start() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        for kind in ["mixed", "socks", "http", "redirect"] {
+            let err = start_inbounds(&[inbound(kind, port)], rt())
+                .await
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+            assert!(
+                err.starts_with(&format!("start inbound/{kind}[in]: ")),
+                "{kind}: {err}"
+            );
+        }
+        drop(busy);
+        let handles = start_inbounds(&[inbound("mixed", port)], rt())
+            .await
+            .unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+        );
+        handles.into_iter().for_each(|h| h.abort());
+    }
 }

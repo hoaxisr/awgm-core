@@ -243,8 +243,6 @@ pub struct DnsConfig {
     pub servers: Vec<DnsServerConfig>,
     #[serde(default)]
     pub rules: Vec<DnsRuleConfig>,
-    #[serde(default)]
-    pub fakeip: Option<FakeIpConfig>,
     #[serde(default, rename = "final")]
     pub final_server: Option<String>,
     #[serde(default)]
@@ -333,9 +331,6 @@ impl DnsConfig {
     /// Resolves the effective FakeIP configuration across both legacy (`dns.fakeip.enabled: true`)
     /// and sing-box 1.12 typed servers (`{"type": "fakeip", "inet4_range": ..., "inet6_range": ...}`).
     pub fn effective_fakeip_config(&self) -> Option<FakeIpConfig> {
-        if let Some(fip) = &self.fakeip {
-            return fip.enabled.then(|| fip.clone());
-        }
         let srv = self.servers.iter().find(|s| s.is_fakeip_server())?;
         let mut fip = FakeIpConfig {
             enabled: true,

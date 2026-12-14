@@ -3728,14 +3728,6 @@ mod tests {
         assert_eq!(eff.inet6_range, "fc00::/18");
         let pool = Arc::new(FakeIpPool::from_config(&eff).unwrap());
         assert!(DnsServer::from_config(&typed_fakeip, Some(pool), None).is_ok());
-
-        // Explicit dns.fakeip.enabled = false overrides typed server and causes fail-fast
-        let mut disabled_fakeip = typed_fakeip;
-        disabled_fakeip.fakeip = Some(FakeIpConfig {
-            enabled: false,
-            ..FakeIpConfig::default()
-        });
-        assert!(disabled_fakeip.effective_fakeip_config().is_none());
     }
 
     #[tokio::test]

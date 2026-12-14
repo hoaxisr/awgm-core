@@ -117,8 +117,11 @@ fn resolve_via(
             .get(&tag)
             .ok_or_else(|| anyhow!("outbound detour not found: {tag}")),
         None => {
+            let route = cfg.route.as_ref();
+            let default_interface = route.and_then(|r| r.default_bind_interface());
             let opts = awgm_outbound::direct::DialOptions {
-                routing_mark: cfg.route.as_ref().and_then(|r| r.default_mark),
+                routing_mark: route.and_then(|r| r.default_mark),
+                bind_interface: awgm_outbound::registry::bind_for(&None, &default_interface),
                 ..Default::default()
             };
             Ok(Arc::new(DirectOutbound::new(String::new(), opts)))

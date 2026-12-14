@@ -94,6 +94,7 @@ impl OutboundRegistry {
 
     pub fn from_config(cfg: &Config) -> Result<Arc<Self>> {
         let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
+        let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
         let default_resolver_ref = cfg
             .route
             .as_ref()
@@ -139,7 +140,7 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             let dial_opts = DialOptions {
                 routing_mark: ep.routing_mark.or(default_mark),
-                bind_interface: ep.bind_interface.clone(),
+                bind_interface: bind_for(&ep.bind_interface, &default_interface),
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
                     Duration::from_secs(10),
@@ -183,7 +184,7 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             let dial_opts = DialOptions {
                 routing_mark: ob.routing_mark.or(default_mark),
-                bind_interface: ob.bind_interface.clone(),
+                bind_interface: bind_for(&ob.bind_interface, &default_interface),
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
                     Duration::from_secs(10),
@@ -510,6 +511,12 @@ impl OutboundRegistry {
         record_delay_history(&self.history, tag, ms);
         Ok(ms)
     }
+}
+
+pub fn bind_for(own: &Option<String>, default_interface: &Option<String>) -> Option<String> {
+    own.clone()
+        .filter(|i| !i.is_empty())
+        .or_else(|| default_interface.clone())
 }
 
 pub(crate) fn record_delay_history(
@@ -989,6 +996,46 @@ mod tests {
         let (r, seen) = probe_with(vec![Step::DialErr]).await;
         assert!(r.is_err());
         assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn route_default_interface_binds_outbounds_without_their_own() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { while l.accept().await.is_ok() {} });
+        let reg = |route: &str| {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{"outbounds":[
+                    {{"type":"direct","tag":"plain"}},
+                    {{"type":"direct","tag":"own","bind_interface":"lo"}}
+                ],"route":{route}}}"#
+            ))
+            .unwrap();
+            OutboundRegistry::from_config(&cfg).unwrap()
+        };
+        let dial = |reg: Arc<OutboundRegistry>, tag: &'static str| async move {
+            let ob = reg.get(tag).unwrap();
+            ob.dial_tcp(&TargetAddr::from_host_port("127.0.0.1", port))
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let pinned = reg(r#"{"default_interface":"awgm-nope0"}"#);
+        assert!(dial(Arc::clone(&pinned), "plain").await.is_err());
+        assert_eq!(dial(pinned, "own").await, Ok(()));
+        assert_eq!(dial(reg("{}"), "plain").await, Ok(()));
+        assert_eq!(
+            dial(reg(r#"{"default_interface":"lo"}"#), "plain").await,
+            Ok(())
+        );
+        assert_eq!(
+            dial(
+                reg(r#"{"auto_detect_interface":true,"default_interface":"awgm-nope0"}"#),
+                "plain"
+            )
+            .await,
+            Ok(())
+        );
     }
 
     #[tokio::test]

@@ -1461,6 +1461,16 @@ pub struct RouteConfig {
     pub default_domain_resolver: Option<DomainResolverField>,
     #[serde(default)]
     pub default_http_client: Option<String>,
+    #[serde(default)]
+    pub default_interface: Option<String>,
+}
+
+impl RouteConfig {
+    pub fn default_bind_interface(&self) -> Option<String> {
+        self.default_interface
+            .clone()
+            .filter(|i| !i.is_empty() && !self.auto_detect_interface)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

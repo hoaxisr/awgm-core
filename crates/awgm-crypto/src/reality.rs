@@ -317,7 +317,7 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     let exts_start = rec.len();
 
     // 1. SNI (0x0000)
-    if !cfg.server_name.is_empty() {
+    if !cfg.server_name.is_empty() && !crate::utls::is_ip_literal(&cfg.server_name) {
         let sni_bytes = cfg.server_name.as_bytes();
         if sni_bytes.len() > 255 {
             bail!(
@@ -1921,6 +1921,20 @@ mod tests {
             support_x25519mlkem768: true,
         };
         assert!(build_reality_client_hello(&bad_sni).is_err());
+
+        let hello = |name: &str| {
+            build_reality_client_hello(&RealityClientConfig {
+                server_name: name.to_string(),
+                ..bad_sni.clone()
+            })
+            .unwrap()
+            .record
+        };
+        let has = |rec: &[u8], needle: &[u8]| rec.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&hello("sni.example"), b"sni.example"));
+        assert!(!has(&hello("192.0.2.77"), b"192.0.2.77"));
+        assert!(!has(&hello("[2001:db8::77]"), b"2001:db8::77"));
+        assert!(!has(&hello("2001:db8::77"), b"2001:db8::77"));
 
         // Oversized ALPN pushing ClientHello past MAX_TLS_PLAINTEXT (16,384 bytes)
         let huge_alpn = RealityClientConfig {

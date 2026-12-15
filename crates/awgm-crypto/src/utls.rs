@@ -603,7 +603,7 @@ fn shuffle_slice<T>(slice: &mut [T]) -> Result<()> {
     Ok(())
 }
 
-fn is_ip_literal(s: &str) -> bool {
+pub(crate) fn is_ip_literal(s: &str) -> bool {
     let trimmed = s.trim_start_matches('[').trim_end_matches(']');
     trimmed.parse::<std::net::IpAddr>().is_ok()
 }

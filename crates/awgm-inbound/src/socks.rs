@@ -162,6 +162,12 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
     }
 }
 
+fn udp_relay_bind(local: SocketAddr) -> SocketAddr {
+    let mut bind = normalize_sockaddr(local);
+    bind.set_port(0);
+    bind
+}
+
 async fn handle_socks5_udp_associate(
     mut tcp_ctrl: TcpStream,
     peer: SocketAddr,
@@ -169,8 +175,7 @@ async fn handle_socks5_udp_associate(
     rt: Arc<InboundRuntime>,
 ) -> Result<()> {
     let peer = normalize_sockaddr(peer);
-    let local_ip = normalize_sockaddr(tcp_ctrl.local_addr()?).ip();
-    let udp_bind = SocketAddr::new(local_ip, 0);
+    let udp_bind = udp_relay_bind(tcp_ctrl.local_addr()?);
     let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
     let bound = udp_sock.local_addr()?;
 
@@ -388,6 +393,22 @@ async fn handle_socks5_udp_associate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_relay_binds_where_the_control_connection_landed() {
+        let ll: SocketAddr = "[fe80::1%7]:1080".parse().unwrap();
+        let SocketAddr::V6(b) = udp_relay_bind(ll) else {
+            panic!()
+        };
+        assert_eq!(
+            (*b.ip(), b.port(), b.scope_id()),
+            ("fe80::1".parse().unwrap(), 0, 7)
+        );
+        assert_eq!(
+            udp_relay_bind("[::ffff:10.0.0.1]:1080".parse().unwrap()),
+            "10.0.0.1:0".parse::<SocketAddr>().unwrap()
+        );
+    }
 
     async fn associate(udp_timeout: &str) -> (TcpStream, UdpSocket, SocketAddr) {
         associate_with(udp_timeout, None).await

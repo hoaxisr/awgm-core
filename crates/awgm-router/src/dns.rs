@@ -1373,6 +1373,18 @@ impl DnsServer {
         server_idx: usize,
         rule_ecs: Option<EdnsClientSubnet>,
     ) -> Option<Vec<u8>> {
+        if let Some((_, qtype, qend)) = parsed
+            && matches!(
+                (self.default_strategy.as_deref(), qtype),
+                (Some("ipv4_only"), QTYPE_AAAA) | (Some("ipv6_only"), QTYPE_A)
+            )
+        {
+            let mut out = query[..qend].to_vec();
+            out[2] = 0x85;
+            out[3] = 0x80 | RCODE_NOERROR;
+            out[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+            return Some(out);
+        }
         let srv = self.servers.get(server_idx)?;
         let configured_ecs = rule_ecs
             .or_else(|| srv.client_subnet.clone())
@@ -4380,6 +4392,94 @@ mod tests {
         let v1 = with_extra(base.clone(), &[opt_rr(4096, 0x0001_8000, &[])]);
         assert_eq!(fit_response_opt(&q1, v1.clone()), v1);
         assert_eq!(fit_response_opt(&q, base.clone()), base);
+    }
+
+    #[tokio::test]
+    async fn dns_strategy_answers_the_excluded_family_with_nodata() {
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let pkt = &buf[..n];
+                let (_, qtype, qend) = parse_dns_question(pkt).unwrap();
+                let rdata: &[u8] = if qtype == QTYPE_A { &[7; 4] } else { &[7; 16] };
+                let _ = udp_srv
+                    .send_to(&build_fakeip_response(pkt, qend, qtype, rdata), peer)
+                    .await;
+            }
+        });
+        let pool = Arc::new(
+            FakeIpPool::from_config(&FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".to_string(),
+                inet6_range: "fc00::/18".to_string(),
+            })
+            .unwrap(),
+        );
+        let server = |strategy: &str| {
+            let cfg = DnsConfig {
+                servers: vec![
+                    DnsServerConfig {
+                        tag: "up".to_string(),
+                        address: Some(format!("udp://{udp_addr}")),
+                        ..Default::default()
+                    },
+                    DnsServerConfig {
+                        tag: "fake".to_string(),
+                        address: Some("fakeip".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                rules: vec![DnsRuleConfig {
+                    domain_suffix: StringOrVec(vec!["fake.test".to_string()]),
+                    server: Some("fake".to_string()),
+                    ..Default::default()
+                }],
+                final_server: Some("up".to_string()),
+                strategy: Some(strategy.to_string()),
+                ..Default::default()
+            };
+            DnsServer::from_config(&cfg, Some(Arc::clone(&pool)), None).unwrap()
+        };
+        let mut q = make_query(0x4242, "v6.test", QTYPE_AAAA);
+        q[2] = 0;
+        let (_, _, qend) = parse_dns_question(&q).unwrap();
+        let mut want = q[..qend].to_vec();
+        want[2] = 0x85;
+        want[3] = 0x80;
+        let v4only = server("ipv4_only");
+        assert_eq!(v4only.handle_query(&q, None).await.unwrap(), want);
+        let edns = with_extra(q.clone(), &[opt_rr(1232, 0, &[])]);
+        assert_eq!(v4only.handle_query(&edns, None).await.unwrap(), want);
+        let fake6 = make_query(5, "a.fake.test", QTYPE_AAAA);
+        let r = v4only.handle_query(&fake6, None).await.unwrap();
+        assert_eq!((r[3], &r[6..8]), (0x80, &[0u8, 0][..]));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        let r = v4only
+            .handle_query(&make_query(6, "v4.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        assert_eq!(&r[r.len() - 4..], &[7; 4]);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        let v6only = server("ipv6_only");
+        let r = v6only
+            .handle_query(&make_query(7, "x.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        assert_eq!((r[3], &r[6..8]), (0x80, &[0u8, 0][..]));
+        let r = v6only
+            .handle_query(&make_query(8, "x.test", QTYPE_AAAA), None)
+            .await
+            .unwrap();
+        assert_eq!(&r[r.len() - 16..], &[7; 16]);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let r = server("prefer_ipv4").handle_query(&q, None).await.unwrap();
+        assert_eq!(&r[r.len() - 16..], &[7; 16]);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

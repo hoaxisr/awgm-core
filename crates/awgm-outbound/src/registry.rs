@@ -160,7 +160,7 @@ impl OutboundRegistry {
                 bind_interface: bind_for(&ep.bind_interface, &default_interface),
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
-                    Duration::from_secs(10),
+                    crate::direct::CONNECT_TIMEOUT,
                     "connect_timeout",
                 )?,
                 tcp_fast_open: ep.tcp_fast_open,
@@ -205,7 +205,7 @@ impl OutboundRegistry {
                 bind_interface: bind_for(&ob.bind_interface, &default_interface),
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
-                    Duration::from_secs(10),
+                    crate::direct::CONNECT_TIMEOUT,
                     "connect_timeout",
                 )?,
                 tcp_fast_open: ob.tcp_fast_open,

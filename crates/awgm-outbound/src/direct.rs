@@ -114,7 +114,7 @@ impl Default for DialOptions {
         Self {
             routing_mark: None,
             bind_interface: None,
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: CONNECT_TIMEOUT,
             tcp_fast_open: false,
             detour: None,
             domain_resolver: None,
@@ -138,6 +138,8 @@ impl DialOptions {
 }
 
 pub use awgm_proto::duration::parse_go_duration_strict;
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn parse_duration_opt(s: Option<&str>, default: Duration, field: &str) -> Result<Duration> {
     Ok(match s {
@@ -1054,6 +1056,14 @@ mod tests {
         assert_eq!(r.keepalive_time().unwrap(), Duration::from_secs(300));
         assert_eq!(r.keepalive_interval().unwrap(), Duration::from_secs(75));
         assert_eq!(r.keepalive_retries().unwrap(), 9);
+    }
+
+    #[test]
+    fn connect_timeout_defaults_to_the_reference_five_seconds() {
+        assert_eq!(
+            DialOptions::default().connect_timeout,
+            Duration::from_secs(5)
+        );
     }
 
     #[tokio::test]

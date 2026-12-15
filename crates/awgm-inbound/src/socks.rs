@@ -265,6 +265,7 @@ async fn handle_socks5_udp_associate(
                     }
                     continue;
                 }
+                let reply_as = decision.resolved_domain.is_some().then(|| target.clone());
                 let dial_target = if let Some(d) = decision.resolved_domain {
                     TargetAddr::Domain(d, target.port())
                 } else {
@@ -298,7 +299,8 @@ async fn handle_socks5_udp_associate(
                     .outbounds
                     .get(leaf_tag)
                     .is_some_and(|leaf| leaf.supports_udp());
-                let can_mux = leaf_supports_udp && ob.udp_multiplexes_targets();
+                let can_mux =
+                    leaf_supports_udp && ob.udp_multiplexes_targets() && reply_as.is_none();
                 let mut cache_key = if !can_mux {
                     format!("{}|{}|{}", decision.outbound, leaf_tag, dial_target.to_host_port())
                 } else {
@@ -347,7 +349,7 @@ async fn handle_socks5_udp_associate(
                         while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
                             frame.clear();
                             frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                            if from_addr.encode_socks5(&mut frame).is_ok() {
+                            if reply_as.as_ref().unwrap_or(&from_addr).encode_socks5(&mut frame).is_ok() {
                                 down_ms.store(born.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 frame.extend_from_slice(&rbuf[..rn]);
                                 let _ = sock_tx.send_to(&frame, c_addr).await;
@@ -387,6 +389,13 @@ mod tests {
     use super::*;
 
     async fn associate(udp_timeout: &str) -> (TcpStream, UdpSocket, SocketAddr) {
+        associate_with(udp_timeout, None).await
+    }
+
+    async fn associate_with(
+        udp_timeout: &str,
+        fakeip: Option<Arc<awgm_router::FakeIpPool>>,
+    ) -> (TcpStream, UdpSocket, SocketAddr) {
         let cfg: InboundConfig = serde_json::from_str(&format!(
             r#"{{"type":"socks","tag":"s","listen_port":1,"udp_timeout":{udp_timeout}}}"#
         ))
@@ -396,7 +405,7 @@ mod tests {
         )
         .unwrap();
         let rt = Arc::new(InboundRuntime {
-            router: Arc::new(awgm_router::Router::from_config(&ac, None).unwrap()),
+            router: Arc::new(awgm_router::Router::from_config(&ac, fakeip).unwrap()),
             outbounds: awgm_outbound::OutboundRegistry::from_config(&ac).unwrap(),
             dns: None,
             stats: awgm_proto::StatsRegistry::new(),
@@ -472,6 +481,41 @@ mod tests {
     async fn connect_is_answered_before_a_sniff_can_change_a_reject() {
         assert_eq!(connect_reply(r#"{"action":"sniff"},"#).await, 0x00);
         assert_eq!(connect_reply("").await, 0x02);
+    }
+
+    #[tokio::test]
+    async fn fakeip_udp_replies_come_back_from_the_fake_address() {
+        let pool = Arc::new(
+            awgm_router::FakeIpPool::from_config(&awgm_proto::config::FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".to_string(),
+                inet6_range: "fc00::/18".to_string(),
+            })
+            .unwrap(),
+        );
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let fake = SocketAddr::new(IpAddr::V4(pool.allocate_v4("localhost")), port);
+        let real = SocketAddr::new(IpAddr::V4(pool.allocate_v4("127.0.0.1")), port);
+        let (_ctrl, client, relay) = associate_with("300", Some(pool)).await;
+        tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            while let Ok((n, from)) = echo.recv_from(&mut b).await {
+                let _ = echo.send_to(&b[..n], from).await;
+            }
+        });
+        for to in [fake, real] {
+            send(&client, relay, to, b"ping").await;
+            let mut b = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut b))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut want = vec![0, 0, 0];
+            TargetAddr::Ip(to).encode_socks5(&mut want).unwrap();
+            want.extend_from_slice(b"ping");
+            assert_eq!(&b[..n], &want[..], "{to}");
+        }
     }
 
     #[tokio::test]

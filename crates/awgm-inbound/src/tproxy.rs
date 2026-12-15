@@ -106,14 +106,8 @@ async fn run_tproxy_tcp(
     );
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                log::debug!("TPROXY TCP '{}' accept error: {e}", cfg.tag);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
+        let (stream, peer) =
+            crate::manager::accept_with_backoff(&cfg.tag, || listener.accept()).await;
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let orig_dst = match stream.local_addr() {

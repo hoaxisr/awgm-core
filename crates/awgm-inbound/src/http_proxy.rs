@@ -50,19 +50,8 @@ pub async fn serve_http_or_mixed_listener(
 
     let cfg = Arc::new(cfg);
     loop {
-        let (mut stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => match e.kind() {
-                io::ErrorKind::Interrupted
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::ConnectionReset => continue,
-                _ => {
-                    log::warn!("{} inbound '{}' accept error: {e}; retrying", kind, cfg.tag);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            },
-        };
+        let (mut stream, peer) =
+            crate::manager::accept_with_backoff(&cfg.tag, || listener.accept()).await;
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);

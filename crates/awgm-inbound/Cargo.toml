@@ -22,4 +22,5 @@ awgm-router.workspace = true
 awgm-outbound.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true

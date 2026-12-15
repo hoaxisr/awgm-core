@@ -38,7 +38,8 @@ pub async fn run_socks_inbound(
 
     let cfg = Arc::new(cfg);
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) =
+            crate::manager::accept_with_backoff(&cfg.tag, || listener.accept()).await;
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
         let cfg_c = Arc::clone(&cfg);

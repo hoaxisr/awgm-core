@@ -88,8 +88,48 @@ pub(crate) async fn listen_tcp(
     Ok(l)
 }
 
+pub(crate) async fn accept_with_backoff<T, F, Fut>(tag: &str, mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut delay = std::time::Duration::ZERO;
+    loop {
+        match accept().await {
+            Ok(v) => return v,
+            Err(e) => {
+                delay = if delay.is_zero() {
+                    std::time::Duration::from_millis(5)
+                } else {
+                    (delay * 2).min(std::time::Duration::from_secs(1))
+                };
+                log::error!("inbound/{tag}: {e}, retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn accept_errors_back_off_like_the_reference() {
+        let mut fails = 10;
+        let start = tokio::time::Instant::now();
+        let got = super::accept_with_backoff("t", || {
+            let r = if fails > 0 {
+                fails -= 1;
+                Err(std::io::Error::from_raw_os_error(24))
+            } else {
+                Ok(7)
+            };
+            async move { r }
+        })
+        .await;
+        assert_eq!(got, 7);
+        assert_eq!(start.elapsed().as_millis(), 3275);
+    }
+
     #[tokio::test]
     async fn accepted_tcp_keeps_alive_like_the_reference() {
         let l = super::listen_tcp("127.0.0.1:0".parse().unwrap())

@@ -1012,7 +1012,11 @@ fn dispatch_inbound_ip_packet(
             }
             let ihl = ((pkt[0] & 0x0f) as usize) * 4;
             let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-            if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+            if ihl < 20
+                || total_len < ihl
+                || total_len > pkt.len()
+                || internet_checksum_fold(internet_checksum_sum(&pkt[..ihl])) != 0
+            {
                 return;
             }
             let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
@@ -1024,6 +1028,10 @@ fn dispatch_inbound_ip_packet(
                     let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                     let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
                     if udp_len >= 8 && ihl + udp_len <= total_len {
+                        let csum = u16::from_be_bytes([pkt[ihl + 6], pkt[ihl + 7]]);
+                        if csum != 0 && !udp_checksum_ok(&pkt[12..20], &pkt[ihl..ihl + udp_len]) {
+                            return;
+                        }
                         let mut remove_port = false;
                         if let Some(tx) = udp_ports.get(&dst_port) {
                             let payload = pkt[ihl + 8..ihl + udp_len].to_vec();
@@ -1064,6 +1072,11 @@ fn dispatch_inbound_ip_packet(
                     let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                     let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
                     if udp_len >= 8 && 40 + udp_len <= total_len {
+                        if !udp_checksum_ok(&pkt[8..40], &pkt[40..40 + udp_len])
+                            || pkt[46..48] == [0, 0]
+                        {
+                            return;
+                        }
                         let mut remove_port = false;
                         if let Some(tx) = udp_ports.get(&dst_port) {
                             let payload = pkt[48..40 + udp_len].to_vec();
@@ -1339,6 +1352,11 @@ impl AsyncWrite for VirtualTcpStream {
 
 // ---- RFC 791 / RFC 768 / RFC 8200 IP + UDP Packet & Checksum Helpers ----
 
+fn udp_checksum_ok(addrs: &[u8], udp: &[u8]) -> bool {
+    let sum = internet_checksum_sum(addrs) + 17 + udp.len() as u32 + internet_checksum_sum(udp);
+    internet_checksum_fold(sum) == 0
+}
+
 pub fn internet_checksum_fold(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -1569,6 +1587,82 @@ mod tests {
         let (n, from6) = udp.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"world-v6");
         assert_eq!(from6, target_v6);
+    }
+
+    #[tokio::test]
+    async fn udp_datagrams_with_bad_checksums_are_dropped() {
+        let (tx_out, mut rx_out) = mpsc::channel(32);
+        let (tx_in, rx_in) = mpsc::channel(32);
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 10, 0, 2), 32)),
+                local_v6: Some(("fd01::2".parse().unwrap(), 128)),
+                mtu: 1408,
+            },
+            tx_out,
+            rx_in,
+        )
+        .unwrap();
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let peer4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        udp.send_to(b"x", &TargetAddr::Ip(peer4)).await.unwrap();
+        let raw = rx_out.recv().await.unwrap();
+        let port = u16::from_be_bytes([raw[20], raw[21]]);
+        let v4 = |body: &[u8]| {
+            build_ipv4_udp_packet(
+                Ipv4Addr::new(1, 1, 1, 1),
+                53,
+                Ipv4Addr::new(10, 10, 0, 2),
+                port,
+                body,
+                42,
+            )
+            .unwrap()
+        };
+        let v6 = |body: &[u8]| {
+            build_ipv6_udp_packet(
+                "2606:4700:4700::1111".parse().unwrap(),
+                53,
+                "fd01::2".parse().unwrap(),
+                port,
+                body,
+            )
+            .unwrap()
+        };
+        let mut bad_header = v4(b"bad-header");
+        bad_header[8] ^= 1;
+        let mut bad_udp4 = v4(b"bad-udp4");
+        *bad_udp4.last_mut().unwrap() ^= 1;
+        let mut zero_udp6 = v6(b"zero-udp6!\0\0");
+        zero_udp6[46..48].copy_from_slice(&[0, 0]);
+        let fix = internet_checksum_fold(
+            internet_checksum_sum(&zero_udp6[8..40])
+                + 17
+                + (zero_udp6.len() - 40) as u32
+                + internet_checksum_sum(&zero_udp6[40..]),
+        );
+        let end = zero_udp6.len();
+        zero_udp6[end - 2..].copy_from_slice(&fix.to_be_bytes());
+        assert!(udp_checksum_ok(&zero_udp6[8..40], &zero_udp6[40..]));
+        let mut bad_udp6 = v6(b"bad-udp6");
+        *bad_udp6.last_mut().unwrap() ^= 1;
+        let mut no_csum4 = v4(b"no-csum4");
+        no_csum4[26..28].copy_from_slice(&[0, 0]);
+        for p in [
+            bad_header,
+            bad_udp4,
+            zero_udp6,
+            bad_udp6,
+            no_csum4,
+            v6(b"good6"),
+        ] {
+            tx_in.send(p).await.unwrap();
+        }
+        let mut buf = [0u8; 64];
+        let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"no-csum4");
+        let (n, _) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"good6");
     }
 
     #[tokio::test]

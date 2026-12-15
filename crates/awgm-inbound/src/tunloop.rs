@@ -26,6 +26,7 @@ const IDLE: Duration = Duration::from_secs(120);
 const PROBE_EVERY: Duration = Duration::from_secs(30);
 const SHRINK_AFTER: Duration = Duration::from_secs(5);
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
+const FLOW_CAPACITY: usize = 16384;
 pub(crate) const TICK: Duration = Duration::from_millis(50);
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -487,6 +488,9 @@ impl Engine {
             if self.by_key.contains_key(&s.key) {
                 return;
             }
+            if self.flows.len() >= FLOW_CAPACITY && !self.evict() {
+                return;
+            }
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             self.iss_seed = self
@@ -547,6 +551,21 @@ impl Engine {
             return;
         };
         self.segment(id, &s);
+    }
+
+    fn evict(&mut self) -> bool {
+        let victim = self
+            .flows
+            .iter()
+            .take(64)
+            .find(|(_, f)| f.dead)
+            .or_else(|| self.flows.iter().take(64).find(|(_, f)| !f.synack_acked))
+            .map(|(&id, _)| id);
+        let Some(f) = victim.and_then(|id| self.flows.remove(&id)) else {
+            return false;
+        };
+        self.by_key.remove(&f.key);
+        true
     }
 
     pub(crate) fn tick(&mut self) {
@@ -979,6 +998,54 @@ mod tests {
                 ((key.1, key.0), 0xfedc_ba98, 0x0123_4567, 4321, &data[..])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_flow_table_is_capped_like_the_reference() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let opts = Opts {
+            tag: "tun-in".into(),
+            dns_hijack: Vec::new(),
+            udp_timeout: Duration::from_secs(300),
+            udp_nat_max: 1024,
+        };
+        let mut e = Engine::new(-1, 1500, opts, rt);
+        let dst: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        let syn = |e: &mut Engine, n: u32| {
+            let src = SocketAddr::new(
+                IpAddr::from((0x0a00_0000u32 | (n >> 16)).to_be_bytes()),
+                n as u16,
+            );
+            let mut h = [0u8; 80];
+            let len = header(&mut h, &(dst, src), 1000, 0, SYN, 65535, &[], &[], false);
+            e.packet(&h[..len]);
+            e.by_key.contains_key(&(src, dst))
+        };
+        for n in 0..FLOW_CAPACITY as u32 + 100 {
+            assert!(syn(&mut e, n));
+        }
+        assert_eq!(e.flows.len(), FLOW_CAPACITY);
+        assert_eq!(e.by_key.len(), FLOW_CAPACITY);
+        for f in e.flows.values_mut() {
+            f.synack_acked = true;
+        }
+        assert!(!syn(&mut e, 900_000));
+        assert_eq!(e.flows.len(), FLOW_CAPACITY);
+        let victim = *e.flows.keys().next().unwrap();
+        e.flows.get_mut(&victim).unwrap().dead = true;
+        assert!(syn(&mut e, 900_001));
+        assert!(!e.flows.contains_key(&victim));
+        assert_eq!(e.flows.len(), FLOW_CAPACITY);
+        assert_eq!(e.by_key.len(), FLOW_CAPACITY);
     }
 
     use std::os::fd::{FromRawFd, OwnedFd};

@@ -33,7 +33,7 @@ const EPHEMERAL_PORT_MAX: u16 = 39_999;
 const L3_NAT_PORT_BASE: u16 = 40_000;
 const L3_NAT_SLOT_SIZE: u16 = 6_000;
 const L3_NAT_SLOTS: usize = 4;
-const DEFAULT_ORPHANED_FIN_WAIT2_TIMEOUT: Duration = Duration::from_secs(15);
+const ORPHAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Configuration for the shared userspace virtual IPv4/IPv6 stack used by L3 tunnel
 /// outbounds (`wireguard`, `awg`, `masque`).
@@ -297,19 +297,14 @@ impl VirtualIpStack {
         tx_to_tunnel: mpsc::Sender<Vec<u8>>,
         rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
     ) -> Result<Arc<Self>> {
-        Self::spawn_inner(
-            cfg,
-            tx_to_tunnel,
-            rx_from_tunnel,
-            DEFAULT_ORPHANED_FIN_WAIT2_TIMEOUT,
-        )
+        Self::spawn_inner(cfg, tx_to_tunnel, rx_from_tunnel, ORPHAN_TIMEOUT)
     }
 
     fn spawn_inner(
         mut cfg: VirtualIpConfig,
         tx_to_tunnel: mpsc::Sender<Vec<u8>>,
         rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
-        fin_wait2_timeout: Duration,
+        orphan_timeout: Duration,
     ) -> Result<Arc<Self>> {
         if cfg.local_v4.is_none() && cfg.local_v6.is_none() {
             bail!("virtual IP stack requires at least one local IPv4 or IPv6 address");
@@ -333,7 +328,7 @@ impl VirtualIpStack {
                 loop_wake_tx,
                 wake_rx,
                 loop_active_tcp,
-                fin_wait2_timeout,
+                orphan_timeout,
             )
             .await;
         });
@@ -550,7 +545,7 @@ async fn run_ip_stack_loop(
     wake_tx: mpsc::Sender<()>,
     mut wake_rx: mpsc::Receiver<()>,
     active_tcp_flows: Arc<AtomicUsize>,
-    fin_wait2_timeout: Duration,
+    orphan_timeout: Duration,
 ) {
     let mut device = VirtualIpDevice::new(cfg.mtu);
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
@@ -776,7 +771,7 @@ async fn run_ip_stack_loop(
                     } else if let Some((since, last)) = flow.orphaned
                         && queued >= last
                     {
-                        if since.elapsed() >= fin_wait2_timeout {
+                        if since.elapsed() >= orphan_timeout {
                             flow.pending_up.clear();
                             flow.from_app = None;
                             flow.up_eof = true;
@@ -2065,6 +2060,11 @@ mod tests {
         drop(stream);
     }
 
+    #[test]
+    fn orphans_wait_as_long_as_linux_tcp_fin_timeout() {
+        assert_eq!(ORPHAN_TIMEOUT, Duration::from_secs(60));
+    }
+
     #[tokio::test]
     async fn an_orphaned_upload_stuck_on_a_zero_window_is_reaped() {
         for len in [160 * 1024, 1024 * 1024] {
@@ -2173,7 +2173,7 @@ mod tests {
         }
         assert!(
             freed,
-            "orphaned silent FinWait2 socket must be aborted and reaped after fin_wait2_timeout"
+            "orphaned silent FinWait2 socket must be aborted and reaped after orphan_timeout"
         );
         let _ = srv_task.await;
     }

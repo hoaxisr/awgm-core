@@ -620,6 +620,13 @@ impl ConnectionIdGenerator for FixedLenCidGenerator {
     }
 }
 
+pub fn quic_go_transport() -> quinn_proto::TransportConfig {
+    let mut t = quinn_proto::TransportConfig::default();
+    t.receive_window(quinn_proto::VarInt::from_u32(15 << 20));
+    t.stream_receive_window(quinn_proto::VarInt::from_u32(6 << 20));
+    t
+}
+
 /// Builds a pure-Rust `quinn_proto::EndpointConfig` with a random HMAC-SHA256 stateless reset key
 /// (avoids `EndpointConfig::default()` which requires `ring` / `aws-lc-rs`).
 pub fn new_pure_endpoint_config() -> Result<EndpointConfig> {
@@ -1386,6 +1393,18 @@ impl Session for UtlsQuicSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quic_transport_windows_match_quic_go_defaults() {
+        let dbg = format!("{:?}", super::quic_go_transport());
+        for want in [
+            "receive_window: 15728640",
+            "stream_receive_window: 6291456",
+            "max_concurrent_bidi_streams: 100",
+        ] {
+            assert!(dbg.contains(want), "{want} in {dbg}");
+        }
+    }
+
     use super::*;
 
     #[cfg(not(feature = "aws-lc"))]

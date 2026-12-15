@@ -16,7 +16,6 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use portable_atomic::AtomicU64;
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
-    TransportConfig,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
@@ -370,7 +369,7 @@ impl NaiveOutbound {
             *guard = None;
         }
         let mut client_cfg = ClientConfig::new(quic_crypto);
-        let mut transport = TransportConfig::default();
+        let mut transport = awgm_crypto::quic_crypto::quic_go_transport();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         if let Some(cc) = self.quic_congestion_control.as_deref() {

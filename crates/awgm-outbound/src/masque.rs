@@ -13,7 +13,6 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
-    TransportConfig,
 };
 use tokio::sync::{Mutex, Notify, mpsc};
 
@@ -829,7 +828,7 @@ async fn connect_masque_h3_once(
     )
     .await?;
     let mut client_cfg = ClientConfig::new(quic_crypto);
-    let mut transport = TransportConfig::default();
+    let mut transport = awgm_crypto::quic_crypto::quic_go_transport();
     let idle = (cfg.keepalive * 3).max(Duration::from_secs(60));
     transport.max_idle_timeout(Some(idle.try_into()?));
     if !cfg.keepalive.is_zero() {

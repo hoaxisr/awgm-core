@@ -2865,7 +2865,7 @@ async fn get_or_connect_quic_dns(
 
     let addrs = resolve_dns_target(target, default_mark, listen_addr).await?;
     let sni_clean = server_name.trim_start_matches('[').trim_end_matches(']');
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = awgm_crypto::quic_crypto::quic_go_transport();
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         transport.max_idle_timeout(Some(idle));
     }

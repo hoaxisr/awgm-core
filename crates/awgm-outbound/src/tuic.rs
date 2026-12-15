@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use quinn::{ClientConfig, Connection, Endpoint, TransportConfig};
+use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::sync::{Mutex, mpsc};
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config;
@@ -174,7 +174,7 @@ impl TuicOutbound {
         epoch: u32,
     ) -> Result<TuicSession> {
         let mut client_cfg = ClientConfig::new(quic_crypto);
-        let mut transport = TransportConfig::default();
+        let mut transport = awgm_crypto::quic_crypto::quic_go_transport();
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));

@@ -243,6 +243,7 @@ struct ClientHelloOut {
     pq_mlkem_dk: Option<Box<DecapsulationKey<MlKem768Params>>>,
     authkey: [u8; 32],
     offered_suites: &'static [u16],
+    session_id: [u8; 32],
 }
 
 fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOut> {
@@ -480,6 +481,8 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
 
     rec[sid_pos..sid_pos + 16].copy_from_slice(&plain);
     rec[sid_pos + 16..sid_pos + 32].copy_from_slice(&tag);
+    let mut session_id = [0u8; 32];
+    session_id.copy_from_slice(&rec[sid_pos..sid_pos + 32]);
 
     Ok(ClientHelloOut {
         record: rec,
@@ -488,6 +491,7 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
         pq_mlkem_dk: pq_mlkem.map(|(dk, _)| Box::new(dk)),
         authkey,
         offered_suites: suites,
+        session_id,
     })
 }
 
@@ -501,7 +505,11 @@ struct ServerHelloParsed {
     key_share: ServerKeyShare,
 }
 
-fn parse_server_hello(body: &[u8], offered_suites: &[u16]) -> Result<ServerHelloParsed> {
+fn parse_server_hello(
+    body: &[u8],
+    offered_suites: &[u16],
+    session_id: &[u8],
+) -> Result<ServerHelloParsed> {
     if body.len() < 2 + 32 + 1 {
         bail!("ServerHello too short");
     }
@@ -513,13 +521,18 @@ fn parse_server_hello(body: &[u8], offered_suites: &[u16]) -> Result<ServerHello
     if pos + 3 > body.len() {
         bail!("ServerHello truncated after session_id");
     }
+    if body[35..pos] != *session_id {
+        bail!("server did not echo the legacy session ID");
+    }
     let suite_u16 = u16::from_be_bytes([body[pos], body[pos + 1]]);
     if !offered_suites.contains(&suite_u16) {
         bail!("ServerHello selected unoffered TLS 1.3 cipher suite {suite_u16:#06x}");
     }
     let suite = Tls13Suite::from_u16(suite_u16)?;
     pos += 2;
-    let _compression = body[pos];
+    if body[pos] != 0 {
+        bail!("server selected unsupported compression format");
+    }
     pos += 1;
 
     if pos + 2 > body.len() {
@@ -952,7 +965,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                             }
                             let msg: Vec<u8> = hs_buf.drain(..4 + mlen).collect();
                             transcript.update(&msg);
-                            break parse_server_hello(&msg[4..], ch.offered_suites)?;
+                            break parse_server_hello(
+                                &msg[4..],
+                                ch.offered_suites,
+                                &ch.session_id,
+                            )?;
                         }
                     }
                 }
@@ -1901,7 +1918,7 @@ mod tests {
         sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         sh.extend_from_slice(&exts);
 
-        let parsed = parse_server_hello(&sh, out.offered_suites).unwrap();
+        let parsed = parse_server_hello(&sh, out.offered_suites, &[]).unwrap();
         assert_eq!(parsed.suite, Tls13Suite::Aes128GcmSha256);
         let client_ss = compute_reality_shared_secret(&out, &parsed.key_share).unwrap();
         assert_eq!(client_ss, expected_ss);
@@ -1971,33 +1988,44 @@ mod tests {
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
         let all_suites = reality_cipher_suites(false);
-        assert!(parse_server_hello(&make_sh(&dup_ks, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&dup_ks, &[]), all_suites, &[]).is_err());
 
         // Duplicate 0x002b supported_versions must be rejected
         let mut dup_sv = Vec::new();
         push_ext(&mut dup_sv, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut dup_sv, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut dup_sv, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&dup_sv, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&dup_sv, &[]), all_suites, &[]).is_err());
 
         // Truncated 0x0033 followed by valid 0x0033 must be rejected
         let mut bad_ks = Vec::new();
         push_ext(&mut bad_ks, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut bad_ks, 0x0033, &[0x00, 0x1d]).unwrap();
         push_ext(&mut bad_ks, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&bad_ks, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&bad_ks, &[]), all_suites, &[]).is_err());
 
         // Valid extensions + trailing garbage outside extensions must be rejected
         let mut valid_exts = Vec::new();
         push_ext(&mut valid_exts, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut valid_exts, 0x0033, &x25519_ks).unwrap();
-        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), all_suites).is_ok());
-        assert!(parse_server_hello(&make_sh(&valid_exts, &[0x00]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), all_suites, &[]).is_ok());
+        let sid = [0x5au8; 32];
+        let mut echoed = make_sh(&valid_exts, &[]);
+        echoed.splice(34..35, [32u8].into_iter().chain(sid));
+        assert!(parse_server_hello(&echoed, all_suites, &sid).is_ok());
+        assert!(parse_server_hello(&make_sh(&valid_exts, &[]), all_suites, &sid).is_err());
+        let mut flipped = echoed.clone();
+        flipped[66] ^= 1;
+        assert!(parse_server_hello(&flipped, all_suites, &sid).is_err());
+        let mut compressed = echoed.clone();
+        compressed[69] = 1;
+        assert!(parse_server_hello(&compressed, all_suites, &sid).is_err());
+        assert!(parse_server_hello(&make_sh(&valid_exts, &[0x00]), all_suites, &[]).is_err());
 
         // Trailing 2 bytes inside extensions block must be rejected
         let mut trailing_inner = valid_exts.clone();
         trailing_inner.extend_from_slice(&[0xaa, 0xbb]);
-        assert!(parse_server_hello(&make_sh(&trailing_inner, &[]), all_suites).is_err());
+        assert!(parse_server_hello(&make_sh(&trailing_inner, &[]), all_suites, &[]).is_err());
     }
 
     fn make_test_tls13_stream<S>(io: S, key: [u8; 16], iv: [u8; 12]) -> Tls13Stream<S> {
@@ -2363,9 +2391,9 @@ mod tests {
         sh_1302.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         sh_1302.extend_from_slice(&exts);
 
-        assert!(parse_server_hello(&sh_1302, no_hw_aes).is_err());
+        assert!(parse_server_hello(&sh_1302, no_hw_aes, &[]).is_err());
         assert_eq!(
-            parse_server_hello(&sh_1302, hw_aes).unwrap().suite,
+            parse_server_hello(&sh_1302, hw_aes, &[]).unwrap().suite,
             Tls13Suite::Aes256GcmSha384
         );
     }

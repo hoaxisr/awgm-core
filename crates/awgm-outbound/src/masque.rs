@@ -1277,14 +1277,7 @@ async fn run_masque_h2_session(
             if len > 0 {
                 let _ = h2_recv.flow_control().release_capacity(len);
                 recv_buf.extend_from_slice(&chunk);
-                while let Some((ctype, payload)) = try_pop_capsule(&mut recv_buf)? {
-                    if ctype == CAPSULE_DATAGRAM
-                        && let Some(ip_pkt) =
-                            decode_h2_datagram_capsule_payload(&payload, with_context_id)
-                    {
-                        inbound_disp.dispatch(ip_pkt);
-                    }
-                }
+                dispatch_capsules(&mut recv_buf, with_context_id, |p| inbound_disp.dispatch(p))?;
             }
         }
         bail!("masque H2 response stream closed")
@@ -1375,24 +1368,55 @@ fn decode_h2_datagram_capsule_payload(payload: &[u8], with_context_id: bool) -> 
 
 /// Pops one complete RFC 9297 Capsule `(type, payload)` from `buf`, returning `Ok(None)` if
 /// more bytes are needed. Enforces `MAX_CAPSULE_PAYLOAD` to bound router RAM.
-fn try_pop_capsule(buf: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>> {
-    let Some((ctype, n1)) = decode_quic_varint(buf) else {
+fn dispatch_capsules(
+    buf: &mut Vec<u8>,
+    with_context_id: bool,
+    mut dispatch: impl FnMut(Vec<u8>),
+) -> Result<()> {
+    let mut pos = 0;
+    let res = loop {
+        match capsule_at(buf, &mut pos) {
+            Ok(Some((ctype, payload))) => {
+                if ctype == CAPSULE_DATAGRAM
+                    && let Some(ip_pkt) =
+                        decode_h2_datagram_capsule_payload(payload, with_context_id)
+                {
+                    dispatch(ip_pkt);
+                }
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    buf.drain(..pos);
+    res
+}
+
+fn capsule_at<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<(u64, &'a [u8])>> {
+    let rest = &buf[*pos..];
+    let Some((ctype, n1)) = decode_quic_varint(rest) else {
         return Ok(None);
     };
-    let Some((plen_u64, n2)) = decode_quic_varint(&buf[n1..]) else {
+    let Some((plen_u64, n2)) = decode_quic_varint(&rest[n1..]) else {
         return Ok(None);
     };
     if plen_u64 > MAX_CAPSULE_PAYLOAD as u64 {
         bail!("MASQUE capsule payload too large ({plen_u64} > {MAX_CAPSULE_PAYLOAD})");
     }
-    let plen = plen_u64 as usize;
-    let total = n1 + n2 + plen;
-    if buf.len() < total {
+    let total = n1 + n2 + plen_u64 as usize;
+    if rest.len() < total {
         return Ok(None);
     }
-    let payload = buf[n1 + n2..total].to_vec();
-    buf.drain(..total);
-    Ok(Some((ctype, payload)))
+    *pos += total;
+    Ok(Some((ctype, &rest[n1 + n2..total])))
+}
+
+#[cfg(test)]
+fn try_pop_capsule(buf: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>> {
+    let mut pos = 0;
+    let got = capsule_at(buf, &mut pos)?.map(|(t, p)| (t, p.to_vec()));
+    buf.drain(..pos);
+    Ok(got)
 }
 
 fn is_plausible_ip_packet(pkt: &[u8]) -> bool {
@@ -1862,6 +1886,58 @@ fn hpack_huffman_decode(src: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsules_split_across_chunks_are_dispatched_in_order() {
+        let pkts: Vec<Vec<u8>> = (0..50u8)
+            .map(|i| [vec![0x45], vec![i; 19]].concat())
+            .collect();
+        let mut wire = Vec::new();
+        for (i, p) in pkts.iter().enumerate() {
+            if i % 7 == 3 {
+                push_quic_varint(&mut wire, 0x41);
+                push_quic_varint(&mut wire, 2);
+                wire.extend_from_slice(&[9, 9]);
+            }
+            wire.extend_from_slice(&encode_h2_datagram_capsule(p, true));
+        }
+        for size in [7, 1500] {
+            let mut buf = Vec::new();
+            let mut got = Vec::new();
+            for chunk in wire.chunks(size) {
+                buf.extend_from_slice(chunk);
+                dispatch_capsules(&mut buf, true, |p| got.push(p)).unwrap();
+            }
+            assert_eq!(got, pkts, "chunk {size}");
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_h2_capsule_dispatch() {
+        let pkt = vec![0x45u8; 1280];
+        let mut wire = Vec::new();
+        for _ in 0..4096 {
+            wire.extend_from_slice(&encode_h2_datagram_capsule(&pkt, true));
+        }
+        let mut buf = Vec::new();
+        let mut got = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..8 {
+            for chunk in wire.chunks(16_384) {
+                buf.extend_from_slice(chunk);
+                dispatch_capsules(&mut buf, true, |p| got += p.len()).unwrap();
+            }
+        }
+        let mb = (wire.len() * 8) as f64 / 1e6;
+        assert_eq!(got, 1280 * 4096 * 8);
+        assert!(buf.is_empty());
+        println!(
+            "h2_capsule_ns_per_mb={}",
+            (t.elapsed().as_nanos() as f64 / mb) as u64
+        );
+    }
 
     #[test]
     fn h3_connect_sends_one_user_agent() {

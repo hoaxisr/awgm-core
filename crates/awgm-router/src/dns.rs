@@ -1407,7 +1407,7 @@ impl DnsServer {
         }
 
         // Cache lookup (keyed by server_tag + normalized qname + qtype + actual ECS sent upstream)
-        let cache_key = if cacheable_ecs {
+        let cache_key = if cacheable_ecs && is_simple_request(query) {
             parsed.as_ref().map(|(qname, qtype, _)| {
                 (
                     srv.tag.clone(),
@@ -1500,7 +1500,7 @@ impl DnsServer {
             }
         }
 
-        Some(reply)
+        Some(fit_response_opt(&wire_query, reply))
     }
 
     async fn forward_to_upstream(&self, upstream: &DnsUpstream, query: &[u8]) -> Result<Vec<u8>> {
@@ -3708,6 +3708,81 @@ fn find_opt(pkt: &[u8], extra: &[RrSpan]) -> Option<RrSpan> {
     extra.iter().find(|r| pkt[r.1..r.1 + 2] == [0, 41]).copied()
 }
 
+fn is_simple_request(query: &[u8]) -> bool {
+    let Some((_, sections)) = rr_spans(query) else {
+        return false;
+    };
+    if query[4..6] != [0, 1] || !sections[1].is_empty() {
+        return false;
+    }
+    match sections[2].as_slice() {
+        [] => true,
+        [r] => {
+            query[r.1..r.1 + 2] == [0, 41]
+                && query[r.1 + 2..r.1 + 4] != [0, 0]
+                && query[r.1 + 4..r.1 + 8] == [0, 0, 0, 0]
+                && only_ecs_options(&query[r.1 + 10..r.2])
+        }
+        _ => false,
+    }
+}
+
+fn only_ecs_options(mut rdata: &[u8]) -> bool {
+    while !rdata.is_empty() {
+        if rdata.len() < 4 {
+            return false;
+        }
+        let len = u16::from_be_bytes([rdata[2], rdata[3]]) as usize;
+        if rdata[..2] != [0, 8] || rdata.len() < 4 + len {
+            return false;
+        }
+        rdata = &rdata[4 + len..];
+    }
+    true
+}
+
+fn fit_response_opt(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
+    let Some((_, sections)) = rr_spans(&reply) else {
+        return reply;
+    };
+    let Some(resp) = sections[2]
+        .iter()
+        .rev()
+        .find(|r| reply[r.1..r.1 + 2] == [0, 41])
+        .copied()
+    else {
+        return reply;
+    };
+    let req = rr_spans(request).and_then(|(_, s)| {
+        s[2].iter()
+            .rev()
+            .find(|r| request[r.1..r.1 + 2] == [0, 41])
+            .copied()
+    });
+    if let Some(q) = req
+        && request[q.1 + 5] >= reply[resp.1 + 5]
+    {
+        return reply;
+    }
+    let mut out = reply[..sections[2].first().map_or(reply.len(), |r| r.0)].to_vec();
+    let mut count = 0u16;
+    for r in sections[2]
+        .iter()
+        .filter(|r| reply[r.1..r.1 + 2] != [0, 41])
+    {
+        out.extend_from_slice(&reply[r.0..r.2]);
+        count += 1;
+    }
+    if req.is_some() {
+        out.extend_from_slice(&[0, 0, 41, reply[resp.1 + 2], reply[resp.1 + 3], 0, 0]);
+        out.extend_from_slice(&[reply[resp.1 + 6] & 0x80, 0, 0, 0]);
+        count += 1;
+    }
+    out.extend_from_slice(&reply[sections[2].last().map_or(reply.len(), |r| r.2)..]);
+    out[10..12].copy_from_slice(&count.to_be_bytes());
+    out
+}
+
 pub fn truncate_for_udp(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
     let limit = rr_spans(query)
         .and_then(|(_, s)| find_opt(query, &s[2]))
@@ -4211,6 +4286,163 @@ mod tests {
         assert_eq!(extract_dns_min_ttl(&resp), Some(2));
         decrement_dns_ttls(&mut resp, 50);
         assert_eq!(extract_dns_min_ttl(&resp), Some(1));
+    }
+
+    fn opt_rr(udp: u16, ttl: u32, options: &[u8]) -> Vec<u8> {
+        let mut r = vec![0, 0, 41];
+        r.extend_from_slice(&udp.to_be_bytes());
+        r.extend_from_slice(&ttl.to_be_bytes());
+        r.extend_from_slice(&(options.len() as u16).to_be_bytes());
+        r.extend_from_slice(options);
+        r
+    }
+
+    fn with_extra(mut pkt: Vec<u8>, extra: &[Vec<u8>]) -> Vec<u8> {
+        for rr in extra {
+            pkt.extend_from_slice(rr);
+        }
+        let ar = u16::from_be_bytes([pkt[10], pkt[11]]) + extra.len() as u16;
+        pkt[10..12].copy_from_slice(&ar.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn only_simple_requests_are_cacheable_like_sing_box() {
+        let q = || make_query(1, "a.test", QTYPE_A);
+        let ecs = [0, 8, 0, 7, 0, 1, 24, 0, 10, 0, 0];
+        assert!(is_simple_request(&q()));
+        assert!(is_simple_request(&with_extra(q(), &[opt_rr(1232, 0, &[])])));
+        assert!(is_simple_request(&with_extra(q(), &[opt_rr(512, 0, &ecs)])));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0x8000, &[])]
+        )));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0x0001_0000, &[])]
+        )));
+        assert!(!is_simple_request(&with_extra(q(), &[opt_rr(0, 0, &[])])));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0, &[0, 10, 0, 1, 7])]
+        )));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0, &[0, 8, 0, 9])]
+        )));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0, &[0, 8, 0])]
+        )));
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            &[opt_rr(1232, 0, &[]), opt_rr(1232, 0, &[])]
+        )));
+        let txt = vec![0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert!(!is_simple_request(&with_extra(
+            q(),
+            std::slice::from_ref(&txt)
+        )));
+        let mut ns = q();
+        ns.extend_from_slice(&txt);
+        ns[9] = 1;
+        assert!(!is_simple_request(&ns));
+        let mut two = q();
+        let question = two[12..].to_vec();
+        two.extend_from_slice(&question);
+        two[5] = 2;
+        assert!(!is_simple_request(&two));
+    }
+
+    #[test]
+    fn response_opt_follows_the_request_like_sing_box() {
+        let q = make_query(1, "a.test", QTYPE_A);
+        let (_, _, qend) = parse_dns_question(&q).unwrap();
+        let base = build_fakeip_response(&q, qend, QTYPE_A, &[1, 2, 3, 4]);
+        let reply = with_extra(base.clone(), &[opt_rr(4096, 0x8000, &[0, 10, 0, 1, 7])]);
+        assert_eq!(fit_response_opt(&q, reply.clone()), base);
+        let q0 = with_extra(q.clone(), &[opt_rr(1232, 0, &[])]);
+        assert_eq!(fit_response_opt(&q0, reply.clone()), reply);
+        let v1 = with_extra(
+            base.clone(),
+            &[opt_rr(4096, 0x0001_c000, &[0, 10, 0, 1, 7])],
+        );
+        assert_eq!(
+            fit_response_opt(&q0, v1),
+            with_extra(base.clone(), &[opt_rr(4096, 0x8000, &[])])
+        );
+        let v1_no_do = with_extra(base.clone(), &[opt_rr(1400, 0x0001_0000, &[])]);
+        assert_eq!(
+            fit_response_opt(&q0, v1_no_do),
+            with_extra(base.clone(), &[opt_rr(1400, 0, &[])])
+        );
+        let q1 = with_extra(q.clone(), &[opt_rr(1232, 0x0001_0000, &[])]);
+        let v1 = with_extra(base.clone(), &[opt_rr(4096, 0x0001_8000, &[])]);
+        assert_eq!(fit_response_opt(&q1, v1.clone()), v1);
+        assert_eq!(fit_response_opt(&q, base.clone()), base);
+    }
+
+    #[tokio::test]
+    async fn dnssec_queries_bypass_the_cache_and_unrequested_opt_is_dropped() {
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_srv.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = udp_srv.recv_from(&mut buf).await {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                let pkt = &buf[..n];
+                let (_, qtype, qend) = parse_dns_question(pkt).unwrap();
+                let mut reply = build_fakeip_response(pkt, qend, qtype, &[9, 9, 9, 9]);
+                reply[10..12].fill(0);
+                let ttl_pos = reply.len() - 10;
+                reply[ttl_pos..ttl_pos + 4].copy_from_slice(&300u32.to_be_bytes());
+                let reply = with_extra(reply, &[opt_rr(1232, 0x8000, &[])]);
+                let _ = udp_srv.send_to(&reply, peer).await;
+            }
+        });
+        let dns_cfg = DnsConfig {
+            servers: vec![DnsServerConfig {
+                tag: "up".to_string(),
+                address: Some(format!("udp://{udp_addr}")),
+                ..Default::default()
+            }],
+            final_server: Some("up".to_string()),
+            ..Default::default()
+        };
+        let srv = DnsServer::from_config(&dns_cfg, None, None).unwrap();
+        let do_query = with_extra(
+            make_query(1, "s.test", QTYPE_A),
+            &[opt_rr(1232, 0x8000, &[])],
+        );
+        for _ in 0..2 {
+            let r = srv.handle_query(&do_query, None).await.unwrap();
+            assert_eq!(u16::from_be_bytes([r[10], r[11]]), 1);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let plain = make_query(2, "p.test", QTYPE_A);
+        let r = srv.handle_query(&plain, None).await.unwrap();
+        assert_eq!(u16::from_be_bytes([r[10], r[11]]), 0);
+        assert_eq!(&r[r.len() - 4..], &[9, 9, 9, 9]);
+        srv.handle_query(&plain, None).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        let ecs_cfg = DnsConfig {
+            servers: vec![DnsServerConfig {
+                tag: "up".to_string(),
+                address: Some(format!("udp://{udp_addr}")),
+                client_subnet: Some("198.51.100.0/24".to_string()),
+                ..Default::default()
+            }],
+            final_server: Some("up".to_string()),
+            ..Default::default()
+        };
+        let ecs_srv = DnsServer::from_config(&ecs_cfg, None, None).unwrap();
+        let r = ecs_srv
+            .handle_query(&make_query(3, "e.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([r[10], r[11]]), 1);
     }
 
     #[tokio::test]

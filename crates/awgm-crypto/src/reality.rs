@@ -896,6 +896,12 @@ pub struct Tls13Stream<S = TcpStream> {
     enc_out: Vec<u8>,
     enc_out_pos: usize,
     write_direct: bool,
+
+    suite: Tls13Suite,
+    server_secret: Vec<u8>,
+    client_secret: Vec<u8>,
+    post_hs_buf: Vec<u8>,
+    pending_key_updates: u8,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
@@ -1088,9 +1094,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
         let client_app_secret = derive_secret(suite, &master_secret, b"c ap traffic", &sf_hash)?;
         let server_app_secret = derive_secret(suite, &master_secret, b"s ap traffic", &sf_hash)?;
 
-        let (write_cipher, write_iv) = derive_traffic_keys(suite, &client_app_secret)?;
-        let (read_cipher, read_iv) = derive_traffic_keys(suite, &server_app_secret)?;
-
         // Send middlebox ChangeCipherSpec + encrypted Client Finished in one write
         let c_fin_key =
             hkdf_expand_label(suite, &client_hs_secret, b"finished", &[], suite.hash_len())?;
@@ -1118,27 +1121,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             .context("write Client Finished")?;
         stream.flush().await?;
 
-        Ok(Self::from_traffic_keys(
-            stream,
-            (read_cipher, read_iv),
-            (write_cipher, write_iv),
-        ))
+        Self::from_secrets(stream, suite, server_app_secret, client_app_secret)
     }
 }
 
 impl<S> Tls13Stream<S> {
-    pub(crate) fn from_traffic_keys(
+    pub(crate) fn from_suite_secrets(
         io: S,
-        read: (AeadCipher, [u8; AEAD_NONCE_LEN]),
-        write: (AeadCipher, [u8; AEAD_NONCE_LEN]),
-    ) -> Self {
-        Self {
+        suite_id: u16,
+        server_secret: Vec<u8>,
+        client_secret: Vec<u8>,
+    ) -> Result<Self> {
+        Self::from_secrets(
             io,
-            read_cipher: read.0,
-            read_iv: read.1,
+            Tls13Suite::from_u16(suite_id)?,
+            server_secret,
+            client_secret,
+        )
+    }
+
+    fn from_secrets(
+        io: S,
+        suite: Tls13Suite,
+        server_secret: Vec<u8>,
+        client_secret: Vec<u8>,
+    ) -> Result<Self> {
+        let (read_cipher, read_iv) = derive_traffic_keys(suite, &server_secret)?;
+        let (write_cipher, write_iv) = derive_traffic_keys(suite, &client_secret)?;
+        Ok(Self {
+            io,
+            read_cipher,
+            read_iv,
             read_seq: 0,
-            write_cipher: write.0,
-            write_iv: write.1,
+            write_cipher,
+            write_iv,
             write_seq: 0,
             raw_in: Vec::with_capacity(32 * 1024),
             raw_in_pos: 0,
@@ -1151,7 +1167,59 @@ impl<S> Tls13Stream<S> {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            suite,
+            server_secret,
+            client_secret,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
+        })
+    }
+
+    fn next_keys(&self, secret: &[u8]) -> io::Result<(Vec<u8>, AeadCipher, [u8; AEAD_NONCE_LEN])> {
+        let next = hkdf_expand_label(
+            self.suite,
+            secret,
+            b"traffic upd",
+            &[],
+            self.suite.hash_len(),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let (cipher, iv) =
+            derive_traffic_keys(self.suite, &next).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok((next, cipher, iv))
+    }
+
+    fn on_post_handshake(&mut self, data: &[u8]) -> io::Result<()> {
+        let Some(requested) = crate::utls::take_key_update(&mut self.post_hs_buf, data)? else {
+            return Ok(());
+        };
+        let (next, cipher, iv) = self.next_keys(&self.server_secret)?;
+        self.read_cipher = cipher;
+        self.read_iv = iv;
+        self.read_seq = 0;
+        self.server_secret = next;
+        if requested {
+            crate::utls::key_update_backlog_ok(
+                self.pending_key_updates,
+                self.enc_out.len() - self.enc_out_pos,
+            )?;
+            encrypt_tls13_record_into(
+                &self.write_cipher,
+                &self.write_iv,
+                &mut self.write_seq,
+                0x16,
+                &[0x18, 0, 0, 1, 0],
+                &mut self.enc_out,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            self.pending_key_updates += 1;
+            let (next, cipher, iv) = self.next_keys(&self.client_secret)?;
+            self.write_cipher = cipher;
+            self.write_iv = iv;
+            self.write_seq = 0;
+            self.client_secret = next;
         }
+        Ok(())
     }
 
     /// Enables or disables multi-record coalescing within a single `poll_read`.
@@ -1340,16 +1408,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tls13Stream<S> {
                                     return Poll::Ready(Ok(()));
                                 }
                                 0x16 => {
-                                    // Check for post-handshake KeyUpdate (0x18); ignore NewSessionTicket (0x04)
-                                    if plain.first() == Some(&0x18) {
-                                        fail_or_defer!(io::Error::new(
-                                            io::ErrorKind::Unsupported,
-                                            "TLS 1.3 post-handshake KeyUpdate not supported on active stream",
-                                        ));
-                                    }
+                                    let hs = plain.to_vec();
                                     if reset_raw {
                                         this.raw_in.clear();
                                         this.raw_in_pos = 0;
+                                    }
+                                    if let Err(e) = this.on_post_handshake(&hs) {
+                                        fail_or_defer!(e);
                                     }
                                     continue;
                                 }
@@ -1460,6 +1525,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         }
         this.enc_out.clear();
         this.enc_out_pos = 0;
+        this.pending_key_updates = 0;
 
         if this.write_direct {
             return Pin::new(&mut this.io).poll_write(cx, buf);
@@ -1530,6 +1596,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         }
         this.enc_out.clear();
         this.enc_out_pos = 0;
+        this.pending_key_updates = 0;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
@@ -1939,6 +2006,193 @@ mod tests {
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
+            suite: Tls13Suite::Aes128GcmSha256,
+            server_secret: Vec::new(),
+            client_secret: Vec::new(),
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
+        }
+    }
+
+    fn traffic_keys(secret: &[u8]) -> (AeadCipher, [u8; 12], Vec<u8>) {
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let (c, iv) = derive_traffic_keys(suite, secret).unwrap();
+        let next = hkdf_expand_label(suite, secret, b"traffic upd", &[], 32).unwrap();
+        (c, iv, next)
+    }
+
+    fn open_one(k: &(AeadCipher, [u8; 12], Vec<u8>), seq: &mut u64, rec: &[u8]) -> (u8, Vec<u8>) {
+        let hdr: [u8; 5] = rec[..5].try_into().unwrap();
+        let mut body = rec[5..].to_vec();
+        let t = decrypt_tls13_record(&k.0, &k.1, seq, &hdr, &mut body).unwrap();
+        (t, body)
+    }
+
+    fn open_records(
+        mut wire: &[u8],
+        keys: &[&(AeadCipher, [u8; 12], Vec<u8>)],
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut seqs = vec![0u64; keys.len()];
+        let mut k = 0;
+        while wire.len() >= 5 {
+            let len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+            let (rec, rest) = wire.split_at(5 + len);
+            let (t, p) = open_one(keys[k], &mut seqs[k], rec);
+            if t == 0x16 && p.first() == Some(&0x18) {
+                k += 1;
+            }
+            out.push((t, p));
+            wire = rest;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn tls13_key_update_rotates_read_and_answers_with_write_rotation() {
+        let (s_secret, c_secret) = (vec![0x51u8; 32], vec![0x52u8; 32]);
+        let (srv0, srv1) = (
+            traffic_keys(&s_secret),
+            traffic_keys(&traffic_keys(&s_secret).2),
+        );
+        let (cli0, cli1) = (
+            traffic_keys(&c_secret),
+            traffic_keys(&traffic_keys(&c_secret).2),
+        );
+        let (mut srv, cli) = tokio::io::duplex(1 << 16);
+        let mut stream =
+            Tls13Stream::from_secrets(cli, Tls13Suite::Aes128GcmSha256, s_secret, c_secret)
+                .unwrap();
+
+        let mut wire = Vec::new();
+        let mut seq = 0u64;
+        let nst = [&[0x04, 0, 0, 6][..], &[0x18; 6]].concat();
+        encrypt_tls13_record_into(&srv0.0, &srv0.1, &mut seq, 0x16, &nst[..4], &mut wire).unwrap();
+        encrypt_tls13_record_into(&srv0.0, &srv0.1, &mut seq, 0x16, &nst[4..], &mut wire).unwrap();
+        encrypt_tls13_record_into(&srv0.0, &srv0.1, &mut seq, 0x17, b"before", &mut wire).unwrap();
+        encrypt_tls13_record_into(
+            &srv0.0,
+            &srv0.1,
+            &mut seq,
+            0x16,
+            &[0x18, 0, 0, 1, 1],
+            &mut wire,
+        )
+        .unwrap();
+        let mut seq1 = 0u64;
+        encrypt_tls13_record_into(&srv1.0, &srv1.1, &mut seq1, 0x17, b"after", &mut wire).unwrap();
+        srv.write_all(&wire).await.unwrap();
+
+        let mut got = vec![0u8; 11];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"beforeafter");
+        stream.write_all(b"reply").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = srv.read(&mut buf).await.unwrap();
+        assert_eq!(
+            open_records(&buf[..n], &[&cli0, &cli1]),
+            vec![(0x16, vec![0x18, 0, 0, 1, 0]), (0x17, b"reply".to_vec())]
+        );
+
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(
+            &srv1.0,
+            &srv1.1,
+            &mut seq1,
+            0x16,
+            &[0x18, 0, 0, 1, 0],
+            &mut wire,
+        )
+        .unwrap();
+        let srv2 = traffic_keys(&srv1.2);
+        encrypt_tls13_record_into(&srv2.0, &srv2.1, &mut 0, 0x17, b"quiet", &mut wire).unwrap();
+        srv.write_all(&wire).await.unwrap();
+        let mut got = vec![0u8; 5];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"quiet");
+        stream.write_all(b"x").await.unwrap();
+        stream.flush().await.unwrap();
+        let n = srv.read(&mut buf).await.unwrap();
+        let mut seq = 1u64;
+        let (t, p) = open_one(&cli1, &mut seq, &buf[..n]);
+        assert_eq!((t, p), (0x17, b"x".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn tls13_answers_key_updates_for_the_life_of_the_stream() {
+        for flush_only in [false, true] {
+            let (mut s_key, mut c_key) = (traffic_keys(&[0x61; 32]), traffic_keys(&[0x62; 32]));
+            let (mut srv, cli) = tokio::io::duplex(1 << 16);
+            let mut stream = Tls13Stream::from_secrets(
+                cli,
+                Tls13Suite::Aes128GcmSha256,
+                vec![0x61; 32],
+                vec![0x62; 32],
+            )
+            .unwrap();
+            let mut buf = vec![0u8; 4096];
+            for round in 0..20u8 {
+                let mut wire = Vec::new();
+                encrypt_tls13_record_into(
+                    &s_key.0,
+                    &s_key.1,
+                    &mut u64::from(round > 0),
+                    0x16,
+                    &[0x18, 0, 0, 1, 1],
+                    &mut wire,
+                )
+                .unwrap();
+                s_key = traffic_keys(&s_key.2);
+                encrypt_tls13_record_into(&s_key.0, &s_key.1, &mut 0, 0x17, &[round], &mut wire)
+                    .unwrap();
+                srv.write_all(&wire).await.unwrap();
+                let mut got = [0u8; 1];
+                stream.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, [round]);
+                if flush_only {
+                    stream.flush().await.unwrap();
+                } else {
+                    stream.write_all(&[round]).await.unwrap();
+                }
+                let n = srv.read(&mut buf).await.unwrap();
+                let next = traffic_keys(&c_key.2);
+                let mut seq = u64::from(round > 0 && !flush_only);
+                assert_eq!(
+                    open_one(&c_key, &mut seq, &buf[..27]),
+                    (0x16, vec![0x18, 0, 0, 1, 0])
+                );
+                if flush_only {
+                    assert_eq!(n, 27);
+                } else {
+                    assert_eq!(open_one(&next, &mut 0, &buf[27..n]), (0x17, vec![round]));
+                }
+                c_key = next;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tls13_rejects_malformed_key_update() {
+        for body in [
+            &[0x18, 0, 0, 1, 2][..],
+            &[0x18, 0, 0, 1, 0, 0x04],
+            &[0x0d, 0, 0, 0],
+        ] {
+            let (c, iv, _) = traffic_keys(&[0x51; 32]);
+            let mut wire = Vec::new();
+            encrypt_tls13_record_into(&c, &iv, &mut 0, 0x16, body, &mut wire).unwrap();
+            let (mut srv, cli) = tokio::io::duplex(4096);
+            let mut stream = Tls13Stream::from_secrets(
+                cli,
+                Tls13Suite::Aes128GcmSha256,
+                vec![0x51; 32],
+                vec![0x52; 32],
+            )
+            .unwrap();
+            srv.write_all(&wire).await.unwrap();
+            let err = stream.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{body:?}");
         }
     }
 

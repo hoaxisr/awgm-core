@@ -2669,11 +2669,12 @@ pub async fn connect_utls_tls13<S: AsyncRead + AsyncWrite + Unpin>(
     let app_keys = engine
         .take_application_keys()
         .ok_or_else(|| anyhow::anyhow!("missing 1-RTT application keys"))?;
-    let write = derive_traffic_keys(app_keys.suite, &app_keys.client_secret)?;
-    let read = derive_traffic_keys(app_keys.suite, &app_keys.server_secret)?;
-    Ok(crate::reality::Tls13Stream::from_traffic_keys(
-        stream, read, write,
-    ))
+    crate::reality::Tls13Stream::from_suite_secrets(
+        stream,
+        app_keys.suite.wire_id(),
+        app_keys.server_secret,
+        app_keys.client_secret,
+    )
 }
 
 pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2800,87 +2801,93 @@ impl<S> UtlsStream<S> {
     }
 
     fn handle_post_handshake_msg(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.post_hs_buf.len().saturating_add(data.len()) > MAX_POST_HS_BUF {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "post-handshake TLS buffer overflow",
-            ));
-        }
-        self.post_hs_buf.extend_from_slice(data);
-        while self.post_hs_buf.len() >= 4 {
-            let hs_type = self.post_hs_buf[0];
-            let hs_len = ((self.post_hs_buf[1] as usize) << 16)
-                | ((self.post_hs_buf[2] as usize) << 8)
-                | (self.post_hs_buf[3] as usize);
-            if 4 + hs_len > MAX_POST_HS_BUF {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "post-handshake TLS message exceeds limit",
-                ));
-            }
-            if self.post_hs_buf.len() < 4 + hs_len {
-                break;
-            }
-            let msg: Vec<u8> = self.post_hs_buf.drain(..4 + hs_len).collect();
-            let body = &msg[4..];
-            match hs_type {
-                0x04 => {
-                    // NewSessionTicket — safely ignored
-                }
-                0x18 => {
-                    // RFC 8446 §4.6.3: KeyUpdate body must be exactly 1 byte in {0, 1}.
-                    if body.len() != 1 || body[0] > 1 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid TLS 1.3 KeyUpdate payload",
-                        ));
-                    }
-                    // RFC 8446 §5.1: KeyUpdate MUST NOT share a record with trailing handshake bytes.
-                    if !self.post_hs_buf.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
-                        ));
-                    }
-                    let next_s = tls13_hkdf_expand_label(
-                        self.suite,
-                        &self.server_app_secret,
-                        b"traffic upd",
-                        &[],
-                        self.suite.hash_len(),
-                    )
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                    let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    self.read_cipher = new_cip;
-                    self.read_iv = new_iv;
-                    self.read_seq = 0;
-                    self.server_app_secret = next_s;
-
-                    if body[0] == 1 {
-                        if self.pending_key_updates >= MAX_PENDING_KEY_UPDATES
-                            || self.write_buf.len().saturating_sub(self.write_pos)
-                                >= MAX_TLS_RECORD_LEN * 2
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "excessive unacknowledged peer KeyUpdate requests",
-                            ));
-                        }
-                        self.pending_key_updates += 1;
-                        self.enqueue_client_key_update()?;
-                    }
-                }
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unexpected post-handshake TLS message type {other:#04x}"),
-                    ));
-                }
-            }
+        let Some(requested) = take_key_update(&mut self.post_hs_buf, data)? else {
+            return Ok(());
+        };
+        let next_s = tls13_hkdf_expand_label(
+            self.suite,
+            &self.server_app_secret,
+            b"traffic upd",
+            &[],
+            self.suite.hash_len(),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.read_cipher = new_cip;
+        self.read_iv = new_iv;
+        self.read_seq = 0;
+        self.server_app_secret = next_s;
+        if requested {
+            key_update_backlog_ok(
+                self.pending_key_updates,
+                self.write_buf.len().saturating_sub(self.write_pos),
+            )?;
+            self.pending_key_updates += 1;
+            self.enqueue_client_key_update()?;
         }
         Ok(())
     }
+}
+
+pub(crate) fn key_update_backlog_ok(unacked: u8, pending: usize) -> io::Result<()> {
+    if unacked >= MAX_PENDING_KEY_UPDATES || pending >= MAX_TLS_RECORD_LEN * 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "excessive unacknowledged peer KeyUpdate requests",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn take_key_update(buf: &mut Vec<u8>, data: &[u8]) -> io::Result<Option<bool>> {
+    if buf.len().saturating_add(data.len()) > MAX_POST_HS_BUF {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "post-handshake TLS buffer overflow",
+        ));
+    }
+    buf.extend_from_slice(data);
+    while buf.len() >= 4 {
+        let hs_type = buf[0];
+        let hs_len = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize);
+        if 4 + hs_len > MAX_POST_HS_BUF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "post-handshake TLS message exceeds limit",
+            ));
+        }
+        if buf.len() < 4 + hs_len {
+            break;
+        }
+        let msg: Vec<u8> = buf.drain(..4 + hs_len).collect();
+        let body = &msg[4..];
+        match hs_type {
+            0x04 => {}
+            0x18 => {
+                if body.len() != 1 || body[0] > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid TLS 1.3 KeyUpdate payload",
+                    ));
+                }
+                if !buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
+                    ));
+                }
+                return Ok(Some(body[0] == 1));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected post-handshake TLS message type {other:#04x}"),
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for UtlsStream<S> {

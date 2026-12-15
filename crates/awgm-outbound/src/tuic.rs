@@ -449,6 +449,19 @@ impl Drop for TuicUdpStream {
         if let Ok(mut map) = self.sess.udp_demux.write() {
             map.remove(&self.assoc_id);
         }
+        let conn = self.sess.conn.clone();
+        let [hi, lo] = self.assoc_id.to_be_bytes();
+        if conn.close_reason().is_none()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move {
+                if let Ok(Ok(mut s)) =
+                    tokio::time::timeout(Duration::from_secs(1), conn.open_uni()).await
+                {
+                    let _ = s.write_all(&[TUIC_VERSION, 0x03, hi, lo]).await;
+                }
+            });
+        }
     }
 }
 
@@ -650,5 +663,83 @@ fn decode_tuic_addr_opt(d: &[u8]) -> Result<(Option<TargetAddr>, usize)> {
             ))
         }
         other => bail!("unsupported TUIC addr type {other:#04x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn uni_server() -> (SocketAddr, mpsc::UnboundedReceiver<Vec<u8>>) {
+        use p256::pkcs8::EncodePrivateKey;
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let cert = awgm_crypto::tls::generate_self_signed_p256_cert(&key).unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(awgm_crypto::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into()),
+                )
+                .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qcfg = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let server = Endpoint::new(
+            new_pure_endpoint_config().unwrap(),
+            Some(quinn::ServerConfig::with_crypto(Arc::new(qcfg))),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            while let Ok(mut uni) = conn.accept_uni().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(b) = uni.read_to_end(1024).await {
+                        let _ = tx.send(b);
+                    }
+                });
+            }
+            drop(server);
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_udp_association_sends_dissociate() {
+        let (addr, mut rx) = uni_server().await;
+        let cfg: OutboundConfig = serde_json::from_value(serde_json::json!({
+            "type": "tuic",
+            "tag": "t",
+            "server": "127.0.0.1",
+            "server_port": addr.port(),
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "password": "p",
+            "tls": {"enabled": true, "insecure": true, "server_name": "x"}
+        }))
+        .unwrap();
+        let ob = TuicOutbound::from_config(&cfg, DialOptions::default()).unwrap();
+        let target = TargetAddr::from_host_port("1.1.1.1", 53);
+        let first = ob.dial_udp(&target).await.unwrap();
+        let second = ob.dial_udp(&target).await.unwrap();
+        drop(second);
+        drop(first);
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            let b = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            got.push(b);
+        }
+        got.retain(|b| b.get(1) == Some(&0x03));
+        got.sort();
+        assert_eq!(got, vec![vec![5, 3, 0, 1], vec![5, 3, 0, 2]]);
     }
 }

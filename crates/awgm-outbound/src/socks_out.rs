@@ -796,6 +796,12 @@ mod tests {
 
         // CONNECT authority validation: rejects userinfo, path, empty host; brackets raw IPv6
         assert!(format_validated_connect_authority(&TargetAddr::Domain("".into(), 443)).is_err());
+        for host in ["a\r\nX: y", "a b", "a\0b", "a\tb"] {
+            assert!(
+                format_validated_connect_authority(&TargetAddr::Domain(host.into(), 443)).is_err(),
+                "{host:?}"
+            );
+        }
         assert!(
             format_validated_connect_authority(&TargetAddr::Domain("user@evil.test".into(), 443))
                 .is_err()

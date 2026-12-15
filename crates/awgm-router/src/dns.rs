@@ -2603,29 +2603,36 @@ async fn dial_dns_tcp(
     let addrs = resolve_dns_target(target, default_mark, listen_addr).await?;
     let mut last_err = None;
     for sa in addrs {
-        let domain = if sa.is_ipv6() {
-            Domain::IPV6
-        } else {
-            Domain::IPV4
-        };
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_nonblocking(true)?;
-        if !is_loopback_ip(sa.ip()) {
-            apply_mark(&sock, default_mark)?;
-        }
-        let _ = sock.set_nodelay(true);
-        let std_sock: std::net::TcpStream = sock.into();
-        let tokio_sock = TcpSocket::from_std_stream(std_sock);
-        match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, tokio_sock.connect(sa)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Box::new(stream) as ProxyStream);
-            }
-            Ok(Err(e)) => last_err = Some(e.into()),
-            Err(_) => last_err = Some(anyhow::anyhow!("DNS TCP connect timeout to {sa}")),
+        match connect_dns_tcp(sa, default_mark).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("DNS TCP dial failed for {target}")))
+}
+
+async fn connect_dns_tcp(sa: SocketAddr, default_mark: &SockMark) -> Result<ProxyStream> {
+    let domain = if sa.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_nonblocking(true)?;
+    if !is_loopback_ip(sa.ip()) {
+        apply_mark(&sock, default_mark)?;
+    }
+    let _ = sock.set_nodelay(true);
+    let std_sock: std::net::TcpStream = sock.into();
+    let tokio_sock = TcpSocket::from_std_stream(std_sock);
+    match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, tokio_sock.connect(sa)).await {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(Box::new(stream) as ProxyStream)
+        }
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(anyhow::anyhow!("DNS TCP connect timeout to {sa}")),
+    }
 }
 
 async fn forward_tcp_dns(mut stream: ProxyStream, query: &[u8]) -> Result<Vec<u8>> {
@@ -3525,7 +3532,7 @@ async fn forward_udp_dns(
             let pkt = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, ob.dial_udp(target))
                 .await
                 .with_context(|| format!("DNS detour '{detour_tag}' UDP dial timeout"))??;
-            return tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+            let resp = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
                 pkt.send_to(query, target).await?;
                 let mut resp = vec![0u8; 4096];
                 loop {
@@ -3535,12 +3542,15 @@ async fn forward_udp_dns(
                     }
                     if is_valid_dns_reply(query, &resp[..n]) {
                         resp.truncate(n);
-                        return Ok(resp);
+                        return Ok::<_, anyhow::Error>(resp);
                     }
                 }
             })
             .await
-            .context("DNS detour UDP response timeout")?;
+            .context("DNS detour UDP response timeout")??;
+            if !is_truncated(&resp) {
+                return Ok(resp);
+            }
         }
         // Fallback to TCP DNS when the detour outbound only supports TCP (e.g. HTTP proxy)
         let stream = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, ob.dial_tcp(target))
@@ -3601,7 +3611,18 @@ async fn forward_raw_udp_dns_timeout(
         bail!("DNS upstream response invalid or transaction ID mismatch");
     }
     resp.truncate(n);
-    Ok(resp)
+    if !is_truncated(&resp) {
+        return Ok(resp);
+    }
+    tokio::time::timeout(timeout, async {
+        forward_tcp_dns(connect_dns_tcp(upstream, default_mark).await?, query).await
+    })
+    .await
+    .context("DNS TCP retry timeout")?
+}
+
+fn is_truncated(resp: &[u8]) -> bool {
+    resp[2] & 0x02 != 0
 }
 
 /// Parses QNAME, QTYPE, and end offset of the first standard DNS IN query (QR=0, OPCODE=0, QCLASS=IN).
@@ -4532,6 +4553,63 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(&got_tcp[got_tcp.len() - 4..], &[4, 3, 2, 1]);
+
+        let mut cut = real.clone();
+        cut[2] |= 0x02;
+        let truncating = SingleLookup(Arc::new(MockDetourOb {
+            udp: true,
+            replies: vec![(cut, target.clone())],
+        }));
+        let got_retry = forward_udp_dns(
+            &q,
+            &target,
+            Some("det"),
+            Some(&truncating),
+            &SockMark::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&got_retry[got_retry.len() - 4..], &[4, 3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn truncated_udp_answers_are_retried_over_tcp() {
+        let q = make_query(0x4242, "big.test", QTYPE_A);
+        let (_, _, qend) = parse_dns_question(&q).unwrap();
+        let mut cut = build_fakeip_response(&q, qend, QTYPE_A, &[1, 1, 1, 1]);
+        cut[2] |= 0x02;
+        let full = build_fakeip_response(&q, qend, QTYPE_A, &[2, 2, 2, 2]);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sa = udp.local_addr().unwrap();
+        let cut_c = cut.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (_, peer) = udp.recv_from(&mut buf).await.unwrap();
+                udp.send_to(&cut_c, peer).await.unwrap();
+            }
+        });
+        let short = Duration::from_secs(2);
+        let err = forward_raw_udp_dns_timeout(&q, sa, &SockMark::default(), short).await;
+        assert!(err.is_err());
+        let tcp = tokio::net::TcpListener::bind(sa).await.unwrap();
+        let full_c = full.clone();
+        tokio::spawn(async move {
+            let (mut c, _) = tcp.accept().await.unwrap();
+            let mut lb = [0u8; 2];
+            c.read_exact(&mut lb).await.unwrap();
+            let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+            c.read_exact(&mut q).await.unwrap();
+            c.write_all(&(full_c.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            c.write_all(&full_c).await.unwrap();
+        });
+        let got = forward_raw_udp_dns_timeout(&q, sa, &SockMark::default(), short)
+            .await
+            .unwrap();
+        assert_eq!(got, full);
     }
 
     #[tokio::test]

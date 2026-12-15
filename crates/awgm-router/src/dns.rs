@@ -849,14 +849,21 @@ impl CompiledDnsRule {
             matched = false;
         }
         if matched && !self.rule_sets.is_empty() {
+            let answer = match response {
+                Some(r) if !self.match_source => response_addresses(r),
+                _ => Vec::new(),
+            };
             let rs_ok = self.rule_sets.iter().any(|tag| {
-                rule_sets
-                    .get(tag)
-                    .map(|rs| {
+                rule_sets.get(tag).is_some_and(|rs| {
+                    if answer.is_empty() {
                         let ip = if self.match_source { client } else { None };
                         rs.matches(Some(qname), ip, 0)
-                    })
-                    .unwrap_or(false)
+                    } else {
+                        answer
+                            .iter()
+                            .any(|ip| rs.matches(Some(qname), Some(*ip), 0))
+                    }
+                })
             });
             if !rs_ok {
                 matched = false;
@@ -6234,6 +6241,68 @@ mod tests {
             answer_of(&srv, "good.test").await,
             Some((0, vec![5, 6, 7, 8]))
         );
+    }
+
+    #[tokio::test]
+    async fn match_response_rule_sets_test_ip_cidr_against_the_answer() {
+        let direct = upstream(0, |n| match n {
+            "bad.test" => Some([1, 2, 3, 9]),
+            _ => Some([9, 9, 9, 9]),
+        })
+        .await;
+        let proxy = upstream(0, |_| Some([5, 6, 7, 8])).await;
+        let poison = RuleSetData::from_bytes(
+            "poison",
+            "source",
+            br#"{"version":2,"rules":[{"ip_cidr":["1.2.3.0/24"]}]}"#,
+        )
+        .unwrap();
+        let lan = RuleSetData::from_bytes(
+            "lan",
+            "source",
+            br#"{"version":2,"rules":[{"ip_cidr":["10.7.0.0/16", "9.9.9.0/24"]}]}"#,
+        )
+        .unwrap();
+        let sets = Arc::new(RuleSets::new(HashMap::from([
+            ("poison".to_string(), Arc::new(poison)),
+            ("lan".to_string(), Arc::new(lan)),
+        ])));
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {"type": "udp", "tag": "direct", "server": "127.0.0.1", "server_port": direct},
+                {"type": "udp", "tag": "proxy", "server": "127.0.0.1", "server_port": proxy}
+            ],
+            "rules": [
+                {"action": "evaluate", "server": "direct", "tag": "ev"},
+                {"match_response": "ev", "rule_set": ["lan"], "rule_set_ip_cidr_match_source": true,
+                 "action": "predefined", "rcode": 5},
+                {"match_response": "ev", "rule_set": ["poison"], "action": "route", "server": "proxy"},
+                {"match_response": "ev", "action": "respond"}
+            ],
+            "final": "direct"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config_with_deps(&cfg, None, None, sets, None).unwrap();
+        assert_eq!(
+            answer_of(&srv, "bad.test").await,
+            Some((0, vec![5, 6, 7, 8]))
+        );
+        assert_eq!(
+            answer_of(&srv, "good.test").await,
+            Some((0, vec![9, 9, 9, 9]))
+        );
+        let from = |client: &'static str| {
+            let srv = &srv;
+            async move {
+                let q = make_query(8, "good.test", QTYPE_A);
+                srv.handle_query(&q, Some(client.parse().unwrap()))
+                    .await
+                    .unwrap()[3]
+                    & 0x0F
+            }
+        };
+        assert_eq!(from("10.7.0.1").await, 5);
+        assert_eq!(from("192.168.1.1").await, 0);
     }
 
     fn resilient_rules() -> serde_json::Value {

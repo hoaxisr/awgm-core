@@ -1581,7 +1581,7 @@ pub struct RuleSetConfig {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
-    pub rules: Vec<InlineRuleSetEntry>,
+    pub rules: Vec<serde_json::Value>,
     #[serde(default)]
     pub update_interval: Option<String>,
     #[serde(default)]
@@ -1590,24 +1590,6 @@ pub struct RuleSetConfig {
     pub http_client: Option<HttpClientRef>,
     #[serde(default)]
     pub initial_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct InlineRuleSetEntry {
-    #[serde(default)]
-    pub domain: StringOrVec,
-    #[serde(default)]
-    pub domain_suffix: StringOrVec,
-    #[serde(default)]
-    pub domain_keyword: StringOrVec,
-    #[serde(default)]
-    pub ip_cidr: StringOrVec,
-    #[serde(default)]
-    pub port: PortOrVec,
-    #[serde(default)]
-    pub port_range: StringOrVec,
-    #[serde(default)]
-    pub invert: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

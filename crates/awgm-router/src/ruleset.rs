@@ -10,7 +10,7 @@ use flate2::write::ZlibEncoder;
 use ipnet::IpNet;
 use serde::Deserialize;
 
-use awgm_proto::config::{InlineRuleSetEntry, PortOrVec, RuleSetConfig, StringOrVec};
+use awgm_proto::config::{PortOrVec, RuleSetConfig, StringOrVec};
 
 const MAX_SRS_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap against zlib bombs
 const MAX_SRS_ITEMS: usize = 500_000;
@@ -403,7 +403,9 @@ impl RuleSetData {
         match cfg.source_type.as_str() {
             "inline" => {
                 for entry in &cfg.rules {
-                    data.merge_entry(entry)?;
+                    let entry: SourceRuleEntry = serde_json::from_value(entry.clone())
+                        .with_context(|| format!("invalid inline rule_set '{}'", cfg.tag))?;
+                    data.rules.push(entry.to_rule(0)?.0);
                 }
             }
             "local" => {
@@ -441,41 +443,6 @@ impl RuleSetData {
             }
         }
         Ok(data)
-    }
-
-    pub fn merge_entry(&mut self, entry: &InlineRuleSetEntry) -> Result<()> {
-        let mut rule = DefaultRuleSet::default();
-        for d in &entry.domain.0 {
-            let n = normalize_host(d);
-            if !n.is_empty() {
-                rule.domains.insert(n);
-            }
-        }
-        for s in &entry.domain_suffix.0 {
-            let n = suffix_key(s);
-            if !n.is_empty() {
-                rule.domain_suffixes.insert(n);
-            }
-        }
-        for k in &entry.domain_keyword.0 {
-            let low = k.trim().to_ascii_lowercase();
-            if !low.is_empty() {
-                rule.domain_keywords.push(low);
-            }
-        }
-        for c in &entry.ip_cidr.0 {
-            let net: IpNet = parse_ip_or_cidr(c)?;
-            rule.ip_cidrs.push(net);
-        }
-        for &p in &entry.port.0 {
-            rule.ports.insert(p);
-        }
-        for r in &entry.port_range.0 {
-            rule.port_ranges.push(parse_port_range(r)?);
-        }
-        rule.invert = entry.invert;
-        self.rules.push(RuleSetRule::Default(Box::new(rule)));
-        Ok(())
     }
 
     pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
@@ -1844,6 +1811,37 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_rules_compile_like_source_rules() {
+        let inline = |rules: serde_json::Value| {
+            let cfg: RuleSetConfig = serde_json::from_value(
+                serde_json::json!({"type": "inline", "tag": "t", "rules": rules}),
+            )
+            .unwrap();
+            RuleSetData::from_config(&cfg)
+        };
+        let rs = inline(serde_json::json!([
+            {"domain_regex": ["^ads\\."]},
+            {"domain_suffix": [".sub.test"]},
+            {"type": "logical", "mode": "and", "rules": [
+                {"domain_keyword": ["both"]}, {"port": [443]}
+            ]}
+        ]))
+        .unwrap();
+        assert!(rs.matches_domain("ads.example"));
+        assert!(!rs.matches_domain("xads.example"));
+        assert!(rs.matches_domain("a.sub.test"));
+        assert!(!rs.matches_domain("sub.test"));
+        assert!(rs.matches(Some("both.test"), None, 443));
+        assert!(!rs.matches(Some("both.test"), None, 80));
+        assert_eq!(
+            inline(serde_json::json!([{"domian": ["x"]}]))
+                .err()
+                .map(|e| e.to_string()),
+            Some("unsupported rule-set field 'domian'".to_string())
+        );
+    }
 
     #[test]
     fn ipv6_range_decomposes_exactly() {

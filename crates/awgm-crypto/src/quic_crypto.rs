@@ -1110,6 +1110,18 @@ impl crypto::ClientConfig for UtlsQuicClientConfig {
     }
 }
 
+fn handshake_alert(e: &anyhow::Error) -> TransportErrorCode {
+    let msg = e.to_string();
+    let alert = if e.downcast_ref::<crate::utls::EchRejectedError>().is_some() {
+        0x79
+    } else if msg.contains("KeyUpdate") || msg.contains("expected ") {
+        0x0a
+    } else {
+        0x28
+    };
+    TransportErrorCode::crypto(alert)
+}
+
 struct UtlsQuicSession {
     engine: UtlsTls13Engine,
     version: quic::Version,
@@ -1224,19 +1236,13 @@ impl Session for UtlsQuicSession {
                 break;
             }
             let msg: Vec<u8> = self.hs_rx_buf.drain(..4 + msg_len).collect();
-            self.engine.process_handshake_message(&msg).map_err(|e| {
-                let msg_s = e.to_string();
-                let code = if msg_s.contains("KeyUpdate") || msg_s.contains("expected ") {
-                    TransportErrorCode::crypto(0x0a) // unexpected_message
-                } else {
-                    TransportErrorCode::crypto(0x28) // handshake_failure
-                };
-                TransportError {
-                    code,
+            self.engine
+                .process_handshake_message(&msg)
+                .map_err(|e| TransportError {
+                    code: handshake_alert(&e),
                     frame: None,
-                    reason: msg_s,
-                }
-            })?;
+                    reason: e.to_string(),
+                })?;
             // RFC 9001 §4.1.4: a CRYPTO frame MUST NOT pack messages across an encryption level
             // or flight boundary (e.g. ServerHello + EE in Initial, or HRR + ServerHello before CH2).
             if self.engine.has_pending_handshake_keys()
@@ -1393,6 +1399,18 @@ impl Session for UtlsQuicSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn handshake_errors_map_to_the_go_tls_alerts() {
+        let code = |e: anyhow::Error| u64::from(super::handshake_alert(&e));
+        let ech = anyhow::Error::new(crate::utls::EchRejectedError {
+            retry_configs: None,
+        });
+        assert_eq!(code(ech), 0x179);
+        assert_eq!(code(anyhow::anyhow!("expected ServerHello")), 0x10a);
+        assert_eq!(code(anyhow::anyhow!("bad KeyUpdate")), 0x10a);
+        assert_eq!(code(anyhow::anyhow!("signature mismatch")), 0x128);
+    }
+
     #[test]
     fn quic_transport_windows_match_quic_go_defaults() {
         let dbg = format!("{:?}", super::quic_go_transport());

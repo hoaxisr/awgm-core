@@ -42,8 +42,6 @@ const MAX_PADDING_STOP: u32 = 64;
 const MAX_PADDING_RULES: usize = 64;
 const MAX_PADDING_ACTIONS_PER_RULE: usize = 16;
 const MAX_WASTE_BYTES_PER_BATCH: usize = 65_536;
-const STREAM_RX_CHANNEL_CAP: usize = 256;
-const STREAM_RX_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_PADDING_SCHEME: &str = "\
 stop=8\n\
 0=30-30\n\
@@ -579,7 +577,7 @@ impl AnyTlsSession {
             self.evict_from_pool();
             bail!("AnyTLS stream ID wraparound");
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(STREAM_RX_CHANNEL_CAP);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
         let close = Arc::new(StreamCloseState::new());
         self.streams
             .write()
@@ -846,47 +844,16 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                     .cloned();
                 match target {
                     Some(entry) if !data.is_empty() => {
-                        // Avoid head-of-line blocking sibling streams & heartbeats: try non-blocking
-                        // delivery first, then allow a bounded backpressure window before evicting
-                        // only the stalled stream with `CMD_FIN(sid)`.
-                        match entry.tx.try_send(data) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                streams
-                                    .write()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&sid);
-                                let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
-                                    cmd: CMD_FIN,
-                                    sid,
-                                    data: Vec::new(),
-                                });
-                            }
-                            Err(mpsc::error::TrySendError::Full(item)) => {
-                                match tokio::time::timeout(
-                                    STREAM_RX_DELIVERY_TIMEOUT,
-                                    entry.tx.send(item),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    _ => {
-                                        log::debug!(
-                                            "AnyTLS stream {sid} stalled reader > {:?}; closing stream to protect session",
-                                            STREAM_RX_DELIVERY_TIMEOUT
-                                        );
-                                        streams
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .remove(&sid);
-                                        let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
-                                            cmd: CMD_FIN,
-                                            sid,
-                                            data: Vec::new(),
-                                        });
-                                    }
-                                }
-                            }
+                        if entry.tx.send(data).await.is_err() {
+                            streams
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&sid);
+                            let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
+                                cmd: CMD_FIN,
+                                sid,
+                                data: Vec::new(),
+                            });
                         }
                     }
                     Some(_) => {}
@@ -1202,6 +1169,71 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_slow_stream_holds_one_frame_and_loses_nothing() {
+        let (srv, cli) = tokio::io::duplex(65_536);
+        let mut pw_hash = [0u8; 32];
+        pw_hash.copy_from_slice(&Sha256::digest(b"p"));
+        let scheme = Arc::new(RwLock::new(PaddingScheme::parse("stop=0\n0=8-8")));
+        let sess = AnyTlsSession::from_stream(cli, pw_hash, scheme);
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = Arc::clone(&written);
+        let frame = vec![9u8; 60 * 1024];
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(srv);
+            let mut skip = [0u8; 34];
+            rd.read_exact(&mut skip).await.unwrap();
+            let mut pad = [0u8; 8];
+            rd.read_exact(&mut pad).await.unwrap();
+            loop {
+                let mut hdr = [0u8; 7];
+                rd.read_exact(&mut hdr).await.unwrap();
+                let mut body = vec![0u8; u16::from_be_bytes([hdr[5], hdr[6]]) as usize];
+                rd.read_exact(&mut body).await.unwrap();
+                if hdr[0] == CMD_SYN {
+                    break;
+                }
+            }
+            tokio::spawn(async move {
+                let mut sink = [0u8; 4096];
+                while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            let mut out = Vec::new();
+            encode_frame(&mut out, CMD_SYNACK, 1, &[]);
+            wr.write_all(&out).await.unwrap();
+            for _ in 0..40 {
+                let mut out = Vec::new();
+                encode_frame(&mut out, CMD_PSH, 1, &frame);
+                wr.write_all(&out).await.unwrap();
+                w.fetch_add(frame.len(), Ordering::SeqCst);
+            }
+            let mut out = Vec::new();
+            encode_frame(&mut out, CMD_FIN, 1, &[]);
+            wr.write_all(&out).await.unwrap();
+        });
+        let mut dst_wire = Vec::new();
+        TargetAddr::from_host_port("example.com", 443)
+            .encode_socks5(&mut dst_wire)
+            .unwrap();
+        let mut s1 = sess
+            .open_stream(&dst_wire, Duration::from_secs(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert!(
+            written.load(Ordering::SeqCst) <= 4 * 60 * 1024,
+            "{}",
+            written.load(Ordering::SeqCst)
+        );
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s1.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.len(), 40 * 60 * 1024);
+        assert!(got.iter().all(|&b| b == 9));
+    }
+
+    #[tokio::test]
     async fn anytls_session_auth_mux_heartbeat_and_synack_error() {
         let (mut srv, cli) = tokio::io::duplex(65_536);
         let mut pw_hash = [0u8; 32];
@@ -1404,7 +1436,7 @@ mod tests {
             .await
             .unwrap();
         let mut burst = Vec::new();
-        for _ in 0..STREAM_RX_CHANNEL_CAP {
+        for _ in 0..256 {
             encode_frame(&mut burst, CMD_PSH, 1, b"X");
         }
         encode_frame(&mut burst, CMD_FIN, 1, &[]);
@@ -1415,7 +1447,7 @@ mod tests {
 
         let mut drained = Vec::new();
         s_burst.read_to_end(&mut drained).await.unwrap();
-        assert_eq!(drained.len(), STREAM_RX_CHANNEL_CAP);
+        assert_eq!(drained.len(), 256);
         assert!(drained.iter().all(|&b| b == b'X'));
 
         s_burst.shutdown().await.unwrap();

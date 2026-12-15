@@ -418,7 +418,7 @@ pub(crate) struct Engine {
     flows: HashMap<u32, Flow>,
     by_key: HashMap<Key, u32>,
     next_id: u32,
-    iss_seed: u32,
+    iss_key: std::hash::RandomState,
     touched: Vec<u32>,
 }
 
@@ -436,7 +436,7 @@ impl Engine {
             flows: HashMap::new(),
             by_key: HashMap::new(),
             next_id: 1,
-            iss_seed: 0x5a17_9b23,
+            iss_key: std::hash::RandomState::new(),
             touched: Vec::new(),
         }
     }
@@ -493,11 +493,7 @@ impl Engine {
             }
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            self.iss_seed = self
-                .iss_seed
-                .wrapping_mul(1_103_515_245)
-                .wrapping_add(12345);
-            let iss = self.iss_seed;
+            let iss = std::hash::BuildHasher::hash_one(&self.iss_key, (s.key, id)) as u32;
             let waker = Waker::from(Arc::new(FlowWaker {
                 id,
                 ready: Arc::clone(&self.ready),
@@ -998,6 +994,49 @@ mod tests {
                 ((key.1, key.0), 0xfedc_ba98, 0x0123_4567, 4321, &data[..])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn syn_ack_isns_are_unpredictable_across_engines_and_flows() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let engine = || {
+            let rt = Arc::new(InboundRuntime {
+                router: Arc::new(awgm_router::Router::from_config(&cfg, None).unwrap()),
+                outbounds: awgm_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+                dns: None,
+                stats: awgm_proto::StatsRegistry::new(),
+            });
+            let opts = Opts {
+                tag: "tun-in".into(),
+                dns_hijack: Vec::new(),
+                udp_timeout: Duration::from_secs(300),
+                udp_nat_max: 1024,
+            };
+            Engine::new(-1, 1500, opts, rt)
+        };
+        let dst: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        let iss = |e: &mut Engine, port: u16| {
+            let src = SocketAddr::new(IpAddr::from([10, 0, 0, 2]), port);
+            let mut h = [0u8; 80];
+            let len = header(&mut h, &(dst, src), 1000, 0, SYN, 65535, &[], &[], false);
+            e.packet(&h[..len]);
+            e.flows[&e.by_key[&(src, dst)]].iss
+        };
+        let (mut a, mut b) = (engine(), engine());
+        let first = [iss(&mut a, 40000), iss(&mut b, 40000)];
+        assert_ne!(first[0], first[1]);
+        let mut seen: Vec<u32> = (40001..40009).map(|p| iss(&mut a, p)).collect();
+        seen.push(first[0]);
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 9);
+        let src = SocketAddr::new(IpAddr::from([10, 0, 0, 2]), 40000);
+        let old = a.by_key.remove(&(src, dst)).unwrap();
+        a.flows.remove(&old);
+        assert_ne!(iss(&mut a, 40000), first[0]);
     }
 
     #[tokio::test]

@@ -431,37 +431,61 @@ const UNMODELLED_DNS: &[&str] = &[
     "rule_set_ip_cidr_accept_empty",
 ];
 
-fn unmodelled_in(rules: Option<&Value>, path: &str, extra: &[&str], dns: bool) -> Option<String> {
-    rules?.as_array()?.iter().enumerate().find_map(|(i, rule)| {
-        let rule = rule.as_object()?;
-        rule.iter()
-            .find(|(k, v)| {
-                UNMODELLED_EVERYWHERE.contains(&k.as_str())
-                    || extra.contains(&k.as_str())
-                    || (dns
-                        && *k == "type"
-                        && v.as_str().is_some_and(|t| !t.is_empty() && t != "default"))
-            })
-            .map(|(k, _)| format!("{path}[{i}].{k}: not supported by this build"))
-            .or_else(|| unmodelled_in(rule.get("rules"), &format!("{path}[{i}].rules"), extra, dns))
-    })
+fn mark_in(
+    rules: Option<&mut Value>,
+    path: &str,
+    extra: &[&str],
+    dns: bool,
+    out: &mut Vec<String>,
+) {
+    let Some(Value::Array(rules)) = rules else {
+        return;
+    };
+    for (i, rule) in rules.iter_mut().enumerate() {
+        let Value::Object(rule) = rule else {
+            continue;
+        };
+        let hit = rule.iter().find(|(k, v)| {
+            UNMODELLED_EVERYWHERE.contains(&k.as_str())
+                || extra.contains(&k.as_str())
+                || (dns
+                    && *k == "type"
+                    && v.as_str().is_some_and(|t| !t.is_empty() && t != "default"))
+        });
+        if let Some((k, _)) = hit {
+            out.push(format!("{path}[{i}].{k}"));
+            let k = Value::String(k.clone());
+            rule.insert(UNMODELLED_MARK.to_string(), k);
+        }
+        mark_in(
+            rule.get_mut("rules"),
+            &format!("{path}[{i}].rules"),
+            extra,
+            dns,
+            out,
+        );
+    }
 }
 
-pub fn unsupported_matcher(root: &Value) -> Option<String> {
-    unmodelled_in(
-        root.pointer("/route/rules"),
+pub const UNMODELLED_MARK: &str = "__unmodelled";
+
+pub fn mark_unmodelled_rules(root: &mut Value) -> Vec<String> {
+    let mut out = Vec::new();
+    mark_in(
+        root.pointer_mut("/route/rules"),
         "route.rules",
         UNMODELLED_ROUTE,
         false,
-    )
-    .or_else(|| {
-        unmodelled_in(
-            root.pointer("/dns/rules"),
-            "dns.rules",
-            UNMODELLED_DNS,
-            true,
-        )
-    })
+        &mut out,
+    );
+    mark_in(
+        root.pointer_mut("/dns/rules"),
+        "dns.rules",
+        UNMODELLED_DNS,
+        true,
+        &mut out,
+    );
+    out
 }
 
 pub fn unknown_key(raw: &str) -> Option<String> {
@@ -472,36 +496,47 @@ pub fn unknown_key(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{unknown_key, unsupported_matcher};
+    use super::{mark_unmodelled_rules, unknown_key};
 
     #[test]
-    fn rule_matchers_this_build_lacks_fail_the_config() {
-        let check = |raw: &str| unsupported_matcher(&serde_json::from_str(raw).unwrap());
-        assert_eq!(
-            check(r#"{"route":{"rules":[{"domain":["a"],"outbound":"d"},{"source_port":[53],"outbound":"block"}]}}"#)
-                .as_deref(),
-            Some("route.rules[1].source_port: not supported by this build")
+    fn rule_matchers_this_build_lacks_mark_the_rule() {
+        let mark = |raw: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let hits = mark_unmodelled_rules(&mut v);
+            (hits, v)
+        };
+        let (hits, v) = mark(
+            r#"{"route":{"rules":[{"domain":["a"],"outbound":"d"},{"source_port":[53],"outbound":"block"},
+            {"type":"logical","mode":"and","rules":[{"domain":["a"]},{"process_name":["x"]}],"outbound":"d"}]},
+            "dns":{"rules":[{"port":[53],"server":"s"},{"type":"logical","mode":"or","rules":[{"domain":["a"]}],"server":"s"}]}}"#,
         );
         assert_eq!(
-            check(r#"{"route":{"rules":[{"type":"logical","mode":"and","rules":[{"domain":["a"]},{"process_name":["x"]}],"outbound":"d"}]}}"#)
-                .as_deref(),
-            Some("route.rules[0].rules[1].process_name: not supported by this build")
+            hits,
+            [
+                "route.rules[1].source_port",
+                "route.rules[2].rules[1].process_name",
+                "dns.rules[0].port",
+                "dns.rules[1].type"
+            ]
         );
+        assert_eq!(v.pointer("/route/rules/0/__unmodelled"), None);
         assert_eq!(
-            check(r#"{"dns":{"rules":[{"port":[53],"server":"s"}]}}"#).as_deref(),
-            Some("dns.rules[0].port: not supported by this build")
+            v.pointer("/route/rules/1/__unmodelled"),
+            Some(&"source_port".into())
         );
+        assert_eq!(v.pointer("/route/rules/2/__unmodelled"), None);
         assert_eq!(
-            check(r#"{"dns":{"rules":[{"type":"logical","mode":"or","rules":[{"domain":["a"]}],"server":"s"}]}}"#)
-                .as_deref(),
-            Some("dns.rules[0].type: not supported by this build")
+            v.pointer("/route/rules/2/rules/1/__unmodelled"),
+            Some(&"process_name".into())
         );
+        assert_eq!(v.pointer("/dns/rules/0/__unmodelled"), Some(&"port".into()));
+        assert_eq!(v.pointer("/dns/rules/1/__unmodelled"), Some(&"type".into()));
         for ok in [
             r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{"port":[53]}],"outbound":"d"}]}}"#,
             r#"{"dns":{"rules":[{"type":"default","domain":["a"],"server":"s"},{"match_response":true,"response_answer":["a. IN A 1.1.1.1"],"action":"respond"}]}}"#,
             r#"{"route":{"rule_set":[{"type":"inline","tag":"t","rules":[{"process_name":["x"]}]}]}}"#,
         ] {
-            assert_eq!(check(ok), None, "{ok}");
+            assert!(mark(ok).0.is_empty(), "{ok}");
         }
     }
 

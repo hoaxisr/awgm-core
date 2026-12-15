@@ -647,6 +647,7 @@ struct CompiledDnsRule {
     race: bool,
     query_types: HashSet<u16>,
     has_outbound_cond: bool,
+    unmodelled: bool,
     invert: bool,
     action: DnsRuleAction,
     client_subnet: Option<EdnsClientSubnet>,
@@ -764,6 +765,7 @@ impl CompiledDnsRule {
             race: r.race,
             query_types,
             has_outbound_cond: !r.outbound.0.is_empty(),
+            unmodelled: r.unmodelled.is_some(),
             invert: r.invert,
             action,
             client_subnet,
@@ -778,7 +780,7 @@ impl CompiledDnsRule {
         rule_sets: &RuleSetMap,
         response: Option<&[u8]>,
     ) -> bool {
-        if self.match_response.is_some() && response.is_none() {
+        if self.unmodelled || (self.match_response.is_some() && response.is_none()) {
             return self.invert;
         }
         // sing-box rules like `{"outbound": "any", "server": "local"}` only apply to internal
@@ -5323,6 +5325,21 @@ mod tests {
             expect_reply(&q, 3, &[])
         );
         let q = make_query(0x1238, "fail.lan", QTYPE_A);
+        assert_eq!(
+            srv.handle_query(&q, None).await.unwrap(),
+            expect_reply(&q, 2, &[])
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_rules_with_unmodelled_matchers_never_match() {
+        let mut v = serde_json::json!({"dns": {"rules": [
+            {"process_name": ["x"], "action": "predefined", "rcode": "NXDOMAIN"},
+            {"port": [53], "invert": true, "action": "predefined", "rcode": 2}
+        ]}});
+        awgm_proto::keys::mark_unmodelled_rules(&mut v);
+        let srv = rules_server(v["dns"]["rules"].clone()).unwrap();
+        let q = make_query(7, "a.test", QTYPE_A);
         assert_eq!(
             srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 2, &[])

@@ -383,6 +383,12 @@ impl DnsConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DnsRuleConfig {
+    #[serde(
+        default,
+        rename = "__unmodelled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unmodelled: Option<String>,
     #[serde(default)]
     pub domain: StringOrVec,
     #[serde(default)]
@@ -1501,6 +1507,12 @@ impl RouteConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteRuleConfig {
+    #[serde(
+        default,
+        rename = "__unmodelled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unmodelled: Option<String>,
     #[serde(default, rename = "type")]
     pub rule_type: Option<String>,
     #[serde(default)]

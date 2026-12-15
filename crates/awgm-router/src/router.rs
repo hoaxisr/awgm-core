@@ -143,6 +143,7 @@ struct SimplePredicate {
 
 struct CompiledRule {
     predicate: RulePredicate,
+    unmodelled: bool,
     invert: bool,
     sniff: Option<(Vec<Sniffer>, Option<Duration>)>,
     options: bool,
@@ -399,6 +400,7 @@ impl CompiledRule {
 
         Ok(Some(Self {
             predicate,
+            unmodelled: r.unmodelled.is_some(),
             invert: r.invert,
             sniff,
             options,
@@ -418,122 +420,123 @@ impl CompiledRule {
         socket_ip: Option<IpAddr>,
         rule_sets: &RuleSetMap,
     ) -> bool {
-        let matched = match &self.predicate {
-            RulePredicate::Logical { mode, rules } => match mode {
-                LogicalMode::And => rules
-                    .iter()
-                    .all(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
-                LogicalMode::Or => rules
-                    .iter()
-                    .any(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
-            },
-            RulePredicate::Simple(p) => {
-                let mut ok = true;
+        let matched = !self.unmodelled
+            && match &self.predicate {
+                RulePredicate::Logical { mode, rules } => match mode {
+                    LogicalMode::And => rules
+                        .iter()
+                        .all(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
+                    LogicalMode::Or => rules
+                        .iter()
+                        .any(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
+                },
+                RulePredicate::Simple(p) => {
+                    let mut ok = true;
 
-                if !p.inbounds.is_empty() && !p.inbounds.contains(&ctx.inbound) {
-                    ok = false;
-                }
-                if ok && !p.networks.is_empty() && !p.networks.contains(ctx.network.as_str()) {
-                    ok = false;
-                }
-                if ok && !p.protocols.is_empty() {
-                    match ctx.protocol.as_deref() {
-                        Some(pr) if p.protocols.contains(pr) => {}
-                        _ => ok = false,
+                    if !p.inbounds.is_empty() && !p.inbounds.contains(&ctx.inbound) {
+                        ok = false;
                     }
-                }
-                if ok
-                    && !p.clients.is_empty()
-                    && !ctx.client.as_deref().is_some_and(|c| p.clients.contains(c))
-                {
-                    ok = false;
-                }
-
-                // Domain criteria (OR across domain, domain_suffix, domain_keyword, domain_regex)
-                let has_domain_cond = !p.domains.is_empty()
-                    || !p.domain_suffixes.is_empty()
-                    || !p.domain_keywords.is_empty()
-                    || !p.domain_regexes.is_empty();
-                if ok && has_domain_cond {
-                    let d_ok = match domain {
-                        Some(d) => {
-                            p.domains.contains(d)
-                                || (!p.domain_suffixes.is_empty()
-                                    && matches_suffix_set(&p.domain_suffixes, d))
-                                || p.domain_keywords.iter().any(|kw| d.contains(kw.as_str()))
-                                || p.domain_regexes.iter().any(|re| re.is_match(d))
+                    if ok && !p.networks.is_empty() && !p.networks.contains(ctx.network.as_str()) {
+                        ok = false;
+                    }
+                    if ok && !p.protocols.is_empty() {
+                        match ctx.protocol.as_deref() {
+                            Some(pr) if p.protocols.contains(pr) => {}
+                            _ => ok = false,
                         }
-                        None => false,
-                    };
-                    if !d_ok {
+                    }
+                    if ok
+                        && !p.clients.is_empty()
+                        && !ctx.client.as_deref().is_some_and(|c| p.clients.contains(c))
+                    {
                         ok = false;
                     }
-                }
 
-                if ok && !p.ip_cidrs.is_empty() {
-                    let ip_ok = match route_ip {
-                        Some(addr) => p.ip_cidrs.iter().any(|net| net.contains(&addr)),
-                        None => false,
-                    };
-                    if !ip_ok {
-                        ok = false;
+                    // Domain criteria (OR across domain, domain_suffix, domain_keyword, domain_regex)
+                    let has_domain_cond = !p.domains.is_empty()
+                        || !p.domain_suffixes.is_empty()
+                        || !p.domain_keywords.is_empty()
+                        || !p.domain_regexes.is_empty();
+                    if ok && has_domain_cond {
+                        let d_ok = match domain {
+                            Some(d) => {
+                                p.domains.contains(d)
+                                    || (!p.domain_suffixes.is_empty()
+                                        && matches_suffix_set(&p.domain_suffixes, d))
+                                    || p.domain_keywords.iter().any(|kw| d.contains(kw.as_str()))
+                                    || p.domain_regexes.iter().any(|re| re.is_match(d))
+                            }
+                            None => false,
+                        };
+                        if !d_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                if ok && p.ip_is_private {
-                    let priv_ok = route_ip.is_some_and(is_private_ip);
-                    if !priv_ok {
-                        ok = false;
+                    if ok && !p.ip_cidrs.is_empty() {
+                        let ip_ok = match route_ip {
+                            Some(addr) => p.ip_cidrs.iter().any(|net| net.contains(&addr)),
+                            None => false,
+                        };
+                        if !ip_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                if ok && let Some(ver) = p.ip_version {
-                    let ver_ok = matches!(
-                        (ver, socket_ip),
-                        (4, Some(IpAddr::V4(_))) | (6, Some(IpAddr::V6(_)))
-                    );
-                    if !ver_ok {
-                        ok = false;
+                    if ok && p.ip_is_private {
+                        let priv_ok = route_ip.is_some_and(is_private_ip);
+                        if !priv_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                if ok && !p.source_ip_cidrs.is_empty() {
-                    let src_ok = match ctx.source_ip.map(unwrap_v4_mapped) {
-                        Some(addr) => p.source_ip_cidrs.iter().any(|net| net.contains(&addr)),
-                        None => false,
-                    };
-                    if !src_ok {
-                        ok = false;
+                    if ok && let Some(ver) = p.ip_version {
+                        let ver_ok = matches!(
+                            (ver, socket_ip),
+                            (4, Some(IpAddr::V4(_))) | (6, Some(IpAddr::V6(_)))
+                        );
+                        if !ver_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                let has_port_cond = !p.ports.is_empty() || !p.port_ranges.is_empty();
-                if ok && has_port_cond {
-                    let port = ctx.target.port();
-                    let p_ok = p.ports.contains(&port)
-                        || p.port_ranges
-                            .iter()
-                            .any(|&(lo, hi)| port >= lo && port <= hi);
-                    if !p_ok {
-                        ok = false;
+                    if ok && !p.source_ip_cidrs.is_empty() {
+                        let src_ok = match ctx.source_ip.map(unwrap_v4_mapped) {
+                            Some(addr) => p.source_ip_cidrs.iter().any(|net| net.contains(&addr)),
+                            None => false,
+                        };
+                        if !src_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                if ok && !p.rule_sets.is_empty() {
-                    let rs_ok = p.rule_sets.iter().any(|tag| {
-                        rule_sets
-                            .get(tag)
-                            .map(|rs| rs.matches(domain, route_ip, ctx.target.port()))
-                            .unwrap_or(false)
-                    });
-                    if !rs_ok {
-                        ok = false;
+                    let has_port_cond = !p.ports.is_empty() || !p.port_ranges.is_empty();
+                    if ok && has_port_cond {
+                        let port = ctx.target.port();
+                        let p_ok = p.ports.contains(&port)
+                            || p.port_ranges
+                                .iter()
+                                .any(|&(lo, hi)| port >= lo && port <= hi);
+                        if !p_ok {
+                            ok = false;
+                        }
                     }
-                }
 
-                ok
-            }
-        };
+                    if ok && !p.rule_sets.is_empty() {
+                        let rs_ok = p.rule_sets.iter().any(|tag| {
+                            rule_sets
+                                .get(tag)
+                                .map(|rs| rs.matches(domain, route_ip, ctx.target.port()))
+                                .unwrap_or(false)
+                        });
+                        if !rs_ok {
+                            ok = false;
+                        }
+                    }
+
+                    ok
+                }
+            };
 
         if self.invert { !matched } else { matched }
     }
@@ -920,6 +923,34 @@ mod tests {
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
+    }
+
+    #[test]
+    fn rules_with_unmodelled_matchers_never_match() {
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"direct","tag":"or"},{"type":"block","tag":"block"},{"type":"direct","tag":"inv"}],
+            "route":{"rules":[{"type":"logical","mode":"or","rules":[{"process_name":["x"]},{"domain":["or.test"]}],"outbound":"or"},
+            {"process_name":["x"],"outbound":"block"},{"source_port":[1],"invert":true,"outbound":"inv"}],"final":"direct"}}"#,
+        )
+        .unwrap();
+        awgm_proto::keys::mark_unmodelled_rules(&mut v);
+        let router =
+            Router::from_config(&Config::from_json_str(&v.to_string()).unwrap(), None).unwrap();
+        let route = |host: &str| {
+            router
+                .route(&MatchContext {
+                    inbound: "in".to_string(),
+                    network: Network::Tcp,
+                    source_ip: None,
+                    target: TargetAddr::from_host_port(host, 443),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                })
+                .outbound
+        };
+        assert_eq!(route("or.test"), "or");
+        assert_eq!(route("a.test"), "inv");
     }
 
     #[test]

@@ -87,6 +87,13 @@ struct MasqueInnerConfig {
 }
 
 impl MasqueInnerConfig {
+    fn default_user_agent(&self) -> bool {
+        !self
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k == http::header::USER_AGENT)
+    }
+
     fn current_target(&self) -> Arc<MasqueTargetState> {
         Arc::clone(&self.target.read().unwrap_or_else(|e| e.into_inner()))
     }
@@ -1187,7 +1194,6 @@ async fn connect_masque_h2(
             .uri(uri)
             .header("cf-connect-proto", DEFAULT_CF_MASQUE_PROTO)
             .header("pq-enabled", "false")
-            .header("user-agent", "")
     } else {
         // Standard RFC 9484 Extended CONNECT over HTTP/2 using normalized lowercase scheme & bracketed IPv6
         let uri = build_normalized_masque_h2_uri(&cfg.uri_host, cfg.uri_port, &cfg.uri_path)?;
@@ -1196,8 +1202,10 @@ async fn connect_masque_h2(
             .uri(uri)
             .extension(h2::ext::Protocol::from(cfg.protocol.as_str()))
             .header("capsule-protocol", "?1")
-            .header("user-agent", "")
     };
+    if cfg.default_user_agent() {
+        req_builder = req_builder.header("user-agent", "");
+    }
 
     if let Some(auth) = &cfg.auth_header {
         req_builder = req_builder.header("authorization", auth.as_str());
@@ -1593,8 +1601,9 @@ fn build_h3_connect_ip_headers(cfg: &MasqueInnerConfig) -> Vec<u8> {
     qpack_push_literal_header(&mut qpack, ":protocol", &cfg.protocol);
     // capsule-protocol: ?1 (RFC 9297 §3.4)
     qpack_push_literal_header(&mut qpack, "capsule-protocol", "?1");
-    // user-agent: "" (matching usque)
-    qpack_push_literal_header(&mut qpack, "user-agent", "");
+    if cfg.default_user_agent() {
+        qpack_push_literal_header(&mut qpack, "user-agent", "");
+    }
 
     if let Some(auth) = &cfg.auth_header {
         qpack_push_literal_header(&mut qpack, "authorization", auth);
@@ -1853,6 +1862,30 @@ fn hpack_huffman_decode(src: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h3_connect_sends_one_user_agent() {
+        let headers = |extra: serde_json::Value| {
+            let cfg = awgm_proto::Config::from_json_str(
+                &serde_json::json!({"endpoints": [{
+                    "type": "masque", "tag": "m", "server": "127.0.0.1", "server_port": 443,
+                    "extra_headers": extra, "address": ["10.99.0.2/32"]
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+            let ob =
+                MasqueOutbound::from_endpoint(&cfg.endpoints[0], DialOptions::default()).unwrap();
+            build_h3_connect_ip_headers(&ob.cfg)
+        };
+        let count =
+            |h: &[u8], needle: &[u8]| h.windows(needle.len()).filter(|w| *w == needle).count();
+        let plain = headers(serde_json::json!({}));
+        assert_eq!(count(&plain, b"user-agent"), 1);
+        let custom = headers(serde_json::json!({"User-Agent": "custom-ua"}));
+        assert_eq!(count(&custom, b"user-agent"), 1);
+        assert_eq!(count(&custom, b"user-agent\x09custom-ua"), 1);
+    }
 
     #[test]
     fn oversized_packets_get_the_connect_ip_packet_too_big_reply() {
@@ -2383,6 +2416,8 @@ mod tests {
                 .expect("RFC 9484 Extended CONNECT must carry :protocol");
             assert_eq!(proto.as_str(), "connect-ip");
             assert_eq!(req.headers().get("capsule-protocol").unwrap(), "?1");
+            let uas: Vec<_> = req.headers().get_all("user-agent").iter().collect();
+            assert_eq!(uas, ["custom-ua"]);
 
             let resp = http::Response::builder()
                 .status(200)
@@ -2438,6 +2473,7 @@ mod tests {
                 "server_port": addr.port(),
                 "transport": "h2",
                 "connect_uri": "Https://masque.example.test/masque/ip",
+                "extra_headers": {"User-Agent": "custom-ua"},
                 "tls": { "enabled": true, "insecure": true },
                 "address": ["10.99.0.2/32"]
             }]

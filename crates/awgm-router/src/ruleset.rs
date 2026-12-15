@@ -452,7 +452,7 @@ impl RuleSetData {
             }
         }
         for s in &entry.domain_suffix.0 {
-            let n = normalize_suffix(s);
+            let n = suffix_key(s);
             if !n.is_empty() {
                 rule.domain_suffixes.insert(n);
             }
@@ -1389,11 +1389,20 @@ pub fn normalize_suffix(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn matches_suffix_set(suffixes: &HashSet<String>, domain: &str) -> bool {
-    if suffixes.contains(domain) {
-        return true;
+pub fn suffix_key(s: &str) -> String {
+    let n = normalize_suffix(s);
+    if s.starts_with('.') && !n.is_empty() {
+        format!(".{n}")
+    } else {
+        n
     }
-    matches_strict_subdomain_set(suffixes, domain)
+}
+
+pub fn matches_suffix_set(suffixes: &HashSet<String>, domain: &str) -> bool {
+    suffixes.contains(domain)
+        || domain
+            .match_indices('.')
+            .any(|(i, _)| suffixes.contains(&domain[i..]) || suffixes.contains(&domain[i + 1..]))
 }
 
 pub fn matches_strict_subdomain_set(suffixes: &HashSet<String>, domain: &str) -> bool {

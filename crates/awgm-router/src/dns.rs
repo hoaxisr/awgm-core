@@ -23,7 +23,7 @@ use awgm_proto::{BoxFuture, DomainResolver, OutboundLookup, ProxyStream, TargetA
 
 use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
-use crate::ruleset::{RuleSetMap, RuleSets, matches_suffix_set, normalize_host, normalize_suffix};
+use crate::ruleset::{RuleSetMap, RuleSets, matches_suffix_set, normalize_host, suffix_key};
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
@@ -655,12 +655,7 @@ struct CompiledDnsRule {
 impl CompiledDnsRule {
     fn compile(r: &DnsRuleConfig) -> Result<Self> {
         let domains = r.domain.0.iter().map(|d| normalize_host(d)).collect();
-        let domain_suffixes = r
-            .domain_suffix
-            .0
-            .iter()
-            .map(|s| normalize_suffix(s))
-            .collect();
+        let domain_suffixes = r.domain_suffix.0.iter().map(|s| suffix_key(s)).collect();
         let domain_keywords = r
             .domain_keyword
             .0
@@ -5175,6 +5170,28 @@ mod tests {
             srv.handle_query(&q, None).await.unwrap(),
             expect_reply(&q, 2, &[])
         );
+    }
+
+    #[tokio::test]
+    async fn dotted_suffixes_match_only_subdomains() {
+        let srv = rules_server(serde_json::json!([
+            {"domain_suffix": [".strict.test"], "action": "predefined", "rcode": "NXDOMAIN"},
+            {"domain_suffix": ["strict.test", "plain.test"], "action": "predefined", "rcode": 2}
+        ]))
+        .unwrap();
+        for (name, rcode) in [
+            ("strict.test", 2),
+            ("a.strict.test", 3),
+            ("plain.test", 2),
+            ("b.plain.test", 2),
+        ] {
+            let q = make_query(7, name, QTYPE_A);
+            assert_eq!(
+                srv.handle_query(&q, None).await.unwrap(),
+                expect_reply(&q, rcode, &[]),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@ use awgm_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, RuleSetMap, RuleSets, matches_suffix_set, normalize_host, normalize_suffix,
-    parse_ip_or_cidr, parse_port_range,
+    RuleSetData, RuleSetMap, RuleSets, matches_suffix_set, normalize_host, parse_ip_or_cidr,
+    parse_port_range, suffix_key,
 };
 
 #[derive(Debug, Clone)]
@@ -314,7 +314,7 @@ impl CompiledRule {
             }
             let mut domain_suffixes = HashSet::new();
             for s in &r.domain_suffix.0 {
-                domain_suffixes.insert(normalize_suffix(s));
+                domain_suffixes.insert(suffix_key(s));
             }
             let domain_keywords: Vec<String> = r
                 .domain_keyword
@@ -920,6 +920,37 @@ mod tests {
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
+    }
+
+    #[test]
+    fn dotted_suffixes_match_only_subdomains() {
+        let cfg = Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"},{"type":"direct","tag":"set"}],
+            "route":{"rule_set":[{"type":"inline","tag":"s","rules":[{"domain_suffix":[".inl.test"]}]}],
+            "rules":[{"domain_suffix":[".strict.test"],"outbound":"block"},{"rule_set":["s"],"outbound":"set"},
+            {"domain_suffix":["plain.test"],"outbound":"block"}],"final":"direct"}}"#,
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        let route = |host: &str| {
+            router
+                .route(&MatchContext {
+                    inbound: "in".to_string(),
+                    network: Network::Tcp,
+                    source_ip: None,
+                    target: TargetAddr::from_host_port(host, 443),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                })
+                .outbound
+        };
+        assert_eq!(route("strict.test"), "direct");
+        assert_eq!(route("a.strict.test"), "block");
+        assert_eq!(route("inl.test"), "direct");
+        assert_eq!(route("a.inl.test"), "set");
+        assert_eq!(route("plain.test"), "block");
+        assert_eq!(route("b.plain.test"), "block");
     }
 
     #[test]

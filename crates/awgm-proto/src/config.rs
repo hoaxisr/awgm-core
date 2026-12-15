@@ -303,6 +303,8 @@ pub struct DnsServerConfig {
     #[serde(default)]
     pub address_resolver: Option<String>,
     #[serde(default)]
+    pub domain_resolver: Option<DomainResolverField>,
+    #[serde(default)]
     pub client_subnet: Option<String>,
     #[serde(default)]
     pub inet4_range: Option<String>,

@@ -329,6 +329,25 @@ impl DnsUpstream {
     fn is_forwarding(&self) -> bool {
         !matches!(self, Self::FakeIp | Self::Rcode(_))
     }
+
+    fn target_mut(&mut self) -> Option<&mut TargetAddr> {
+        match self {
+            Self::Udp { target, .. }
+            | Self::Tcp { target, .. }
+            | Self::Dot { target, .. }
+            | Self::Doh { target, .. }
+            | Self::Doq { target, .. }
+            | Self::Doh3 { target, .. } => Some(target),
+            Self::Local | Self::FakeIp | Self::Rcode(_) => None,
+        }
+    }
+
+    fn domain_target(&self) -> Option<(String, u16)> {
+        match self.clone().target_mut()? {
+            TargetAddr::Domain(h, p) => Some((h.clone(), *p)),
+            TargetAddr::Ip(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -378,6 +397,7 @@ struct NamedDnsServer {
     tag: String,
     upstream: DnsUpstream,
     client_subnet: Option<EdnsClientSubnet>,
+    resolver: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -936,13 +956,28 @@ impl DnsServer {
             } else {
                 trimmed_tag.to_string()
             };
+            let resolver = srv_cfg
+                .domain_resolver
+                .as_ref()
+                .and_then(|r| Some((r.server()?.to_string(), r.strategy().map(str::to_string))));
+            if srv_cfg.server_type.is_some()
+                && resolver.is_none()
+                && !upstream.has_detour()
+                && upstream.domain_target().is_some()
+            {
+                bail!(
+                    "initialize DNS server[{idx}]: missing domain resolver for domain server address"
+                );
+            }
             servers_by_tag.insert(tag.clone(), servers.len());
             servers.push(NamedDnsServer {
                 tag,
                 upstream,
                 client_subnet,
+                resolver,
             });
         }
+        check_resolver_dependencies(&servers, &servers_by_tag)?;
 
         if servers.is_empty() {
             servers_by_tag.insert("default".to_string(), 0);
@@ -953,6 +988,7 @@ impl DnsServer {
                     detour: None,
                 },
                 client_subnet: None,
+                resolver: None,
             });
         }
 
@@ -1078,6 +1114,7 @@ impl DnsServer {
                     detour: None,
                 },
                 client_subnet: None,
+                resolver: None,
             }],
             servers_by_tag,
             final_idx: 0,
@@ -1475,10 +1512,10 @@ impl DnsServer {
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
         let reply = DNS_RESOLVE_STACK
-            .scope(
-                Arc::new(next_stack),
-                self.forward_to_upstream(&srv.upstream, &wire_query),
-            )
+            .scope(Arc::new(next_stack), async {
+                let upstream = self.resolved_upstream(srv).await?;
+                self.forward_to_upstream(&upstream, &wire_query).await
+            })
             .await
             .ok()?;
 
@@ -1513,6 +1550,28 @@ impl DnsServer {
         }
 
         Some(fit_response_opt(&wire_query, reply))
+    }
+
+    async fn resolved_upstream<'s>(
+        &self,
+        srv: &'s NamedDnsServer,
+    ) -> Result<std::borrow::Cow<'s, DnsUpstream>> {
+        let (Some((tag, strategy)), Some((host, port))) =
+            (&srv.resolver, srv.upstream.domain_target())
+        else {
+            return Ok(std::borrow::Cow::Borrowed(&srv.upstream));
+        };
+        let ips = self
+            .resolve_host(&host, Some(tag), strategy.as_deref())
+            .await?;
+        let ip = *ips
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no address for DNS server {host}"))?;
+        let mut upstream = srv.upstream.clone();
+        if let Some(t) = upstream.target_mut() {
+            *t = TargetAddr::Ip(SocketAddr::new(ip, port));
+        }
+        Ok(std::borrow::Cow::Owned(upstream))
     }
 
     async fn forward_to_upstream(&self, upstream: &DnsUpstream, query: &[u8]) -> Result<Vec<u8>> {
@@ -1719,9 +1778,10 @@ impl DnsServer {
         let txid = next_dns_txid();
         let query = build_dns_query_packet(txid, host, qtype)?;
 
-        let (cache_tag, upstream, srv_ecs) = match srv_idx.and_then(|i| self.servers.get(i)) {
-            Some(srv) => (srv.tag.as_str(), &srv.upstream, srv.client_subnet.clone()),
-            None => ("__local__", &DnsUpstream::Local, None),
+        let srv = srv_idx.and_then(|i| self.servers.get(i));
+        let (cache_tag, srv_ecs) = match srv {
+            Some(srv) => (srv.tag.as_str(), srv.client_subnet.clone()),
+            None => ("__local__", None),
         };
         let effective_ecs = srv_ecs.or_else(|| self.default_client_subnet.clone());
         let cache_key = (
@@ -1753,7 +1813,11 @@ impl DnsServer {
             None => (query, true),
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
-        let reply = self.forward_to_upstream(upstream, &wire_query).await?;
+        let upstream = match srv {
+            Some(srv) => self.resolved_upstream(srv).await?,
+            None => std::borrow::Cow::Owned(DnsUpstream::Local),
+        };
+        let reply = self.forward_to_upstream(&upstream, &wire_query).await?;
 
         if cache_ok
             && let Some(cache) = &self.cache
@@ -3720,6 +3784,27 @@ fn find_opt(pkt: &[u8], extra: &[RrSpan]) -> Option<RrSpan> {
     extra.iter().find(|r| pkt[r.1..r.1 + 2] == [0, 41]).copied()
 }
 
+fn check_resolver_dependencies(
+    servers: &[NamedDnsServer],
+    by_tag: &HashMap<String, usize>,
+) -> Result<()> {
+    for start in servers {
+        let mut cur = start;
+        let mut tree = vec![cur.tag.as_str()];
+        while let Some((d, _)) = &cur.resolver {
+            if tree.contains(&d.as_str()) {
+                bail!("circular server dependency: {} -> {d}", tree.join(" -> "));
+            }
+            let Some(&next) = by_tag.get(d) else {
+                bail!("dependency[{d}] not found for server[{}]", cur.tag);
+            };
+            tree.push(d);
+            cur = &servers[next];
+        }
+    }
+    Ok(())
+}
+
 fn is_simple_request(query: &[u8]) -> bool {
     let Some((_, sections)) = rr_spans(query) else {
         return false;
@@ -4394,6 +4479,135 @@ mod tests {
         assert_eq!(fit_response_opt(&q, base.clone()), base);
     }
 
+    fn dns_servers(servers: serde_json::Value) -> Result<DnsServer> {
+        let cfg: DnsConfig =
+            serde_json::from_value(serde_json::json!({ "servers": servers })).unwrap();
+        DnsServer::from_config(&cfg, None, None)
+    }
+
+    #[test]
+    fn domain_dns_servers_need_a_domain_resolver_like_sing_box() {
+        let err = |v: serde_json::Value| dns_servers(v).err().map(|e| e.to_string());
+        let b = serde_json::json!({"type": "udp", "tag": "b", "server": "1.1.1.1"});
+        assert_eq!(
+            err(serde_json::json!([b, {"type": "https", "tag": "g", "server": "dns.google"}])),
+            Some(
+                "initialize DNS server[1]: missing domain resolver for domain server address"
+                    .into()
+            )
+        );
+        assert_eq!(
+            err(
+                serde_json::json!([{"type": "udp", "tag": "g", "server": "dns.google", "domain_resolver": ""}])
+            ),
+            Some(
+                "initialize DNS server[0]: missing domain resolver for domain server address"
+                    .into()
+            )
+        );
+        for ok in [
+            serde_json::json!([b, {"type": "https", "tag": "g", "server": "dns.google", "domain_resolver": "b"}]),
+            serde_json::json!([b, {"type": "tls", "tag": "g", "server": "dns.google", "domain_resolver": {"server": "b", "strategy": "ipv4_only"}}]),
+            serde_json::json!([{"type": "https", "tag": "g", "server": "8.8.8.8"}]),
+            serde_json::json!([{"type": "https", "tag": "g", "server": "dns.google", "detour": "d"}]),
+            serde_json::json!([{"type": "local", "tag": "g"}]),
+            serde_json::json!([{"tag": "g", "address": "https://dns.google/dns-query"}]),
+        ] {
+            assert_eq!(err(ok.clone()), None, "{ok}");
+        }
+        assert_eq!(
+            err(
+                serde_json::json!([{"type": "https", "tag": "g", "server": "8.8.8.8", "domain_resolver": "nope"}])
+            ),
+            Some("dependency[nope] not found for server[g]".into())
+        );
+        assert_eq!(
+            err(
+                serde_json::json!([{"type": "https", "tag": "g", "server": "dns.google", "domain_resolver": "g"}])
+            ),
+            Some("circular server dependency: g -> g".into())
+        );
+        assert_eq!(
+            err(serde_json::json!([
+                b,
+                {"type": "udp", "tag": "a", "server": "x.test", "domain_resolver": "c"},
+                {"type": "udp", "tag": "c", "server": "y.test", "domain_resolver": "a"}
+            ])),
+            Some("circular server dependency: a -> c -> a".into())
+        );
+        assert_eq!(
+            err(serde_json::json!([
+                {"type": "udp", "tag": "a", "server": "x.test", "domain_resolver": "c"},
+                {"type": "udp", "tag": "c", "server": "1.1.1.1", "domain_resolver": "nope"}
+            ])),
+            Some("dependency[nope] not found for server[c]".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_dns_server_is_reached_at_the_address_its_resolver_returns() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver_addr = resolver.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked_bg = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = resolver.recv_from(&mut buf).await {
+                let pkt = &buf[..n];
+                let (name, qtype, qend) = parse_dns_question(pkt).unwrap();
+                asked_bg.lock().unwrap().push((name, qtype));
+                let reply = if qtype == QTYPE_A {
+                    build_fakeip_response(pkt, qend, qtype, &[127, 0, 0, 1])
+                } else {
+                    build_empty_rcode_response(pkt, qend, RCODE_NOERROR)
+                };
+                let _ = resolver.send_to(&reply, peer).await;
+            }
+        });
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let pkt = &buf[..n];
+                let (_, qtype, qend) = parse_dns_question(pkt).unwrap();
+                let _ = upstream
+                    .send_to(
+                        &build_fakeip_response(pkt, qend, qtype, &[5, 6, 7, 8]),
+                        peer,
+                    )
+                    .await;
+            }
+        });
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {"type": "udp", "tag": "boot", "server": "127.0.0.1", "server_port": resolver_addr.port()},
+                {"type": "udp", "tag": "up", "server": "upstream.invalid", "server_port": up_port, "domain_resolver": {"server": "boot", "strategy": "ipv4_only"}}
+            ],
+            "final": "up"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+        let r = srv
+            .handle_query(&make_query(9, "site.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        assert_eq!(&r[r.len() - 4..], &[5, 6, 7, 8]);
+        assert_eq!(
+            srv.resolve_host("other.test", Some("up"), Some("ipv4_only"))
+                .await
+                .unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8))]
+        );
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|q| *q == ("upstream.invalid".to_string(), QTYPE_A))
+        );
+    }
+
     #[tokio::test]
     async fn dns_strategy_answers_the_excluded_family_with_nodata() {
         let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -4661,7 +4875,7 @@ mod tests {
                 DnsServerConfig {
                     tag: "doq".to_string(),
                     server_type: Some("quic".to_string()),
-                    server: Some("dns.adguard-dns.com".to_string()),
+                    server: Some("94.140.14.14".to_string()),
                     ..Default::default()
                 },
                 DnsServerConfig {

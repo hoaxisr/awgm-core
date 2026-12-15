@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use awgm_proto::config::{InboundConfig, InboundUser};
-use awgm_proto::{Network, PacketStream, TargetAddr};
+use awgm_proto::{Network, TargetAddr};
 use awgm_router::{MatchContext, Resume, RouteAction, RouteStep};
 
 use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp, route_udp};
@@ -193,7 +193,7 @@ async fn handle_socks5_udp_associate(
     let mut client_udp: Option<SocketAddr> = None;
 
     struct UdpUpstreamEntry {
-        stream: Arc<Box<dyn PacketStream>>,
+        tx: tokio::sync::mpsc::Sender<(Vec<u8>, TargetAddr)>,
         recv_task: tokio::task::JoinHandle<()>,
         last_used: Instant,
         last_ms: Arc<AtomicU64>,
@@ -301,17 +301,16 @@ async fn handle_socks5_udp_associate(
                     .is_some_and(|leaf| leaf.supports_udp());
                 let can_mux =
                     leaf_supports_udp && ob.udp_multiplexes_targets() && reply_as.is_none();
-                let mut cache_key = if !can_mux {
+                let cache_key = if !can_mux {
                     format!("{}|{}|{}", decision.outbound, leaf_tag, dial_target.to_host_port())
                 } else {
                     format!("{}|{}", decision.outbound, leaf_tag)
                 };
 
-                let stream_arc = if let Some(existing) = upstreams.get_mut(&cache_key) {
+                if let Some(existing) = upstreams.get_mut(&cache_key) {
                     existing.last_used = Instant::now();
                     existing.last_ms.store(now_ms, Ordering::Relaxed);
                     existing.idle = idle;
-                    Arc::clone(&existing.stream)
                 } else {
                     if upstreams.len() >= MAX_UDP_ASSOC_UPSTREAMS
                         && let Some(oldest_key) = upstreams
@@ -322,57 +321,58 @@ async fn handle_socks5_udp_associate(
                     {
                         evicted.recv_task.abort();
                     }
-                    let Ok(pkt_stream) =
-                        ob.dial_udp(&dial_target).await
-                    else {
-                        continue;
-                    };
-                    // Re-check multiplexing after async dial to close any TOCTOU window if a
-                    // group selection switched to a non-multiplexing member while dialing.
-                    if can_mux && !ob.udp_multiplexes_targets() {
-                        cache_key = format!(
-                            "{}|{}|{}",
-                            decision.outbound,
-                            leaf_tag,
-                            dial_target.to_host_port()
-                        );
-                    }
-                    let pkt_arc = Arc::new(pkt_stream);
-                    let pkt_rx = Arc::clone(&pkt_arc);
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, TargetAddr)>(64);
+                    let first = dial_target.clone();
                     let sock_tx = Arc::clone(&udp_sock);
                     let c_addr = src;
                     let last_ms = Arc::new(AtomicU64::new(now_ms));
                     let down_ms = Arc::clone(&last_ms);
                     let recv_task = tokio::spawn(async move {
-                        let mut rbuf = vec![0u8; 65_535];
-                        let mut frame = Vec::with_capacity(65_535);
-                        while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-                            frame.clear();
-                            frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                            if reply_as.as_ref().unwrap_or(&from_addr).encode_socks5(&mut frame).is_ok() {
-                                down_ms.store(born.elapsed().as_millis() as u64, Ordering::Relaxed);
-                                frame.extend_from_slice(&rbuf[..rn]);
-                                let _ = sock_tx.send_to(&frame, c_addr).await;
+                        let Ok(stream) = ob.dial_udp(&first).await else {
+                            return;
+                        };
+                        if can_mux && !ob.udp_multiplexes_targets() {
+                            return;
+                        }
+                        let up = async {
+                            while let Some((p, t)) = rx.recv().await {
+                                if stream.send_to(&p, &t).await.is_err() {
+                                    break;
+                                }
                             }
+                        };
+                        let down = async {
+                            let mut rbuf = vec![0u8; 65_535];
+                            let mut frame = Vec::with_capacity(65_535);
+                            while let Ok((rn, from_addr)) = stream.recv_from(&mut rbuf).await {
+                                frame.clear();
+                                frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                if reply_as.as_ref().unwrap_or(&from_addr).encode_socks5(&mut frame).is_ok() {
+                                    down_ms.store(born.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                    frame.extend_from_slice(&rbuf[..rn]);
+                                    let _ = sock_tx.send_to(&frame, c_addr).await;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = up => {}
+                            _ = down => {}
                         }
                     });
                     upstreams.insert(
                         cache_key.clone(),
                         UdpUpstreamEntry {
-                            stream: Arc::clone(&pkt_arc),
+                            tx,
                             recv_task,
                             last_used: Instant::now(),
                             last_ms,
                             idle,
                         },
                     );
-                    pkt_arc
-                };
+                }
 
-                if stream_arc.send_to(payload, &dial_target).await.is_err()
-                    && let Some(removed) = upstreams.remove(&cache_key)
-                {
-                    removed.recv_task.abort();
+                if let Some(entry) = upstreams.get(&cache_key) {
+                    let _ = entry.tx.try_send((payload.to_vec(), dial_target));
                 }
             }
         }
@@ -396,14 +396,24 @@ mod tests {
         udp_timeout: &str,
         fakeip: Option<Arc<awgm_router::FakeIpPool>>,
     ) -> (TcpStream, UdpSocket, SocketAddr) {
+        associate_cfg(
+            udp_timeout,
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+            fakeip,
+        )
+        .await
+    }
+
+    async fn associate_cfg(
+        udp_timeout: &str,
+        config: &str,
+        fakeip: Option<Arc<awgm_router::FakeIpPool>>,
+    ) -> (TcpStream, UdpSocket, SocketAddr) {
         let cfg: InboundConfig = serde_json::from_str(&format!(
             r#"{{"type":"socks","tag":"s","listen_port":1,"udp_timeout":{udp_timeout}}}"#
         ))
         .unwrap();
-        let ac = awgm_proto::Config::from_json_str(
-            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
-        )
-        .unwrap();
+        let ac = awgm_proto::Config::from_json_str(config).unwrap();
         let rt = Arc::new(InboundRuntime {
             router: Arc::new(awgm_router::Router::from_config(&ac, fakeip).unwrap()),
             outbounds: awgm_outbound::OutboundRegistry::from_config(&ac).unwrap(),
@@ -515,6 +525,66 @@ mod tests {
             TargetAddr::Ip(to).encode_socks5(&mut want).unwrap();
             want.extend_from_slice(b"ping");
             assert_eq!(&b[..n], &want[..], "{to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_udp_dial_does_not_hold_up_other_destinations() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = dead.accept().await {
+                held.push(s);
+            }
+        });
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            while let Ok((n, from)) = echo.recv_from(&mut b).await {
+                let _ = echo.send_to(&b[..n], from).await;
+            }
+        });
+        let config = format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"socks","tag":"stuck","server":"127.0.0.1","server_port":{dead_port}}}],"route":{{"rules":[{{"ip_cidr":["192.0.2.1/32"],"outbound":"stuck"}}],"final":"direct"}}}}"#
+        );
+        let (ctrl, client, relay) = associate_cfg("300", &config, None).await;
+        send(&client, relay, "192.0.2.1:9".parse().unwrap(), b"lost").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send(&client, relay, to, b"ping").await;
+        let mut b = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut b))
+            .await
+            .expect("echo held up by the stuck dial")
+            .unwrap();
+        assert_eq!(&b[n - 4..n], b"ping");
+        drop(ctrl);
+    }
+
+    #[tokio::test]
+    async fn one_direct_upstream_serves_every_destination() {
+        let (_ctrl, client, relay) = associate("300").await;
+        for i in 0..3u8 {
+            let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let to = echo.local_addr().unwrap();
+            send(&client, relay, to, &[i]).await;
+            let mut b = [0u8; 8];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(5), echo.recv_from(&mut b))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&b[..n], &[i]);
+            echo.send_to(&[i, i], from).await.unwrap();
+            let mut r = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut r))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut want = vec![0, 0, 0];
+            TargetAddr::Ip(to).encode_socks5(&mut want).unwrap();
+            want.extend_from_slice(&[i, i]);
+            assert_eq!(&r[..n], &want[..]);
         }
     }
 

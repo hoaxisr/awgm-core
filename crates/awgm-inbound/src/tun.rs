@@ -686,6 +686,11 @@ fn forward_l3_outbound(
         OutboundNatAction::Forward => {
             let _ = att.tx.try_send(std::mem::take(pkt));
         }
+        OutboundNatAction::ForwardMany(frags) => {
+            for f in frags {
+                let _ = att.tx.try_send(f);
+            }
+        }
         OutboundNatAction::SendIcmpBack(icmp) => {
             let _ = write_fd_nonblock(tun_fd, &icmp);
         }

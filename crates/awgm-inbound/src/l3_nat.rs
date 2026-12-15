@@ -45,6 +45,7 @@ pub enum OutboundNatAction {
     /// Packet exceeded the tunnel MTU (IPv4 DF or IPv6); write this synthesized ICMP PMTUD error
     /// back into `/dev/net/tun` so Linux immediately reduces PMTU / TCP MSS.
     SendIcmpBack(Vec<u8>),
+    ForwardMany(Vec<Vec<u8>>),
     /// Packet cannot be L3-forwarded (unsupported IP version/protocol, missing local address family,
     /// fragmented IPv4, or NAT table exhaustion).
     Drop,
@@ -230,14 +231,14 @@ impl L3NatTable {
         // Synthesize ICMPv4 Fragmentation Needed if packet exceeds tunnel MTU with DF set.
         // Prefer `dst_ip` as sender so Linux strict `rp_filter=1` on policy-routed TUNs accepts it,
         // and never emit ICMP errors for multicast/broadcast/unspecified source addresses (RFC 1812).
-        if total_len > self.info.mtu {
+        let split = total_len > self.info.mtu && (frag & 0x4000) == 0;
+        if total_len > self.info.mtu && !split {
             let src_valid =
                 !src_ip.is_multicast() && !src_ip.is_broadcast() && !src_ip.is_unspecified();
             let dst_valid =
                 !dst_ip.is_multicast() && !dst_ip.is_broadcast() && !dst_ip.is_unspecified();
             if src_valid
                 && dst_valid
-                && (frag & 0x4000) != 0
                 && !(proto == IPPROTO_ICMP && total_len > ihl && pkt[ihl] != 8)
             {
                 let sender = if dst_ip != src_ip { dst_ip } else { local_v4 };
@@ -252,7 +253,7 @@ impl L3NatTable {
             return OutboundNatAction::Drop;
         }
 
-        match proto {
+        let action = match proto {
             IPPROTO_TCP => {
                 if total_len < ihl + 20 {
                     return OutboundNatAction::Drop;
@@ -370,7 +371,14 @@ impl L3NatTable {
                 OutboundNatAction::Forward
             }
             _ => OutboundNatAction::Drop,
+        };
+        if split && matches!(action, OutboundNatAction::Forward) {
+            return OutboundNatAction::ForwardMany(crate::frag::split(
+                std::mem::take(pkt),
+                self.info.mtu,
+            ));
         }
+        action
     }
 
     fn translate_outbound_v6(&mut self, pkt: &mut Vec<u8>, now: Instant) -> OutboundNatAction {
@@ -1109,6 +1117,47 @@ fn build_icmpv6_packet_too_big(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_ipv4_without_df_is_natted_then_fragmented_to_the_tunnel_mtu() {
+        let mut nat = L3NatTable::new(test_info());
+        let src = Ipv4Addr::new(192, 168, 1, 10);
+        let dst = Ipv4Addr::new(8, 8, 8, 8);
+        let payload: Vec<u8> = (0..1372).map(|i| (i * 13) as u8).collect();
+        let mut pkt =
+            crate::tun::build_ip_udp_packet(IpAddr::V4(src), 5000, IpAddr::V4(dst), 53, &payload)
+                .unwrap();
+        assert_eq!(pkt.len(), 1400);
+        pkt[6] = 0;
+        pkt[10..12].fill(0);
+        let c = crate::tun::internet_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&c.to_be_bytes());
+        let OutboundNatAction::ForwardMany(frags) =
+            nat.translate_outbound(&mut pkt, Instant::now())
+        else {
+            panic!("expected fragments");
+        };
+        assert_eq!(frags.len(), 2);
+        assert!(frags.iter().all(|f| f.len() <= 1280));
+        let mut defrag = crate::frag::Defrag::default();
+        let whole = frags
+            .iter()
+            .filter_map(|f| defrag.push(f, Instant::now()))
+            .next()
+            .unwrap();
+        let nat_port = u16::from_be_bytes([whole[20], whole[21]]);
+        assert!((40_000..=45_999).contains(&nat_port));
+        let want = crate::tun::build_ip_udp_packet(
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)),
+            nat_port,
+            IpAddr::V4(dst),
+            53,
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(&whole[12..20], &want[12..20]);
+        assert_eq!(&whole[20..], &want[20..]);
+    }
 
     fn test_info() -> L3TunnelInfo {
         L3TunnelInfo {

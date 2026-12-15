@@ -50,12 +50,29 @@ pub enum OutboundNatAction {
     Drop,
 }
 
+/// Metadata returned by `L3NatTable::translate_inbound_slice` so callers can update pinned-flow
+/// tracking and slice the translated packet without reparsing IP/L4 headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundNatMeta {
+    pub trimmed_len: usize,
+    pub proto: u8,
+    pub client_ip: IpAddr,
+    pub client_port: u16,
+    pub remote_ip: IpAddr,
+    pub remote_port: u16,
+    pub is_closing: bool,
+    pub has_flow: bool,
+}
+
 pub struct L3NatTable {
     info: L3TunnelInfo,
     fwd: HashMap<NatFlowKey, u16>,
     rev: HashMap<(u8, u16), NatEntry>,
     next_port: u16,
     last_prune: Option<Instant>,
+    /// 1-entry MRU cache for reverse TCP lookups within the same batch (`ts == now`).
+    /// Invalidated on `prune_expired`, `remove_flow`, eviction, and closing flags (FIN/RST).
+    last_rev_tcp: Option<(u16, NatFlowKey, Instant)>,
 }
 
 impl L3NatTable {
@@ -66,6 +83,7 @@ impl L3NatTable {
             rev: HashMap::new(),
             next_port: info.nat_port_min,
             last_prune: None,
+            last_rev_tcp: None,
         }
     }
 
@@ -99,6 +117,13 @@ impl L3NatTable {
         for (rev_key, fwd_key) in stale {
             self.rev.remove(&rev_key);
             self.fwd.remove(&fwd_key);
+            if rev_key.0 == IPPROTO_TCP
+                && self
+                    .last_rev_tcp
+                    .is_some_and(|(port, _, _)| port == rev_key.1)
+            {
+                self.last_rev_tcp = None;
+            }
         }
     }
 
@@ -121,6 +146,13 @@ impl L3NatTable {
         };
         if let Some(nat_port) = self.fwd.remove(&key) {
             self.rev.remove(&(proto, nat_port));
+            if proto == IPPROTO_TCP
+                && self
+                    .last_rev_tcp
+                    .is_some_and(|(port, _, _)| port == nat_port)
+            {
+                self.last_rev_tcp = None;
+            }
             true
         } else {
             false
@@ -164,6 +196,13 @@ impl L3NatTable {
                 {
                     self.rev.remove(&oldest_rev);
                     self.fwd.remove(&oldest_entry.key);
+                    if oldest_rev.0 == IPPROTO_TCP
+                        && self
+                            .last_rev_tcp
+                            .is_some_and(|(port, _, _)| port == oldest_rev.1)
+                    {
+                        self.last_rev_tcp = None;
+                    }
                 }
             }
         }
@@ -531,30 +570,50 @@ impl L3NatTable {
 
     /// Rewrites an inbound IPv4/IPv6 packet from the L3 tunnel in-place back to the original
     /// client IP and source port / ICMP Echo ID. Returns `true` if matched and ready for `/dev/net/tun`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn translate_inbound(&mut self, pkt: &mut Vec<u8>, now: Instant) -> bool {
-        if pkt.is_empty() {
-            return false;
-        }
-        match pkt[0] >> 4 {
-            4 => self.translate_inbound_v4(pkt, now),
-            6 => self.translate_inbound_v6(pkt, now),
-            _ => false,
+        if let Some(meta) = self.translate_inbound_slice(pkt.as_mut_slice(), now) {
+            pkt.truncate(meta.trimmed_len);
+            true
+        } else {
+            false
         }
     }
 
-    fn translate_inbound_v4(&mut self, pkt: &mut Vec<u8>, now: Instant) -> bool {
+    /// Zero-copy slice variant of `translate_inbound`: rewrites `&mut pkt[..]` in-place without
+    /// requiring a standalone `Vec<u8>` and returns `InboundNatMeta` with exact trimmed length
+    /// and flow 5-tuple so callers avoid reparsing IP/L4 headers.
+    pub fn translate_inbound_slice(
+        &mut self,
+        pkt: &mut [u8],
+        now: Instant,
+    ) -> Option<InboundNatMeta> {
+        if pkt.is_empty() {
+            return None;
+        }
+        match pkt[0] >> 4 {
+            4 => self.translate_inbound_v4_slice(pkt, now),
+            6 => self.translate_inbound_v6_slice(pkt, now),
+            _ => None,
+        }
+    }
+
+    fn translate_inbound_v4_slice(
+        &mut self,
+        pkt: &mut [u8],
+        now: Instant,
+    ) -> Option<InboundNatMeta> {
         if pkt.len() < 20 {
-            return false;
+            return None;
         }
         let ihl = ((pkt[0] & 0x0f) as usize) * 4;
         let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
         if ihl < 20 || total_len < ihl || total_len > pkt.len() {
-            return false;
+            return None;
         }
-        pkt.truncate(total_len);
         let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
         if (frag & 0x3fff) != 0 {
-            return false;
+            return None;
         }
         let proto = pkt[9];
         let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
@@ -563,25 +622,42 @@ impl L3NatTable {
         match proto {
             IPPROTO_TCP => {
                 if total_len < ihl + 20 {
-                    return false;
+                    return None;
                 }
                 let remote_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                 let nat_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                 let flags = pkt[ihl + 13];
-                let Some(entry) = self.rev.get_mut(&(IPPROTO_TCP, nat_port)) else {
-                    return false;
+                let is_closing = (flags & 0x05) != 0;
+
+                let (client_v4, client_port) = if !is_closing
+                    && let Some((c_port, c_key, c_ts)) = self.last_rev_tcp
+                    && c_port == nat_port
+                    && c_ts == now
+                    && c_key.dst_ip == IpAddr::V4(src_ip)
+                    && c_key.dst_port == remote_port
+                    && let IpAddr::V4(v4) = c_key.client_ip
+                {
+                    (v4, c_key.client_port)
+                } else {
+                    let entry = self.rev.get_mut(&(IPPROTO_TCP, nat_port))?;
+                    if entry.key.dst_ip != IpAddr::V4(src_ip) || entry.key.dst_port != remote_port {
+                        return None;
+                    }
+                    let IpAddr::V4(client_v4) = entry.key.client_ip else {
+                        return None;
+                    };
+                    let client_port = entry.key.client_port;
+                    entry.last_active = now;
+                    if is_closing {
+                        entry.tcp_closing = true;
+                        if self.last_rev_tcp.is_some_and(|(p, _, _)| p == nat_port) {
+                            self.last_rev_tcp = None;
+                        }
+                    } else {
+                        self.last_rev_tcp = Some((nat_port, entry.key, now));
+                    }
+                    (client_v4, client_port)
                 };
-                if entry.key.dst_ip != IpAddr::V4(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
-                }
-                let IpAddr::V4(client_v4) = entry.key.client_ip else {
-                    return false;
-                };
-                let client_port = entry.key.client_port;
-                entry.last_active = now;
-                if (flags & 0x05) != 0 {
-                    entry.tcp_closing = true;
-                }
 
                 let new_dst = client_v4.octets();
                 pkt[16..20].copy_from_slice(&new_dst);
@@ -601,28 +677,35 @@ impl L3NatTable {
                         .mtu
                         .saturating_sub(40)
                         .clamp(536, u16::MAX as usize) as u16;
-                    clamp_tcp_mss(&mut pkt[ihl..], max_mss);
+                    clamp_tcp_mss(&mut pkt[ihl..total_len], max_mss);
                 }
-                true
+                Some(InboundNatMeta {
+                    trimmed_len: total_len,
+                    proto: IPPROTO_TCP,
+                    client_ip: IpAddr::V4(client_v4),
+                    client_port,
+                    remote_ip: IpAddr::V4(src_ip),
+                    remote_port,
+                    is_closing,
+                    has_flow: true,
+                })
             }
             IPPROTO_UDP => {
                 if total_len < ihl + 8 {
-                    return false;
+                    return None;
                 }
                 let udp_len = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
                 if udp_len < 8 || ihl + udp_len > total_len {
-                    return false;
+                    return None;
                 }
                 let remote_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                 let nat_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-                let Some(entry) = self.rev.get_mut(&(IPPROTO_UDP, nat_port)) else {
-                    return false;
-                };
+                let entry = self.rev.get_mut(&(IPPROTO_UDP, nat_port))?;
                 if entry.key.dst_ip != IpAddr::V4(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
+                    return None;
                 }
                 let IpAddr::V4(client_v4) = entry.key.client_ip else {
-                    return false;
+                    return None;
                 };
                 let client_port = entry.key.client_port;
                 entry.last_active = now;
@@ -643,24 +726,31 @@ impl L3NatTable {
                     }
                     pkt[ihl + 6..ihl + 8].copy_from_slice(&new_udp_csum.to_be_bytes());
                 }
-                true
+                Some(InboundNatMeta {
+                    trimmed_len: total_len,
+                    proto: IPPROTO_UDP,
+                    client_ip: IpAddr::V4(client_v4),
+                    client_port,
+                    remote_ip: IpAddr::V4(src_ip),
+                    remote_port,
+                    is_closing: false,
+                    has_flow: true,
+                })
             }
             IPPROTO_ICMP => {
                 if total_len < ihl + 8 {
-                    return false;
+                    return None;
                 }
                 match pkt[ihl] {
                     // ICMPv4 Echo Reply
                     0 => {
                         let nat_id = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]);
-                        let Some(entry) = self.rev.get_mut(&(IPPROTO_ICMP, nat_id)) else {
-                            return false;
-                        };
+                        let entry = self.rev.get_mut(&(IPPROTO_ICMP, nat_id))?;
                         if entry.key.dst_ip != IpAddr::V4(src_ip) {
-                            return false;
+                            return None;
                         }
                         let IpAddr::V4(client_v4) = entry.key.client_ip else {
-                            return false;
+                            return None;
                         };
                         let client_id = entry.key.client_port;
                         entry.last_active = now;
@@ -675,22 +765,31 @@ impl L3NatTable {
                         let old_icmp_csum = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                         let new_icmp_csum = csum_update_u16(old_icmp_csum, nat_id, client_id);
                         pkt[ihl + 2..ihl + 4].copy_from_slice(&new_icmp_csum.to_be_bytes());
-                        true
+                        Some(InboundNatMeta {
+                            trimmed_len: total_len,
+                            proto: IPPROTO_ICMP,
+                            client_ip: IpAddr::V4(client_v4),
+                            client_port: client_id,
+                            remote_ip: IpAddr::V4(src_ip),
+                            remote_port: 0,
+                            is_closing: false,
+                            has_flow: false,
+                        })
                     }
                     // ICMPv4 Error (Dest Unreachable / Time Exceeded / Parameter Problem)
                     3 | 11 | 12 if total_len >= ihl + 8 + 20 + 8 => {
                         let inner_off = ihl + 8;
                         if pkt[inner_off] >> 4 != 4 {
-                            return false;
+                            return None;
                         }
                         let inner_frag =
                             u16::from_be_bytes([pkt[inner_off + 6], pkt[inner_off + 7]]);
                         if (inner_frag & 0x1fff) != 0 {
-                            return false;
+                            return None;
                         }
                         let inner_ihl = ((pkt[inner_off] & 0x0f) as usize) * 4;
                         if inner_ihl < 20 || total_len < inner_off + inner_ihl + 8 {
-                            return false;
+                            return None;
                         }
                         let inner_proto = pkt[inner_off + 9];
                         let inner_dst = Ipv4Addr::new(
@@ -719,18 +818,16 @@ impl L3NatTable {
                                 0,
                                 true,
                             ),
-                            _ => return false,
+                            _ => return None,
                         };
-                        let Some(entry) = self.rev.get(&(inner_proto, nat_port)).copied() else {
-                            return false;
-                        };
+                        let entry = self.rev.get(&(inner_proto, nat_port)).copied()?;
                         if entry.key.dst_ip != IpAddr::V4(inner_dst)
                             || (!is_icmp_echo && entry.key.dst_port != inner_dst_port)
                         {
-                            return false;
+                            return None;
                         }
                         let IpAddr::V4(client_v4) = entry.key.client_ip else {
-                            return false;
+                            return None;
                         };
                         let client_bytes = client_v4.octets();
 
@@ -796,25 +893,37 @@ impl L3NatTable {
                         pkt[ihl + 2..ihl + 4].fill(0);
                         let icmp_csum = fold_checksum(checksum_sum(&pkt[ihl..total_len]));
                         pkt[ihl + 2..ihl + 4].copy_from_slice(&icmp_csum.to_be_bytes());
-                        true
+                        Some(InboundNatMeta {
+                            trimmed_len: total_len,
+                            proto: IPPROTO_ICMP,
+                            client_ip: IpAddr::V4(client_v4),
+                            client_port: 0,
+                            remote_ip: IpAddr::V4(src_ip),
+                            remote_port: 0,
+                            is_closing: false,
+                            has_flow: false,
+                        })
                     }
-                    _ => false,
+                    _ => None,
                 }
             }
-            _ => false,
+            _ => None,
         }
     }
 
-    fn translate_inbound_v6(&mut self, pkt: &mut Vec<u8>, now: Instant) -> bool {
+    fn translate_inbound_v6_slice(
+        &mut self,
+        pkt: &mut [u8],
+        now: Instant,
+    ) -> Option<InboundNatMeta> {
         if pkt.len() < 40 {
-            return false;
+            return None;
         }
         let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
         let total_len = 40 + payload_len;
         if total_len > pkt.len() {
-            return false;
+            return None;
         }
-        pkt.truncate(total_len);
         let next_hdr = pkt[6];
         let mut src_bytes = [0u8; 16];
         src_bytes.copy_from_slice(&pkt[8..24]);
@@ -825,25 +934,42 @@ impl L3NatTable {
         match next_hdr {
             IPPROTO_TCP => {
                 if total_len < 60 {
-                    return false;
+                    return None;
                 }
                 let remote_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                 let nat_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                 let flags = pkt[53];
-                let Some(entry) = self.rev.get_mut(&(IPPROTO_TCP, nat_port)) else {
-                    return false;
+                let is_closing = (flags & 0x05) != 0;
+
+                let (client_v6, client_port) = if !is_closing
+                    && let Some((c_port, c_key, c_ts)) = self.last_rev_tcp
+                    && c_port == nat_port
+                    && c_ts == now
+                    && c_key.dst_ip == IpAddr::V6(src_ip)
+                    && c_key.dst_port == remote_port
+                    && let IpAddr::V6(v6) = c_key.client_ip
+                {
+                    (v6, c_key.client_port)
+                } else {
+                    let entry = self.rev.get_mut(&(IPPROTO_TCP, nat_port))?;
+                    if entry.key.dst_ip != IpAddr::V6(src_ip) || entry.key.dst_port != remote_port {
+                        return None;
+                    }
+                    let IpAddr::V6(client_v6) = entry.key.client_ip else {
+                        return None;
+                    };
+                    let client_port = entry.key.client_port;
+                    entry.last_active = now;
+                    if is_closing {
+                        entry.tcp_closing = true;
+                        if self.last_rev_tcp.is_some_and(|(p, _, _)| p == nat_port) {
+                            self.last_rev_tcp = None;
+                        }
+                    } else {
+                        self.last_rev_tcp = Some((nat_port, entry.key, now));
+                    }
+                    (client_v6, client_port)
                 };
-                if entry.key.dst_ip != IpAddr::V6(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
-                }
-                let IpAddr::V6(client_v6) = entry.key.client_ip else {
-                    return false;
-                };
-                let client_port = entry.key.client_port;
-                entry.last_active = now;
-                if (flags & 0x05) != 0 {
-                    entry.tcp_closing = true;
-                }
 
                 let new_dst = client_v6.octets();
                 pkt[24..40].copy_from_slice(&new_dst);
@@ -859,32 +985,39 @@ impl L3NatTable {
                         .mtu
                         .saturating_sub(60)
                         .clamp(516, u16::MAX as usize) as u16;
-                    clamp_tcp_mss(&mut pkt[40..], max_mss);
+                    clamp_tcp_mss(&mut pkt[40..total_len], max_mss);
                 }
-                true
+                Some(InboundNatMeta {
+                    trimmed_len: total_len,
+                    proto: IPPROTO_TCP,
+                    client_ip: IpAddr::V6(client_v6),
+                    client_port,
+                    remote_ip: IpAddr::V6(src_ip),
+                    remote_port,
+                    is_closing,
+                    has_flow: true,
+                })
             }
             IPPROTO_UDP => {
                 if total_len < 48 {
-                    return false;
+                    return None;
                 }
                 let udp_len = u16::from_be_bytes([pkt[44], pkt[45]]) as usize;
                 if udp_len < 8 || 40 + udp_len > total_len {
-                    return false;
+                    return None;
                 }
                 let old_udp_csum = u16::from_be_bytes([pkt[46], pkt[47]]);
                 if old_udp_csum == 0 {
-                    return false;
+                    return None;
                 }
                 let remote_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                 let nat_port = u16::from_be_bytes([pkt[42], pkt[43]]);
-                let Some(entry) = self.rev.get_mut(&(IPPROTO_UDP, nat_port)) else {
-                    return false;
-                };
+                let entry = self.rev.get_mut(&(IPPROTO_UDP, nat_port))?;
                 if entry.key.dst_ip != IpAddr::V6(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
+                    return None;
                 }
                 let IpAddr::V6(client_v6) = entry.key.client_ip else {
-                    return false;
+                    return None;
                 };
                 let client_port = entry.key.client_port;
                 entry.last_active = now;
@@ -898,24 +1031,31 @@ impl L3NatTable {
                     new_udp_csum = 0xffff;
                 }
                 pkt[46..48].copy_from_slice(&new_udp_csum.to_be_bytes());
-                true
+                Some(InboundNatMeta {
+                    trimmed_len: total_len,
+                    proto: IPPROTO_UDP,
+                    client_ip: IpAddr::V6(client_v6),
+                    client_port,
+                    remote_ip: IpAddr::V6(src_ip),
+                    remote_port,
+                    is_closing: false,
+                    has_flow: true,
+                })
             }
             IPPROTO_ICMPV6 => {
                 if total_len < 48 {
-                    return false;
+                    return None;
                 }
                 match pkt[40] {
                     // ICMPv6 Echo Reply
                     129 => {
                         let nat_id = u16::from_be_bytes([pkt[44], pkt[45]]);
-                        let Some(entry) = self.rev.get_mut(&(IPPROTO_ICMPV6, nat_id)) else {
-                            return false;
-                        };
+                        let entry = self.rev.get_mut(&(IPPROTO_ICMPV6, nat_id))?;
                         if entry.key.dst_ip != IpAddr::V6(src_ip) {
-                            return false;
+                            return None;
                         }
                         let IpAddr::V6(client_v6) = entry.key.client_ip else {
-                            return false;
+                            return None;
                         };
                         let client_id = entry.key.client_port;
                         entry.last_active = now;
@@ -927,13 +1067,22 @@ impl L3NatTable {
                         let mut new_csum = csum_update_bytes(old_csum, &old_dst, &new_dst);
                         new_csum = csum_update_u16(new_csum, nat_id, client_id);
                         pkt[42..44].copy_from_slice(&new_csum.to_be_bytes());
-                        true
+                        Some(InboundNatMeta {
+                            trimmed_len: total_len,
+                            proto: IPPROTO_ICMPV6,
+                            client_ip: IpAddr::V6(client_v6),
+                            client_port: client_id,
+                            remote_ip: IpAddr::V6(src_ip),
+                            remote_port: 0,
+                            is_closing: false,
+                            has_flow: false,
+                        })
                     }
                     // ICMPv6 Error (Dest Unreachable / Packet Too Big / Time Exceeded / Param Problem)
                     1..=4 if total_len >= 48 + 40 + 8 => {
                         let inner_off = 48;
                         if pkt[inner_off] >> 4 != 6 {
-                            return false;
+                            return None;
                         }
                         let inner_proto = pkt[inner_off + 6];
                         let mut inner_dst_bytes = [0u8; 16];
@@ -950,18 +1099,16 @@ impl L3NatTable {
                                 0,
                                 true,
                             ),
-                            _ => return false,
+                            _ => return None,
                         };
-                        let Some(entry) = self.rev.get(&(inner_proto, nat_port)).copied() else {
-                            return false;
-                        };
+                        let entry = self.rev.get(&(inner_proto, nat_port)).copied()?;
                         if entry.key.dst_ip != IpAddr::V6(inner_dst)
                             || (!is_icmp_echo && entry.key.dst_port != inner_dst_port)
                         {
-                            return false;
+                            return None;
                         }
                         let IpAddr::V6(client_v6) = entry.key.client_ip else {
-                            return false;
+                            return None;
                         };
                         let client_bytes = client_v6.octets();
                         let mut old_inner_src = [0u8; 16];
@@ -1010,12 +1157,21 @@ impl L3NatTable {
                             + checksum_sum(&pkt[40..total_len]);
                         let csum = fold_checksum(sum);
                         pkt[42..44].copy_from_slice(&csum.to_be_bytes());
-                        true
+                        Some(InboundNatMeta {
+                            trimmed_len: total_len,
+                            proto: IPPROTO_ICMPV6,
+                            client_ip: IpAddr::V6(client_v6),
+                            client_port: 0,
+                            remote_ip: IpAddr::V6(src_ip),
+                            remote_port: 0,
+                            is_closing: false,
+                            has_flow: false,
+                        })
                     }
-                    _ => false,
+                    _ => None,
                 }
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -1632,5 +1788,109 @@ mod tests {
         );
         late_synack[33] = 0x12; // SYN|ACK
         assert!(!nat.translate_inbound(&mut late_synack, now));
+    }
+
+    #[test]
+    fn translate_inbound_slice_mru_cache_and_invalidation() {
+        let info = L3TunnelInfo {
+            local_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
+            local_v6: None,
+            mtu: 1280,
+            nat_port_min: 40_000,
+            nat_port_max: 40_099,
+        };
+        let mut nat = L3NatTable::new(info);
+        let t0 = Instant::now();
+        let client_ip = Ipv4Addr::new(192, 168, 90, 50);
+        let remote_ip = Ipv4Addr::new(10, 69, 0, 1);
+
+        let mut syn = make_ipv4_tcp_syn(client_ip, 55000, remote_ip, 8080, 1460, false);
+        assert_eq!(
+            nat.translate_outbound(&mut syn, t0),
+            OutboundNatAction::Forward
+        );
+        let nat_port = u16::from_be_bytes([syn[20], syn[21]]);
+
+        // First inbound ACK populates MRU cache; second at same `t0` hits MRU fast path
+        let mut ack1 = make_ipv4_tcp_syn(
+            remote_ip,
+            8080,
+            Ipv4Addr::new(172, 16, 0, 2),
+            nat_port,
+            1460,
+            false,
+        );
+        ack1[33] = 0x10; // ACK
+        let m1 = nat
+            .translate_inbound_slice(&mut ack1, t0)
+            .expect("first ACK must match");
+        assert_eq!(m1.client_ip, IpAddr::V4(client_ip));
+        assert_eq!(m1.client_port, 55000);
+        assert_eq!(m1.remote_ip, IpAddr::V4(remote_ip));
+        assert_eq!(m1.remote_port, 8080);
+        assert!(!m1.is_closing);
+        assert!(nat.last_rev_tcp.is_some());
+
+        let mut ack2 = make_ipv4_tcp_syn(
+            remote_ip,
+            8080,
+            Ipv4Addr::new(172, 16, 0, 2),
+            nat_port,
+            1460,
+            false,
+        );
+        ack2[33] = 0x10;
+        let m2 = nat
+            .translate_inbound_slice(&mut ack2, t0)
+            .expect("second ACK at same instant must hit MRU cache");
+        assert_eq!(m2, m1);
+
+        // FIN must invalidate MRU cache and mark closing
+        let mut fin = make_ipv4_tcp_syn(
+            remote_ip,
+            8080,
+            Ipv4Addr::new(172, 16, 0, 2),
+            nat_port,
+            1460,
+            false,
+        );
+        fin[33] = 0x11; // FIN|ACK
+        let mf = nat
+            .translate_inbound_slice(&mut fin, t0)
+            .expect("FIN must match");
+        assert!(mf.is_closing);
+        assert!(nat.last_rev_tcp.is_none());
+
+        // Re-populate MRU cache, then remove_flow must immediately invalidate it so same-instant
+        // packet is rejected rather than hitting stale cache
+        let mut ack3 = make_ipv4_tcp_syn(
+            remote_ip,
+            8080,
+            Ipv4Addr::new(172, 16, 0, 2),
+            nat_port,
+            1460,
+            false,
+        );
+        ack3[33] = 0x10;
+        assert!(nat.translate_inbound_slice(&mut ack3, t0).is_some());
+        assert!(nat.last_rev_tcp.is_some());
+        assert!(nat.remove_flow(
+            IPPROTO_TCP,
+            IpAddr::V4(client_ip),
+            55000,
+            IpAddr::V4(remote_ip),
+            8080
+        ));
+        assert!(nat.last_rev_tcp.is_none());
+        let mut ack4 = make_ipv4_tcp_syn(
+            remote_ip,
+            8080,
+            Ipv4Addr::new(172, 16, 0, 2),
+            nat_port,
+            1460,
+            false,
+        );
+        ack4[33] = 0x10;
+        assert!(nat.translate_inbound_slice(&mut ack4, t0).is_none());
     }
 }

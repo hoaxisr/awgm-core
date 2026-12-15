@@ -1,9 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +33,7 @@ use awgm_proto::config::{
     EndpointConfig, UintRangeField, parse_ip_or_cidr, split_host_port_default,
 };
 use awgm_proto::{
-    BoxFuture, EndpointSwapResult, EndpointSwapSpec, L3Channel, Outbound, PacketStream,
+    BoxFuture, EndpointSwapResult, EndpointSwapSpec, L3Channel, L3RxPacket, Outbound, PacketStream,
     ProxyStream, TargetAddr,
 };
 
@@ -78,16 +78,31 @@ const MAX_STAGED_PACKETS: usize = 128;
 const PADDING_MULTIPLE: usize = 16;
 const WG_BATCH_SIZE: usize = 64;
 #[cfg(target_pointer_width = "64")]
-const WG_PARALLEL_MIN_BATCH: usize = 12;
+const WG_PARALLEL_MIN_BATCH: usize = 4;
 #[cfg(not(target_pointer_width = "64"))]
-const WG_PARALLEL_MIN_BATCH: usize = 16;
+const WG_PARALLEL_MIN_BATCH: usize = 6;
+#[cfg(target_pointer_width = "64")]
+const WG_CRYPTO_STRIDE: usize = 4;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_CRYPTO_STRIDE: usize = 2;
+#[cfg(target_pointer_width = "64")]
+const WG_CRYPTO_MAX_WORKERS: usize = 4;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_CRYPTO_MAX_WORKERS: usize = 3;
+#[cfg(target_pointer_width = "64")]
+const WG_CRYPTO_HELPER_SPINS: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_CRYPTO_HELPER_SPINS: usize = 32;
 const WG_CRYPTO_WORKER_STACK: usize = 128 * 1024;
 const DEFAULT_DIRECT_WG_MTU: u32 = 1408;
 const DEFAULT_DETOUR_WG_MTU: u32 = 1220;
 const DETOUR_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const DETOUR_MAX_BACKOFF: Duration = Duration::from_secs(10);
 const DETOUR_HEALTHY_RESET_SECS: u64 = 5;
-const WG_UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+const WG_UDP_SOCKBUF_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_UDP_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
 const CSPRNG_BUF_LEN: usize = 4096;
 /// Rekey ChaCha20 from its own keystream every 64 MiB (16,384 × 4 KiB refills),
 /// keeping the 32-bit block counter orders of magnitude below wrap while doing
@@ -617,6 +632,7 @@ pub struct AwgObfConfig {
     pub h4: UintRangeField,
     ipackets: Vec<CpsChain>,
     pub header_protection_key: Option<Zeroizing<[u8; 32]>>,
+    header_protection_cipher: Option<awgm_crypto::ChaCha20HeaderKey>,
     pub content_padding_addition: UintRangeField,
     pub random_trailers: bool,
     pub disable_cookies: bool,
@@ -644,6 +660,7 @@ impl Default for AwgObfConfig {
             h4: UintRangeField::single(MSG_TRANSPORT_TYPE),
             ipackets: Vec::new(),
             header_protection_key: None,
+            header_protection_cipher: None,
             content_padding_addition: UintRangeField::single(0),
             random_trailers: false,
             disable_cookies: false,
@@ -694,6 +711,7 @@ impl AwgObfConfig {
                 .unwrap_or(UintRangeField::single(MSG_TRANSPORT_TYPE)),
             ipackets: Vec::new(),
             header_protection_key: None,
+            header_protection_cipher: None,
             content_padding_addition: ep
                 .content_padding_addition
                 .unwrap_or(UintRangeField::single(0)),
@@ -821,6 +839,7 @@ impl AwgObfConfig {
                     ep.tag
                 );
             }
+            cfg.header_protection_cipher = Some(awgm_crypto::ChaCha20HeaderKey::new(&key));
             cfg.header_protection_key = Some(key);
         }
         for spec_opt in [&ep.i1, &ep.i2, &ep.i3, &ep.i4, &ep.i5] {
@@ -892,17 +911,60 @@ impl AwgObfConfig {
         ))
     }
 
+    /// Ensures `header_protection_cipher` is pre-expanded when `header_protection_key` is set.
+    fn ensure_header_cipher(&mut self) {
+        if self.header_protection_cipher.is_none()
+            && let Some(hpk) = self.header_protection_key.as_deref()
+        {
+            self.header_protection_cipher = Some(awgm_crypto::ChaCha20HeaderKey::new(hpk));
+        }
+    }
+
+    /// Computes a single 16-byte AWG 3.x ChaCha20 header-protection mask for `nonce`.
+    #[inline]
+    fn header_mask16(&self, nonce: &[u8; HEADER_CIPHER_NONCE_SIZE]) -> Option<[u8; 16]> {
+        if let Some(ref cipher) = self.header_protection_cipher {
+            return Some(cipher.mask16(nonce));
+        }
+        let hpk = self.header_protection_key.as_deref()?;
+        Some(awgm_crypto::ChaCha20HeaderKey::new(hpk).mask16(nonce))
+    }
+
+    /// Computes 4 independent 16-byte AWG 3.x ChaCha20 header-protection masks in parallel
+    /// (4-way ARMv8 NEON SIMD on `aarch64`, scalar fallback elsewhere).
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn header_mask16_x4(
+        &self,
+        nonces: &[[u8; HEADER_CIPHER_NONCE_SIZE]; 4],
+    ) -> Option<[[u8; 16]; 4]> {
+        if let Some(ref cipher) = self.header_protection_cipher {
+            return Some(cipher.mask16_x4(nonces));
+        }
+        let hpk = self.header_protection_key.as_deref()?;
+        Some(awgm_crypto::ChaCha20HeaderKey::new(hpk).mask16_x4(nonces))
+    }
+
     /// XORs `dst` with the AWG 3.0 header-protection ChaCha20 keystream derived from
-    /// `pkt[..12]`, using MIPS32r2 ASM on `mipsel` and NEON/RustCrypto elsewhere.
+    /// `pkt[..12]`, using MIPS32r2 ASM on `mipsel` and pre-expanded single-block ChaCha20 elsewhere.
     #[inline]
     fn apply_header_mask(&self, pkt: &[u8], dst: &mut [u8]) {
-        let Some(hpk) = self.header_protection_key.as_deref() else {
-            return;
-        };
         let Some(nonce_slice) = pkt.get(..HEADER_CIPHER_NONCE_SIZE) else {
             return;
         };
-        let nonce: &[u8; 12] = nonce_slice.try_into().unwrap();
+        let nonce: &[u8; HEADER_CIPHER_NONCE_SIZE] = nonce_slice.try_into().unwrap();
+        if dst.len() == MSG_TRANSPORT_HEADER_SIZE {
+            let Some(mask) = self.header_mask16(nonce) else {
+                return;
+            };
+            for (b, m) in dst.iter_mut().zip(mask.iter()) {
+                *b ^= *m;
+            }
+            return;
+        }
+        let Some(hpk) = self.header_protection_key.as_deref() else {
+            return;
+        };
         awgm_crypto::chacha20_xor_bytes(dst, hpk, 0, nonce);
     }
 
@@ -1827,6 +1889,7 @@ fn encrypt_transport_into_at(
     Ok(true)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn decrypt_transport_with_entry_at(
     peer: &PeerFastEntry,
     msg: &mut [u8],
@@ -2727,9 +2790,15 @@ async fn send_udp_batch(udp: &UdpPair, bufs: &[Vec<u8>], addrs: &[SocketAddr]) {
 
 #[cfg(target_os = "linux")]
 struct RxBatchBuffers {
+    head_pad: usize,
+    pkt_cap: usize,
     pkts: Vec<Vec<u8>>,
     lens: [usize; WG_BATCH_SIZE],
     src_addrs: [Option<SocketAddr>; WG_BATCH_SIZE],
+    results: Vec<RxSlotResult>,
+    dispatch_batch: Vec<L3RxPacket>,
+    taken_slots: Vec<usize>,
+    refill_bufs: Vec<Vec<u8>>,
     raw_addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>,
     iovs: Box<[libc::iovec; WG_BATCH_SIZE]>,
     hdrs: Box<[libc::mmsghdr; WG_BATCH_SIZE]>,
@@ -2743,15 +2812,26 @@ unsafe impl Send for RxBatchBuffers {}
 
 #[cfg(target_os = "linux")]
 impl RxBatchBuffers {
-    fn new(pkt_cap: usize) -> Self {
+    fn new(pkt_cap: usize, s4: usize) -> Self {
+        let head_pad = (4 - (s4 & 3)) & 3;
         let mut pkts = Vec::with_capacity(WG_BATCH_SIZE);
         for _ in 0..WG_BATCH_SIZE {
-            pkts.push(vec![0u8; pkt_cap]);
+            pkts.push(awgm_proto::take_l3_rx_buf(pkt_cap));
+        }
+        let mut results = Vec::with_capacity(WG_BATCH_SIZE);
+        for _ in 0..WG_BATCH_SIZE {
+            results.push(RxSlotResult::empty());
         }
         Self {
+            head_pad,
+            pkt_cap,
             pkts,
             lens: [0; WG_BATCH_SIZE],
             src_addrs: [None; WG_BATCH_SIZE],
+            results,
+            dispatch_batch: Vec::with_capacity(WG_BATCH_SIZE),
+            taken_slots: Vec::with_capacity(WG_BATCH_SIZE),
+            refill_bufs: Vec::with_capacity(WG_BATCH_SIZE),
             // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `libc::mmsghdr` are C POD
             // structs whose all-zero bit pattern is valid.
             raw_addrs: unsafe { alloc_zeroed_batch() },
@@ -2764,10 +2844,13 @@ impl RxBatchBuffers {
 #[cfg(target_os = "linux")]
 fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usize> {
     let count = rx.pkts.len().min(WG_BATCH_SIZE);
+    let head_pad = rx.head_pad;
     let storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     for (iov, pkt) in rx.iovs[..count].iter_mut().zip(rx.pkts[..count].iter_mut()) {
-        iov.iov_base = pkt.as_mut_ptr().cast();
-        iov.iov_len = pkt.len();
+        debug_assert!(pkt.len() > head_pad);
+        // SAFETY: `pkt.len() > head_pad`, so `add(head_pad)` stays within `pkt`'s allocation.
+        iov.iov_base = unsafe { pkt.as_mut_ptr().add(head_pad) }.cast();
+        iov.iov_len = pkt.len() - head_pad;
     }
     // Derive base raw pointers once so `hdrs[0..count]` share one provenance without
     // per-iteration `&mut` reborrows invalidating earlier pointers.
@@ -2800,7 +2883,8 @@ fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usi
                     rx.lens[i] = 0;
                     rx.src_addrs[i] = None;
                 } else {
-                    rx.lens[i] = (hdr.msg_len as usize).min(rx.pkts[i].len());
+                    rx.lens[i] =
+                        (hdr.msg_len as usize).min(rx.pkts[i].len().saturating_sub(head_pad));
                     rx.src_addrs[i] =
                         storage_to_socket_addr(&rx.raw_addrs[i], hdr.msg_hdr.msg_namelen);
                 }
@@ -3174,6 +3258,7 @@ fn route_ip_to_peer_fast(peers: &[PeerFastEntry], pkt: &[u8]) -> Option<usize> {
     lookup_peer_by_ip_fast(peers, dst_ip)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn route_src_ip_to_peer_fast(peers: &[PeerFastEntry], pkt: &[u8]) -> Option<usize> {
     if pkt.is_empty() {
         return None;
@@ -3190,17 +3275,76 @@ fn route_src_ip_to_peer_fast(peers: &[PeerFastEntry], pkt: &[u8]) -> Option<usiz
     lookup_peer_by_ip_fast(peers, src_ip)
 }
 
-/// Shared lazy-initialized thread pool for parallel WireGuard/AWG 3.x AEAD crypto
-/// (userspace analogue of Linux kernel WireGuard `padata`).
+/// Shared lazy-initialized lock-free work-stealing thread pool for parallel WireGuard/AWG 3.x
+/// AEAD crypto (userspace analogue of Linux kernel WireGuard `padata`).
 ///
 /// Spawns at most `available_parallelism().clamp(1, 4) - 1` lightweight helper threads
-/// (128 KiB stack each, MIPS32-safe) across the entire process. On single-core devices
-/// or small bursts (`< WG_PARALLEL_MIN_BATCH`) work executes inline with zero synchronization.
-type CryptoJobFn = Box<dyn FnOnce() + Send + 'static>;
-type CryptoJobQueue = Arc<(StdMutex<VecDeque<CryptoJobFn>>, Condvar)>;
+/// (128 KiB stack each, MIPS32-safe) across the entire process. Uses zero heap allocations per
+/// batch and spins briefly (~256 iterations) before parking on a `Condvar` (Dekker/SeqCst wakeup
+/// protocol -> zero lost wakeups, zero `futex` syscalls during active bursts, 0% CPU when idle).
+#[derive(Clone, Copy)]
+struct ActiveJob {
+    trampoline: fn(*const (), usize, usize),
+    ctx: *const (),
+    total: usize,
+    stride: usize,
+}
+
+fn noop_trampoline(_ctx: *const (), _start: usize, _end: usize) {}
+
+struct PoolShared {
+    dispatch_lock: StdMutex<()>,
+    job: UnsafeCell<ActiveJob>,
+    next_idx: AtomicUsize,
+    epoch: AtomicUsize,
+    pending_helpers: AtomicUsize,
+    sleeping_helpers: AtomicUsize,
+    worker_panicked: AtomicBool,
+    wake_mu: StdMutex<()>,
+    wake_cv: Condvar,
+}
+
+// SAFETY: `job` is written exclusively by the holder of `dispatch_lock` while
+// `pending_helpers == 0` (before publishing `epoch` with `SeqCst`) and read by helpers only after
+// observing the new `epoch` (`Acquire`/`SeqCst`) and before decrementing `pending_helpers`
+// (`AcqRel`). `ctx` always points to a `Sync` closure `&F` on the leader's stack kept alive by
+// `WaitHelpersGuard` until `pending_helpers == 0`.
+unsafe impl Send for PoolShared {}
+unsafe impl Sync for PoolShared {}
+
+/// Scoped disjoint-index mutable slice wrapper for parallel work-stealing ranges.
+struct SyncSliceMut<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+// SAFETY: Callers only access disjoint index ranges `start..end` handed out by atomic
+// work-stealing, and `T: Send` permits moving/mutating elements across threads.
+unsafe impl<T: Send> Sync for SyncSliceMut<T> {}
+
+impl<T> SyncSliceMut<T> {
+    #[inline]
+    fn new(slice: &mut [T]) -> Self {
+        Self {
+            ptr: slice.as_mut_ptr(),
+            len: slice.len(),
+        }
+    }
+
+    /// # Safety
+    /// `idx < self.len` and no other thread concurrently accesses index `idx`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get_mut(&self, idx: usize) -> &mut T {
+        debug_assert!(idx < self.len);
+        // SAFETY: Caller guarantees `idx < self.len` and exclusive access to slot `idx`.
+        unsafe { &mut *self.ptr.add(idx) }
+    }
+}
 
 struct WgCryptoPool {
-    queue: CryptoJobQueue,
+    shared: Arc<PoolShared>,
+    num_helpers: usize,
     total_workers: usize,
 }
 
@@ -3210,455 +3354,744 @@ thread_local! {
     static WG_TLS_RNG: RefCell<FastCsprng> = RefCell::new(FastCsprng::new());
 }
 
-struct DoneGuard(Arc<(StdMutex<usize>, Condvar)>);
-
-impl Drop for DoneGuard {
-    fn drop(&mut self) {
-        let mut rem = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *rem > 0 {
-            *rem -= 1;
-            if *rem == 0 {
-                self.0.1.notify_one();
-            }
-        }
-    }
-}
-
 impl WgCryptoPool {
     fn global() -> &'static Self {
         WG_CRYPTO_POOL.get_or_init(|| {
             let total_workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .clamp(1, 4);
-            let queue: CryptoJobQueue = Arc::new((StdMutex::new(VecDeque::new()), Condvar::new()));
+                .clamp(1, WG_CRYPTO_MAX_WORKERS);
+            let shared = Arc::new(PoolShared {
+                dispatch_lock: StdMutex::new(()),
+                job: UnsafeCell::new(ActiveJob {
+                    trampoline: noop_trampoline,
+                    ctx: std::ptr::null(),
+                    total: 0,
+                    stride: 1,
+                }),
+                next_idx: AtomicUsize::new(0),
+                epoch: AtomicUsize::new(0),
+                pending_helpers: AtomicUsize::new(0),
+                sleeping_helpers: AtomicUsize::new(0),
+                worker_panicked: AtomicBool::new(false),
+                wake_mu: StdMutex::new(()),
+                wake_cv: Condvar::new(),
+            });
             let mut spawned = 0usize;
             for idx in 1..total_workers {
-                let q = Arc::clone(&queue);
+                let s = Arc::clone(&shared);
                 let res = std::thread::Builder::new()
                     .name(format!("awgm-wg-crypto-{idx}"))
                     .stack_size(WG_CRYPTO_WORKER_STACK)
-                    .spawn(move || {
-                        loop {
-                            let task = {
-                                let (lock, cv) = &*q;
-                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                while guard.is_empty() {
-                                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                }
-                                guard.pop_front()
-                            };
-                            if let Some(job) = task {
-                                job();
-                            }
-                        }
-                    });
+                    .spawn(move || Self::helper_loop(s));
                 if res.is_ok() {
                     spawned += 1;
                 }
             }
             Self {
-                queue,
+                shared,
+                num_helpers: spawned,
                 total_workers: 1 + spawned,
             }
         })
     }
 
-    fn execute_chunks<T, R, F>(&self, mut chunks: Vec<Vec<T>>, f: F) -> Vec<Vec<R>>
-    where
-        T: Send + 'static,
-        R: Send + 'static,
-        F: Fn(Vec<T>) -> Vec<R> + Send + Sync + 'static,
-    {
-        if chunks.len() <= 1 || self.total_workers <= 1 {
-            return chunks.into_iter().map(f).collect();
-        }
-        let num_chunks = chunks.len();
-        let first_chunk = chunks.remove(0);
-        let helper_chunks = chunks.len();
-        let f = Arc::new(f);
-        let results: Arc<StdMutex<Vec<Option<Vec<R>>>>> =
-            Arc::new(StdMutex::new((0..num_chunks).map(|_| None).collect()));
-        let done: Arc<(StdMutex<usize>, Condvar)> =
-            Arc::new((StdMutex::new(helper_chunks), Condvar::new()));
-
-        {
-            let (lock, cv) = &*self.queue;
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            for (offset, chunk) in chunks.into_iter().enumerate() {
-                let slot = offset + 1;
-                let f_c = Arc::clone(&f);
-                let res_c = Arc::clone(&results);
-                let done_c = Arc::clone(&done);
-                q.push_back(Box::new(move || {
-                    let _guard = DoneGuard(done_c);
-                    let out = f_c(chunk);
-                    let mut r = res_c.lock().unwrap_or_else(|e| e.into_inner());
-                    r[slot] = Some(out);
-                }));
-            }
-            cv.notify_all();
-        }
-
-        let first_out = f(first_chunk);
-        {
-            let (lock, cv) = &*done;
-            let mut rem = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while *rem > 0 {
-                rem = cv.wait(rem).unwrap_or_else(|e| e.into_inner());
+    fn helper_loop(shared: Arc<PoolShared>) {
+        struct HelperDoneGuard<'a>(&'a PoolShared);
+        impl Drop for HelperDoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.pending_helpers.fetch_sub(1, Ordering::AcqRel);
             }
         }
 
-        let mut all = Vec::with_capacity(num_chunks);
-        all.push(first_out);
-        let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in r.iter_mut().skip(1) {
-            if let Some(chunk_out) = slot.take() {
-                all.push(chunk_out);
+        let mut my_epoch = 0usize;
+        loop {
+            let mut cur_epoch = shared.epoch.load(Ordering::Relaxed);
+            if cur_epoch == my_epoch {
+                for _ in 0..WG_CRYPTO_HELPER_SPINS {
+                    std::hint::spin_loop();
+                    cur_epoch = shared.epoch.load(Ordering::Relaxed);
+                    if cur_epoch != my_epoch {
+                        break;
+                    }
+                }
+            }
+            if cur_epoch != my_epoch {
+                fence(Ordering::Acquire);
+            } else {
+                shared.sleeping_helpers.fetch_add(1, Ordering::SeqCst);
+                cur_epoch = shared.epoch.load(Ordering::SeqCst);
+                if cur_epoch == my_epoch {
+                    let mut g = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        cur_epoch = shared.epoch.load(Ordering::Acquire);
+                        if cur_epoch != my_epoch {
+                            break;
+                        }
+                        g = shared.wake_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                shared.sleeping_helpers.fetch_sub(1, Ordering::SeqCst);
+            }
+            my_epoch = cur_epoch;
+            // SAFETY: Observing `cur_epoch != my_epoch` synchronizes with the leader's `SeqCst`
+            // store after initializing `job`, and `job` remains immutable until every helper
+            // decrements `pending_helpers` in `HelperDoneGuard::drop`.
+            let job = unsafe { *shared.job.get() };
+            let _done = HelperDoneGuard(&shared);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    let start = shared.next_idx.fetch_add(job.stride, Ordering::Relaxed);
+                    if start >= job.total {
+                        break;
+                    }
+                    let end = (start + job.stride).min(job.total);
+                    (job.trampoline)(job.ctx, start, end);
+                }
+            }));
+            if res.is_err() {
+                shared.worker_panicked.store(true, Ordering::Release);
             }
         }
-        all
+    }
+
+    /// Executes `f(start, end)` over disjoint subranges covering `0..total_items` across the
+    /// caller and helper threads with zero heap allocations. If another task currently owns the
+    /// helper pool (e.g. concurrent TX+RX on separate cores), falls back immediately to inline
+    /// execution without blocking.
+    fn execute_in_place<F: Fn(usize, usize) + Sync>(&self, total_items: usize, stride: usize, f: &F) {
+        let stride = stride.max(1);
+        if total_items == 0 {
+            return;
+        }
+        if total_items <= stride || self.num_helpers == 0 {
+            f(0, total_items);
+            return;
+        }
+        let _dispatch_guard = match self.shared.dispatch_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                f(0, total_items);
+                return;
+            }
+        };
+
+        fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
+            // SAFETY: `ctx` points to `f: &F` on the leader's stack, kept alive by
+            // `WaitHelpersGuard` until `pending_helpers == 0`.
+            let func = unsafe { &*(ctx as *const F) };
+            func(start, end);
+        }
+
+        // SAFETY: `_dispatch_guard` is held and the previous call ensured `pending_helpers == 0`,
+        // so no helper can read `job` until `epoch` advances below.
+        unsafe {
+            *self.shared.job.get() = ActiveJob {
+                trampoline: trampoline::<F>,
+                ctx: (f as *const F).cast::<()>(),
+                total: total_items,
+                stride,
+            };
+        }
+        self.shared.next_idx.store(0, Ordering::Relaxed);
+        self.shared.worker_panicked.store(false, Ordering::Relaxed);
+        self.shared
+            .pending_helpers
+            .store(self.num_helpers, Ordering::Relaxed);
+
+        struct WaitHelpersGuard<'a> {
+            shared: &'a PoolShared,
+        }
+        impl Drop for WaitHelpersGuard<'_> {
+            fn drop(&mut self) {
+                let mut spins = 0u32;
+                while self.shared.pending_helpers.load(Ordering::Relaxed) != 0 {
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                fence(Ordering::Acquire);
+            }
+        }
+        let _wait_guard = WaitHelpersGuard {
+            shared: &self.shared,
+        };
+
+        let new_epoch = self.shared.epoch.load(Ordering::Relaxed).wrapping_add(1);
+        self.shared.epoch.store(new_epoch, Ordering::SeqCst);
+        if self.shared.sleeping_helpers.load(Ordering::SeqCst) > 0 {
+            let _g = self
+                .shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.shared.wake_cv.notify_all();
+        }
+
+        // Leader participates in work-stealing alongside helpers.
+        loop {
+            let start = self.shared.next_idx.fetch_add(stride, Ordering::Relaxed);
+            if start >= total_items {
+                break;
+            }
+            let end = (start + stride).min(total_items);
+            f(start, end);
+        }
+
+        drop(_wait_guard);
+        if self.shared.worker_panicked.swap(false, Ordering::AcqRel) {
+            panic!("WgCryptoPool helper thread panicked");
+        }
     }
 }
 
-struct TxCryptoJob {
-    kp: Arc<SessionKeypair>,
+struct TxSlot {
+    kp: Option<Arc<SessionKeypair>>,
     plaintext: Vec<u8>,
-    wire: Vec<u8>,
     nonce_val: u64,
     msg_type: u32,
     pad_len: usize,
     addr: SocketAddr,
-}
-
-struct TxCryptoDone {
-    wire: Vec<u8>,
-    addr: SocketAddr,
     ok: bool,
 }
 
-fn crypto_encrypt_tx_chunk(jobs: Vec<TxCryptoJob>, obf: &AwgObfConfig) -> Vec<TxCryptoDone> {
+impl TxSlot {
+    fn empty() -> Self {
+        Self {
+            kp: None,
+            plaintext: Vec::new(),
+            nonce_val: 0,
+            msg_type: 0,
+            pad_len: 0,
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            ok: false,
+        }
+    }
+}
+
+/// Encrypts `slots[start..end]` in-place into `wire_bufs[start..end]` with zero per-batch
+/// allocations. Uses 4-way ARMv8 NEON HPK batching on `aarch64` and single-block MIPS32r2 ASM
+/// HPK on `mipsel`.
+///
+/// # Safety
+/// The caller must guarantee exclusive access to indices `start..end` in both `slots` and
+/// `wire_bufs`.
+unsafe fn encrypt_tx_range(
+    start: usize,
+    end: usize,
+    slots: &SyncSliceMut<TxSlot>,
+    wire_bufs: &SyncSliceMut<Vec<u8>>,
+    obf: &AwgObfConfig,
+) {
+    let has_hpk = obf.header_protection_key.is_some();
+    let s4 = obf.s4;
     WG_TLS_RNG.with(|cell| {
         let mut rng = cell.borrow_mut();
-        let mut out = Vec::with_capacity(jobs.len());
-        for mut job in jobs {
-            let padded_plain_len = job.plaintext.len() + job.pad_len;
-            let total_len = obf.s4 + MSG_TRANSPORT_HEADER_SIZE + padded_plain_len + AEAD_TAG_SIZE;
-            job.wire.clear();
-            job.wire.reserve(total_len);
-            if obf.s4 > 0 {
-                job.wire.resize(obf.s4, 0);
-                rng.fill_bytes(&mut job.wire[..obf.s4]);
+        for i in start..end {
+            // SAFETY: Caller guarantees exclusive access to index `i`.
+            let slot = unsafe { slots.get_mut(i) };
+            // SAFETY: Caller guarantees exclusive access to index `i`.
+            let wire = unsafe { wire_bufs.get_mut(i) };
+            let Some(kp) = slot.kp.take() else {
+                slot.ok = false;
+                continue;
+            };
+            let plaintext = std::mem::take(&mut slot.plaintext);
+            let padded_plain_len = plaintext.len() + slot.pad_len;
+            let total_len = s4 + MSG_TRANSPORT_HEADER_SIZE + padded_plain_len + AEAD_TAG_SIZE;
+            wire.clear();
+            wire.reserve(total_len);
+            if s4 > 0 {
+                wire.resize(s4, 0);
+                rng.fill_bytes(&mut wire[..s4]);
             }
-            let hdr_start = obf.s4;
-            job.wire.extend_from_slice(&job.msg_type.to_le_bytes());
-            job.wire
-                .extend_from_slice(&job.kp.remote_index.to_le_bytes());
-            job.wire.extend_from_slice(&job.nonce_val.to_le_bytes());
-            let hdr_end = job.wire.len();
+            #[cfg(not(target_arch = "aarch64"))]
+            let hdr_start = s4;
+            wire.extend_from_slice(&slot.msg_type.to_le_bytes());
+            wire.extend_from_slice(&kp.remote_index.to_le_bytes());
+            wire.extend_from_slice(&slot.nonce_val.to_le_bytes());
+            let hdr_end = wire.len();
 
             let content_start = hdr_end;
-            job.wire.extend_from_slice(&job.plaintext);
-            awgm_proto::recycle_l3_pkt_buf(job.plaintext);
-            if job.pad_len > 0 {
-                job.wire.resize(content_start + padded_plain_len, 0);
+            wire.extend_from_slice(&plaintext);
+            awgm_proto::recycle_l3_pkt_buf(plaintext);
+            if slot.pad_len > 0 {
+                wire.resize(content_start + padded_plain_len, 0);
             }
-            let content_end = job.wire.len();
+            let content_end = wire.len();
 
             let mut aead_nonce = [0u8; 12];
-            aead_nonce[4..12].copy_from_slice(&job.nonce_val.to_le_bytes());
-            let ok = match job.kp.send_cipher.seal_in_place_detached(
+            aead_nonce[4..12].copy_from_slice(&slot.nonce_val.to_le_bytes());
+            slot.ok = match kp.send_cipher.seal_in_place_detached(
                 &aead_nonce,
                 &[],
-                &mut job.wire[content_start..content_end],
+                &mut wire[content_start..content_end],
             ) {
                 Ok(tag) => {
-                    job.wire.extend_from_slice(&tag);
-                    if obf.header_protection_key.is_some()
-                        && job.wire.len() >= HEADER_CIPHER_NONCE_SIZE
-                    {
-                        let mut nonce = [0u8; HEADER_CIPHER_NONCE_SIZE];
-                        nonce.copy_from_slice(&job.wire[..HEADER_CIPHER_NONCE_SIZE]);
-                        obf.apply_header_mask(&nonce, &mut job.wire[hdr_start..hdr_end]);
+                    wire.extend_from_slice(&tag);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    if has_hpk && wire.len() >= HEADER_CIPHER_NONCE_SIZE {
+                        let nonce: [u8; HEADER_CIPHER_NONCE_SIZE] =
+                            wire[..HEADER_CIPHER_NONCE_SIZE].try_into().unwrap();
+                        if let Some(mask) = obf.header_mask16(&nonce) {
+                            let hdr = &mut wire[hdr_start..hdr_end];
+                            for k in 0..MSG_TRANSPORT_HEADER_SIZE {
+                                hdr[k] ^= mask[k];
+                            }
+                        }
                     }
                     true
                 }
                 Err(_) => false,
             };
-            out.push(TxCryptoDone {
-                wire: job.wire,
-                addr: job.addr,
-                ok,
-            });
         }
-        out
-    })
+    });
+
+    #[cfg(target_arch = "aarch64")]
+    if has_hpk {
+        let hdr_start = s4;
+        let hdr_end = s4 + MSG_TRANSPORT_HEADER_SIZE;
+        let mut i = start;
+        while i < end {
+            if i + 4 <= end {
+                let mut all_ready = true;
+                let mut nonces = [[0u8; HEADER_CIPHER_NONCE_SIZE]; 4];
+                for k in 0..4 {
+                    // SAFETY: Exclusive access to `i + k`.
+                    let slot = unsafe { slots.get_mut(i + k) };
+                    // SAFETY: Exclusive access to `i + k`.
+                    let wire = unsafe { wire_bufs.get_mut(i + k) };
+                    if !slot.ok || wire.len() < hdr_end.max(HEADER_CIPHER_NONCE_SIZE) {
+                        all_ready = false;
+                        break;
+                    }
+                    nonces[k].copy_from_slice(&wire[..HEADER_CIPHER_NONCE_SIZE]);
+                }
+                if all_ready && let Some(masks) = obf.header_mask16_x4(&nonces) {
+                    for (k, mask) in masks.iter().enumerate() {
+                        // SAFETY: Exclusive access to `i + k`.
+                        let wire = unsafe { wire_bufs.get_mut(i + k) };
+                        let hdr = &mut wire[hdr_start..hdr_end];
+                        for b in 0..MSG_TRANSPORT_HEADER_SIZE {
+                            hdr[b] ^= mask[b];
+                        }
+                    }
+                    i += 4;
+                    continue;
+                }
+            }
+            // SAFETY: Exclusive access to `i`.
+            let slot = unsafe { slots.get_mut(i) };
+            // SAFETY: Exclusive access to `i`.
+            let wire = unsafe { wire_bufs.get_mut(i) };
+            if slot.ok && wire.len() >= hdr_end.max(HEADER_CIPHER_NONCE_SIZE) {
+                let nonce: [u8; HEADER_CIPHER_NONCE_SIZE] =
+                    wire[..HEADER_CIPHER_NONCE_SIZE].try_into().unwrap();
+                if let Some(mask) = obf.header_mask16(&nonce) {
+                    let hdr = &mut wire[hdr_start..hdr_end];
+                    for b in 0..MSG_TRANSPORT_HEADER_SIZE {
+                        hdr[b] ^= mask[b];
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct RxCryptoJob {
-    slot: usize,
-    buf: Vec<u8>,
-    len: usize,
-    src_addr: SocketAddr,
-}
-
-#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
 struct DecryptedRxMeta {
     peer_idx: usize,
     is_current: bool,
     counter: u64,
     plain_start: usize,
     plain_end: usize,
+    trimmed_end: usize,
+    src_ip: Option<IpAddr>,
+    tcp_csum_verified: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct RxCryptoDone {
-    slot: usize,
-    buf: Vec<u8>,
-    src_addr: SocketAddr,
+struct RxSlotResult {
     handshake_copy: Option<Vec<u8>>,
     decrypted: Option<DecryptedRxMeta>,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn crypto_decrypt_rx_chunk(
-    jobs: Vec<RxCryptoJob>,
-    snap: &DataPlaneSnapshot,
-    obf: &AwgObfConfig,
-) -> Vec<RxCryptoDone> {
-    let has_hpk = obf.header_protection_key.is_some();
-    let padding = obf.s4;
-    let batch_now = Instant::now();
-    let mut out = Vec::with_capacity(jobs.len());
-
-    for mut job in jobs {
-        let mut handshake_copy = None;
-        let mut decrypted = None;
-        let raw = &mut job.buf[..job.len];
-
-        if raw.len() >= MSG_TRANSPORT_MIN_SIZE {
-            let mut hdr_mask = [0u8; MSG_TRANSPORT_HEADER_SIZE];
-            if has_hpk {
-                obf.apply_header_mask(raw, &mut hdr_mask);
-            }
-            let type_hash = [hdr_mask[0], hdr_mask[1], hdr_mask[2], hdr_mask[3]];
-
-            if snap.any_pending_hs {
-                let maybe_resp =
-                    obf.probe_type(raw, WgMsgKind::Response, type_hash, snap.has_reserved);
-                let maybe_cookie = !obf.disable_cookies
-                    && obf.probe_type(raw, WgMsgKind::Cookie, type_hash, snap.has_reserved);
-                if maybe_resp || maybe_cookie {
-                    handshake_copy = Some(raw.to_vec());
-                }
-            }
-
-            if obf.probe_type(raw, WgMsgKind::Transport, type_hash, snap.has_reserved) {
-                if has_hpk {
-                    let hdr = &mut raw[padding..padding + MSG_TRANSPORT_HEADER_SIZE];
-                    for i in 0..MSG_TRANSPORT_HEADER_SIZE {
-                        hdr[i] ^= hdr_mask[i];
-                    }
-                }
-                let msg = &mut raw[padding..];
-                if msg.len() >= MSG_TRANSPORT_MIN_SIZE {
-                    let receiver_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
-                    let counter = u64::from_le_bytes([
-                        msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15],
-                    ]);
-                    let content_end = msg.len() - AEAD_TAG_SIZE;
-                    let mut tag = [0u8; AEAD_TAG_SIZE];
-                    tag.copy_from_slice(&msg[content_end..]);
-                    let mut aead_nonce = [0u8; 12];
-                    aead_nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-
-                    for (peer_idx, peer) in snap.peers.iter().enumerate() {
-                        let Some((kp, is_current)) = (if let Some(cur) = peer.current.as_ref()
-                            && cur.local_index == receiver_index
-                        {
-                            Some((cur, true))
-                        } else if let Some(prev) = peer.previous.as_ref()
-                            && prev.local_index == receiver_index
-                        {
-                            Some((prev, false))
-                        } else {
-                            None
-                        }) else {
-                            continue;
-                        };
-                        if batch_now.saturating_duration_since(kp.created) >= kp.reject_after {
-                            continue;
-                        }
-                        if kp
-                            .recv_cipher
-                            .open_in_place_detached(
-                                &aead_nonce,
-                                &[],
-                                &mut msg[MSG_TRANSPORT_HEADER_SIZE..content_end],
-                                &tag,
-                            )
-                            .is_ok()
-                        {
-                            decrypted = Some(DecryptedRxMeta {
-                                peer_idx,
-                                is_current,
-                                counter,
-                                plain_start: padding + MSG_TRANSPORT_HEADER_SIZE,
-                                plain_end: padding + content_end,
-                            });
-                            break;
-                        }
-                    }
-                }
-            }
+impl RxSlotResult {
+    fn empty() -> Self {
+        Self {
+            handshake_copy: None,
+            decrypted: None,
         }
-
-        out.push(RxCryptoDone {
-            slot: job.slot,
-            buf: job.buf,
-            src_addr: job.src_addr,
-            handshake_copy,
-            decrypted,
-        });
     }
-    out
 }
 
-/// Completes replay-window validation, AllowedIPs/RPF enforcement, rekey signaling,
-/// and L3 dispatch strictly in original packet order after parallel AEAD decryption.
+/// Extracts IPv4/IPv6 trimmed length, source IP, and (when TCP) verifies the IP+TCP checksum
+/// while the decrypted payload is still hot in L1 cache.
 #[cfg(any(target_os = "linux", test))]
-#[allow(dead_code)]
-fn finalize_decrypted_rx(
-    meta: DecryptedRxMeta,
-    buf: &[u8],
-    src_addr: SocketAddr,
-    snap: &DataPlaneSnapshot,
-    padding: usize,
-    inbound_disp: &L3Dispatcher,
-    ctrl_tx: &mpsc::Sender<CtrlEvent>,
-) {
-    finalize_decrypted_rx_at(
-        meta,
-        buf,
-        src_addr,
-        snap,
-        padding,
-        inbound_disp,
-        ctrl_tx,
-        Instant::now(),
-    );
+#[inline]
+fn parse_and_verify_decrypted_ip(plain: &[u8]) -> Option<(usize, IpAddr, bool)> {
+    if plain.is_empty() || plain[0] == 0 {
+        return None;
+    }
+    match plain[0] >> 4 {
+        4 => {
+            if plain.len() < 20 {
+                return None;
+            }
+            let total_len = u16::from_be_bytes([plain[2], plain[3]]) as usize;
+            if total_len < 20 || total_len > plain.len() {
+                return None;
+            }
+            let src = IpAddr::V4(Ipv4Addr::new(plain[12], plain[13], plain[14], plain[15]));
+            let tcp_ok = plain[9] == 6 && awgm_proto::verify_l3_tcp_checksum(&plain[..total_len]);
+            Some((total_len, src, tcp_ok))
+        }
+        6 => {
+            if plain.len() < 40 {
+                return None;
+            }
+            let payload_len = u16::from_be_bytes([plain[4], plain[5]]) as usize;
+            let total_len = 40 + payload_len;
+            if total_len > plain.len() {
+                return None;
+            }
+            let mut src_b = [0u8; 16];
+            src_b.copy_from_slice(&plain[8..24]);
+            let src = IpAddr::V6(Ipv6Addr::from(src_b));
+            let tcp_ok = plain[6] == 6 && awgm_proto::verify_l3_tcp_checksum(&plain[..total_len]);
+            Some((total_len, src, tcp_ok))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
-fn finalize_decrypted_rx_at(
-    meta: DecryptedRxMeta,
-    buf: &[u8],
-    src_addr: SocketAddr,
+#[inline]
+fn decrypt_rx_slot(
+    pkt: &mut [u8],
+    head_pad: usize,
+    len: usize,
+    snap: &DataPlaneSnapshot,
+    obf: &AwgObfConfig,
+    batch_now: Instant,
+    has_hpk: bool,
+    hdr_mask: [u8; MSG_TRANSPORT_HEADER_SIZE],
+) -> RxSlotResult {
+    let mut handshake_copy = None;
+    let mut decrypted = None;
+    let raw = &mut pkt[head_pad..head_pad + len];
+    let padding = obf.s4;
+    let type_hash = [hdr_mask[0], hdr_mask[1], hdr_mask[2], hdr_mask[3]];
+
+    if snap.any_pending_hs {
+        let maybe_resp = obf.probe_type(raw, WgMsgKind::Response, type_hash, snap.has_reserved);
+        let maybe_cookie = !obf.disable_cookies
+            && obf.probe_type(raw, WgMsgKind::Cookie, type_hash, snap.has_reserved);
+        if maybe_resp || maybe_cookie {
+            handshake_copy = Some(raw.to_vec());
+        }
+    }
+
+    if obf.probe_type(raw, WgMsgKind::Transport, type_hash, snap.has_reserved) {
+        if has_hpk {
+            let hdr = &mut raw[padding..padding + MSG_TRANSPORT_HEADER_SIZE];
+            for k in 0..MSG_TRANSPORT_HEADER_SIZE {
+                hdr[k] ^= hdr_mask[k];
+            }
+        }
+        let msg = &mut raw[padding..];
+        if msg.len() >= MSG_TRANSPORT_MIN_SIZE {
+            let receiver_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+            let counter = u64::from_le_bytes([
+                msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15],
+            ]);
+            let content_end = msg.len() - AEAD_TAG_SIZE;
+            let mut tag = [0u8; AEAD_TAG_SIZE];
+            tag.copy_from_slice(&msg[content_end..]);
+            let mut aead_nonce = [0u8; 12];
+            aead_nonce[4..12].copy_from_slice(&counter.to_le_bytes());
+
+            for (peer_idx, peer) in snap.peers.iter().enumerate() {
+                let Some((kp, is_current)) = (if let Some(cur) = peer.current.as_ref()
+                    && cur.local_index == receiver_index
+                {
+                    Some((cur, true))
+                } else if let Some(prev) = peer.previous.as_ref()
+                    && prev.local_index == receiver_index
+                {
+                    Some((prev, false))
+                } else {
+                    None
+                }) else {
+                    continue;
+                };
+                if batch_now.saturating_duration_since(kp.created) >= kp.reject_after {
+                    continue;
+                }
+                if kp
+                    .recv_cipher
+                    .open_in_place_detached(
+                        &aead_nonce,
+                        &[],
+                        &mut msg[MSG_TRANSPORT_HEADER_SIZE..content_end],
+                        &tag,
+                    )
+                    .is_ok()
+                {
+                    let plain = &msg[MSG_TRANSPORT_HEADER_SIZE..content_end];
+                    let plain_start = head_pad + padding + MSG_TRANSPORT_HEADER_SIZE;
+                    let plain_end = head_pad + padding + content_end;
+                    let (trimmed_end, src_ip, tcp_csum_verified) =
+                        match parse_and_verify_decrypted_ip(plain) {
+                            Some((tlen, src, tcp_ok)) => (plain_start + tlen, Some(src), tcp_ok),
+                            None => (0, None, false),
+                        };
+                    decrypted = Some(DecryptedRxMeta {
+                        peer_idx,
+                        is_current,
+                        counter,
+                        plain_start,
+                        plain_end,
+                        trimmed_end,
+                        src_ip,
+                        tcp_csum_verified,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    RxSlotResult {
+        handshake_copy,
+        decrypted,
+    }
+}
+
+/// Decrypts `pkts[start..end]` in-place and writes per-slot metadata into `results[start..end]`.
+///
+/// # Safety
+/// The caller must guarantee exclusive access to indices `start..end` in both `pkts` and `results`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decrypt_rx_range(
+    start: usize,
+    end: usize,
+    pkts: &SyncSliceMut<Vec<u8>>,
+    results: &SyncSliceMut<RxSlotResult>,
+    lens: &[usize],
+    src_addrs: &[Option<SocketAddr>],
+    head_pad: usize,
+    snap: &DataPlaneSnapshot,
+    obf: &AwgObfConfig,
+    batch_now: Instant,
+) {
+    let has_hpk = obf.header_protection_key.is_some();
+    let mut i = start;
+    while i < end {
+        #[cfg(target_arch = "aarch64")]
+        if has_hpk && i + 4 <= end {
+            let mut all_valid = true;
+            let mut nonces = [[0u8; HEADER_CIPHER_NONCE_SIZE]; 4];
+            for k in 0..4 {
+                let idx = i + k;
+                let len = lens[idx];
+                if src_addrs[idx].is_none() || len < MSG_TRANSPORT_MIN_SIZE {
+                    all_valid = false;
+                    break;
+                }
+                // SAFETY: Exclusive access to `idx`.
+                let pkt = unsafe { pkts.get_mut(idx) };
+                nonces[k].copy_from_slice(&pkt[head_pad..head_pad + HEADER_CIPHER_NONCE_SIZE]);
+            }
+            if all_valid && let Some(masks) = obf.header_mask16_x4(&nonces) {
+                for (k, mask) in masks.into_iter().enumerate() {
+                    let idx = i + k;
+                    // SAFETY: Exclusive access to `idx`.
+                    let pkt = unsafe { pkts.get_mut(idx) };
+                    // SAFETY: Exclusive access to `idx`.
+                    let res = unsafe { results.get_mut(idx) };
+                    *res = decrypt_rx_slot(
+                        pkt,
+                        head_pad,
+                        lens[idx],
+                        snap,
+                        obf,
+                        batch_now,
+                        true,
+                        mask,
+                    );
+                }
+                i += 4;
+                continue;
+            }
+        }
+
+        let len = lens[i];
+        // SAFETY: Exclusive access to `i`.
+        let res = unsafe { results.get_mut(i) };
+        if src_addrs[i].is_some() && len >= MSG_TRANSPORT_MIN_SIZE {
+            // SAFETY: Exclusive access to `i`.
+            let pkt = unsafe { pkts.get_mut(i) };
+            let hdr_mask = if has_hpk {
+                let nonce: [u8; HEADER_CIPHER_NONCE_SIZE] = pkt
+                    [head_pad..head_pad + HEADER_CIPHER_NONCE_SIZE]
+                    .try_into()
+                    .unwrap();
+                obf.header_mask16(&nonce).unwrap_or([0u8; 16])
+            } else {
+                [0u8; MSG_TRANSPORT_HEADER_SIZE]
+            };
+            *res = decrypt_rx_slot(
+                pkt, head_pad, len, snap, obf, batch_now, has_hpk, hdr_mask,
+            );
+        } else {
+            res.handshake_copy = None;
+            res.decrypted = None;
+        }
+        i += 1;
+    }
+}
+
+/// Completes replay-window validation (holding `kp.replay` once across consecutive packets of the
+/// same peer/keypair), AllowedIPs/RPF enforcement, rekey signaling, and zero-copy batched L3
+/// dispatch strictly in original packet order.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn finalize_rx_slots(
+    pkts: &mut [Vec<u8>],
+    results: &mut [RxSlotResult],
+    src_addrs: &[Option<SocketAddr>],
+    n: usize,
+    pkt_cap: usize,
     snap: &DataPlaneSnapshot,
     padding: usize,
     inbound_disp: &L3Dispatcher,
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
+    dispatch_batch: &mut Vec<L3RxPacket>,
+    taken_slots: &mut Vec<usize>,
+    refill_bufs: &mut Vec<Vec<u8>>,
     now: Instant,
 ) {
-    let Some(peer) = snap.peers.get(meta.peer_idx) else {
-        return;
-    };
-    let kp = if meta.is_current {
-        peer.current.as_ref()
-    } else {
-        peer.previous.as_ref()
-    };
-    let Some(kp) = kp else {
-        return;
-    };
-    {
-        let mut replay = kp.replay.lock().unwrap_or_else(|e| e.into_inner());
-        if !replay.validate_and_record(meta.counter) {
-            return;
+    dispatch_batch.clear();
+    taken_slots.clear();
+    let single_peer = snap.peers.len() == 1;
+    let mut active_replay: Option<(usize, bool, std::sync::MutexGuard<'_, ReplayFilter>)> = None;
+
+    for i in 0..n {
+        let Some(src_addr) = src_addrs[i] else {
+            results[i].handshake_copy = None;
+            results[i].decrypted = None;
+            continue;
+        };
+        if let Some(hs) = results[i].handshake_copy.take() {
+            let _ = ctrl_tx.try_send(CtrlEvent::HandshakePacket { raw: hs, src_addr });
         }
-    }
-
-    let plain = &buf[meta.plain_start..meta.plain_end];
-    let obs_window = padding + MSG_TRANSPORT_MIN_SIZE + plain.len();
-    peer.activity.observe_udp_window(obs_window);
-
-    let need_rekey = if meta.is_current && kp.should_rekey_at(now) {
-        kp.rekey_needed.store(true, Ordering::Relaxed);
-        !kp.rekey_notified.swap(true, Ordering::Relaxed)
-    } else {
-        false
-    };
-
-    if peer.active_addr != Some(src_addr)
-        && !peer.roam_notified.swap(true, Ordering::Relaxed)
-        && ctrl_tx
-            .try_send(CtrlEvent::PeerRoamed {
-                peer_idx: meta.peer_idx,
-                src_addr,
-                local_index: kp.local_index,
-            })
-            .is_err()
-    {
-        peer.roam_notified.store(false, Ordering::Relaxed);
-    }
-
-    if !plain.is_empty() && plain[0] != 0 {
-        let extracted = match plain[0] >> 4 {
-            4 => {
-                if plain.len() >= 20 {
-                    let total_len = u16::from_be_bytes([plain[2], plain[3]]) as usize;
-                    if total_len >= 20 && total_len <= plain.len() {
-                        let src =
-                            IpAddr::V4(Ipv4Addr::new(plain[12], plain[13], plain[14], plain[15]));
-                        Some((&plain[..total_len], src))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            6 => {
-                if plain.len() >= 40 {
-                    let payload_len = u16::from_be_bytes([plain[4], plain[5]]) as usize;
-                    let total_len = 40 + payload_len;
-                    if total_len <= plain.len() {
-                        let mut src_b = [0u8; 16];
-                        src_b.copy_from_slice(&plain[8..24]);
-                        Some((&plain[..total_len], IpAddr::V6(Ipv6Addr::from(src_b))))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        let Some(meta) = results[i].decrypted.take() else {
+            continue;
+        };
+        let Some(peer) = snap.peers.get(meta.peer_idx) else {
+            continue;
+        };
+        let kp = if meta.is_current {
+            peer.current.as_ref()
+        } else {
+            peer.previous.as_ref()
+        };
+        let Some(kp) = kp else {
+            continue;
         };
 
-        if let Some((trimmed, src_ip)) = extracted
+        let same_lock = active_replay
+            .as_ref()
+            .is_some_and(|(p, cur, _)| *p == meta.peer_idx && *cur == meta.is_current);
+        if !same_lock {
+            drop(active_replay.take());
+            active_replay = Some((
+                meta.peer_idx,
+                meta.is_current,
+                kp.replay.lock().unwrap_or_else(|e| e.into_inner()),
+            ));
+        }
+        let replay = &mut active_replay.as_mut().unwrap().2;
+        if !replay.validate_and_record(meta.counter) {
+            continue;
+        }
+
+        let obs_window = padding + MSG_TRANSPORT_MIN_SIZE + (meta.plain_end - meta.plain_start);
+        peer.activity.observe_udp_window(obs_window);
+
+        let need_rekey = if meta.is_current && kp.should_rekey_at(now) {
+            kp.rekey_needed.store(true, Ordering::Relaxed);
+            !kp.rekey_notified.swap(true, Ordering::Relaxed)
+        } else {
+            false
+        };
+
+        if peer.active_addr != Some(src_addr)
+            && !peer.roam_notified.swap(true, Ordering::Relaxed)
+            && ctrl_tx
+                .try_send(CtrlEvent::PeerRoamed {
+                    peer_idx: meta.peer_idx,
+                    src_addr,
+                    local_index: kp.local_index,
+                })
+                .is_err()
+        {
+            peer.roam_notified.store(false, Ordering::Relaxed);
+        }
+
+        if let Some(src_ip) = meta.src_ip
+            && meta.trimmed_end > meta.plain_start
             && peer.matches_allowed_ip(src_ip).is_some()
         {
             peer.activity.note_recv(true);
-            if route_src_ip_to_peer_fast(&snap.peers, trimmed) == Some(meta.peer_idx) {
-                inbound_disp.dispatch(awgm_proto::take_l3_pkt_buf(trimmed));
+            let rpf_ok =
+                single_peer || lookup_peer_by_ip_fast(&snap.peers, src_ip) == Some(meta.peer_idx);
+            if rpf_ok {
+                let buf = std::mem::take(&mut pkts[i]);
+                taken_slots.push(i);
+                dispatch_batch.push(L3RxPacket {
+                    buf,
+                    start: meta.plain_start,
+                    end: meta.trimmed_end,
+                    tcp_csum_verified: meta.tcp_csum_verified,
+                });
             }
         } else {
             peer.activity.note_recv(false);
         }
-    } else {
-        peer.activity.note_recv(false);
+
+        if need_rekey
+            && ctrl_tx
+                .try_send(CtrlEvent::NeedRekey(meta.peer_idx))
+                .is_err()
+            && let Some(cur) = peer.current.as_ref()
+        {
+            cur.rekey_notified.store(false, Ordering::Relaxed);
+        }
     }
 
-    if need_rekey
-        && ctrl_tx
-            .try_send(CtrlEvent::NeedRekey(meta.peer_idx))
-            .is_err()
-        && let Some(cur) = peer.current.as_ref()
-    {
-        cur.rekey_notified.store(false, Ordering::Relaxed);
+    // Drop replay lock before dispatching into channels and refilling pooled RX buffers.
+    drop(active_replay);
+
+    if !dispatch_batch.is_empty() {
+        inbound_disp.dispatch_batch(dispatch_batch);
+    }
+    if !taken_slots.is_empty() {
+        awgm_proto::take_l3_rx_bufs(refill_bufs, taken_slots.len(), pkt_cap);
+        for (&slot, buf) in taken_slots.iter().zip(refill_bufs.drain(..)) {
+            pkts[slot] = buf;
+        }
+        taken_slots.clear();
     }
 }
 
@@ -3673,25 +4106,6 @@ fn process_rx_batch(
 ) {
     let pool = WgCryptoPool::global();
     let batch_now = Instant::now();
-    if n < WG_PARALLEL_MIN_BATCH || pool.total_workers <= 1 {
-        for i in 0..n {
-            let len = rx_bufs.lens[i];
-            if let Some(src_addr) = rx_bufs.src_addrs[i]
-                && len >= MSG_TRANSPORT_MIN_SIZE
-            {
-                handle_rx_datagram_at(
-                    &mut rx_bufs.pkts[i][..len],
-                    src_addr,
-                    snap,
-                    obf,
-                    inbound_disp,
-                    ctrl_tx,
-                    batch_now,
-                );
-            }
-        }
-        return;
-    }
 
     let mut valid_count = 0usize;
     for i in 0..n {
@@ -3699,106 +4113,83 @@ fn process_rx_batch(
             valid_count += 1;
         }
     }
-    if valid_count < WG_PARALLEL_MIN_BATCH {
-        for i in 0..n {
-            let len = rx_bufs.lens[i];
-            if let Some(src_addr) = rx_bufs.src_addrs[i]
-                && len >= MSG_TRANSPORT_MIN_SIZE
-            {
-                handle_rx_datagram_at(
-                    &mut rx_bufs.pkts[i][..len],
-                    src_addr,
-                    snap,
-                    obf,
-                    inbound_disp,
-                    ctrl_tx,
-                    batch_now,
-                );
-            }
-        }
+    if valid_count == 0 {
         return;
     }
 
-    let num_chunks = pool.total_workers.min(valid_count / 2).max(1);
-    let chunk_cap = valid_count.div_ceil(num_chunks);
-    let mut chunks: Vec<Vec<RxCryptoJob>> = (0..num_chunks)
-        .map(|_| Vec::with_capacity(chunk_cap))
-        .collect();
-    let pkt_cap = rx_bufs
-        .pkts
-        .first()
-        .map(|b| b.len())
-        .unwrap_or(2560)
-        .max(2560);
-    let mut seq = 0usize;
-    for i in 0..n {
-        let len = rx_bufs.lens[i];
-        if let Some(src_addr) = rx_bufs.src_addrs[i]
-            && len >= MSG_TRANSPORT_MIN_SIZE
-        {
-            let buf = std::mem::take(&mut rx_bufs.pkts[i]);
-            let cidx = (seq / chunk_cap).min(num_chunks - 1);
-            chunks[cidx].push(RxCryptoJob {
-                slot: i,
-                buf,
-                len,
-                src_addr,
-            });
-            seq += 1;
-        }
-    }
-    chunks.retain(|c| !c.is_empty());
+    let head_pad = rx_bufs.head_pad;
+    let pkts_sync = SyncSliceMut::new(&mut rx_bufs.pkts[..n]);
+    let results_sync = SyncSliceMut::new(&mut rx_bufs.results[..n]);
+    let lens = &rx_bufs.lens[..n];
+    let src_addrs = &rx_bufs.src_addrs[..n];
 
-    let snap_c = Arc::clone(snap);
-    let obf_c = Arc::clone(obf);
-    let done_chunks = pool.execute_chunks(chunks, move |chunk| {
-        crypto_decrypt_rx_chunk(chunk, &snap_c, &obf_c)
-    });
-
-    let padding = obf.s4;
-    for chunk in done_chunks {
-        for item in chunk {
-            if let Some(hs) = item.handshake_copy {
-                let _ = ctrl_tx.try_send(CtrlEvent::HandshakePacket {
-                    raw: hs,
-                    src_addr: item.src_addr,
-                });
-            }
-            if let Some(meta) = item.decrypted {
-                finalize_decrypted_rx_at(
-                    meta,
-                    &item.buf,
-                    item.src_addr,
+    if valid_count >= WG_PARALLEL_MIN_BATCH && pool.total_workers > 1 {
+        pool.execute_in_place(n, WG_CRYPTO_STRIDE, &|start, end| {
+            // SAFETY: `execute_in_place` hands out strictly disjoint `start..end` ranges.
+            unsafe {
+                decrypt_rx_range(
+                    start,
+                    end,
+                    &pkts_sync,
+                    &results_sync,
+                    lens,
+                    src_addrs,
+                    head_pad,
                     snap,
-                    padding,
-                    inbound_disp,
-                    ctrl_tx,
+                    obf,
                     batch_now,
                 );
             }
-            rx_bufs.pkts[item.slot] = item.buf;
+        });
+    } else {
+        // SAFETY: Single-threaded access over `0..n`.
+        unsafe {
+            decrypt_rx_range(
+                0,
+                n,
+                &pkts_sync,
+                &results_sync,
+                lens,
+                src_addrs,
+                head_pad,
+                snap,
+                obf,
+                batch_now,
+            );
         }
     }
-    for pkt in rx_bufs.pkts.iter_mut().take(n) {
-        if pkt.is_empty() {
-            *pkt = vec![0u8; pkt_cap];
-        }
-    }
+
+    finalize_rx_slots(
+        &mut rx_bufs.pkts,
+        &mut rx_bufs.results,
+        &rx_bufs.src_addrs,
+        n,
+        rx_bufs.pkt_cap,
+        snap,
+        obf.s4,
+        inbound_disp,
+        ctrl_tx,
+        &mut rx_bufs.dispatch_batch,
+        &mut rx_bufs.taken_slots,
+        &mut rx_bufs.refill_bufs,
+        batch_now,
+    );
 }
 
 /// Dedicated TX worker task: drains IP packets from `rx_from_stack` in batches of up to 64,
-/// encrypts in-place (parallelized across `WgCryptoPool` on multi-core hosts) into reusable slab
-/// buffers using lock-free `FastCsprng` + `AtomicU64` nonces, and transmits via Linux `sendmmsg`.
-/// Runs concurrently with `run_rx_worker`.
+/// encrypts in-place (parallelized across `WgCryptoPool` on multi-core hosts with zero per-batch
+/// allocations) into reusable slab buffers using lock-free `FastCsprng` + `AtomicU64` nonces,
+/// and transmits via Linux `sendmmsg`. Runs concurrently with `run_rx_worker`.
 async fn run_tx_worker(
     mut rx_from_stack: mpsc::Receiver<Vec<u8>>,
     mut snap_rx: watch::Receiver<Arc<DataPlaneSnapshot>>,
     stage_tx: mpsc::Sender<(usize, Vec<u8>)>,
     ctrl_tx: mpsc::Sender<CtrlEvent>,
-    obf: AwgObfConfig,
+    mut obf: AwgObfConfig,
     mtu: usize,
     start_instant: Instant,
 ) {
+    obf.ensure_header_cipher();
     let obf = Arc::new(obf);
     let mut snap = snap_rx.borrow_and_update().clone();
     let mut rng = FastCsprng::new();
@@ -3807,6 +4198,7 @@ async fn run_tx_worker(
     let mut wire_bufs: Vec<Vec<u8>> = (0..WG_BATCH_SIZE)
         .map(|_| Vec::with_capacity(slab_cap))
         .collect();
+    let mut tx_slots: Vec<TxSlot> = (0..WG_BATCH_SIZE).map(|_| TxSlot::empty()).collect();
     let mut wire_addrs: Vec<SocketAddr> = Vec::with_capacity(WG_BATCH_SIZE);
     #[cfg(target_os = "linux")]
     let mut scratch_tx: Option<TxMmsgScratch> = None;
@@ -3846,133 +4238,85 @@ async fn run_tx_worker(
             .as_secs()
             .max(1) as u32;
         wire_addrs.clear();
+        let mut job_count = 0usize;
+
+        for pkt in ip_batch.drain(..) {
+            let Some(peer_idx) = route_ip_to_peer_fast(&snap.peers, &pkt) else {
+                continue;
+            };
+            let peer = &snap.peers[peer_idx];
+            if let Some(kp) = peer.current.as_ref()
+                && !kp.is_expired_at(batch_now)
+                && let Some(addr) = peer.active_addr
+                && snap.transport.is_ready_for(addr)
+            {
+                let Some(nonce_val) = kp.next_send_nonce_at(batch_now) else {
+                    let _ = stage_tx.try_send((peer_idx, pkt));
+                    continue;
+                };
+                let obs_window = obf.s4 + MSG_TRANSPORT_MIN_SIZE + pkt.len();
+                let udp_window = peer.activity.observe_udp_window(obs_window);
+                let pad_len =
+                    obf.transport_padding_len_with_rng(pkt.len(), mtu, udp_window, &mut rng);
+                let msg_type = obf.pick_msg_type_with_rng(
+                    MSG_TRANSPORT_TYPE,
+                    obf.h4,
+                    peer.reserved,
+                    &mut rng,
+                );
+                peer.activity.note_sent(now_sec);
+                if kp.should_rekey_at(batch_now) {
+                    kp.rekey_needed.store(true, Ordering::Relaxed);
+                    if !kp.rekey_notified.swap(true, Ordering::Relaxed)
+                        && ctrl_tx.try_send(CtrlEvent::NeedRekey(peer_idx)).is_err()
+                    {
+                        kp.rekey_notified.store(false, Ordering::Relaxed);
+                    }
+                }
+                let slot = &mut tx_slots[job_count];
+                slot.kp = Some(Arc::clone(kp));
+                slot.plaintext = pkt;
+                slot.nonce_val = nonce_val;
+                slot.msg_type = msg_type;
+                slot.pad_len = pad_len;
+                slot.addr = addr;
+                slot.ok = false;
+                job_count += 1;
+            } else {
+                let _ = stage_tx.try_send((peer_idx, pkt));
+            }
+        }
+
+        if job_count == 0 {
+            continue;
+        }
+
+        {
+            let slots_sync = SyncSliceMut::new(&mut tx_slots[..job_count]);
+            let wires_sync = SyncSliceMut::new(&mut wire_bufs[..job_count]);
+            if job_count >= WG_PARALLEL_MIN_BATCH && pool.total_workers > 1 {
+                pool.execute_in_place(job_count, WG_CRYPTO_STRIDE, &|start, end| {
+                    // SAFETY: `execute_in_place` hands out strictly disjoint `start..end` ranges.
+                    unsafe {
+                        encrypt_tx_range(start, end, &slots_sync, &wires_sync, &obf);
+                    }
+                });
+            } else {
+                // SAFETY: Single-threaded access over `0..job_count`.
+                unsafe {
+                    encrypt_tx_range(0, job_count, &slots_sync, &wires_sync, &obf);
+                }
+            }
+        }
+
         let mut wire_count = 0usize;
-
-        if ip_batch.len() >= WG_PARALLEL_MIN_BATCH && pool.total_workers > 1 {
-            let mut jobs: Vec<TxCryptoJob> = Vec::with_capacity(ip_batch.len());
-            for pkt in ip_batch.drain(..) {
-                let Some(peer_idx) = route_ip_to_peer_fast(&snap.peers, &pkt) else {
-                    continue;
-                };
-                let peer = &snap.peers[peer_idx];
-                if let Some(kp) = peer.current.as_ref()
-                    && !kp.is_expired_at(batch_now)
-                    && let Some(addr) = peer.active_addr
-                    && snap.transport.is_ready_for(addr)
-                {
-                    let Some(nonce_val) = kp.next_send_nonce_at(batch_now) else {
-                        let _ = stage_tx.try_send((peer_idx, pkt));
-                        continue;
-                    };
-                    let obs_window = obf.s4 + MSG_TRANSPORT_MIN_SIZE + pkt.len();
-                    let udp_window = peer.activity.observe_udp_window(obs_window);
-                    let pad_len =
-                        obf.transport_padding_len_with_rng(pkt.len(), mtu, udp_window, &mut rng);
-                    let msg_type = obf.pick_msg_type_with_rng(
-                        MSG_TRANSPORT_TYPE,
-                        obf.h4,
-                        peer.reserved,
-                        &mut rng,
-                    );
-                    peer.activity.note_sent(now_sec);
-                    if kp.should_rekey_at(batch_now) {
-                        kp.rekey_needed.store(true, Ordering::Relaxed);
-                        if !kp.rekey_notified.swap(true, Ordering::Relaxed)
-                            && ctrl_tx.try_send(CtrlEvent::NeedRekey(peer_idx)).is_err()
-                        {
-                            kp.rekey_notified.store(false, Ordering::Relaxed);
-                        }
-                    }
-                    let slot = jobs.len();
-                    let wire = std::mem::take(&mut wire_bufs[slot]);
-                    jobs.push(TxCryptoJob {
-                        kp: Arc::clone(kp),
-                        plaintext: pkt,
-                        wire,
-                        nonce_val,
-                        msg_type,
-                        pad_len,
-                        addr,
-                    });
-                } else {
-                    let _ = stage_tx.try_send((peer_idx, pkt));
+        for (i, slot) in tx_slots.iter().enumerate().take(job_count) {
+            if slot.ok {
+                if wire_count != i {
+                    wire_bufs.swap(wire_count, i);
                 }
-            }
-
-            if !jobs.is_empty() {
-                let num_chunks = pool.total_workers.min((jobs.len() / 2).max(1)).max(1);
-                let chunk_cap = jobs.len().div_ceil(num_chunks);
-                let mut chunks: Vec<Vec<TxCryptoJob>> = (0..num_chunks)
-                    .map(|_| Vec::with_capacity(chunk_cap))
-                    .collect();
-                for (idx, job) in jobs.into_iter().enumerate() {
-                    let cidx = (idx / chunk_cap).min(num_chunks - 1);
-                    chunks[cidx].push(job);
-                }
-                chunks.retain(|c| !c.is_empty());
-                let obf_c = Arc::clone(&obf);
-                let done_chunks = pool
-                    .execute_chunks(chunks, move |chunk| crypto_encrypt_tx_chunk(chunk, &obf_c));
-                let mut failed_bufs: Vec<Vec<u8>> = Vec::new();
-                for chunk in done_chunks {
-                    for item in chunk {
-                        if item.ok {
-                            wire_bufs[wire_count] = item.wire;
-                            wire_addrs.push(item.addr);
-                            wire_count += 1;
-                        } else {
-                            failed_bufs.push(item.wire);
-                        }
-                    }
-                }
-                for (offset, buf) in failed_bufs.into_iter().enumerate() {
-                    wire_bufs[wire_count + offset] = buf;
-                }
-            }
-        } else {
-            for pkt in ip_batch.drain(..) {
-                let Some(peer_idx) = route_ip_to_peer_fast(&snap.peers, &pkt) else {
-                    continue;
-                };
-                let peer = &snap.peers[peer_idx];
-                if let Some(kp) = peer.current.as_ref()
-                    && !kp.is_expired_at(batch_now)
-                    && let Some(addr) = peer.active_addr
-                    && snap.transport.is_ready_for(addr)
-                {
-                    match encrypt_transport_into_at(
-                        kp,
-                        &pkt,
-                        peer.reserved,
-                        &peer.activity,
-                        mtu,
-                        &obf,
-                        &mut rng,
-                        &mut wire_bufs[wire_count],
-                        batch_now,
-                    ) {
-                        Ok(true) => {
-                            awgm_proto::recycle_l3_pkt_buf(pkt);
-                            wire_addrs.push(addr);
-                            wire_count += 1;
-                            peer.activity.note_sent(now_sec);
-                            if kp.should_rekey_at(batch_now) {
-                                kp.rekey_needed.store(true, Ordering::Relaxed);
-                                if !kp.rekey_notified.swap(true, Ordering::Relaxed)
-                                    && ctrl_tx.try_send(CtrlEvent::NeedRekey(peer_idx)).is_err()
-                                {
-                                    kp.rekey_notified.store(false, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            let _ = stage_tx.try_send((peer_idx, pkt));
-                        }
-                        Err(_) => {}
-                    }
-                } else {
-                    let _ = stage_tx.try_send((peer_idx, pkt));
-                }
+                wire_addrs.push(slot.addr);
+                wire_count += 1;
             }
         }
 
@@ -4024,6 +4368,7 @@ fn handle_rx_datagram(
     );
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn handle_rx_datagram_at(
     raw: &mut [u8],
     src_addr: SocketAddr,
@@ -4108,16 +4453,18 @@ async fn run_rx_worker(
     mut snap_rx: watch::Receiver<Arc<DataPlaneSnapshot>>,
     ctrl_tx: mpsc::Sender<CtrlEvent>,
     inbound_disp: L3Dispatcher,
-    obf: AwgObfConfig,
+    mut obf: AwgObfConfig,
     mtu: usize,
 ) {
+    obf.ensure_header_cipher();
     let obf = Arc::new(obf);
     let mut snap = snap_rx.borrow_and_update().clone();
     let max_pad = obf.s4.max(obf.s2).max(obf.s3);
+    let head_pad = (4 - (obf.s4 & 3)) & 3;
     #[cfg(target_pointer_width = "64")]
-    let rx_pkt_cap = (mtu + max_pad + 512).clamp(4096, 65_536);
+    let rx_pkt_cap = (mtu + max_pad + head_pad + 512).clamp(4096, 65_536);
     #[cfg(not(target_pointer_width = "64"))]
-    let rx_pkt_cap = (mtu + max_pad + 512).clamp(2560, 65_536);
+    let rx_pkt_cap = (mtu + max_pad + head_pad + 512).clamp(2560, 65_536);
     #[cfg(not(target_os = "linux"))]
     let mut detour_buf: Option<Vec<u8>> = None;
     let mut closed_stream_id: Option<u64> = None;
@@ -4140,7 +4487,9 @@ async fn run_rx_worker(
                     let sid = det.stream_id;
                     #[cfg(target_os = "linux")]
                     let rx_res = {
-                        let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                        let bufs = rx_bufs
+                            .get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap, obf.s4));
+                        let hp = bufs.head_pad;
                         tokio::select! {
                             changed = snap_rx.changed() => {
                                 if changed.is_err() {
@@ -4149,7 +4498,7 @@ async fn run_rx_worker(
                                 snap = snap_rx.borrow_and_update().clone();
                                 continue;
                             }
-                            recv_res = stream.recv_from(&mut bufs.pkts[0]) => recv_res,
+                            recv_res = stream.recv_from(&mut bufs.pkts[0][hp..]) => recv_res,
                         }
                     };
                     #[cfg(not(target_os = "linux"))]
@@ -4174,13 +4523,15 @@ async fn run_rx_worker(
                             }
                             #[cfg(target_os = "linux")]
                             {
-                                let bufs =
-                                    rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                                let bufs = rx_bufs.get_or_insert_with(|| {
+                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                });
+                                let hp = bufs.head_pad;
                                 bufs.lens[0] = n;
                                 bufs.src_addrs[0] = resolve_detour_src_addr(src_target, &snap);
                                 let mut batch_n = 1usize;
                                 while batch_n < WG_BATCH_SIZE {
-                                    match stream.try_recv_from(&mut bufs.pkts[batch_n]) {
+                                    match stream.try_recv_from(&mut bufs.pkts[batch_n][hp..]) {
                                         Ok(Some((m, st))) => {
                                             bufs.lens[batch_n] = m;
                                             bufs.src_addrs[batch_n] =
@@ -4295,7 +4646,9 @@ async fn run_rx_worker(
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v4.clone()
                             {
-                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                                let bufs = rx_bufs.get_or_insert_with(|| {
+                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                });
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
                                         Ok(0) => break,
@@ -4339,7 +4692,9 @@ async fn run_rx_worker(
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v6.clone()
                             {
-                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                                let bufs = rx_bufs.get_or_insert_with(|| {
+                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                });
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
                                         Ok(0) => break,
@@ -8062,11 +8417,12 @@ mod tests {
         )
         .unwrap();
         l3.tx.send(pkt0).await.unwrap();
-        let r0 = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
+        let r0_batch = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
             .await
             .expect("initial AWG 3.1 L3 echo timed out")
             .unwrap();
-        assert_eq!(&r0[28..32], &0u32.to_be_bytes());
+        assert_eq!(r0_batch.len(), 1);
+        assert_eq!(&r0_batch[0].as_slice()[28..32], &0u32.to_be_bytes());
 
         for seq in 1u32..64 {
             let p = build_ipv4_udp_packet(
@@ -8081,13 +8437,15 @@ mod tests {
             l3.tx.send(p).await.unwrap();
         }
         let mut received = std::collections::HashSet::new();
-        for _ in 1..64 {
-            let r = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
+        while received.len() < 63 {
+            let batch = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
                 .await
                 .expect("batched AWG 3.1 L3 echo timed out")
                 .unwrap();
-            let seq = u32::from_be_bytes(r[28..32].try_into().unwrap());
-            received.insert(seq);
+            for r in batch {
+                let seq = u32::from_be_bytes(r.as_slice()[28..32].try_into().unwrap());
+                received.insert(seq);
+            }
         }
         assert_eq!(received.len(), 63);
 
@@ -8107,13 +8465,15 @@ mod tests {
             l3.tx.send(p).await.unwrap();
         }
         let mut after_rebind = std::collections::HashSet::new();
-        for _ in 0..16 {
-            let r = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
+        while after_rebind.len() < 16 {
+            let batch = tokio::time::timeout(Duration::from_secs(5), l3.rx.recv())
                 .await
                 .expect("post-rebind AWG 3.1 L3 echo timed out")
                 .unwrap();
-            let seq = u32::from_be_bytes(r[28..32].try_into().unwrap());
-            after_rebind.insert(seq);
+            for r in batch {
+                let seq = u32::from_be_bytes(r.as_slice()[28..32].try_into().unwrap());
+                after_rebind.insert(seq);
+            }
         }
         assert_eq!(after_rebind.len(), 16);
         srv_task.await.unwrap();
@@ -8122,21 +8482,29 @@ mod tests {
     #[test]
     fn wg_crypto_pool_preserves_chunk_order_and_handles_replays() {
         let pool = WgCryptoPool::global();
-        let chunks: Vec<Vec<u32>> = (0..4).map(|c| (c * 16..(c + 1) * 16).collect()).collect();
-        let out = pool.execute_chunks(chunks, |ch| ch.into_iter().map(|x| x * 3 + 1).collect());
-        let flat: Vec<u32> = out.into_iter().flatten().collect();
+        let mut data: Vec<u32> = (0u32..64).collect();
+        let sync = SyncSliceMut::new(&mut data);
+        pool.execute_in_place(64, 4, &|start, end| {
+            for i in start..end {
+                // SAFETY: `execute_in_place` grants disjoint `start..end` ranges.
+                let slot = unsafe { sync.get_mut(i) };
+                *slot = (*slot) * 3 + 1;
+            }
+        });
         let expected: Vec<u32> = (0u32..64).map(|x| x * 3 + 1).collect();
-        assert_eq!(flat, expected);
+        assert_eq!(data, expected);
     }
 
     #[tokio::test]
     async fn wg_crypto_pool_parallel_awg31_tx_rx_and_replay_rejection() {
-        let obf = Arc::new(AwgObfConfig {
-            s4: 16,
+        let mut obf = AwgObfConfig {
+            s4: 29, // intentionally unaligned mod 4 to verify head_pad alignment handling
             h4: UintRangeField::range(5000, 5099),
             header_protection_key: Some(Zeroizing::new([0x5a; 32])),
             ..AwgObfConfig::default()
-        });
+        };
+        obf.ensure_header_cipher();
+        let obf = Arc::new(obf);
         let key = [0x33u8; 32];
         let kp = Arc::new(SessionKeypair {
             local_index: 0x1122_3344,
@@ -8156,66 +8524,60 @@ mod tests {
         let src_ip = Ipv4Addr::new(10, 66, 0, 2);
         let dst_ip = Ipv4Addr::new(10, 66, 0, 1);
 
-        let mut tx_jobs = Vec::with_capacity(24);
+        let mut tx_slots: Vec<TxSlot> = (0..24).map(|_| TxSlot::empty()).collect();
+        let mut wire_bufs: Vec<Vec<u8>> = (0..24).map(|_| Vec::with_capacity(256)).collect();
         for seq in 0u32..24 {
             let pkt =
                 build_ipv4_udp_packet(src_ip, 40000, dst_ip, 50000, &seq.to_be_bytes(), 1).unwrap();
             let nonce_val = kp.next_send_nonce().unwrap();
-            tx_jobs.push(TxCryptoJob {
-                kp: Arc::clone(&kp),
-                plaintext: pkt,
-                wire: Vec::with_capacity(256),
-                nonce_val,
-                msg_type: 5000 + (seq % 100),
-                pad_len: 16,
-                addr: peer_addr,
-            });
+            let slot = &mut tx_slots[seq as usize];
+            slot.kp = Some(Arc::clone(&kp));
+            slot.plaintext = pkt;
+            slot.nonce_val = nonce_val;
+            slot.msg_type = 5000 + (seq % 100);
+            slot.pad_len = 16;
+            slot.addr = peer_addr;
+            slot.ok = false;
         }
 
         let pool = WgCryptoPool::global();
-        let tx_chunks: Vec<Vec<TxCryptoJob>> = tx_jobs.into_iter().enumerate().fold(
-            vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            |mut acc, (i, j)| {
-                acc[i / 6].push(j);
-                acc
-            },
-        );
-        let obf_tx = Arc::clone(&obf);
-        let encrypted: Vec<TxCryptoDone> = pool
-            .execute_chunks(tx_chunks, move |ch| crypto_encrypt_tx_chunk(ch, &obf_tx))
-            .into_iter()
-            .flatten()
-            .collect();
-        assert_eq!(encrypted.len(), 24);
-        assert!(encrypted.iter().all(|e| e.ok));
-
-        // Build RX jobs: 24 valid + 4 duplicate replays + 1 corrupted AEAD tag.
-        let mut rx_jobs = Vec::with_capacity(29);
-        for (slot, item) in encrypted.iter().enumerate() {
-            rx_jobs.push(RxCryptoJob {
-                slot,
-                buf: item.wire.clone(),
-                len: item.wire.len(),
-                src_addr: peer_addr,
+        {
+            let slots_sync = SyncSliceMut::new(&mut tx_slots);
+            let wires_sync = SyncSliceMut::new(&mut wire_bufs);
+            pool.execute_in_place(24, 4, &|start, end| {
+                // SAFETY: `execute_in_place` grants disjoint `start..end` ranges.
+                unsafe {
+                    encrypt_tx_range(start, end, &slots_sync, &wires_sync, &obf);
+                }
             });
+        }
+        assert!(tx_slots.iter().all(|s| s.ok));
+
+        // Build RX batch: 24 valid + 4 duplicate replays + 1 corrupted AEAD tag.
+        let head_pad = (4 - (obf.s4 & 3)) & 3;
+        assert_eq!(head_pad, 3);
+        let rx_pkt_cap = 2048usize;
+        let total_rx = 29usize;
+        let mut rx_pkts: Vec<Vec<u8>> = (0..total_rx).map(|_| vec![0u8; rx_pkt_cap]).collect();
+        let mut rx_lens = vec![0usize; total_rx];
+        let rx_addrs = vec![Some(peer_addr); total_rx];
+        for (slot, wire) in wire_bufs.iter().enumerate() {
+            rx_pkts[slot][head_pad..head_pad + wire.len()].copy_from_slice(wire);
+            rx_lens[slot] = wire.len();
         }
         for dup in 0..4 {
-            rx_jobs.push(RxCryptoJob {
-                slot: 24 + dup,
-                buf: encrypted[dup * 5].wire.clone(),
-                len: encrypted[dup * 5].wire.len(),
-                src_addr: peer_addr,
-            });
+            let wire = &wire_bufs[dup * 5];
+            let slot = 24 + dup;
+            rx_pkts[slot][head_pad..head_pad + wire.len()].copy_from_slice(wire);
+            rx_lens[slot] = wire.len();
         }
-        let mut bad = encrypted[3].wire.clone();
+        let mut bad = wire_bufs[3].clone();
         let last = bad.len() - 1;
         bad[last] ^= 0xff;
-        rx_jobs.push(RxCryptoJob {
-            slot: 28,
-            buf: bad,
-            len: encrypted[3].wire.len(),
-            src_addr: peer_addr,
-        });
+        rx_pkts[28][head_pad..head_pad + bad.len()].copy_from_slice(&bad);
+        rx_lens[28] = bad.len();
+        let mut rx_results: Vec<RxSlotResult> =
+            (0..total_rx).map(|_| RxSlotResult::empty()).collect();
 
         let udp = UdpPair::bind(&DialOptions::default()).unwrap();
         let snap = Arc::new(DataPlaneSnapshot {
@@ -8233,15 +8595,28 @@ mod tests {
             }],
         });
 
-        let mut rx_chunks = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for (i, job) in rx_jobs.into_iter().enumerate() {
-            rx_chunks[(i / 8).min(3)].push(job);
+        let batch_now = Instant::now();
+        {
+            let pkts_sync = SyncSliceMut::new(&mut rx_pkts);
+            let res_sync = SyncSliceMut::new(&mut rx_results);
+            pool.execute_in_place(total_rx, 4, &|start, end| {
+                // SAFETY: `execute_in_place` grants disjoint `start..end` ranges.
+                unsafe {
+                    decrypt_rx_range(
+                        start,
+                        end,
+                        &pkts_sync,
+                        &res_sync,
+                        &rx_lens,
+                        &rx_addrs,
+                        head_pad,
+                        &snap,
+                        &obf,
+                        batch_now,
+                    );
+                }
+            });
         }
-        let snap_rx = Arc::clone(&snap);
-        let obf_rx = Arc::clone(&obf);
-        let done_chunks = pool.execute_chunks(rx_chunks, move |ch| {
-            crypto_decrypt_rx_chunk(ch, &snap_rx, &obf_rx)
-        });
 
         let (stack_tx, mut stack_rx) = mpsc::channel::<Vec<u8>>(64);
         let (tx_to_tunnel, _rx_from_hub) = mpsc::channel::<Vec<u8>>(64);
@@ -8256,21 +8631,24 @@ mod tests {
         let disp = L3Dispatcher::new(stack_tx, hub);
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
 
-        for chunk in done_chunks {
-            for item in chunk {
-                if let Some(meta) = item.decrypted {
-                    finalize_decrypted_rx(
-                        meta,
-                        &item.buf,
-                        item.src_addr,
-                        &snap,
-                        obf.s4,
-                        &disp,
-                        &ctrl_tx,
-                    );
-                }
-            }
-        }
+        let mut dispatch_batch = Vec::with_capacity(total_rx);
+        let mut taken_slots = Vec::with_capacity(total_rx);
+        let mut refill_bufs = Vec::with_capacity(total_rx);
+        finalize_rx_slots(
+            &mut rx_pkts,
+            &mut rx_results,
+            &rx_addrs,
+            total_rx,
+            rx_pkt_cap,
+            &snap,
+            obf.s4,
+            &disp,
+            &ctrl_tx,
+            &mut dispatch_batch,
+            &mut taken_slots,
+            &mut refill_bufs,
+            batch_now,
+        );
 
         let mut got_seqs = Vec::new();
         while let Ok(pkt) = stack_rx.try_recv() {
@@ -8278,6 +8656,7 @@ mod tests {
         }
         let expected_seqs: Vec<u32> = (0u32..24).collect();
         assert_eq!(got_seqs, expected_seqs);
+        assert!(rx_pkts.iter().all(|b| b.len() >= rx_pkt_cap));
     }
 
     #[test]
@@ -8661,7 +9040,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got_reply, reply_ip);
+        assert_eq!(got_reply.len(), 1);
+        assert_eq!(got_reply[0].as_slice(), reply_ip.as_slice());
 
         // 3. Simulate detour stream drop -> WG must auto-redial stream #1 and resume traffic
         detour_ob.break_stream(0);

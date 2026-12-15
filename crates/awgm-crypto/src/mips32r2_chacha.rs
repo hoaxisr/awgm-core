@@ -26,19 +26,136 @@ core::arch::global_asm!(
     .set    mips32r2
     .set    reorder
 
-.macro  AWGM_QR a, b, c, d
-    addu    \a, \a, \b
-    xor     \d, \d, \a
-    rotr    \d, \d, 16
-    addu    \c, \c, \d
-    xor     \b, \b, \c
-    rotr    \b, \b, 20
-    addu    \a, \a, \b
-    xor     \d, \d, \a
-    rotr    \d, \d, 24
-    addu    \c, \c, \d
-    xor     \b, \b, \c
-    rotr    \b, \b, 25
+.macro  AWGM_QR4 a0,a1,a2,a3, b0,b1,b2,b3, c0,c1,c2,c3, d0,d1,d2,d3
+    addu    \a0, \a0, \b0
+    addu    \a1, \a1, \b1
+    addu    \a2, \a2, \b2
+    addu    \a3, \a3, \b3
+    xor     \d0, \d0, \a0
+    xor     \d1, \d1, \a1
+    xor     \d2, \d2, \a2
+    xor     \d3, \d3, \a3
+    rotr    \d0, \d0, 16
+    rotr    \d1, \d1, 16
+    rotr    \d2, \d2, 16
+    rotr    \d3, \d3, 16
+    addu    \c0, \c0, \d0
+    addu    \c1, \c1, \d1
+    addu    \c2, \c2, \d2
+    addu    \c3, \c3, \d3
+    xor     \b0, \b0, \c0
+    xor     \b1, \b1, \c1
+    xor     \b2, \b2, \c2
+    xor     \b3, \b3, \c3
+    rotr    \b0, \b0, 20
+    rotr    \b1, \b1, 20
+    rotr    \b2, \b2, 20
+    rotr    \b3, \b3, 20
+    addu    \a0, \a0, \b0
+    addu    \a1, \a1, \b1
+    addu    \a2, \a2, \b2
+    addu    \a3, \a3, \b3
+    xor     \d0, \d0, \a0
+    xor     \d1, \d1, \a1
+    xor     \d2, \d2, \a2
+    xor     \d3, \d3, \a3
+    rotr    \d0, \d0, 24
+    rotr    \d1, \d1, 24
+    rotr    \d2, \d2, 24
+    rotr    \d3, \d3, 24
+    addu    \c0, \c0, \d0
+    addu    \c1, \c1, \d1
+    addu    \c2, \c2, \d2
+    addu    \c3, \c3, \d3
+    xor     \b0, \b0, \c0
+    xor     \b1, \b1, \c1
+    xor     \b2, \b2, \c2
+    xor     \b3, \b3, \c3
+    rotr    \b0, \b0, 25
+    rotr    \b1, \b1, 25
+    rotr    \b2, \b2, 25
+    rotr    \b3, \b3, 25
+.endm
+
+.macro  AWGM_POLY_STEP
+    addu    $s0, $s0, $t7
+    sltu    $v1, $s0, $t7
+
+    addu    $t8, $t8, $v1
+    sltu    $t7, $t8, $v1
+    addu    $s1, $s1, $t8
+    sltu    $v1, $s1, $t8
+    addu    $v1, $v1, $t7
+
+    addu    $t9, $t9, $v1
+    sltu    $t7, $t9, $v1
+    addu    $s2, $s2, $t9
+    sltu    $v1, $s2, $t9
+    addu    $v1, $v1, $t7
+
+    addu    $v0, $v0, $v1
+    sltu    $t7, $v0, $v1
+    addu    $s3, $s3, $v0
+    sltu    $v1, $s3, $v0
+    addu    $v1, $v1, $t7
+
+    addu    $s4, $s4, $a3
+    addu    $s4, $s4, $v1
+
+    multu   $s0, $t0
+    maddu   $s1, $t6
+    maddu   $s2, $t5
+    maddu   $s3, $t4
+    mflo    $s5
+    mfhi    $v0
+
+    mtlo    $v0
+    mthi    $zero
+    maddu   $s0, $t1
+    maddu   $s1, $t0
+    maddu   $s2, $t6
+    maddu   $s3, $t5
+    maddu   $s4, $t4
+    mflo    $s6
+    mfhi    $v0
+
+    mtlo    $v0
+    mthi    $zero
+    maddu   $s0, $t2
+    maddu   $s1, $t1
+    maddu   $s2, $t0
+    maddu   $s3, $t6
+    maddu   $s4, $t5
+    mflo    $s7
+    mfhi    $v0
+
+    mtlo    $v0
+    mthi    $zero
+    maddu   $s0, $t3
+    maddu   $s1, $t2
+    maddu   $s2, $t1
+    maddu   $s3, $t0
+    maddu   $s4, $t6
+    mflo    $fp
+    mfhi    $v0
+
+    mul     $t7, $s4, $t0
+    addu    $t7, $t7, $v0
+
+    andi    $s4, $t7, 3
+    srl     $t8, $t7, 2
+    sll     $t9, $t8, 2
+    addu    $t8, $t8, $t9
+
+    addu    $s0, $s5, $t8
+    sltu    $v1, $s0, $t8
+    addu    $s1, $s6, $v1
+    sltu    $v1, $s1, $v1
+    addu    $s2, $s7, $v1
+    sltu    $v1, $s2, $v1
+    addu    $s3, $fp, $v1
+    sltu    $v1, $s3, $v1
+    addu    $s4, $s4, $v1
 .endm
 
 .macro  AWGM_XOR_ALIGNED xreg, soff, boff
@@ -144,14 +261,8 @@ awgm_chacha20_xor_mips32r2:
     li      $s6, 10
 
 .Lawgm_cc_round_loop:
-    AWGM_QR $t0, $t4, $t8, $s2
-    AWGM_QR $t1, $t5, $t9, $s3
-    AWGM_QR $t2, $t6, $s0, $s4
-    AWGM_QR $t3, $t7, $s1, $s5
-    AWGM_QR $t0, $t5, $s0, $s5
-    AWGM_QR $t1, $t6, $s1, $s2
-    AWGM_QR $t2, $t7, $t8, $s3
-    AWGM_QR $t3, $t4, $t9, $s4
+    AWGM_QR4 $t0,$t1,$t2,$t3, $t4,$t5,$t6,$t7, $t8,$t9,$s0,$s1, $s2,$s3,$s4,$s5
+    AWGM_QR4 $t0,$t1,$t2,$t3, $t5,$t6,$t7,$t4, $s0,$s1,$t8,$t9, $s5,$s2,$s3,$s4
 
     addiu   $s6, $s6, -1
     bnez    $s6, .Lawgm_cc_round_loop
@@ -285,6 +396,88 @@ awgm_chacha20_xor_mips32r2:
     jr      $ra
     .size   awgm_chacha20_xor_mips32r2, .-awgm_chacha20_xor_mips32r2
 
+    /* Fast counter=0 single-block generator writing 4 words (16B AWG HPK) or
+     * 8 words (32B Poly1305 OTK) directly to out_u32 with zero secret stack state.
+     * Args: $a0=out_u32, $a1=key_u32, $a2=nonce_u32, $a3=out_words (4 or 8). */
+    .p2align 2
+    .globl  awgm_chacha20_block0_mips32r2
+    .type   awgm_chacha20_block0_mips32r2, @function
+awgm_chacha20_block0_mips32r2:
+    addiu   $sp, $sp, -32
+    sw      $s0, 0($sp)
+    sw      $s1, 4($sp)
+    sw      $s2, 8($sp)
+    sw      $s3, 12($sp)
+    sw      $s4, 16($sp)
+    sw      $s5, 20($sp)
+    sw      $s6, 24($sp)
+
+    li      $t0, 0x61707865
+    li      $t1, 0x3320646e
+    li      $t2, 0x79622d32
+    li      $t3, 0x6b206574
+    lw      $t4, 0($a1)
+    lw      $t5, 4($a1)
+    lw      $t6, 8($a1)
+    lw      $t7, 12($a1)
+    lw      $t8, 16($a1)
+    lw      $t9, 20($a1)
+    lw      $s0, 24($a1)
+    lw      $s1, 28($a1)
+    move    $s2, $zero
+    lw      $s3, 0($a2)
+    lw      $s4, 4($a2)
+    lw      $s5, 8($a2)
+    li      $s6, 10
+
+.Lawgm_b0_round_loop:
+    AWGM_QR4 $t0,$t1,$t2,$t3, $t4,$t5,$t6,$t7, $t8,$t9,$s0,$s1, $s2,$s3,$s4,$s5
+    AWGM_QR4 $t0,$t1,$t2,$t3, $t5,$t6,$t7,$t4, $s0,$s1,$t8,$t9, $s5,$s2,$s3,$s4
+
+    addiu   $s6, $s6, -1
+    bnez    $s6, .Lawgm_b0_round_loop
+
+    li      $v0, 0x61707865
+    addu    $t0, $t0, $v0
+    li      $v1, 0x3320646e
+    addu    $t1, $t1, $v1
+    li      $v0, 0x79622d32
+    addu    $t2, $t2, $v0
+    li      $v1, 0x6b206574
+    addu    $t3, $t3, $v1
+    sw      $t0, 0($a0)
+    sw      $t1, 4($a0)
+    sw      $t2, 8($a0)
+    sw      $t3, 12($a0)
+
+    sltiu   $v0, $a3, 5
+    bnez    $v0, .Lawgm_b0_done
+
+    lw      $v0, 0($a1)
+    lw      $v1, 4($a1)
+    addu    $t4, $t4, $v0
+    addu    $t5, $t5, $v1
+    lw      $v0, 8($a1)
+    lw      $v1, 12($a1)
+    addu    $t6, $t6, $v0
+    addu    $t7, $t7, $v1
+    sw      $t4, 16($a0)
+    sw      $t5, 20($a0)
+    sw      $t6, 24($a0)
+    sw      $t7, 28($a0)
+
+.Lawgm_b0_done:
+    lw      $s0, 0($sp)
+    lw      $s1, 4($sp)
+    lw      $s2, 8($sp)
+    lw      $s3, 12($sp)
+    lw      $s4, 16($sp)
+    lw      $s5, 20($sp)
+    lw      $s6, 24($sp)
+    addiu   $sp, $sp, 32
+    jr      $ra
+    .size   awgm_chacha20_block0_mips32r2, .-awgm_chacha20_block0_mips32r2
+
     .p2align 2
     .globl  awgm_poly1305_blocks_mips32r2
     .type   awgm_poly1305_blocks_mips32r2, @function
@@ -322,16 +515,19 @@ awgm_poly1305_blocks_mips32r2:
     lw      $t6, 44($a0)
 
     andi    $ra, $a1, 3
+    bnez    $ra, .Lawgm_poly_unaligned_loop
 
-.Lawgm_poly_loop:
-    bnez    $ra, .Lawgm_poly_unaligned
+.Lawgm_poly_aligned_loop:
     lw      $t7, 0($a1)
     lw      $t8, 4($a1)
     lw      $t9, 8($a1)
     lw      $v0, 12($a1)
-    b       .Lawgm_poly_add
+    AWGM_POLY_STEP
+    addiu   $a1, $a1, 16
+    bne     $a1, $a2, .Lawgm_poly_aligned_loop
+    b       .Lawgm_poly_finish
 
-.Lawgm_poly_unaligned:
+.Lawgm_poly_unaligned_loop:
     lwl     $t7, 3($a1)
     lwr     $t7, 0($a1)
     lwl     $t8, 7($a1)
@@ -340,90 +536,11 @@ awgm_poly1305_blocks_mips32r2:
     lwr     $t9, 8($a1)
     lwl     $v0, 15($a1)
     lwr     $v0, 12($a1)
-
-.Lawgm_poly_add:
-    addu    $s0, $s0, $t7
-    sltu    $v1, $s0, $t7
-
-    addu    $t8, $t8, $v1
-    sltu    $t7, $t8, $v1
-    addu    $s1, $s1, $t8
-    sltu    $v1, $s1, $t8
-    addu    $v1, $v1, $t7
-
-    addu    $t9, $t9, $v1
-    sltu    $t7, $t9, $v1
-    addu    $s2, $s2, $t9
-    sltu    $v1, $s2, $t9
-    addu    $v1, $v1, $t7
-
-    addu    $v0, $v0, $v1
-    sltu    $t7, $v0, $v1
-    addu    $s3, $s3, $v0
-    sltu    $v1, $s3, $v0
-    addu    $v1, $v1, $t7
-
-    addu    $s4, $s4, $a3
-    addu    $s4, $s4, $v1
-
-    multu   $s0, $t0
-    maddu   $s1, $t6
-    maddu   $s2, $t5
-    maddu   $s3, $t4
-    mflo    $s5
-    mfhi    $v0
-
-    mtlo    $v0
-    mthi    $zero
-    maddu   $s0, $t1
-    maddu   $s1, $t0
-    maddu   $s2, $t6
-    maddu   $s3, $t5
-    maddu   $s4, $t4
-    mflo    $s6
-    mfhi    $v0
-
-    mtlo    $v0
-    mthi    $zero
-    maddu   $s0, $t2
-    maddu   $s1, $t1
-    maddu   $s2, $t0
-    maddu   $s3, $t6
-    maddu   $s4, $t5
-    mflo    $s7
-    mfhi    $v0
-
-    mtlo    $v0
-    mthi    $zero
-    maddu   $s0, $t3
-    maddu   $s1, $t2
-    maddu   $s2, $t1
-    maddu   $s3, $t0
-    maddu   $s4, $t6
-    mflo    $fp
-    mfhi    $v0
-
-    mul     $t7, $s4, $t0
-    addu    $t7, $t7, $v0
-
-    andi    $s4, $t7, 3
-    srl     $t8, $t7, 2
-    sll     $t9, $t8, 2
-    addu    $t8, $t8, $t9
-
-    addu    $s0, $s5, $t8
-    sltu    $v1, $s0, $t8
-    addu    $s1, $s6, $v1
-    sltu    $v1, $s1, $v1
-    addu    $s2, $s7, $v1
-    sltu    $v1, $s2, $v1
-    addu    $s3, $fp, $v1
-    sltu    $v1, $s3, $v1
-    addu    $s4, $s4, $v1
-
+    AWGM_POLY_STEP
     addiu   $a1, $a1, 16
-    bne     $a1, $a2, .Lawgm_poly_loop
+    bne     $a1, $a2, .Lawgm_poly_unaligned_loop
 
+.Lawgm_poly_finish:
     sw      $s0, 0($a0)
     sw      $s1, 4($a0)
     sw      $s2, 8($a0)
@@ -445,7 +562,8 @@ awgm_poly1305_blocks_mips32r2:
     jr      $ra
     .size   awgm_poly1305_blocks_mips32r2, .-awgm_poly1305_blocks_mips32r2
 
-    .purgem AWGM_QR
+    .purgem AWGM_QR4
+    .purgem AWGM_POLY_STEP
     .purgem AWGM_XOR_ALIGNED
     .purgem AWGM_XOR_UNALIGNED
     .purgem AWGM_STORE_KS
@@ -463,6 +581,12 @@ unsafe extern "C" {
         key: *const u32,
         counter: u32,
         nonce: *const u32,
+    );
+    fn awgm_chacha20_block0_mips32r2(
+        out: *mut u32,
+        key: *const u32,
+        nonce: *const u32,
+        out_words: usize,
     );
     fn awgm_poly1305_blocks_mips32r2(
         st: *mut u32,
@@ -625,6 +749,57 @@ fn poly1305_blocks(st: &mut [u32; 12], data: &[u8], hibit: u32) {
 #[inline]
 fn load_le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Generates the first 16 bytes of ChaCha20 block 0 (counter = 0) from a pre-expanded
+/// `[u32; 8]` key, avoiding per-packet key unpacking and stack scrubbing for AWG 3.x HPK.
+#[inline]
+pub fn chacha20_block0_16_words(key: &[u32; 8], nonce: &[u8; NONCE_LEN]) -> [u8; 16] {
+    let nw = [
+        load_le32(&nonce[0..4]),
+        load_le32(&nonce[4..8]),
+        load_le32(&nonce[8..12]),
+    ];
+    #[cfg(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")))]
+    {
+        let mut out = [0u32; 4];
+        unsafe {
+            awgm_chacha20_block0_mips32r2(out.as_mut_ptr(), key.as_ptr(), nw.as_ptr(), 4);
+        }
+        let mut bytes = [0u8; 16];
+        for (i, w) in out.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc"))))]
+    {
+        let mut out = [0u8; 16];
+        chacha20_xor_in_place(&mut out, key, 0, &nw);
+        out
+    }
+}
+
+#[inline]
+fn chacha20_poly_key_words(key: &[u32; 8], nw: &[u32; 3]) -> Zeroizing<[u8; 32]> {
+    #[cfg(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")))]
+    {
+        let mut words = Zeroizing::new([0u32; 8]);
+        unsafe {
+            awgm_chacha20_block0_mips32r2(words.as_mut_ptr(), key.as_ptr(), nw.as_ptr(), 8);
+        }
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        for (i, w) in words.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc"))))]
+    {
+        let mut poly_key = Zeroizing::new([0u8; 32]);
+        chacha20_xor_in_place(&mut *poly_key, key, 0, nw);
+        poly_key
+    }
 }
 
 /// Applies raw RFC 8439 ChaCha20 keystream XOR in place (used e.g. for AWG 3.0 header protection).
@@ -799,8 +974,7 @@ impl MipsChaCha20Poly1305 {
     ) -> [u8; TAG_LEN] {
         debug_assert!((buf.len() as u64) <= ((u32::MAX as u64) - 1) * 64);
         let nw = Self::nonce_words(nonce);
-        let mut poly_key = Zeroizing::new([0u8; 32]);
-        chacha20_xor_in_place(&mut *poly_key, &self.key, 0, &nw);
+        let poly_key = chacha20_poly_key_words(&self.key, &nw);
         chacha20_xor_in_place(buf, &self.key, 1, &nw);
         poly1305_aead_tag(&poly_key, aad, buf)
     }
@@ -814,8 +988,7 @@ impl MipsChaCha20Poly1305 {
     ) -> Result<(), ()> {
         debug_assert!((buf.len() as u64) <= ((u32::MAX as u64) - 1) * 64);
         let nw = Self::nonce_words(nonce);
-        let mut poly_key = Zeroizing::new([0u8; 32]);
-        chacha20_xor_in_place(&mut *poly_key, &self.key, 0, &nw);
+        let poly_key = chacha20_poly_key_words(&self.key, &nw);
         let computed = poly1305_aead_tag(&poly_key, aad, buf);
         if !bool::from(computed.ct_eq(tag)) {
             return Err(());

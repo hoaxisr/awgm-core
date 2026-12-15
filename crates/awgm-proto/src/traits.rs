@@ -74,12 +74,55 @@ pub struct L3TunnelInfo {
     pub nat_port_max: u16,
 }
 
+/// Zero-copy inbound L3 IP packet slice inside a pooled `Vec<u8>`, optionally carrying a
+/// pre-verified IPv4/TCP checksum flag computed on a parallel crypto worker while hot in L1 cache.
+#[derive(Debug)]
+pub struct L3RxPacket {
+    pub buf: Vec<u8>,
+    pub start: usize,
+    pub end: usize,
+    pub tcp_csum_verified: bool,
+}
+
+impl L3RxPacket {
+    #[inline]
+    pub fn from_vec(buf: Vec<u8>) -> Self {
+        let end = buf.len();
+        Self {
+            buf,
+            start: 0,
+            end,
+            tcp_csum_verified: false,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[self.start..self.end]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+}
+
 /// Raw L3 IP packet channel exposed by L3 tunnel outbounds (`wireguard`, `awg`, `masque`)
 /// so `tun` / `tun-mux` inbounds can NAT-forward IP packets directly without `smoltcp` TCP termination.
 pub struct L3Channel {
     pub info: L3TunnelInfo,
     pub tx: mpsc::Sender<Vec<u8>>,
-    pub rx: mpsc::Receiver<Vec<u8>>,
+    pub rx: mpsc::Receiver<Vec<L3RxPacket>>,
 }
 
 /// Zeroize-on-drop secret string wrapper that redacts itself in `Debug` output

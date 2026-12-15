@@ -18,7 +18,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{Mutex, oneshot};
 
-use awgm_proto::{BoxFuture, L3Channel, L3TunnelInfo, PacketStream, ProxyStream, TargetAddr};
+use awgm_proto::{
+    BoxFuture, L3Channel, L3RxPacket, L3TunnelInfo, PacketStream, ProxyStream, TargetAddr,
+};
 
 use crate::direct::{DialOptions, resolve_target_with_opts};
 
@@ -47,9 +49,9 @@ const TCP_ESTABLISHED_TIMEOUT_SECS: u64 = 60;
 const EPHEMERAL_PORT_MIN: u16 = 10_000;
 const EPHEMERAL_PORT_MAX: u16 = 39_999;
 #[cfg(target_pointer_width = "64")]
-const L3_HUB_SLOT_CHANNEL_CAP: usize = 1024;
+const L3_HUB_SLOT_CHANNEL_CAP: usize = 128;
 #[cfg(not(target_pointer_width = "64"))]
-const L3_HUB_SLOT_CHANNEL_CAP: usize = 256;
+const L3_HUB_SLOT_CHANNEL_CAP: usize = 64;
 const L3_NAT_PORT_BASE: u16 = 40_000;
 const L3_NAT_SLOT_SIZE: u16 = 6_000;
 const L3_NAT_SLOTS: usize = 4;
@@ -81,7 +83,7 @@ impl VirtualIpConfig {
 pub struct L3Hub {
     ip_cfg: VirtualIpConfig,
     tx_to_tunnel: mpsc::Sender<Vec<u8>>,
-    slots: std::sync::RwLock<[Option<mpsc::Sender<Vec<u8>>>; L3_NAT_SLOTS]>,
+    slots: std::sync::RwLock<[Option<mpsc::Sender<Vec<L3RxPacket>>>; L3_NAT_SLOTS]>,
     has_any: AtomicBool,
 }
 
@@ -298,18 +300,14 @@ impl L3Dispatcher {
                 {
                     let slots = hub.slots.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(tx) = &slots[slot_idx]
-                        && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(pkt)
+                        && let Err(mpsc::error::TrySendError::Closed(_)) =
+                            tx.try_send(vec![L3RxPacket::from_vec(pkt)])
                     {
                         closed = true;
                     }
                 }
                 if closed {
-                    let mut slots = hub.slots.write().unwrap_or_else(|e| e.into_inner());
-                    if slots[slot_idx].as_ref().is_some_and(|tx| tx.is_closed()) {
-                        slots[slot_idx] = None;
-                    }
-                    let any = slots.iter().any(Option::is_some);
-                    hub.has_any.store(any, Ordering::Release);
+                    self.reclaim_closed_slot(hub, slot_idx);
                 }
                 return;
             }
@@ -321,6 +319,125 @@ impl L3Dispatcher {
             }
         }
         let _ = self.stack_tx.try_send(pkt);
+    }
+
+    /// Batched zero-copy inbound L3 dispatch: acquires `L3Hub::slots` once per batch and
+    /// delivers all packets destined for the same NAT slot in a single `mpsc::try_send`,
+    /// avoiding per-packet RwLock and channel wakeup overhead on high-rate WireGuard/AWG RX.
+    pub fn dispatch_batch(&self, pkts: &mut Vec<L3RxPacket>) {
+        if pkts.is_empty() {
+            return;
+        }
+        let has_hub = self
+            .hub
+            .as_ref()
+            .is_some_and(|h| h.has_any.load(Ordering::Acquire));
+        if !has_hub {
+            for pkt in pkts.drain(..) {
+                let slice = pkt.as_slice();
+                if let Some(udp_bypass) = &self.udp_bypass {
+                    match udp_bypass.try_dispatch(slice) {
+                        UdpDispatchOutcome::Delivered | UdpDispatchOutcome::DroppedMalformed => {
+                            awgm_proto::recycle_l3_rx_buf(pkt.buf);
+                            continue;
+                        }
+                        UdpDispatchOutcome::NotMatched => {}
+                    }
+                }
+                let owned = if pkt.start == 0 && pkt.end == pkt.buf.len() {
+                    pkt.buf
+                } else {
+                    let v = awgm_proto::take_l3_pkt_buf(slice);
+                    awgm_proto::recycle_l3_rx_buf(pkt.buf);
+                    v
+                };
+                let _ = self.stack_tx.try_send(owned);
+            }
+            return;
+        }
+
+        let hub = self.hub.as_ref().unwrap();
+        let mut slot_batches: [Vec<L3RxPacket>; L3_NAT_SLOTS] = [const { Vec::new() }; L3_NAT_SLOTS];
+        let mut fallback: Vec<L3RxPacket> = Vec::new();
+        for pkt in pkts.drain(..) {
+            if let Some(port) = extract_inbound_l3_demux_port(pkt.as_slice())
+                && port >= L3_NAT_PORT_BASE
+            {
+                let slot_idx = ((port - L3_NAT_PORT_BASE) / L3_NAT_SLOT_SIZE) as usize;
+                if slot_idx < L3_NAT_SLOTS {
+                    slot_batches[slot_idx].push(pkt);
+                    continue;
+                }
+            }
+            fallback.push(pkt);
+        }
+
+        let mut closed_mask = 0u8;
+        {
+            let slots = hub.slots.read().unwrap_or_else(|e| e.into_inner());
+            for (slot_idx, batch) in slot_batches.into_iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                if let Some(tx) = &slots[slot_idx] {
+                    match tx.try_send(batch) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(dropped)) => {
+                            for p in dropped {
+                                awgm_proto::recycle_l3_rx_buf(p.buf);
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(dropped)) => {
+                            for p in dropped {
+                                awgm_proto::recycle_l3_rx_buf(p.buf);
+                            }
+                            closed_mask |= 1u8 << slot_idx;
+                        }
+                    }
+                } else {
+                    for p in batch {
+                        awgm_proto::recycle_l3_rx_buf(p.buf);
+                    }
+                }
+            }
+        }
+        if closed_mask != 0 {
+            for slot_idx in 0..L3_NAT_SLOTS {
+                if (closed_mask & (1u8 << slot_idx)) != 0 {
+                    self.reclaim_closed_slot(hub, slot_idx);
+                }
+            }
+        }
+
+        for pkt in fallback {
+            let slice = pkt.as_slice();
+            if let Some(udp_bypass) = &self.udp_bypass {
+                match udp_bypass.try_dispatch(slice) {
+                    UdpDispatchOutcome::Delivered | UdpDispatchOutcome::DroppedMalformed => {
+                        awgm_proto::recycle_l3_rx_buf(pkt.buf);
+                        continue;
+                    }
+                    UdpDispatchOutcome::NotMatched => {}
+                }
+            }
+            let owned = if pkt.start == 0 && pkt.end == pkt.buf.len() {
+                pkt.buf
+            } else {
+                let v = awgm_proto::take_l3_pkt_buf(slice);
+                awgm_proto::recycle_l3_rx_buf(pkt.buf);
+                v
+            };
+            let _ = self.stack_tx.try_send(owned);
+        }
+    }
+
+    fn reclaim_closed_slot(&self, hub: &L3Hub, slot_idx: usize) {
+        let mut slots = hub.slots.write().unwrap_or_else(|e| e.into_inner());
+        if slots[slot_idx].as_ref().is_some_and(|tx| tx.is_closed()) {
+            slots[slot_idx] = None;
+        }
+        let any = slots.iter().any(Option::is_some);
+        hub.has_any.store(any, Ordering::Release);
     }
 }
 
@@ -2660,7 +2777,9 @@ mod tests {
         )
         .unwrap();
         disp.dispatch(p_nat0.clone());
-        assert_eq!(ch0.rx.try_recv().unwrap(), p_nat0);
+        let got0 = ch0.rx.try_recv().unwrap();
+        assert_eq!(got0.len(), 1);
+        assert_eq!(got0[0].as_slice(), p_nat0.as_slice());
         assert!(stack_rx.try_recv().is_err());
 
         // IPv6 UDP packet to slot 1 NAT port 47000 -> ch1.rx
@@ -2673,7 +2792,9 @@ mod tests {
         )
         .unwrap();
         disp.dispatch(p_nat1.clone());
-        assert_eq!(ch1.rx.try_recv().unwrap(), p_nat1);
+        let got1 = ch1.rx.try_recv().unwrap();
+        assert_eq!(got1.len(), 1);
+        assert_eq!(got1[0].as_slice(), p_nat1.as_slice());
 
         // ICMPv4 Fragmentation Needed error quoting an inner UDP packet from nat_port 40500 -> ch0.rx
         let inner = build_ipv4_udp_packet(
@@ -2697,7 +2818,9 @@ mod tests {
         icmp_err[21] = 4; // Frag Needed
         icmp_err[28..].copy_from_slice(&inner);
         disp.dispatch(icmp_err.clone());
-        assert_eq!(ch0.rx.try_recv().unwrap(), icmp_err);
+        let got_icmp = ch0.rx.try_recv().unwrap();
+        assert_eq!(got_icmp.len(), 1);
+        assert_eq!(got_icmp[0].as_slice(), icmp_err.as_slice());
 
         // Drop slot 0 -> reclaimed cleanly on next attach
         drop(ch0);

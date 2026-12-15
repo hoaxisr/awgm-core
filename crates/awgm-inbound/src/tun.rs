@@ -25,10 +25,10 @@ use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use awgm_proto::config::{InboundConfig, TunChannelConfig, TunMuxConfig};
-use awgm_proto::{FircEvent, L3Channel, Network, OutboundRef, TargetAddr};
+use awgm_proto::{FircEvent, L3Channel, L3RxPacket, Network, OutboundRef, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
-use crate::l3_nat::{L3NatTable, OutboundNatAction};
+use crate::l3_nat::{InboundNatMeta, L3NatTable, OutboundNatAction};
 use crate::relay::{InboundRuntime, relay_tcp, relay_tcp_forced};
 
 #[cfg(target_pointer_width = "64")]
@@ -841,6 +841,7 @@ async fn run_tun_loop(
             loop_sleep.as_mut().reset(next_sleep_at);
         }
 
+        let has_active_l3_rx = l3_mgr.has_active_rx();
         tokio::select! {
             _ = &mut loop_sleep => {
                 need_rx_poll = true;
@@ -862,7 +863,7 @@ async fn run_tun_loop(
                 l3_mgr.handle_open_result(leaf_tag, open_res, tun_sink, &mut tx_bytes);
                 l3_mgr.drain_ready(tun_sink, &mut tx_bytes);
             }
-            Some((leaf_tag, pkts)) = l3_mgr.in_rx.recv() => {
+            (leaf_tag, pkts) = poll_l3_inbound(&mut l3_mgr.attached, &mut l3_mgr.rx_poll_cursor), if has_active_l3_rx => {
                 let first_n = pkts.len();
                 l3_mgr.handle_inbound_batch(&leaf_tag, pkts, tun_sink, &mut rx_bytes);
                 if first_n < 128 {
@@ -1183,8 +1184,9 @@ impl Drop for PumpAbortGuard {
 struct L3Attachment {
     nat: L3NatTable,
     tx: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<L3RxPacket>>,
+    rx_closed: bool,
     last_active: Instant,
-    _pump: PumpAbortGuard,
 }
 
 #[cfg(target_os = "linux")]
@@ -1201,26 +1203,23 @@ const L3_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const L3_ATTACHMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(target_os = "linux")]
 const L3_PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(1);
-#[cfg(target_os = "linux")]
-const L3_INBOUND_BATCH_SIZE: usize = 32;
-#[cfg(target_os = "linux")]
-const L3_INBOUND_CHANNEL_SLOTS: usize = 32;
 
 /// Manages direct L3-bypass attachments (`TUN -> WG / AWG 3.1 / MASQUE`) inside `run_tun_loop`
-/// with zero lock contention on the packet hot path, automatic L4 fallback on attach failure or
-/// address-family mismatch, and immediate `L3Hub` slot reclamation on drop/idle.
+/// with zero lock contention on the packet hot path, direct RX polling (zero pump tasks /
+/// intermediate channels), automatic L4 fallback on attach failure or address-family mismatch,
+/// and immediate `L3Hub` slot reclamation on drop/idle.
 #[cfg(target_os = "linux")]
 struct L3BypassManager {
     attached: HashMap<Arc<str>, L3Attachment>,
     pending: HashMap<Arc<str>, VecDeque<Vec<u8>>>,
     failed_until: HashMap<Arc<str>, Instant>,
     pinned_flows: HashMap<(u8, FlowKey), L3PinnedFlow>,
-    in_tx: mpsc::Sender<(Arc<str>, Vec<Vec<u8>>)>,
-    in_rx: mpsc::Receiver<(Arc<str>, Vec<Vec<u8>>)>,
     ready_tx: mpsc::Sender<(Arc<str>, Result<L3Channel>)>,
     ready_rx: mpsc::Receiver<(Arc<str>, Result<L3Channel>)>,
     open_tasks: Vec<tokio::task::JoinHandle<()>>,
     last_prune: Option<Instant>,
+    rx_poll_cursor: usize,
+    recycle_bufs: Vec<Vec<u8>>,
     tx_coalescer: TunTxCoalescer,
 }
 
@@ -1236,21 +1235,25 @@ impl Drop for L3BypassManager {
 #[cfg(target_os = "linux")]
 impl L3BypassManager {
     fn new(tx_gso: bool) -> Self {
-        let (in_tx, in_rx) = mpsc::channel(L3_INBOUND_CHANNEL_SLOTS);
         let (ready_tx, ready_rx) = mpsc::channel(16);
         Self {
             attached: HashMap::new(),
             pending: HashMap::new(),
             failed_until: HashMap::new(),
             pinned_flows: HashMap::new(),
-            in_tx,
-            in_rx,
             ready_tx,
             ready_rx,
             open_tasks: Vec::new(),
             last_prune: None,
+            rx_poll_cursor: 0,
+            recycle_bufs: Vec::with_capacity(64),
             tx_coalescer: TunTxCoalescer::new(tx_gso, false),
         }
+    }
+
+    #[inline]
+    fn has_active_rx(&self) -> bool {
+        self.attached.values().any(|att| !att.rx_closed)
     }
 
     /// Fast path for steady-state pinned L3-bypass TCP/UDP packets:
@@ -1415,31 +1418,12 @@ impl L3BypassManager {
                     info.nat_port_min,
                     info.nat_port_max
                 );
-                let mut rx = ch.rx;
-                let in_tx = self.in_tx.clone();
-                let pump_tag = Arc::clone(&leaf_tag);
-                let pump = tokio::spawn(async move {
-                    let mut batch = Vec::with_capacity(L3_INBOUND_BATCH_SIZE);
-                    while rx.recv_many(&mut batch, L3_INBOUND_BATCH_SIZE).await > 0 {
-                        let send_batch = std::mem::replace(
-                            &mut batch,
-                            Vec::with_capacity(L3_INBOUND_BATCH_SIZE),
-                        );
-                        if in_tx
-                            .send((Arc::clone(&pump_tag), send_batch))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-
                 let mut att = L3Attachment {
                     nat: L3NatTable::new(info),
                     tx: ch.tx,
+                    rx: ch.rx,
+                    rx_closed: false,
                     last_active: now,
-                    _pump: PumpAbortGuard(pump),
                 };
                 for mut pkt in staged {
                     // Only replay staged TCP/UDP packets that are still pinned to `leaf_tag`
@@ -1472,7 +1456,23 @@ impl L3BypassManager {
     fn drain_inbound(&mut self, tun_sink: TunSink, rx_bytes: &mut u64, limit: usize) {
         let mut processed = 0usize;
         while processed < limit {
-            let Ok((leaf_tag, pkts)) = self.in_rx.try_recv() else {
+            let mut found: Option<(Arc<str>, Vec<L3RxPacket>)> = None;
+            for (tag, att) in self.attached.iter_mut() {
+                if att.rx_closed {
+                    continue;
+                }
+                match att.rx.try_recv() {
+                    Ok(pkts) => {
+                        found = Some((Arc::clone(tag), pkts));
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        att.rx_closed = true;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
+            let Some((leaf_tag, pkts)) = found else {
                 break;
             };
             processed += pkts.len();
@@ -1483,40 +1483,79 @@ impl L3BypassManager {
     fn handle_inbound_batch(
         &mut self,
         leaf_tag: &str,
-        pkts: Vec<Vec<u8>>,
+        pkts: Vec<L3RxPacket>,
         tun_sink: TunSink,
         rx_bytes: &mut u64,
     ) {
         let Some(att) = self.attached.get_mut(leaf_tag) else {
+            awgm_proto::recycle_l3_rx_bufs(pkts.into_iter().map(|p| p.buf));
             return;
         };
         let now = Instant::now();
         let mut batch_bytes = 0u64;
         let mut last_synced: Option<(u8, FlowKey)> = None;
+        self.recycle_bufs.clear();
         for mut pkt in pkts {
-            if att.nat.translate_inbound(&mut pkt, now) {
+            if let Some(meta) = att.nat.translate_inbound_slice(pkt.as_mut_slice(), now) {
                 att.last_active = now;
-                Self::sync_inbound_pin_map_cached(
-                    &mut self.pinned_flows,
-                    leaf_tag,
-                    &pkt,
-                    now,
-                    &mut last_synced,
-                );
-                batch_bytes += pkt.len() as u64;
-                if !self.tx_coalescer.push(&pkt, &mut |framed| {
-                    let _ = tun_sink.write_framed(framed);
-                }) {
-                    let _ = tun_sink.write_plain(&pkt);
+                if meta.has_flow {
+                    Self::sync_inbound_pin_from_meta(
+                        &mut self.pinned_flows,
+                        leaf_tag,
+                        meta,
+                        now,
+                        &mut last_synced,
+                    );
+                }
+                let slice = &pkt.as_slice()[..meta.trimmed_len];
+                batch_bytes += slice.len() as u64;
+                if !self.tx_coalescer.push_with_csum_verified(
+                    slice,
+                    pkt.tcp_csum_verified,
+                    &mut |framed| {
+                        let _ = tun_sink.write_framed(framed);
+                    },
+                ) {
+                    let _ = tun_sink.write_plain(slice);
                 }
             }
-            awgm_proto::recycle_l3_pkt_buf(pkt);
+            self.recycle_bufs.push(pkt.buf);
         }
         self.tx_coalescer.flush(|framed| {
             let _ = tun_sink.write_framed(framed);
         });
+        if !self.recycle_bufs.is_empty() {
+            awgm_proto::recycle_l3_rx_bufs(self.recycle_bufs.drain(..));
+        }
         if batch_bytes > 0 {
             *rx_bytes = rx_bytes.wrapping_add(batch_bytes);
+        }
+    }
+
+    #[inline]
+    fn sync_inbound_pin_from_meta(
+        pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
+        leaf_tag: &str,
+        meta: InboundNatMeta,
+        now: Instant,
+        last_synced: &mut Option<(u8, FlowKey)>,
+    ) {
+        let key = FlowKey {
+            src: SocketAddr::new(meta.client_ip, meta.client_port),
+            dst: SocketAddr::new(meta.remote_ip, meta.remote_port),
+        };
+        let tuple = (meta.proto, key);
+        if !meta.is_closing && *last_synced == Some(tuple) {
+            return;
+        }
+        *last_synced = Some(tuple);
+        if let Some(pinned) = pinned_flows.get_mut(&tuple)
+            && pinned.leaf_tag.as_ref() == leaf_tag
+        {
+            pinned.last_active = now;
+            if meta.proto == 6 && meta.is_closing {
+                pinned.closing = true;
+            }
         }
     }
 
@@ -1526,11 +1565,7 @@ impl L3BypassManager {
         Self::sync_inbound_pin_map_cached(&mut self.pinned_flows, leaf_tag, pkt, now, &mut cache);
     }
 
-    /// Keeps `pinned_flows` synchronized with inbound translated TCP/UDP packets:
-    /// refreshes `last_active` (preventing UDP split-brain on >60s inbound-active streams)
-    /// and marks TCP `closing = true` on remote FIN/RST so stale pins expire in 15s.
-    /// Deduplicates repeated non-closing packets of the same 5-tuple within a single batch
-    /// to avoid redundant `HashMap` lookups on bulk downloads.
+    #[cfg(test)]
     fn sync_inbound_pin_map_cached(
         pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
         leaf_tag: &str,
@@ -1614,11 +1649,11 @@ impl L3BypassManager {
             };
             now.saturating_duration_since(f.last_active) < ttl
         });
-        // Detach idle/closed L3Attachments so their PumpAbortGuard drops `ch.rx` and frees L3Hub slots.
+        // Detach idle/closed L3Attachments so dropping `att.rx` immediately frees L3Hub slots.
         let mut closed_tags: Vec<Arc<str>> = Vec::new();
         let pinned_flows = &self.pinned_flows;
         self.attached.retain(|tag, att| {
-            if att.tx.is_closed() {
+            if att.tx.is_closed() || att.rx_closed {
                 closed_tags.push(Arc::clone(tag));
                 return false;
             }
@@ -1639,6 +1674,45 @@ impl L3BypassManager {
         self.failed_until.retain(|_, &mut until| now < until);
         self.open_tasks.retain(|h| !h.is_finished());
     }
+}
+
+/// Directly polls attached `L3Channel::rx` receivers without spawning intermediate pump tasks.
+/// Split out as a free function so `run_tun_loop`'s `tokio::select!` can borrow `ready_rx` and
+/// `attached`/`rx_poll_cursor` disjointly. Cancel-safe.
+#[cfg(target_os = "linux")]
+async fn poll_l3_inbound(
+    attached: &mut HashMap<Arc<str>, L3Attachment>,
+    rx_poll_cursor: &mut usize,
+) -> (Arc<str>, Vec<L3RxPacket>) {
+    std::future::poll_fn(|cx| {
+        let n = attached.len();
+        if n == 0 {
+            return Poll::Pending;
+        }
+        let start = if n > 1 { *rx_poll_cursor % n } else { 0 };
+        for pass in 0..2 {
+            for (idx, (tag, att)) in attached.iter_mut().enumerate() {
+                if (pass == 0 && idx < start) || (pass == 1 && idx >= start) {
+                    continue;
+                }
+                if att.rx_closed {
+                    continue;
+                }
+                match att.rx.poll_recv(cx) {
+                    Poll::Ready(Some(batch)) => {
+                        *rx_poll_cursor = rx_poll_cursor.wrapping_add(1);
+                        return Poll::Ready((Arc::clone(tag), batch));
+                    }
+                    Poll::Ready(None) => {
+                        att.rx_closed = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
@@ -3707,6 +3781,17 @@ impl TunTxCoalescer {
     /// Attempts to coalesce `pkt`. Returns `true` if `pkt` was consumed (or emitted via `emit`),
     /// or `false` if the coalescer is empty and the caller should emit `pkt` directly zero-copy.
     fn push(&mut self, pkt: &[u8], emit: &mut impl FnMut(&[u8])) -> bool {
+        self.push_with_csum_verified(pkt, false, emit)
+    }
+
+    /// Same as `push`, but allows callers that already verified IP+TCP checksums on a parallel
+    /// worker (e.g. WireGuard/AWG crypto pool) to skip redundant checksum recomputation.
+    fn push_with_csum_verified(
+        &mut self,
+        pkt: &[u8],
+        csum_verified: bool,
+        emit: &mut impl FnMut(&[u8]),
+    ) -> bool {
         if !self.enabled {
             return false;
         }
@@ -3719,7 +3804,7 @@ impl TunTxCoalescer {
         // For untrusted remote wire segments (L3 bypass, `needs_csum_single == false`), verify
         // IPv4/TCP checksums BEFORE coalescing so corrupted packets are never laundered into
         // valid-checksum GSO super-packets.
-        if !self.needs_csum_single && !verify_l3_tcp_checksums(pkt, &info) {
+        if !self.needs_csum_single && !csum_verified && !verify_l3_tcp_checksums(pkt, &info) {
             if self.active {
                 self.flush(emit);
             }
@@ -4524,7 +4609,7 @@ mod tests {
         mgr.pinned_flows.get_mut(&(6, key)).unwrap().leaf_tag = Arc::from("wg1");
 
         let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(8);
-        let (_tx_in, rx_in) = mpsc::channel::<Vec<u8>>(8);
+        let (_tx_in, rx_in) = mpsc::channel::<Vec<L3RxPacket>>(8);
         let info = awgm_proto::L3TunnelInfo {
             local_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
             local_v6: None,
@@ -4581,7 +4666,7 @@ mod tests {
         // 3. handle_open_result receiving an already-closed tx enters cooldown immediately
         let (dead_tx, dead_rx) = mpsc::channel::<Vec<u8>>(1);
         drop(dead_rx);
-        let (_in2, rx_in2) = mpsc::channel::<Vec<u8>>(1);
+        let (_in2, rx_in2) = mpsc::channel::<Vec<L3RxPacket>>(1);
         mgr.handle_open_result(
             Arc::from("wg2"),
             Ok(L3Channel {
@@ -6064,6 +6149,19 @@ mod tests {
         let mut bad_ip = s1.clone();
         bad_ip[10] ^= 0xff; // corrupt IPv4 header checksum
         assert!(!l3_coal.push(&bad_ip, &mut |f| l3_out.push(f.to_vec())));
+
+        // Pre-verified L3 segments (`csum_verified = true` from parallel WG/AWG worker) coalesce
+        // into the same GSO super-packet without recomputing checksums in the TUN loop.
+        assert!(awgm_proto::verify_l3_tcp_checksum(&s1));
+        assert!(awgm_proto::verify_l3_tcp_checksum(&s2));
+        assert!(!awgm_proto::verify_l3_tcp_checksum(&bad_tcp));
+        assert!(!awgm_proto::verify_l3_tcp_checksum(&bad_ip));
+        let mut verified_out: Vec<Vec<u8>> = Vec::new();
+        assert!(l3_coal.push_with_csum_verified(&s1, true, &mut |f| verified_out.push(f.to_vec())));
+        assert!(l3_coal.push_with_csum_verified(&s2, true, &mut |f| verified_out.push(f.to_vec())));
+        l3_coal.flush(|f| verified_out.push(f.to_vec()));
+        assert_eq!(verified_out.len(), 1);
+        assert_eq!(verified_out[0].len(), VIRTIO_NET_HDR_LEN + 40 + 2000);
 
         // Non-DF IPv4 packets require contiguous IP IDs (+1 per segment) to coalesce
         let mut df0_a = s1.clone();

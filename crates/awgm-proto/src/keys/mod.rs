@@ -356,6 +356,19 @@ impl Doc {
         }
     }
 
+    fn drop_empty_actions(&mut self) {
+        if let Doc::Arr(a) = self {
+            for rule in a {
+                if let Doc::Obj(kv) = rule {
+                    kv.retain(|(k, v)| {
+                        !(k == "action"
+                            && matches!(v, Doc::Scalar(Value::String(s)) if s.is_empty()))
+                    });
+                }
+            }
+        }
+    }
+
     fn strip_elements(&mut self) {
         if let Doc::Arr(a) = self {
             a.iter_mut().for_each(Doc::strip);
@@ -366,12 +379,22 @@ impl Doc {
         let Doc::Obj(kv) = self else { return };
         for (k, v) in kv.iter_mut() {
             match k.as_str() {
-                "dns" => v.strip(),
+                "dns" => {
+                    v.strip();
+                    if let Doc::Obj(dns) = v {
+                        dns.iter_mut()
+                            .filter(|(dk, _)| dk == "rules")
+                            .for_each(|(_, dv)| dv.drop_empty_actions());
+                    }
+                }
                 "route" => {
                     if let Doc::Obj(route) = v {
                         for (rk, rv) in route.iter_mut() {
                             if rk == "rules" || rk == "rule_set" {
                                 rv.strip_elements();
+                            }
+                            if rk == "rules" {
+                                rv.drop_empty_actions();
                             }
                         }
                     }
@@ -488,7 +511,52 @@ pub fn mark_unmodelled_rules(root: &mut Value) -> Vec<String> {
     out
 }
 
+fn unknown_action(raw: &serde_json::Value) -> Option<String> {
+    const DNS: &[&str] = &[
+        "",
+        "route",
+        "evaluate",
+        "respond",
+        "route-options",
+        "reject",
+        "predefined",
+    ];
+    const ROUTE: &[&str] = &[
+        "",
+        "route",
+        "route-options",
+        "bypass",
+        "reject",
+        "hijack-dns",
+        "sniff",
+        "resolve",
+    ];
+    for (section, allowed, what) in [
+        ("dns", DNS, "DNS rule action"),
+        ("route", ROUTE, "rule action"),
+    ] {
+        let Some(rules) = raw
+            .pointer(&format!("/{section}/rules"))
+            .and_then(|r| r.as_array())
+        else {
+            continue;
+        };
+        for (i, rule) in rules.iter().enumerate() {
+            if let Some(action) = rule.get("action").and_then(|a| a.as_str())
+                && !allowed.contains(&action)
+            {
+                return Some(format!("{section}.rules[{i}]: unknown {what}: {action}"));
+            }
+        }
+    }
+    None
+}
+
 pub fn unknown_key(raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(e) = unknown_action(&value) {
+        return Some(e);
+    }
     let mut doc: Doc = serde_json::from_str(raw).ok()?;
     doc.prune();
     check(&table::N0, &doc, "", false).map(|(p, k)| format!("{p}: json: unknown field \"{k}\""))
@@ -546,6 +614,53 @@ mod tests {
 
     fn accepts(raw: &str) {
         assert_eq!(unknown_key(raw), None, "{raw}");
+    }
+
+    #[test]
+    fn unknown_rule_actions_are_named_like_sing_box() {
+        rejects(
+            r#"{"route":{"rules":[{"action":"route"},{"action":"bogus"}]}}"#,
+            "route.rules[1]: unknown rule action: bogus",
+        );
+        rejects(
+            r#"{"route":{"rules":[{"action":"Reject"}]}}"#,
+            "route.rules[0]: unknown rule action: Reject",
+        );
+        rejects(
+            r#"{"dns":{"rules":[{"action":"sniff"}]},"route":{"rules":[{"action":"x"}]}}"#,
+            "dns.rules[0]: unknown DNS rule action: sniff",
+        );
+        for ok in [
+            "",
+            "route",
+            "route-options",
+            "bypass",
+            "reject",
+            "hijack-dns",
+            "sniff",
+            "resolve",
+        ] {
+            assert_eq!(
+                unknown_key(&format!(r#"{{"route":{{"rules":[{{"action":"{ok}"}}]}}}}"#)),
+                None,
+                "{ok}"
+            );
+        }
+        for ok in [
+            "",
+            "route",
+            "evaluate",
+            "respond",
+            "route-options",
+            "reject",
+            "predefined",
+        ] {
+            assert_eq!(
+                unknown_key(&format!(r#"{{"dns":{{"rules":[{{"action":"{ok}"}}]}}}}"#)),
+                None,
+                "{ok}"
+            );
+        }
     }
 
     #[test]

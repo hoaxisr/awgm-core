@@ -296,8 +296,10 @@ impl CompiledRule {
                 bail!("logical route rule must contain at least one sub-rule");
             }
             let mut sub_rules = Vec::with_capacity(r.rules.len());
-            for sub in &r.rules {
-                if let Some(compiled) = Self::compile(sub, default_outbound, depth + 1)? {
+            for (j, sub) in r.rules.iter().enumerate() {
+                if let Some(compiled) = Self::compile(sub, default_outbound, depth + 1)
+                    .with_context(|| format!("sub rule[{j}]"))?
+                {
                     sub_rules.push(compiled);
                 }
             }
@@ -308,6 +310,11 @@ impl CompiledRule {
         } else {
             if !r.rules.is_empty() || r.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
                 bail!("route rule sets 'rules' or 'mode' without type='logical'");
+            }
+            for (name, items) in [("domain", &r.domain), ("domain_suffix", &r.domain_suffix)] {
+                if items.0.iter().any(String::is_empty) {
+                    bail!("{name}: empty item is not allowed");
+                }
             }
             let mut domains = HashSet::new();
             for d in &r.domain.0 {
@@ -655,7 +662,7 @@ impl Router {
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
         for (i, r) in route_cfg.rules.iter().enumerate() {
             if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)
-                .with_context(|| format!("parse rule[{i}]"))?
+                .with_context(|| format!("initialize router: parse rule[{i}]"))?
             {
                 rules.push(compiled);
             }
@@ -871,6 +878,45 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_domain_items_fail_like_sing_box() {
+        let err = |rules: serde_json::Value| {
+            let cfg = Config::from_json_str(
+                &serde_json::json!({
+                    "outbounds": [{"type": "direct", "tag": "d"}],
+                    "route": {"rules": rules}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Router::from_config(&cfg, None)
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        assert_eq!(
+            err(serde_json::json!([{"domain": ["x"], "outbound": "d"}, {"domain": [""], "outbound": "d"}])).as_deref(),
+            Some("initialize router: parse rule[1]: domain: empty item is not allowed")
+        );
+        assert_eq!(
+            err(serde_json::json!([{"domain_suffix": ["a", ""], "outbound": "d"}])).as_deref(),
+            Some("initialize router: parse rule[0]: domain_suffix: empty item is not allowed")
+        );
+        assert_eq!(
+            err(
+                serde_json::json!([{"type": "logical", "mode": "and", "outbound": "d",
+                "rules": [{"domain": ["a"]}, {"domain": [""]}]}])
+            )
+            .as_deref(),
+            Some(
+                "initialize router: parse rule[0]: sub rule[1]: domain: empty item is not allowed"
+            )
+        );
+        assert_eq!(
+            err(serde_json::json!([{"domain_keyword": [""], "outbound": "d"}])),
+            None
+        );
+    }
     use awgm_proto::config::FakeIpConfig;
 
     #[test]

@@ -538,7 +538,7 @@ struct TcpClientFlow {
     pending_up: Vec<u8>,
     up_eof: bool,
     connected_ever: bool,
-    orphaned_fin_wait2_since: Option<Instant>,
+    orphaned: Option<(Instant, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,24 +757,36 @@ async fn run_ip_stack_loop(
                     sock.close();
                 }
 
-                // RFC 1122 §4.2.2.13 + bounded FIN_WAIT_2 timeout (Linux tcp_fin_timeout):
-                // once the application has both gracefully closed writes (FIN ACKed -> FinWait2)
-                // and dropped its reader (`to_app` is None), abort immediately on unread peer data
-                // or once `fin_wait2_timeout` elapses while the peer stays silently open, so
-                // 256 KiB buffers / ports cannot be pinned indefinitely.
-                if flow.to_app.is_none() && flow.up_eof && sock.state() == TcpState::FinWait2 {
-                    if sock.can_recv() {
+                let state = sock.state();
+                if flow.to_app.is_none()
+                    && (flow.up_eof || app_tx_gone)
+                    && matches!(
+                        state,
+                        TcpState::Established
+                            | TcpState::CloseWait
+                            | TcpState::FinWait1
+                            | TcpState::FinWait2
+                            | TcpState::Closing
+                            | TcpState::LastAck
+                    )
+                {
+                    let queued = sock.send_queue() + flow.pending_up.len();
+                    if state == TcpState::FinWait2 && sock.can_recv() {
                         sock.abort();
-                    } else {
-                        let since = *flow
-                            .orphaned_fin_wait2_since
-                            .get_or_insert_with(Instant::now);
+                    } else if let Some((since, last)) = flow.orphaned
+                        && queued >= last
+                    {
                         if since.elapsed() >= fin_wait2_timeout {
+                            flow.pending_up.clear();
+                            flow.from_app = None;
+                            flow.up_eof = true;
                             sock.abort();
                         }
+                    } else {
+                        flow.orphaned = Some((Instant::now(), queued));
                     }
                 } else {
-                    flow.orphaned_fin_wait2_since = None;
+                    flow.orphaned = None;
                 }
             }
 
@@ -929,7 +941,7 @@ fn handle_stack_command(
                 pending_up: Vec::new(),
                 up_eof: false,
                 connected_ever: false,
-                orphaned_fin_wait2_since: None,
+                orphaned: None,
             });
         }
         StackCommand::BindUdp { tx, reply } => {
@@ -1968,6 +1980,115 @@ mod tests {
             rst_seen.load(Ordering::Relaxed),
             "peer must receive TCP RST after dropped FinWait2 socket aborts on unread data"
         );
+    }
+
+    async fn orphan_peer(
+        timeout: Duration,
+        read_every: Option<Duration>,
+    ) -> (Arc<VirtualIpStack>, tokio::task::JoinHandle<usize>) {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(64);
+        let stack = VirtualIpStack::spawn_inner(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 24, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+            timeout,
+        )
+        .unwrap();
+        let srv = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0x5566_7788;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 24, 0, 1), 32));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(10, 24, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 1024]),
+            );
+            sock.listen(9393).unwrap();
+            let h = sockets.add(sock);
+            let mut got = 0usize;
+            let mut next_read = Instant::now();
+            let end = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < end {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                if let Some(every) = read_every
+                    && Instant::now() >= next_read
+                {
+                    let mut tmp = [0u8; 512];
+                    got += s.recv_slice(&mut tmp).unwrap_or(0);
+                    next_read = Instant::now() + every;
+                }
+                if s.state() == tcp::State::CloseWait && !s.can_recv() {
+                    break;
+                }
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => { dev.rx_queue.push_back(pkt); }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            got
+        });
+        (stack, srv)
+    }
+
+    async fn orphan_upload(stack: &Arc<VirtualIpStack>, len: usize) {
+        let mut stream = stack
+            .dial_tcp(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 24, 0, 1)),
+                    9393,
+                )),
+                &DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        let data = vec![5u8; len];
+        let _ = tokio::time::timeout(Duration::from_millis(300), stream.write_all(&data)).await;
+        let _ = stream.shutdown().await;
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_upload_stuck_on_a_zero_window_is_reaped() {
+        for len in [160 * 1024, 1024 * 1024] {
+            let (stack, srv) = orphan_peer(Duration::from_millis(60), None).await;
+            orphan_upload(&stack, len).await;
+            let mut freed = false;
+            for _ in 0..200 {
+                if stack.active_tcp_flows() == 0 {
+                    freed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(freed, "{len}");
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_upload_that_still_drains_is_kept() {
+        let (stack, srv) =
+            orphan_peer(Duration::from_millis(60), Some(Duration::from_millis(5))).await;
+        orphan_upload(&stack, 32 * 1024).await;
+        assert_eq!(srv.await.unwrap(), 32 * 1024);
     }
 
     #[tokio::test]

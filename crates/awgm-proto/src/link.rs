@@ -909,9 +909,18 @@ fn parse_hysteria2_link(rest: &str) -> Result<ParsedLink> {
     };
     let sni = param(&u.params, "sni").map(str::to_string);
     let insecure = param_bool(&u.params, "insecure") || param_bool(&u.params, "allowinsecure");
-    let obfs = param(&u.params, "obfs").map(|t| ObfsConfig {
-        obfs_type: t.to_string(),
-        password: param(&u.params, "obfs-password").unwrap_or("").to_string(),
+    let obfs = param(&u.params, "obfs").map(|t| {
+        let size = |k: &str| {
+            t.eq_ignore_ascii_case("gecko")
+                .then(|| param(&u.params, k)?.parse::<i64>().ok().filter(|n| *n > 0))
+                .flatten()
+        };
+        ObfsConfig {
+            obfs_type: t.to_string(),
+            password: param(&u.params, "obfs-password").unwrap_or("").to_string(),
+            min_packet_size: size("obfs-min-packet-size"),
+            max_packet_size: size("obfs-max-packet-size"),
+        }
     });
     let up_mbps = param(&u.params, "upmbps").and_then(|v| v.parse::<u64>().ok());
     let down_mbps = param(&u.params, "downmbps").and_then(|v| v.parse::<u64>().ok());
@@ -2001,6 +2010,27 @@ mod tests {
 
     fn hy2(link: &str) -> OutboundConfig {
         parse_proxy_link(link, None).unwrap().remove(0).outbound
+    }
+
+    #[test]
+    fn hy2_link_carries_gecko_packet_sizes_only_for_gecko() {
+        let obfs = |q: &str| {
+            parse_proxy_link(&format!("hy2://pw@5.6.7.8:443?{q}"), None).unwrap()[0]
+                .outbound
+                .obfs
+                .clone()
+                .unwrap()
+        };
+        let g =
+            obfs("obfs=Gecko&obfs-password=x&obfs-min-packet-size=600&obfs-max-packet-size=900");
+        assert_eq!(
+            (g.obfs_type.as_str(), g.min_packet_size, g.max_packet_size),
+            ("Gecko", Some(600), Some(900))
+        );
+        let g = obfs("obfs=gecko&obfs-password=x&obfs-min-packet-size=0&obfs-max-packet-size=z");
+        assert_eq!((g.min_packet_size, g.max_packet_size), (None, None));
+        let s = obfs("obfs=salamander&obfs-password=x&obfs-min-packet-size=600");
+        assert_eq!(s.min_packet_size, None);
     }
 
     #[test]

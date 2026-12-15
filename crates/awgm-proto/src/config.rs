@@ -1225,6 +1225,10 @@ pub struct ObfsConfig {
     pub obfs_type: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_packet_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_packet_size: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

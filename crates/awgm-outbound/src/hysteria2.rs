@@ -38,7 +38,7 @@ pub struct Hysteria2Outbound {
     quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
     dynamic_ech: Option<(UtlsClientConfig, String)>,
     down_bps: u64,
-    salamander_psk: Option<Vec<u8>>,
+    obfs: Option<crate::hy2_socket::Obfs>,
     dial_opts: DialOptions,
     quic: Hy2Quic,
     send_bps: u64,
@@ -239,13 +239,11 @@ impl Hysteria2Outbound {
             }
             tls => build_outbound_quic_crypto(tls, &sni, &alpn, None, None)?,
         };
-        let salamander_psk = cfg.obfs.as_ref().and_then(|o| {
-            if o.obfs_type.eq_ignore_ascii_case("salamander") && !o.password.is_empty() {
-                Some(o.password.as_bytes().to_vec())
-            } else {
-                None
-            }
-        });
+        let obfs = cfg
+            .obfs
+            .as_ref()
+            .map(crate::hy2_socket::Obfs::from_config)
+            .transpose()?;
         let down_bps = cfg.down_mbps.unwrap_or(0) * 125_000;
         if let Some(p) = cfg.bbr_profile.as_deref().filter(|p| !p.is_empty())
             && !matches!(p, "standard" | "conservative" | "aggressive")
@@ -264,7 +262,7 @@ impl Hysteria2Outbound {
             quic_crypto,
             dynamic_ech,
             down_bps,
-            salamander_psk,
+            obfs,
             dial_opts,
             quic,
             send_bps,
@@ -357,11 +355,11 @@ impl Hysteria2Outbound {
                         Box::new(quinn_proto::RandomConnectionIdGenerator::new(0))
                     });
                 }
-                let endpoint = if hop.is_some() || self.salamander_psk.is_some() {
+                let endpoint = if hop.is_some() || self.obfs.is_some() {
                     let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
                         std_udp,
                         server_sa,
-                        self.salamander_psk.clone(),
+                        self.obfs.clone(),
                     )?);
                     if let Some((min, max)) = hop {
                         spawn_hop(
@@ -1350,6 +1348,23 @@ mod tests {
     #[test]
     fn hop_interval_limits_are_checked_at_dial_not_at_build() {
         assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "1s"})).is_ok());
+    }
+
+    #[test]
+    fn obfs_errors_fail_the_outbound() {
+        let with = |obfs: serde_json::Value| {
+            build(
+                serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443, "obfs": obfs}),
+            )
+        };
+        let err = with(serde_json::json!({"type": "salamander"}))
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "missing obfs password");
+        let ob =
+            with(serde_json::json!({"type": "gecko", "password": "x", "max_packet_size": 1000}))
+                .unwrap();
+        assert!(ob.obfs.is_some());
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub mod config;
 pub mod control;
 pub mod fp_server;
 pub mod guard;
+pub(crate) mod mux;
 pub mod reality_server;
 pub mod tg_mtproto;
 pub mod tg_web;

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,14 +29,23 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::acl::DestinationAcl;
 use crate::guard::{ClientLease, ClientSpec, ConnKind, ServerClientGuard, normalize_client_id};
+use crate::mux::{
+    MUX_ACC_MAX_BYTES, MUX_DOWN_CHAN_CAP, MUX_LOCAL_CTRL_CAP, MUX_MAX_DOWNLINK_QUEUED_BYTES,
+    MUX_MAX_SNIFF_BYTES, MUX_MAX_SUBS, MUX_MAX_UDP_SUBS, MUX_MAX_UPLINK_QUEUED_BYTES, MUX_NET_UDP,
+    MUX_OPT_ERROR, MUX_STATUS_END, MUX_STATUS_KEEP, MUX_STATUS_KEEPALIVE, MUX_STATUS_NEW,
+    MUX_SUB_CHAN_CAP, MUX_TCP_COALESCE_SIZE, MuxByteBudget, MuxDownFrame, MuxPolicyStore,
+    MuxSubHandle, MuxSubMsg, MuxTimeouts, RELAY_IDLE_ACTIVE, RELAY_IDLE_HALF_CLOSED,
+    RELAY_IDLE_UDP_GRACE, compact_mux_acc, encode_mux_end, extend_mux_acc_bounded,
+    run_mux_subsession, try_pop_mux_frame_at, wait_any_tx_ready, wait_relay_idle_with_timeouts,
+};
 use crate::util::{
     IdleTracker, SecretKey32, TargetResolveOptions, cancel_or_timeout, link_cancellation,
     wait_idle_expired,
 };
 use crate::vless::{
-    VLESS_ADDR_DOMAIN, VLESS_ADDR_IPV4, VLESS_ADDR_IPV6, VLESS_CMD_MUX, VLESS_CMD_TCP,
-    VLESS_CMD_UDP, VlessClientSpec, VlessParseError, dial_tcp_targets, dial_udp_targets,
-    parse_vless_header_ex, resolve_and_check_targets_with_options,
+    VLESS_CMD_MUX, VLESS_CMD_TCP, VLESS_CMD_UDP, VlessClientSpec, VlessParseError,
+    dial_tcp_targets, dial_udp_targets, parse_vless_header_ex,
+    resolve_and_check_targets_with_options,
 };
 
 const GROUP_X25519: u16 = 0x001d;
@@ -83,33 +92,16 @@ const FALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
-const MUX_STATUS_NEW: u8 = 0x01;
-const MUX_STATUS_KEEP: u8 = 0x02;
-const MUX_STATUS_END: u8 = 0x03;
-const MUX_STATUS_KEEPALIVE: u8 = 0x04;
-const MUX_OPT_DATA: u8 = 0x01;
-const MUX_OPT_ERROR: u8 = 0x02;
-const MUX_NET_TCP: u8 = 0x01;
-const MUX_NET_UDP: u8 = 0x02;
-const MUX_MAX_SUBS: usize = 32;
-#[cfg(target_pointer_width = "32")]
-const MUX_MAX_UDP_SUBS: usize = 8;
-#[cfg(not(target_pointer_width = "32"))]
-const MUX_MAX_UDP_SUBS: usize = 16;
-#[cfg(target_pointer_width = "32")]
-const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 512 * 1024;
-#[cfg(not(target_pointer_width = "32"))]
-const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 1024 * 1024;
-#[cfg(target_pointer_width = "32")]
-const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 512 * 1024;
-#[cfg(not(target_pointer_width = "32"))]
-const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 1024 * 1024;
-const MUX_SUB_CHAN_CAP: usize = 16;
-const MUX_DOWN_CHAN_CAP: usize = 32;
-const MUX_LOCAL_CTRL_CAP: usize = 128;
-const MUX_MAX_SNIFF_BYTES: usize = 4096;
-const MUX_META_MAX: usize = 1024;
-const MUX_DOWN_BUF: usize = 8192;
+const REALITY_MUX_TIMEOUTS: MuxTimeouts = MuxTimeouts {
+    dial: UPSTREAM_DIAL_TIMEOUT,
+    write: RELAY_WRITE_TIMEOUT,
+    close: CLOSE_NOTIFY_TIMEOUT,
+    tcp_idle: TCP_RELAY_IDLE_TIMEOUT,
+    half_close_idle: HALF_CLOSE_IDLE_TIMEOUT,
+    udp_idle: UDP_IDLE_TIMEOUT,
+    udp_half_close_grace: UDP_HALF_CLOSE_GRACE,
+};
+
 const MAX_UDP_ACC_BYTES: usize = 128 * 1024;
 const MAX_CONSECUTIVE_EMPTY_UDP_FRAMES: usize = 16;
 
@@ -2309,6 +2301,7 @@ pub struct PreparedRealityReload {
 /// Native VLESS + REALITY server backed by `ServerClientGuard` and `awgm_proto::Outbound`.
 pub struct RealityVlessServer {
     config: RwLock<RealityServerConfig>,
+    mux_policy: Arc<MuxPolicyStore>,
     reload_mu: Mutex<()>,
     replay_cache: Mutex<RealityReplayCache>,
     guard: Arc<ServerClientGuard>,
@@ -2347,9 +2340,16 @@ impl RealityVlessServer {
         let cfg = config.normalized()?;
         let max_conns = cfg.max_concurrent_conns;
         let specs = client_specs(&cfg.clients);
+        let mux_policy = Arc::new(MuxPolicyStore::new(
+            cfg.acl,
+            cfg.skip_dns_acl,
+            cfg.resolve_opts.clone(),
+            cfg.reject_udp_443,
+        ));
         guard.sync_clients(&specs);
         Ok(Arc::new(Self {
             config: RwLock::new(cfg),
+            mux_policy,
             reload_mu: Mutex::new(()),
             replay_cache: Mutex::new(RealityReplayCache::new()),
             guard,
@@ -2390,6 +2390,12 @@ impl RealityVlessServer {
                 .map(|c| normalize_client_id(&c.canonical_id()))
                 .filter(|id| !new_ids.contains_key(id))
                 .collect();
+            self.mux_policy.update(
+                cfg.acl,
+                cfg.skip_dns_acl,
+                cfg.resolve_opts.clone(),
+                cfg.reject_udp_443,
+            );
             *w = cfg;
             old_removed
         };
@@ -3191,8 +3197,6 @@ impl RealityVlessServer {
         lease: &ClientLease,
         stop: CancellationToken,
     ) -> Result<()> {
-        const MUX_TCP_COALESCE_SIZE: usize = 16 * 1024;
-
         let mut vision_rx =
             use_vision.then(|| VisionState::new_with_direct(client_uuid_bytes, false));
         let mut vision_tx =
@@ -3205,7 +3209,7 @@ impl RealityVlessServer {
                 tls.send_close_notify(&stop).await;
                 return Ok(());
             }
-            if unwrapped.len() > 256 * 1024 {
+            if unwrapped.len() > MUX_ACC_MAX_BYTES {
                 tls.send_close_notify(&stop).await;
                 return Ok(());
             }
@@ -3234,6 +3238,7 @@ impl RealityVlessServer {
             let uplink_budget = Arc::clone(&uplink_budget);
             let downlink_budget = Arc::clone(&downlink_budget);
             async move {
+                let mut acc_off: usize = 0;
                 let mut local_ctrl: VecDeque<Vec<u8>> = VecDeque::new();
                 let mut subs: HashMap<u16, MuxSubHandle> = HashMap::new();
                 let mut uplink_eof = false;
@@ -3332,8 +3337,8 @@ impl RealityVlessServer {
                             }
                         };
 
-                    while !blocked && let Some(res) = try_pop_mux_frame(&mut acc) {
-                        let Ok(frame) = res else {
+                    while !blocked && let Some(res) = try_pop_mux_frame_at(&acc, &mut acc_off) {
+                        let Ok(mut frame) = res else {
                             parse_err = true;
                             break;
                         };
@@ -3367,20 +3372,13 @@ impl RealityVlessServer {
                                         alive
                                     });
                                 }
-                                let (acl, skip_dns_acl, sub_resolve_opts, reject_udp_443) = {
-                                    let r = self.config.read().unwrap_or_else(|e| e.into_inner());
-                                    (
-                                        r.acl,
-                                        r.skip_dns_acl,
-                                        r.resolve_opts.clone(),
-                                        r.reject_udp_443,
-                                    )
-                                };
                                 let udp_count = subs.values().filter(|s| s.is_udp).count();
                                 if subs.contains_key(&frame.sub_id)
                                     || subs.len() >= MUX_MAX_SUBS
                                     || (is_udp && udp_count >= MUX_MAX_UDP_SUBS)
-                                    || (is_udp && reject_udp_443 && target.port() == 443)
+                                    || (is_udp
+                                        && target.port() == 443
+                                        && self.mux_policy.reject_udp_443())
                                 {
                                     local_ctrl.push_back(encode_mux_end(frame.sub_id, true));
                                     if local_ctrl.len() >= MUX_LOCAL_CTRL_CAP {
@@ -3390,7 +3388,7 @@ impl RealityVlessServer {
                                     continue;
                                 }
                                 let initial_udp_msg = if is_udp {
-                                    if let Some(data) = frame.data.as_ref()
+                                    if let Some(data) = frame.data.take()
                                         && !data.is_empty()
                                     {
                                         let Some(permit) = uplink_budget.try_acquire(data.len())
@@ -3403,7 +3401,7 @@ impl RealityVlessServer {
                                             }
                                             continue;
                                         };
-                                        Some((data.clone(), permit))
+                                        Some((data, permit))
                                     } else {
                                         None
                                     }
@@ -3416,6 +3414,7 @@ impl RealityVlessServer {
                                 let (sub_tx, sub_rx) = mpsc::channel::<MuxSubMsg>(MUX_SUB_CHAN_CAP);
                                 let sub_cancel = cancel.child_token();
                                 let outbound = Arc::clone(&self.outbound);
+                                let sub_policy_store = Arc::clone(&self.mux_policy);
                                 let dtx = down_tx.clone();
                                 let dbudget = Arc::clone(&downlink_budget);
                                 let sid = frame.sub_id;
@@ -3453,14 +3452,12 @@ impl RealityVlessServer {
                                         is_udp,
                                         target,
                                         initial_sniff_data,
-                                        acl,
-                                        skip_dns_acl,
-                                        sub_resolve_opts,
-                                        reject_udp_443,
+                                        sub_policy_store,
                                         outbound,
                                         sub_rx,
                                         dtx,
                                         dbudget,
+                                        REALITY_MUX_TIMEOUTS,
                                         sub_stop,
                                     )
                                     .await;
@@ -3486,16 +3483,13 @@ impl RealityVlessServer {
                                         && let Some(ref tx) = sub.tx
                                     {
                                         if sub.is_udp {
-                                            let reject_udp_443 = self
-                                                .config
-                                                .read()
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .reject_udp_443;
                                             let target_override = if frame.has_meta_target {
                                                 match frame.target {
                                                     Some((MUX_NET_UDP, dst))
-                                                        if !(reject_udp_443
-                                                            && dst.port() == 443) =>
+                                                        if dst.port() != 443
+                                                            || !self
+                                                                .mux_policy
+                                                                .reject_udp_443() =>
                                                     {
                                                         Some(dst)
                                                     }
@@ -3609,6 +3603,7 @@ impl RealityVlessServer {
                             }
                         }
                     }
+                    compact_mux_acc(&mut acc, &mut acc_off);
 
                     // Flush coalesced TCP uplink chunks into sub-session channels under `uplink_budget`.
                     // If a sub-session channel or shared uplink budget is full, park the remaining
@@ -3738,17 +3733,13 @@ impl RealityVlessServer {
                                     cancel.cancel();
                                     break;
                                 }
-                                if acc.len().saturating_add(unwrapped.len()) > 256 * 1024 {
+                                if !extend_mux_acc_bounded(&mut acc, &mut acc_off, &unwrapped) {
                                     cancel.cancel();
                                     break;
                                 }
-                                acc.extend_from_slice(&unwrapped);
-                            } else {
-                                if acc.len().saturating_add(chunk.len()) > 256 * 1024 {
-                                    cancel.cancel();
-                                    break;
-                                }
-                                acc.extend_from_slice(&chunk);
+                            } else if !extend_mux_acc_bounded(&mut acc, &mut acc_off, &chunk) {
+                                cancel.cancel();
+                                break;
                             }
                             idle.touch();
                         }
@@ -3895,179 +3886,13 @@ impl RealityVlessServer {
     }
 }
 
-const RELAY_IDLE_ACTIVE: u8 = 0;
-const RELAY_IDLE_HALF_CLOSED: u8 = 1;
-const RELAY_IDLE_UDP_GRACE: u8 = 2;
-
-fn relay_idle_limit(mode: u8) -> Duration {
-    match mode {
-        RELAY_IDLE_HALF_CLOSED => HALF_CLOSE_IDLE_TIMEOUT,
-        RELAY_IDLE_UDP_GRACE => UDP_HALF_CLOSE_GRACE,
-        _ => TCP_RELAY_IDLE_TIMEOUT,
-    }
-}
-
 async fn wait_relay_idle(
     idle: &IdleTracker,
     mode: &AtomicU8,
     notify: &Notify,
     cancel: &CancellationToken,
 ) {
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let limit = relay_idle_limit(mode.load(Ordering::Acquire));
-        let Some(rem) = idle.remaining(limit) else {
-            return;
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = &mut notified => continue,
-            _ = tokio::time::sleep(rem) => {
-                let limit_now = relay_idle_limit(mode.load(Ordering::Acquire));
-                if idle.remaining(limit_now).is_none() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Shared per-Mux-connection byte budget with RAII permits (`MuxBudgetPermit`) that automatically
-/// release queued bytes on consumption, channel rejection, or sub-session task abort.
-struct MuxByteBudget {
-    used: AtomicUsize,
-    limit: usize,
-    notify: Notify,
-}
-
-struct MuxBudgetPermit {
-    budget: Arc<MuxByteBudget>,
-    bytes: usize,
-}
-
-impl Drop for MuxBudgetPermit {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.budget.notify.notify_waiters();
-        }
-    }
-}
-
-impl MuxByteBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            used: AtomicUsize::new(0),
-            limit,
-            notify: Notify::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn used_bytes(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Option<MuxBudgetPermit> {
-        if bytes == 0 {
-            return Some(MuxBudgetPermit {
-                budget: Arc::clone(self),
-                bytes: 0,
-            });
-        }
-        let mut cur = self.used.load(Ordering::Acquire);
-        loop {
-            let next = cur.checked_add(bytes)?;
-            if next > self.limit {
-                return None;
-            }
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    return Some(MuxBudgetPermit {
-                        budget: Arc::clone(self),
-                        bytes,
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    async fn acquire_until(
-        self: &Arc<Self>,
-        bytes: usize,
-        deadline: TokioInstant,
-        stop: &CancellationToken,
-    ) -> Option<MuxBudgetPermit> {
-        if bytes > self.limit {
-            return None;
-        }
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.try_acquire(bytes) {
-                return Some(permit);
-            }
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return None,
-                r = timeout_at(deadline, &mut notified) => {
-                    if r.is_err() {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-
-    async fn wait_for_space(self: &Arc<Self>, bytes: usize, stop: &CancellationToken) {
-        if bytes > self.limit {
-            stop.cancelled().await;
-            return;
-        }
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.used.load(Ordering::Acquire).saturating_add(bytes) <= self.limit {
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return,
-                _ = &mut notified => {}
-            }
-        }
-    }
-}
-
-struct MuxDownFrame {
-    data: Vec<u8>,
-    _permit: Option<MuxBudgetPermit>,
-}
-
-async fn wait_any_tx_ready(txs: &[mpsc::Sender<MuxSubMsg>]) {
-    if txs.is_empty() {
-        std::future::pending::<()>().await;
-        return;
-    }
-    let mut futs: Vec<_> = txs.iter().map(|tx| Box::pin(tx.reserve())).collect();
-    std::future::poll_fn(|cx| {
-        for fut in &mut futs {
-            if std::future::Future::poll(fut.as_mut(), cx).is_ready() {
-                return std::task::Poll::Ready(());
-            }
-        }
-        std::task::Poll::Pending
-    })
-    .await;
+    wait_relay_idle_with_timeouts(idle, mode, notify, REALITY_MUX_TIMEOUTS, cancel).await;
 }
 
 async fn write_mux_down_frame(
@@ -4098,631 +3923,6 @@ async fn write_mux_down_frame(
     )
 }
 
-struct MuxSubMsg {
-    data: Vec<u8>,
-    target_override: Option<TargetAddr>,
-    _permit: MuxBudgetPermit,
-}
-
-struct MuxSubHandle {
-    tx: Option<mpsc::Sender<MuxSubMsg>>,
-    cancel: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
-    is_udp: bool,
-    half_closed: bool,
-}
-
-struct MuxFrame {
-    sub_id: u16,
-    status: u8,
-    option: u8,
-    has_meta_target: bool,
-    target: Option<(u8, TargetAddr)>,
-    data: Option<Vec<u8>>,
-}
-
-fn try_pop_mux_frame(acc: &mut Vec<u8>) -> Option<Result<MuxFrame, ()>> {
-    if acc.len() < 2 {
-        return None;
-    }
-    let meta_len = u16::from_be_bytes([acc[0], acc[1]]) as usize;
-    if !(4..=MUX_META_MAX).contains(&meta_len) {
-        return Some(Err(()));
-    }
-    if acc.len() < 2 + meta_len {
-        return None;
-    }
-    let sub_id = u16::from_be_bytes([acc[2], acc[3]]);
-    let status = acc[4];
-    let option = acc[5];
-    let has_data = (option & MUX_OPT_DATA) != 0;
-
-    let mut total_len = 2 + meta_len;
-    let data_len = if has_data {
-        if acc.len() < total_len + 2 {
-            return None;
-        }
-        let dlen = u16::from_be_bytes([acc[total_len], acc[total_len + 1]]) as usize;
-        if acc.len() < total_len + 2 + dlen {
-            return None;
-        }
-        total_len += 2 + dlen;
-        Some(dlen)
-    } else {
-        None
-    };
-
-    let has_meta_target = meta_len > 4;
-    let target = if (status == MUX_STATUS_NEW || status == MUX_STATUS_KEEP) && has_meta_target {
-        parse_mux_target(&acc[6..2 + meta_len])
-    } else {
-        None
-    };
-
-    let data = data_len.map(|dlen| {
-        let start = 2 + meta_len + 2;
-        acc[start..start + dlen].to_vec()
-    });
-    acc.drain(..total_len);
-    Some(Ok(MuxFrame {
-        sub_id,
-        status,
-        option,
-        has_meta_target,
-        target,
-        data,
-    }))
-}
-
-fn parse_mux_target(meta: &[u8]) -> Option<(u8, TargetAddr)> {
-    if meta.len() < 4 {
-        return None;
-    }
-    let net = meta[0];
-    if net != MUX_NET_TCP && net != MUX_NET_UDP {
-        return None;
-    }
-    let port = u16::from_be_bytes([meta[1], meta[2]]);
-    if port == 0 {
-        return None;
-    }
-    let atyp = meta[3];
-    let pos = 4;
-    let target = match atyp {
-        VLESS_ADDR_IPV4 => {
-            if meta.len() < pos + 4 {
-                return None;
-            }
-            let ip = Ipv4Addr::new(meta[pos], meta[pos + 1], meta[pos + 2], meta[pos + 3]);
-            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port))
-        }
-        VLESS_ADDR_DOMAIN => {
-            if meta.len() < pos + 1 {
-                return None;
-            }
-            let dlen = meta[pos] as usize;
-            if dlen == 0 || meta.len() < pos + 1 + dlen {
-                return None;
-            }
-            let host = std::str::from_utf8(&meta[pos + 1..pos + 1 + dlen]).ok()?;
-            if host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-                return None;
-            }
-            TargetAddr::from_host_port(host, port)
-        }
-        VLESS_ADDR_IPV6 => {
-            if meta.len() < pos + 16 {
-                return None;
-            }
-            let mut oct = [0u8; 16];
-            oct.copy_from_slice(&meta[pos..pos + 16]);
-            TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(oct)), port))
-        }
-        _ => return None,
-    };
-    // Optional trailing 8-byte XUDP GlobalID is intentionally accepted and ignored.
-    Some((net, target))
-}
-
-fn encode_mux_end(sub_id: u16, is_error: bool) -> Vec<u8> {
-    vec![
-        0x00,
-        0x04,
-        (sub_id >> 8) as u8,
-        (sub_id & 0xff) as u8,
-        MUX_STATUS_END,
-        if is_error { MUX_OPT_ERROR } else { 0x00 },
-    ]
-}
-
-fn encode_mux_keep_tcp(sub_id: u16, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + data.len());
-    out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&sub_id.to_be_bytes());
-    out.push(MUX_STATUS_KEEP);
-    out.push(MUX_OPT_DATA);
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-fn encode_mux_keep_udp(sub_id: u16, target: &TargetAddr, data: &[u8]) -> Vec<u8> {
-    let mut addr_meta = Vec::with_capacity(32);
-    addr_meta.push(MUX_NET_UDP);
-    addr_meta.extend_from_slice(&target.port().to_be_bytes());
-    match target {
-        TargetAddr::Ip(SocketAddr::V4(v4)) => {
-            addr_meta.push(VLESS_ADDR_IPV4);
-            addr_meta.extend_from_slice(&v4.ip().octets());
-        }
-        TargetAddr::Ip(SocketAddr::V6(v6)) => {
-            addr_meta.push(VLESS_ADDR_IPV6);
-            addr_meta.extend_from_slice(&v6.ip().octets());
-        }
-        TargetAddr::Domain(host, _) => {
-            addr_meta.push(VLESS_ADDR_DOMAIN);
-            let b = host.as_bytes();
-            let n = b.len().min(255);
-            addr_meta.push(n as u8);
-            addr_meta.extend_from_slice(&b[..n]);
-        }
-    }
-    let meta_len = (4 + addr_meta.len()) as u16;
-    let mut out = Vec::with_capacity(2 + meta_len as usize + 2 + data.len());
-    out.extend_from_slice(&meta_len.to_be_bytes());
-    out.extend_from_slice(&sub_id.to_be_bytes());
-    out.push(MUX_STATUS_KEEP);
-    out.push(MUX_OPT_DATA);
-    out.extend_from_slice(&addr_meta);
-    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    out.extend_from_slice(data);
-    out
-}
-
-async fn send_mux_down_data(
-    down_tx: &mpsc::Sender<MuxDownFrame>,
-    down_budget: &Arc<MuxByteBudget>,
-    data: Vec<u8>,
-    stop: &CancellationToken,
-) -> bool {
-    let deadline = TokioInstant::now() + RELAY_WRITE_TIMEOUT;
-    let Some(permit) = down_budget.acquire_until(data.len(), deadline, stop).await else {
-        return false;
-    };
-    let frame = MuxDownFrame {
-        data,
-        _permit: Some(permit),
-    };
-    tokio::select! {
-        biased;
-        _ = stop.cancelled() => false,
-        res = timeout_at(deadline, down_tx.send(frame)) => matches!(res, Ok(Ok(()))),
-    }
-}
-
-async fn send_mux_down_ctrl(
-    down_tx: &mpsc::Sender<MuxDownFrame>,
-    data: Vec<u8>,
-    stop: &CancellationToken,
-) -> bool {
-    let frame = MuxDownFrame {
-        data,
-        _permit: None,
-    };
-    tokio::select! {
-        biased;
-        _ = stop.cancelled() => false,
-        res = timeout(RELAY_WRITE_TIMEOUT, down_tx.send(frame)) => matches!(res, Ok(Ok(()))),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_mux_subsession(
-    sub_id: u16,
-    is_udp: bool,
-    target: TargetAddr,
-    initial_tcp_payload: Option<Vec<u8>>,
-    acl: DestinationAcl,
-    skip_dns_acl: bool,
-    resolve_opts: TargetResolveOptions,
-    reject_udp_443: bool,
-    outbound: Arc<dyn Outbound>,
-    mut rx: mpsc::Receiver<MuxSubMsg>,
-    down_tx: mpsc::Sender<MuxDownFrame>,
-    down_budget: Arc<MuxByteBudget>,
-    stop: CancellationToken,
-) {
-    let mut deferred_tcp_msg: Option<MuxSubMsg> = None;
-    let mut deferred_up_closed = false;
-    if !is_udp
-        && initial_tcp_payload.is_none()
-        && crate::util::should_defer_dial_for_sniff(&target, &resolve_opts)
-    {
-        let sniff_res = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            r = timeout(crate::util::SNIFF_DEFER_TIMEOUT, rx.recv()) => r,
-        };
-        match sniff_res {
-            Ok(Some(msg)) => deferred_tcp_msg = Some(msg),
-            Ok(None) => deferred_up_closed = true,
-            Err(_) => {}
-        }
-    }
-    let deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
-    let sniff_slice = (!is_udp)
-        .then_some(
-            initial_tcp_payload
-                .as_deref()
-                .or_else(|| deferred_tcp_msg.as_ref().map(|m| m.data.as_slice())),
-        )
-        .flatten();
-    let targets = match tokio::select! {
-        biased;
-        _ = stop.cancelled() => return,
-        r = timeout_at(
-            deadline,
-            resolve_and_check_targets_with_options(
-                &target,
-                sniff_slice,
-                acl,
-                skip_dns_acl,
-                &resolve_opts,
-            ),
-        ) => r,
-    } {
-        Ok(Ok(t)) => t,
-        _ => {
-            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
-            return;
-        }
-    };
-    drop(initial_tcp_payload);
-
-    if is_udp {
-        const MAX_UDP_OVERRIDE_CACHE: usize = 64;
-        // Pin multiplexing capability around `dial_udp_targets` (TOCTOU-safe for dynamic outbounds).
-        let can_mux_before = outbound.udp_multiplexes_targets();
-        let Some((pkt_stream, resolved)) =
-            dial_udp_targets(outbound.as_ref(), &targets, deadline, &stop).await
-        else {
-            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
-            return;
-        };
-        let can_multiplex_targets = can_mux_before && outbound.udp_multiplexes_targets();
-        let mut buf = vec![0u8; 65_535];
-        let mut up_closed = false;
-        let mut down_failed = false;
-        let mut multi_target = false;
-        let mut override_cache: HashMap<TargetAddr, TargetAddr> = HashMap::new();
-        let mut dns_reply_orig: std::collections::VecDeque<(u16, TargetAddr)> =
-            std::collections::VecDeque::new();
-        let mut last_dns_orig: Option<TargetAddr> = None;
-        let resolved_is_v6 = matches!(resolved, TargetAddr::Ip(SocketAddr::V6(_)));
-        let idle = IdleTracker::new();
-        idle.touch();
-        loop {
-            if stop.is_cancelled() {
-                break;
-            }
-            let timeout_dur = if up_closed {
-                UDP_HALF_CLOSE_GRACE
-            } else {
-                UDP_IDLE_TIMEOUT
-            };
-            let Some(rem) = idle.remaining(timeout_dur) else {
-                break;
-            };
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep(rem) => break,
-                maybe_pkt = rx.recv(), if !up_closed => match maybe_pkt {
-                    Some(msg) => {
-                        idle.touch();
-                        let (send_dst, is_override, orig_for_dns) = if let Some(ov_dst) =
-                            msg.target_override
-                            && ov_dst != target
-                        {
-                            if !can_multiplex_targets
-                                || (reject_udp_443 && ov_dst.port() == 443)
-                            {
-                                continue;
-                            }
-                            if let Some(cached) = override_cache.get(&ov_dst) {
-                                (cached.clone(), true, ov_dst)
-                            } else {
-                                let ov_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
-                                let resolved_list = match tokio::select! {
-                                    biased;
-                                    _ = stop.cancelled() => break,
-                                    r = timeout_at(
-                                        ov_deadline,
-                                        resolve_and_check_targets_with_options(
-                                            &ov_dst,
-                                            None,
-                                            acl,
-                                            skip_dns_acl,
-                                            &resolve_opts,
-                                        ),
-                                    ) => r,
-                                } {
-                                    Ok(Ok(list)) if !list.is_empty() => list,
-                                    _ => continue,
-                                };
-                                let chosen = resolved_list
-                                    .iter()
-                                    .find(|t| match t {
-                                        TargetAddr::Ip(SocketAddr::V6(_)) => resolved_is_v6,
-                                        TargetAddr::Ip(SocketAddr::V4(_)) => !resolved_is_v6,
-                                        TargetAddr::Domain(_, _) => true,
-                                    })
-                                    .cloned()
-                                    .unwrap_or_else(|| resolved_list[0].clone());
-                                if override_cache.len() >= MAX_UDP_OVERRIDE_CACHE {
-                                    override_cache.clear();
-                                }
-                                override_cache.insert(ov_dst.clone(), chosen.clone());
-                                (chosen, true, ov_dst)
-                            }
-                        } else {
-                            (resolved.clone(), false, target.clone())
-                        };
-                        if let Some(dns_sa) = resolve_opts.dns_forward_port53
-                            && send_dst == TargetAddr::Ip(dns_sa)
-                            && orig_for_dns != send_dst
-                        {
-                            if msg.data.len() >= 2 {
-                                let txid = u16::from_be_bytes([msg.data[0], msg.data[1]]);
-                                if dns_reply_orig.len() >= 32 {
-                                    dns_reply_orig.pop_front();
-                                }
-                                dns_reply_orig.push_back((txid, orig_for_dns.clone()));
-                            }
-                            last_dns_orig = Some(orig_for_dns);
-                        }
-                        match cancel_or_timeout(
-                            RELAY_WRITE_TIMEOUT,
-                            &stop,
-                            pkt_stream.send_to(&msg.data, &send_dst),
-                        )
-                        .await
-                        {
-                            Some(Ok(_)) => {
-                                if is_override {
-                                    multi_target = true;
-                                }
-                            }
-                            Some(Err(e))
-                                if is_override
-                                    && matches!(
-                                        e.kind(),
-                                        io::ErrorKind::AddrNotAvailable
-                                            | io::ErrorKind::InvalidInput
-                                            | io::ErrorKind::NetworkUnreachable
-                                            | io::ErrorKind::HostUnreachable
-                                            | io::ErrorKind::PermissionDenied
-                                    ) =>
-                            {
-                                // Drop only the incompatible/unroutable override datagram so one
-                                // bad target (e.g. IPv6 on an IPv4-only host) never tears down the
-                                // shared multiplexed XUDP sub-session.
-                                continue;
-                            }
-                            _ => break,
-                        }
-                    }
-                    None => {
-                        up_closed = true;
-                        idle.touch();
-                    }
-                },
-                r = pkt_stream.recv_from(&mut buf) => match r {
-                    Ok((n, src)) if n > 0 && n <= u16::MAX as usize => {
-                        idle.touch();
-                        let translated_src = if multi_target
-                            && resolve_opts.dns_forward_port53.map(TargetAddr::Ip).as_ref()
-                                == Some(&src)
-                        {
-                            let by_txid = if n >= 2 {
-                                let txid = u16::from_be_bytes([buf[0], buf[1]]);
-                                dns_reply_orig
-                                    .iter()
-                                    .rposition(|(id, _)| *id == txid)
-                                    .and_then(|idx| dns_reply_orig.remove(idx))
-                                    .map(|(_, orig)| orig)
-                            } else {
-                                None
-                            };
-                            by_txid.or_else(|| last_dns_orig.clone())
-                        } else {
-                            None
-                        };
-                        let reply_target = if multi_target {
-                            translated_src.as_ref().unwrap_or(&src)
-                        } else {
-                            &target
-                        };
-                        let frame = encode_mux_keep_udp(sub_id, reply_target, &buf[..n]);
-                        if !send_mux_down_data(&down_tx, &down_budget, frame, &stop).await {
-                            down_failed = true;
-                            break;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-        }
-        if down_failed {
-            let _ = down_tx.try_send(MuxDownFrame {
-                data: encode_mux_end(sub_id, true),
-                _permit: None,
-            });
-        } else {
-            let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, false), &stop).await;
-        }
-        return;
-    }
-
-    drop(resolve_opts);
-    let Some(upstream) = dial_tcp_targets(outbound.as_ref(), &targets, deadline, &stop).await
-    else {
-        let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
-        return;
-    };
-    let (mut rd, mut wr) = tokio::io::split(upstream);
-    let idle = Arc::new(IdleTracker::new());
-    idle.touch();
-    let idle_mode = Arc::new(AtomicU8::new(if deferred_up_closed {
-        RELAY_IDLE_HALF_CLOSED
-    } else {
-        RELAY_IDLE_ACTIVE
-    }));
-    let idle_notify = Arc::new(Notify::new());
-    let sub_cancel = stop.child_token();
-    let ended_err = Arc::new(AtomicBool::new(false));
-    let down_failed = Arc::new(AtomicBool::new(false));
-
-    if let Some(msg) = deferred_tcp_msg
-        && !msg.data.is_empty()
-        && !matches!(
-            cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
-                wr.write_all(&msg.data).await?;
-                wr.flush().await
-            })
-            .await,
-            Some(Ok(()))
-        )
-    {
-        let _ = send_mux_down_ctrl(&down_tx, encode_mux_end(sub_id, true), &stop).await;
-        return;
-    }
-    if deferred_up_closed {
-        let _ = cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &stop, wr.shutdown()).await;
-    }
-
-    let sub_c2u = {
-        let idle = Arc::clone(&idle);
-        let idle_mode = Arc::clone(&idle_mode);
-        let idle_notify = Arc::clone(&idle_notify);
-        let cancel = sub_cancel.clone();
-        let ended_err = Arc::clone(&ended_err);
-        async move {
-            if deferred_up_closed {
-                return;
-            }
-            loop {
-                let maybe_chunk = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    r = rx.recv() => r,
-                };
-                match maybe_chunk {
-                    Some(msg) => {
-                        idle.touch();
-                        if !matches!(
-                            cancel_or_timeout(RELAY_WRITE_TIMEOUT, &cancel, async {
-                                wr.write_all(&msg.data).await?;
-                                wr.flush().await
-                            })
-                            .await,
-                            Some(Ok(()))
-                        ) {
-                            ended_err.store(true, Ordering::Release);
-                            cancel.cancel();
-                            break;
-                        }
-                        drop(msg);
-                    }
-                    None => {
-                        idle.touch();
-                        let _ =
-                            cancel_or_timeout(CLOSE_NOTIFY_TIMEOUT, &cancel, wr.shutdown()).await;
-                        idle_mode.store(RELAY_IDLE_HALF_CLOSED, Ordering::Release);
-                        idle_notify.notify_waiters();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    let sub_u2c = {
-        let idle = Arc::clone(&idle);
-        let cancel = sub_cancel.clone();
-        let down_tx = down_tx.clone();
-        let down_budget = Arc::clone(&down_budget);
-        let ended_err = Arc::clone(&ended_err);
-        let down_failed = Arc::clone(&down_failed);
-        async move {
-            let mut buf = vec![0u8; MUX_DOWN_BUF];
-            loop {
-                let r = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    r = rd.read(&mut buf) => r,
-                };
-                match r {
-                    Ok(0) => {
-                        cancel.cancel();
-                        break;
-                    }
-                    Ok(n) => {
-                        idle.touch();
-                        if !send_mux_down_data(
-                            &down_tx,
-                            &down_budget,
-                            encode_mux_keep_tcp(sub_id, &buf[..n]),
-                            &cancel,
-                        )
-                        .await
-                        {
-                            if !cancel.is_cancelled() {
-                                down_failed.store(true, Ordering::Release);
-                            }
-                            ended_err.store(true, Ordering::Release);
-                            cancel.cancel();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ended_err.store(true, Ordering::Release);
-                        cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    let watchdog_stop = sub_cancel.child_token();
-    let watchdog = async {
-        wait_relay_idle(&idle, &idle_mode, &idle_notify, &watchdog_stop).await;
-        if !watchdog_stop.is_cancelled() {
-            sub_cancel.cancel();
-        }
-    };
-    let relay = async {
-        tokio::join!(sub_c2u, sub_u2c);
-        watchdog_stop.cancel();
-    };
-    tokio::join!(relay, watchdog);
-
-    if down_failed.load(Ordering::Acquire) {
-        let _ = down_tx.try_send(MuxDownFrame {
-            data: encode_mux_end(sub_id, true),
-            _permit: None,
-        });
-    } else {
-        let _ = send_mux_down_ctrl(
-            &down_tx,
-            encode_mux_end(sub_id, ended_err.load(Ordering::Acquire)),
-            &stop,
-        )
-        .await;
-    }
-}
-
 fn client_specs(clients: &[VlessClientSpec]) -> Vec<ClientSpec> {
     clients
         .iter()
@@ -4737,6 +3937,8 @@ fn client_specs(clients: &[VlessClientSpec]) -> Vec<ClientSpec> {
 mod tests {
     use super::*;
     use crate::guard::DEFAULT_EVICT_COOLDOWN;
+    use crate::mux::{MUX_NET_TCP, MUX_OPT_DATA};
+    use crate::vless::{VLESS_ADDR_DOMAIN, VLESS_ADDR_IPV4};
     use awgm_crypto::reality::{Fingerprint, RealityClientConfig, Tls13Stream};
     use awgm_proto::{BoxFuture, PacketStream};
     use tokio::net::UdpSocket;

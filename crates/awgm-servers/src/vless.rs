@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::acl::{DestinationAcl, is_firc_fake_ip};
 use crate::guard::{ClientLease, ClientSpec, ConnKind, ServerClientGuard, parse_client_ip};
+use crate::mux::{MuxPolicyStore, MuxReadEvent, MuxTimeouts, MuxUplinkSource, run_xhttp_mux};
 use crate::util::{
     DomainStrategy, IdleTracker, TargetResolveOptions, cancel_or_timeout, is_http_token,
     link_cancellation, parse_ascii_hex_usize, parse_ascii_u64, read_bounded_line,
@@ -76,6 +77,15 @@ const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const UDP_HALF_CLOSE_GRACE: Duration = Duration::from_secs(4);
+const XHTTP_MUX_TIMEOUTS: MuxTimeouts = MuxTimeouts {
+    dial: UPSTREAM_DIAL_TIMEOUT,
+    write: RELAY_WRITE_TIMEOUT,
+    close: Duration::from_secs(2),
+    tcp_idle: TCP_RELAY_IDLE_TIMEOUT,
+    half_close_idle: HALF_CLOSE_IDLE_TIMEOUT,
+    udp_idle: UDP_IDLE_TIMEOUT,
+    udp_half_close_grace: UDP_HALF_CLOSE_GRACE,
+};
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const RELAY_CHUNK_SIZE: usize = 16 * 1024;
 
@@ -957,6 +967,7 @@ pub struct VlessXhttpServer {
     guard: Arc<ServerClientGuard>,
     reload_mu: Mutex<()>,
     config: RwLock<VlessXhttpConfig>,
+    mux_policy: Arc<MuxPolicyStore>,
     sessions: Mutex<SessionTable>,
     conn_sem: Arc<Semaphore>,
     preauth_sem: Arc<Semaphore>,
@@ -989,12 +1000,19 @@ impl VlessXhttpServer {
         mut config: VlessXhttpConfig,
     ) -> Arc<Self> {
         normalize_prefixes(&mut config.path_prefixes);
+        let mux_policy = Arc::new(MuxPolicyStore::new(
+            config.acl,
+            config.skip_dns_acl,
+            config.resolve_opts.clone(),
+            true,
+        ));
 
         Arc::new(Self {
             outbound,
             guard,
             reload_mu: Mutex::new(()),
             config: RwLock::new(config),
+            mux_policy,
             sessions: Mutex::new(SessionTable::default()),
             conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
             preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_HANDLERS)),
@@ -1023,14 +1041,9 @@ impl VlessXhttpServer {
         matched
     }
 
-    fn live_acl_policy(&self) -> (DestinationAcl, bool, TargetResolveOptions) {
+    fn parse_vless_live(&self, buf: &[u8]) -> Result<ParsedVlessRequestEx, VlessParseError> {
         let r = self.config.read().unwrap_or_else(|e| e.into_inner());
-        (r.acl, r.skip_dns_acl, r.resolve_opts.clone())
-    }
-
-    fn parse_vless_live(&self, buf: &[u8]) -> Result<ParsedVlessRequest, VlessParseError> {
-        let r = self.config.read().unwrap_or_else(|e| e.into_inner());
-        parse_vless_header(buf, &r.clients)
+        parse_vless_header_ex(buf, &r.clients, false, true)
     }
 
     pub fn reload_config(&self, mut config: VlessXhttpConfig) {
@@ -1048,6 +1061,12 @@ impl VlessXhttpServer {
         // and removed clients are immediately evicted and rejected by `guard.acquire`.
         self.guard.sync_clients(&specs);
         let mut w = self.config.write().unwrap_or_else(|e| e.into_inner());
+        self.mux_policy.update(
+            config.acl,
+            config.skip_dns_acl,
+            config.resolve_opts.clone(),
+            true,
+        );
         *w = config;
     }
 
@@ -1069,6 +1088,12 @@ impl VlessXhttpServer {
                 .filter(|c| !next_ids.contains(&c.uuid))
                 .map(VlessClientSpec::canonical_id)
                 .collect();
+            self.mux_policy.update(
+                config.acl,
+                config.skip_dns_acl,
+                config.resolve_opts.clone(),
+                true,
+            );
             *w = config;
             old_removed
         };
@@ -1395,22 +1420,24 @@ impl VlessXhttpServer {
         let mut initial_payload = init_buf[parsed.header_len..].to_vec();
         drop(init_buf);
 
-        let (live_acl, live_skip_dns_acl, live_resolve_opts) = self.live_acl_policy();
-        let is_port53_forward =
-            parsed.target.port() == 53 && live_resolve_opts.dns_forward_port53.is_some();
-        if !is_port53_forward {
-            let host = parsed.target.host_string();
-            if !live_acl.check_host(&host) {
-                drop(host);
-                drop(preauth_permit);
-                let mut s = reader.into_inner();
-                let _ = cancel_or_timeout(
-                    ERROR_STATUS_WRITE_TIMEOUT,
-                    &shutdown,
-                    write_http_status(&mut s, 403, "Forbidden", "destination blocked by ACL"),
-                )
-                .await;
-                return Ok(());
+        let live_policy = parsed.target.as_ref().map(|_| self.mux_policy.snapshot());
+        if let (Some(target), Some(policy)) = (parsed.target.as_ref(), live_policy.as_ref()) {
+            let is_port53_forward =
+                target.port() == 53 && policy.resolve_opts.dns_forward_port53.is_some();
+            if !is_port53_forward {
+                let host = target.host_string();
+                if !policy.acl.check_host(&host) {
+                    drop(host);
+                    drop(preauth_permit);
+                    let mut s = reader.into_inner();
+                    let _ = cancel_or_timeout(
+                        ERROR_STATUS_WRITE_TIMEOUT,
+                        &shutdown,
+                        write_http_status(&mut s, 403, "Forbidden", "destination blocked by ACL"),
+                    )
+                    .await;
+                    return Ok(());
+                }
             }
         }
 
@@ -1461,10 +1488,52 @@ impl VlessXhttpServer {
 
         let (stop, _stop_guard) = link_cancellation(lease.cancel_token(), shutdown);
 
+        if parsed.command == VLESS_CMD_MUX {
+            drop(parsed);
+            drop(live_policy);
+            let hdr_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
+                let s = reader.get_mut();
+                write_xhttp_stream_headers(s).await?;
+                write_http_chunk(s, &[0x00, 0x00]).await?;
+                s.flush().await
+            })
+            .await;
+            if !matches!(hdr_res, Some(Ok(()))) {
+                return Ok(());
+            }
+
+            let buffered_tail = reader.buffer().to_vec();
+            let raw_stream = reader.into_inner();
+            let (raw_rd, mut raw_wr) = tokio::io::split(raw_stream);
+            let chained_rd = BufReader::new(DrainPrefixReader::new(buffered_tail, raw_rd));
+            let uplink = StreamOneMuxUplink {
+                reader: chained_rd,
+                body_reader,
+            };
+            Box::pin(run_xhttp_mux(
+                initial_payload,
+                uplink,
+                &mut raw_wr,
+                Arc::clone(&self.mux_policy),
+                Arc::clone(&self.outbound),
+                &lease,
+                XHTTP_MUX_TIMEOUTS,
+                stop,
+            ))
+            .await;
+            return Ok(());
+        }
+
+        let Some(target) = parsed.target else {
+            return Ok(());
+        };
+        let command = parsed.command;
+        let live_policy = live_policy.unwrap_or_else(|| self.mux_policy.snapshot());
+
         // Defer-dial SNI/Host sniffing when the client split the VLESS header and first TLS/HTTP chunk.
-        if parsed.command == VLESS_CMD_TCP
+        if command == VLESS_CMD_TCP
             && initial_payload.is_empty()
-            && crate::util::should_defer_dial_for_sniff(&parsed.target, &live_resolve_opts)
+            && crate::util::should_defer_dial_for_sniff(&target, &live_policy.resolve_opts)
         {
             let sniff_res = tokio::select! {
                 biased;
@@ -1496,22 +1565,25 @@ impl VlessXhttpServer {
 
         // Post-DNS ACL validation + pinned multi-IP failover (prevents DNS rebinding & supports IPv4-only routers).
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
-        let sniff_payload = (parsed.command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
+        let sniff_payload = (command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
         let dial_targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             res = timeout_at(
                 dial_deadline,
                 resolve_and_check_targets_with_options(
-                    &parsed.target,
+                    &target,
                     sniff_payload,
-                    live_acl,
-                    live_skip_dns_acl,
-                    &live_resolve_opts,
+                    live_policy.acl,
+                    live_policy.skip_dns_acl,
+                    &live_policy.resolve_opts,
                 ),
             ) => res,
         } {
-            Ok(Ok(t)) => t,
+            Ok(Ok(t)) => {
+                drop(live_policy);
+                t
+            }
             Ok(Err(ResolveAclError::Blocked)) => {
                 let mut s = reader.into_inner();
                 let _ = cancel_or_timeout(
@@ -1533,8 +1605,6 @@ impl VlessXhttpServer {
                 return Ok(());
             }
         };
-        let command = parsed.command;
-        drop(parsed);
 
         if command == VLESS_CMD_TCP {
             let Some(mut upstream) =
@@ -2197,11 +2267,13 @@ impl VlessXhttpServer {
         let mut initial_payload = init_buf[parsed.header_len..].to_vec();
         drop(init_buf);
 
-        let (live_acl, live_skip_dns_acl, live_resolve_opts) = self.live_acl_policy();
-        let is_port53_forward =
-            parsed.target.port() == 53 && live_resolve_opts.dns_forward_port53.is_some();
-        if !is_port53_forward && !live_acl.check_host(&parsed.target.host_string()) {
-            return Ok(());
+        let live_policy = parsed.target.as_ref().map(|_| self.mux_policy.snapshot());
+        if let (Some(target), Some(policy)) = (parsed.target.as_ref(), live_policy.as_ref()) {
+            let is_port53_forward =
+                target.port() == 53 && policy.resolve_opts.dns_forward_port53.is_some();
+            if !is_port53_forward && !policy.acl.check_host(&target.host_string()) {
+                return Ok(());
+            }
         }
 
         if !self.is_client_authorized(parsed.client_uuid) {
@@ -2240,10 +2312,63 @@ impl VlessXhttpServer {
 
         let (stop, _stop_guard) = link_cancellation(lease.cancel_token(), shutdown);
 
+        if parsed.command == VLESS_CMD_MUX {
+            drop(parsed);
+            drop(live_policy);
+            let vless_hdr_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
+                write_http_chunk(&mut dl_wr, &[0x00, 0x00]).await?;
+                dl_wr.flush().await
+            })
+            .await;
+            if !matches!(vless_hdr_res, Some(Ok(()))) {
+                return Ok(());
+            }
+
+            let mux_stop = stop.child_token();
+            let eof_stop = mux_stop.clone();
+            let dl_eof_watcher = async {
+                tokio::select! {
+                    biased;
+                    _ = eof_stop.cancelled() => {}
+                    _ = wait_downlink_close_or_unexpected_data(&mut dl_rd) => {
+                        eof_stop.cancel();
+                    }
+                }
+            };
+            let uplink = PacketUpMuxUplink {
+                sessions: &self.sessions,
+                sid: &sid,
+                session_gen,
+                notify: &notify,
+            };
+            let mux_fut = async {
+                Box::pin(run_xhttp_mux(
+                    initial_payload,
+                    uplink,
+                    &mut dl_wr,
+                    Arc::clone(&self.mux_policy),
+                    Arc::clone(&self.outbound),
+                    &lease,
+                    XHTTP_MUX_TIMEOUTS,
+                    mux_stop.clone(),
+                ))
+                .await;
+                mux_stop.cancel();
+            };
+            tokio::join!(mux_fut, dl_eof_watcher);
+            return Ok(());
+        }
+
+        let Some(target) = parsed.target else {
+            return Ok(());
+        };
+        let command = parsed.command;
+        let live_policy = live_policy.unwrap_or_else(|| self.mux_policy.snapshot());
+
         // Defer-dial SNI/Host sniffing when seq=0 carried only the VLESS header and seq=1 has ClientHello/HTTP.
-        if parsed.command == VLESS_CMD_TCP
+        if command == VLESS_CMD_TCP
             && initial_payload.is_empty()
-            && crate::util::should_defer_dial_for_sniff(&parsed.target, &live_resolve_opts)
+            && crate::util::should_defer_dial_for_sniff(&target, &live_policy.resolve_opts)
         {
             let sniff_res = tokio::select! {
                 biased;
@@ -2260,7 +2385,7 @@ impl VlessXhttpServer {
         }
 
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
-        let sniff_payload = (parsed.command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
+        let sniff_payload = (command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
         let dial_targets = match tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
@@ -2268,19 +2393,20 @@ impl VlessXhttpServer {
             res = timeout_at(
                 dial_deadline,
                 resolve_and_check_targets_with_options(
-                    &parsed.target,
+                    &target,
                     sniff_payload,
-                    live_acl,
-                    live_skip_dns_acl,
-                    &live_resolve_opts,
+                    live_policy.acl,
+                    live_policy.skip_dns_acl,
+                    &live_policy.resolve_opts,
                 ),
             ) => res,
         } {
-            Ok(Ok(t)) => t,
+            Ok(Ok(t)) => {
+                drop(live_policy);
+                t
+            }
             _ => return Ok(()),
         };
-        let command = parsed.command;
-        drop(parsed);
 
         if command == VLESS_CMD_UDP {
             let (pkt_stream, dial_target) = match tokio::select! {
@@ -3494,7 +3620,41 @@ async fn write_xhttp_stream_headers<W: AsyncWrite + Unpin>(w: &mut W) -> io::Res
     w.write_all(hdr.as_bytes()).await
 }
 
-async fn write_http_chunk<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> io::Result<()> {
+struct StreamOneMuxUplink<R> {
+    reader: BufReader<R>,
+    body_reader: HttpBodyReader,
+}
+
+impl<R: AsyncRead + Unpin + Send> MuxUplinkSource for StreamOneMuxUplink<R> {
+    async fn next_chunk(&mut self) -> MuxReadEvent {
+        match self.body_reader.read_chunk(&mut self.reader).await {
+            Ok(Some(c)) => MuxReadEvent::Data(c),
+            Ok(None) => MuxReadEvent::Eof,
+            Err(_) => MuxReadEvent::Err,
+        }
+    }
+}
+
+struct PacketUpMuxUplink<'a> {
+    sessions: &'a Mutex<SessionTable>,
+    sid: &'a str,
+    session_gen: u64,
+    notify: &'a Notify,
+}
+
+impl MuxUplinkSource for PacketUpMuxUplink<'_> {
+    async fn next_chunk(&mut self) -> MuxReadEvent {
+        match recv_packet_up_chunk(self.sessions, self.sid, self.session_gen, self.notify).await {
+            Some(c) => MuxReadEvent::Data(c),
+            None => MuxReadEvent::Eof,
+        }
+    }
+}
+
+pub(crate) async fn write_http_chunk<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -3517,7 +3677,7 @@ async fn write_vless_udp_http_chunk<W: AsyncWrite + Unpin>(
     write_all_vectored(w, &[&hdr_buf[..hdr_len], &len_be, data, b"\r\n"]).await
 }
 
-async fn write_http_chunk_end<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
+pub(crate) async fn write_http_chunk_end<W: AsyncWrite + Unpin>(w: &mut W) -> io::Result<()> {
     w.write_all(b"0\r\n\r\n").await
 }
 
@@ -4961,6 +5121,1215 @@ mod tests {
             drop(dl_r7_br);
         }
 
+        shutdown.cancel();
+    }
+
+    fn encode_vless_mux_req(uuid: Uuid, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(19 + payload.len());
+        out.push(0x00); // version 0
+        out.extend_from_slice(uuid.as_bytes());
+        out.push(0x00); // addons len 0
+        out.push(VLESS_CMD_MUX);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_test_mux_frame(
+        sub_id: u16,
+        status: u8,
+        net_and_target: Option<(u8, Ipv4Addr, u16)>,
+        global_id: Option<[u8; 8]>,
+        data: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&sub_id.to_be_bytes());
+        meta.push(status);
+        let opt = if data.is_some() {
+            crate::mux::MUX_OPT_DATA
+        } else {
+            0
+        };
+        meta.push(opt);
+        if let Some((net, ip, port)) = net_and_target {
+            meta.push(net);
+            meta.extend_from_slice(&port.to_be_bytes());
+            meta.push(VLESS_ADDR_IPV4);
+            meta.extend_from_slice(&ip.octets());
+            if let Some(gid) = global_id {
+                meta.extend_from_slice(&gid);
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        out.extend_from_slice(&meta);
+        if let Some(d) = data {
+            out.extend_from_slice(&(d.len() as u16).to_be_bytes());
+            out.extend_from_slice(d);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_vless_header_rejects_mux_while_ex_allows_mux() {
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let clients = vec![VlessClientSpec {
+            uuid: u1,
+            max_ips: 2,
+        }];
+        let req = encode_vless_mux_req(u1, b"mux-body");
+        assert_eq!(
+            parse_vless_header(&req, &clients).unwrap_err(),
+            VlessParseError::InvalidHeader
+        );
+        let parsed = parse_vless_header_ex(&req, &clients, false, true).unwrap();
+        assert_eq!(parsed.client_uuid, u1);
+        assert_eq!(parsed.command, VLESS_CMD_MUX);
+        assert!(parsed.target.is_none());
+        assert_eq!(parsed.header_len, 19);
+        assert_eq!(&req[parsed.header_len..], b"mux-body");
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_stream_one_mux_xudp_multitarget_tcp_quic_reject_and_clean_eof() {
+        let tcp_echo = spawn_echo_server().await;
+        let udp_echo1 = spawn_udp_echo_server().await;
+        let udp_echo2 = spawn_udp_echo_server().await;
+        let IpAddr::V4(tcp_v4) = tcp_echo.ip() else {
+            unreachable!()
+        };
+        let IpAddr::V4(udp1_v4) = udp_echo1.ip() else {
+            unreachable!()
+        };
+        let IpAddr::V4(udp2_v4) = udp_echo2.ip() else {
+            unreachable!()
+        };
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        let mut init_mux = Vec::new();
+        // Sub 1: XUDP NEW with 8-byte GlobalID -> udp_echo1
+        init_mux.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_UDP, udp1_v4, udp_echo1.port())),
+            Some([1, 2, 3, 4, 5, 6, 7, 8]),
+            Some(b"udp-one"),
+        ));
+        // Sub 1: XUDP KEEP with target override -> udp_echo2
+        init_mux.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_KEEP,
+            Some((crate::mux::MUX_NET_UDP, udp2_v4, udp_echo2.port())),
+            None,
+            Some(b"udp-two"),
+        ));
+        // Sub 2: TCP NEW -> tcp_echo, followed by clean END (half-close)
+        init_mux.extend_from_slice(&encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, tcp_v4, tcp_echo.port())),
+            None,
+            Some(b"tcp-hello"),
+        ));
+        init_mux.extend_from_slice(&encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_END,
+            None,
+            None,
+            None,
+        ));
+        // Sub 3: UDP port 443 (QUIC) must be rejected with MUX_STATUS_END(MUX_OPT_ERROR)
+        init_mux.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_UDP, Ipv4Addr::new(1, 1, 1, 1), 443)),
+            Some([9; 8]),
+            Some(b"quic-drop"),
+        ));
+        let vless_body = encode_vless_mux_req(u1, &init_mux);
+
+        let mut s = TcpStream::connect(srv_addr).await.unwrap();
+        s.write_all(b"POST /xhttp/ HTTP/1.1\r\nHost: srv\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        write_http_chunk(&mut s, &vless_body).await.unwrap();
+        s.flush().await.unwrap();
+
+        let mut br = BufReader::new(s);
+        let mut status = String::new();
+        br.read_line(&mut status).await.unwrap();
+        assert!(status.contains("200 OK"), "got: {status}");
+        loop {
+            let mut h = String::new();
+            br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let mut raw = Vec::new();
+        let mut vless_hdr_stripped = false;
+        let mut got_udp1 = false;
+        let mut got_udp2 = false;
+        let mut got_tcp = Vec::new();
+        let mut got_tcp_end = false;
+        let mut got_quic_err = false;
+        let mut sent_close = false;
+
+        let mut clean_eof = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if got_udp1 && got_udp2 && got_tcp_end && got_quic_err && !sent_close {
+                // Abort UDP sub 1 immediately (MUX_OPT_ERROR bypasses UDP half-close grace)
+                // and terminate HTTP chunked uplink so server finishes cleanly with 0\r\n\r\n.
+                let sub1_end = crate::mux::encode_mux_end(1, true);
+                write_http_chunk(br.get_mut(), &sub1_end).await.unwrap();
+                write_http_chunk_end(br.get_mut()).await.unwrap();
+                br.get_mut().flush().await.unwrap();
+                sent_close = true;
+            }
+            let chunk_res = timeout(Duration::from_secs(2), cr.read_chunk(&mut br))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for stream-one mux downlink chunk \
+                         (udp1={got_udp1} udp2={got_udp2} tcp_end={got_tcp_end} \
+                         quic_err={got_quic_err} sent_close={sent_close})"
+                    )
+                })
+                .unwrap();
+            let Some(chunk) = chunk_res else {
+                clean_eof = true;
+                break;
+            };
+            raw.extend_from_slice(&chunk);
+            if !vless_hdr_stripped {
+                if raw.len() < 2 {
+                    continue;
+                }
+                assert_eq!(&raw[..2], &[0x00, 0x00]);
+                raw.drain(..2);
+                vless_hdr_stripped = true;
+            }
+            while let Some(frame_res) = crate::mux::try_pop_mux_frame(&mut raw) {
+                let frame = frame_res.expect("valid mux downlink frame");
+                match frame.sub_id {
+                    1 if frame.status == crate::mux::MUX_STATUS_KEEP => {
+                        let (_, tgt) = frame.target.expect("udp mux reply must include source");
+                        let data = frame.data.unwrap_or_default();
+                        if tgt == TargetAddr::Ip(udp_echo1) && data == b"udp-one" {
+                            got_udp1 = true;
+                        } else if tgt == TargetAddr::Ip(udp_echo2) && data == b"udp-two" {
+                            got_udp2 = true;
+                        } else {
+                            panic!("unexpected sub 1 udp reply: {tgt:?} {data:?}");
+                        }
+                    }
+                    2 if frame.status == crate::mux::MUX_STATUS_KEEP => {
+                        got_tcp.extend_from_slice(&frame.data.unwrap_or_default());
+                    }
+                    2 if frame.status == crate::mux::MUX_STATUS_END => {
+                        assert_eq!(frame.option & crate::mux::MUX_OPT_ERROR, 0);
+                        got_tcp_end = true;
+                    }
+                    3 if frame.status == crate::mux::MUX_STATUS_END => {
+                        assert_ne!(
+                            frame.option & crate::mux::MUX_OPT_ERROR,
+                            0,
+                            "QUIC UDP:443 must return MUX_OPT_ERROR"
+                        );
+                        got_quic_err = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(got_udp1, "missing UDP echo 1 reply");
+        assert!(got_udp2, "missing UDP echo 2 reply");
+        assert_eq!(got_tcp, b"tcp-hello");
+        assert!(got_tcp_end, "missing clean TCP sub END");
+        assert!(got_quic_err, "missing QUIC UDP:443 error END");
+        assert!(
+            clean_eof,
+            "stream-one mux must emit terminating HTTP chunk 0\\r\\n\\r\\n on clean EOF"
+        );
+        drop(br);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snaps = guard.snapshot_stats();
+        assert_eq!(snaps.len(), 1);
+        assert!(
+            snaps[0].up_bytes >= (b"udp-one".len() + b"udp-two".len() + b"tcp-hello".len()) as u64
+        );
+        assert!(
+            snaps[0].down_bytes
+                >= (b"udp-one".len() + b"udp-two".len() + b"tcp-hello".len()) as u64
+        );
+        assert_eq!(snaps[0].active_conns, 0);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_packet_up_mux_xudp_port53_dns_translation_acl_and_kick() {
+        // Mock local DNS resolver echoing DNS payload with QR=1 response bit set.
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_dns = dns_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+                if n >= 3 {
+                    buf[2] |= 0x80;
+                }
+                let _ = dns_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                acl: DestinationAcl {
+                    allow_private: false,
+                    allow_fakeip: false,
+                },
+                resolve_opts: TargetResolveOptions {
+                    dns_forward_port53: Some(mock_dns),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        // Open packet-up GET downlink
+        let mut dl = TcpStream::connect(srv_addr).await.unwrap();
+        dl.write_all(b"GET /xhttp/muxdns HTTP/1.1\r\nHost: srv\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dl_br = BufReader::new(dl);
+        let mut dl_status = String::new();
+        dl_br.read_line(&mut dl_status).await.unwrap();
+        assert!(dl_status.contains("200 OK"), "downlink got: {dl_status}");
+        loop {
+            let mut h = String::new();
+            dl_br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        // POST seq=0: VLESS_CMD_MUX + XUDP sub 1 DNS query (txid 0x1234) to 1.1.1.1:53
+        let mut q1 = [0u8; 12];
+        q1[0] = 0x12;
+        q1[1] = 0x34;
+        let seq0_mux = encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_UDP, Ipv4Addr::new(1, 1, 1, 1), 53)),
+            Some([0xaa; 8]),
+            Some(&q1),
+        );
+        let seq0_body = encode_vless_mux_req(u1, &seq0_mux);
+        let mut p0 = TcpStream::connect(srv_addr).await.unwrap();
+        p0.write_all(
+            format!(
+                "POST /xhttp/muxdns/0 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq0_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p0.write_all(&seq0_body).await.unwrap();
+        let mut p0_resp = String::new();
+        BufReader::new(p0).read_line(&mut p0_resp).await.unwrap();
+        assert!(p0_resp.contains("200 OK"), "seq=0 got: {p0_resp}");
+
+        // POST seq=1: XUDP KEEP target override (txid 0x5678) to 8.8.8.8:53 + private TCP sub 2 (must fail ACL)
+        let mut q2 = [0u8; 12];
+        q2[0] = 0x56;
+        q2[1] = 0x78;
+        let mut seq1_body = encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_KEEP,
+            Some((crate::mux::MUX_NET_UDP, Ipv4Addr::new(8, 8, 8, 8), 53)),
+            None,
+            Some(&q2),
+        );
+        seq1_body.extend_from_slice(&encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, Ipv4Addr::new(192, 168, 1, 1), 80)),
+            None,
+            Some(b"GET / HTTP/1.0\r\n\r\n"),
+        ));
+        let mut p1 = TcpStream::connect(srv_addr).await.unwrap();
+        p1.write_all(
+            format!(
+                "POST /xhttp/muxdns/1 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq1_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p1.write_all(&seq1_body).await.unwrap();
+        let mut p1_resp = String::new();
+        BufReader::new(p1).read_line(&mut p1_resp).await.unwrap();
+        assert!(p1_resp.contains("200 OK"), "seq=1 got: {p1_resp}");
+
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let mut raw = Vec::new();
+        let mut vless_hdr_stripped = false;
+        let mut got_dns1 = false;
+        let mut got_dns2 = false;
+        let mut got_acl_err = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(got_dns1 && got_dns2 && got_acl_err) && tokio::time::Instant::now() < deadline {
+            let chunk = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .expect("timed out waiting for packet-up mux downlink")
+                .unwrap()
+                .expect("downlink should stay open before kick");
+            raw.extend_from_slice(&chunk);
+            if !vless_hdr_stripped {
+                if raw.len() < 2 {
+                    continue;
+                }
+                assert_eq!(&raw[..2], &[0x00, 0x00]);
+                raw.drain(..2);
+                vless_hdr_stripped = true;
+            }
+            while let Some(frame_res) = crate::mux::try_pop_mux_frame(&mut raw) {
+                let frame = frame_res.expect("valid mux downlink frame");
+                match frame.sub_id {
+                    1 if frame.status == crate::mux::MUX_STATUS_KEEP => {
+                        let (_, tgt) = frame.target.expect("dns udp reply must have source target");
+                        let data = frame.data.unwrap_or_default();
+                        assert!(data.len() >= 12 && (data[2] & 0x80) != 0);
+                        if data[0] == 0x12 && data[1] == 0x34 {
+                            assert_eq!(
+                                tgt,
+                                TargetAddr::Ip(SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                                    53
+                                )),
+                                "port-53 reply source must translate back to 1.1.1.1:53"
+                            );
+                            got_dns1 = true;
+                        } else if data[0] == 0x56 && data[1] == 0x78 {
+                            assert_eq!(
+                                tgt,
+                                TargetAddr::Ip(SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                                    53
+                                )),
+                                "port-53 reply source must translate back to 8.8.8.8:53"
+                            );
+                            got_dns2 = true;
+                        }
+                    }
+                    2 if frame.status == crate::mux::MUX_STATUS_END => {
+                        assert_ne!(
+                            frame.option & crate::mux::MUX_OPT_ERROR,
+                            0,
+                            "private IP sub 2 must be blocked with MUX_OPT_ERROR"
+                        );
+                        got_acl_err = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_dns1, "missing translated DNS reply 1");
+        assert!(got_dns2, "missing translated DNS reply 2");
+        assert!(
+            got_acl_err,
+            "missing strict ACL rejection for private sub 2"
+        );
+
+        // Kicking the client must immediately tear down the packet-up Mux downlink and session.
+        guard.kick_client(&u1.to_string(), false);
+        let close_res = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+            .await
+            .expect("packet-up mux downlink must terminate promptly after kick");
+        assert!(
+            matches!(close_res, Ok(None) | Err(_)),
+            "expected EOF/close after kick, got: {close_res:?}"
+        );
+        drop(dl_br);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
+        assert!(
+            server.sessions.lock().unwrap().sessions.is_empty(),
+            "packet-up session must be cleaned up after kick"
+        );
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_packet_up_mux_256k_keepalive_burst_and_straddling_large_frame() {
+        let tcp_echo = spawn_echo_server().await;
+        let udp_echo = spawn_udp_echo_server().await;
+        let IpAddr::V4(tcp_v4) = tcp_echo.ip() else {
+            unreachable!()
+        };
+        let IpAddr::V4(udp_v4) = udp_echo.ip() else {
+            unreachable!()
+        };
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        let mut dl = TcpStream::connect(srv_addr).await.unwrap();
+        dl.write_all(b"GET /xhttp/muxburst HTTP/1.1\r\nHost: srv\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dl_br = BufReader::new(dl);
+        let mut dl_status = String::new();
+        dl_br.read_line(&mut dl_status).await.unwrap();
+        assert!(dl_status.contains("200 OK"), "downlink got: {dl_status}");
+        loop {
+            let mut h = String::new();
+            dl_br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        // seq=0 authenticates the packet-up Mux session (unauthenticated seq=0 is capped by pre-auth limit).
+        let seq0_body = encode_vless_mux_req(u1, &[]);
+        let mut p0 = TcpStream::connect(srv_addr).await.unwrap();
+        p0.write_all(
+            format!(
+                "POST /xhttp/muxburst/0 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq0_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p0.write_all(&seq0_body).await.unwrap();
+        let mut p0_resp = String::new();
+        BufReader::new(p0).read_line(&mut p0_resp).await.unwrap();
+        assert!(p0_resp.contains("200 OK"), "seq=0 auth got: {p0_resp}");
+
+        // Wait for the VLESS [0x00, 0x00] header so `authenticated = true` before sending 256 KiB seq=1.
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let mut raw = Vec::new();
+        while raw.len() < 2 {
+            let c = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .expect("timed out waiting for VLESS response header")
+                .unwrap()
+                .expect("downlink unexpectedly closed");
+            raw.extend_from_slice(&c);
+        }
+        assert_eq!(&raw[..2], &[0x00, 0x00]);
+        raw.drain(..2);
+
+        // R1-H1 regression: pack ~256 KiB of 6-byte KEEPALIVE frames (43,600 frames) + trailing XUDP frame.
+        // O(N) cursor parsing must process the entire 256 KiB POST in milliseconds without stalling.
+        let keepalive = [
+            0x00u8,
+            0x04,
+            0x00,
+            0x00,
+            crate::mux::MUX_STATUS_KEEPALIVE,
+            0x00,
+        ];
+        let mut seq1_body = Vec::with_capacity(43_600 * keepalive.len() + 64);
+        for _ in 0..43_600 {
+            seq1_body.extend_from_slice(&keepalive);
+        }
+        seq1_body.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_UDP, udp_v4, udp_echo.port())),
+            Some([7; 8]),
+            Some(b"after-burst"),
+        ));
+        assert!(seq1_body.len() <= MAX_PACKET_UP_BODY_BYTES);
+
+        let mut p1 = TcpStream::connect(srv_addr).await.unwrap();
+        p1.write_all(
+            format!(
+                "POST /xhttp/muxburst/1 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq1_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p1.write_all(&seq1_body).await.unwrap();
+        let mut p1_resp = String::new();
+        BufReader::new(p1).read_line(&mut p1_resp).await.unwrap();
+        assert!(p1_resp.contains("200 OK"), "seq=1 burst got: {p1_resp}");
+
+        // R1-M2 regression: 36 KiB TCP Mux frame straddles multiple 16 KiB `MUX_ACC_FEED_STEP` slices.
+        let big_payload: Vec<u8> = (0..(36 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut seq2_body = encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, tcp_v4, tcp_echo.port())),
+            None,
+            Some(&big_payload),
+        );
+        seq2_body.extend_from_slice(&encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_END,
+            None,
+            None,
+            None,
+        ));
+        let mut p2 = TcpStream::connect(srv_addr).await.unwrap();
+        p2.write_all(
+            format!(
+                "POST /xhttp/muxburst/2 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq2_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p2.write_all(&seq2_body).await.unwrap();
+        let mut p2_resp = String::new();
+        BufReader::new(p2).read_line(&mut p2_resp).await.unwrap();
+        assert!(
+            p2_resp.contains("200 OK"),
+            "seq=2 large frame got: {p2_resp}"
+        );
+
+        let mut got_udp = false;
+        let mut got_tcp = Vec::with_capacity(big_payload.len());
+        let mut got_tcp_end = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(got_udp && got_tcp_end) && tokio::time::Instant::now() < deadline {
+            let chunk = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .expect("256 KiB keepalive burst + 36 KiB TCP frame must complete without stalling")
+                .unwrap()
+                .expect("downlink unexpectedly closed");
+            raw.extend_from_slice(&chunk);
+            while let Some(frame_res) = crate::mux::try_pop_mux_frame(&mut raw) {
+                let frame = frame_res.expect("valid mux frame");
+                match frame.sub_id {
+                    1 if frame.status == crate::mux::MUX_STATUS_KEEP => {
+                        assert_eq!(frame.data.as_deref(), Some(b"after-burst".as_slice()));
+                        got_udp = true;
+                    }
+                    2 if frame.status == crate::mux::MUX_STATUS_KEEP => {
+                        got_tcp.extend_from_slice(&frame.data.unwrap_or_default());
+                    }
+                    2 if frame.status == crate::mux::MUX_STATUS_END => {
+                        assert_eq!(frame.option & crate::mux::MUX_OPT_ERROR, 0);
+                        got_tcp_end = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_udp, "missing UDP reply after 256 KiB keepalive burst");
+        assert!(got_tcp_end, "missing TCP END for 36 KiB straddling frame");
+        assert_eq!(got_tcp, big_payload);
+
+        drop(dl_br);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_stream_one_mux_malformed_frame_aborts_without_clean_chunk_eof() {
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        // Malformed Mux frame (`meta_len = 2` < 4) right after valid 19-byte VLESS_CMD_MUX header.
+        let body = encode_vless_mux_req(u1, &[0x00, 0x02, 0x00, 0x00]);
+        let mut s = TcpStream::connect(srv_addr).await.unwrap();
+        s.write_all(b"POST /xhttp/ HTTP/1.1\r\nHost: srv\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        write_http_chunk(&mut s, &body).await.unwrap();
+        s.flush().await.unwrap();
+
+        let mut br = BufReader::new(s);
+        let mut status = String::new();
+        br.read_line(&mut status).await.unwrap();
+        assert!(status.contains("200 OK"), "got: {status}");
+        loop {
+            let mut h = String::new();
+            br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let first = timeout(Duration::from_secs(2), cr.read_chunk(&mut br))
+            .await
+            .expect("must read initial VLESS response header")
+            .unwrap()
+            .expect("expected [0x00, 0x00] chunk");
+        assert_eq!(first, vec![0x00, 0x00]);
+
+        // After malformed frame abort, server must close WITHOUT writing `0\r\n\r\n` (so read_chunk returns Err, not Ok(None)).
+        let next = timeout(Duration::from_secs(2), cr.read_chunk(&mut br))
+            .await
+            .expect("aborted stream-one mux must close promptly");
+        assert!(
+            next.is_err(),
+            "malformed Mux frame must abort without clean 0\\r\\n\\r\\n chunk terminator, got: {next:?}"
+        );
+        drop(br);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_packet_up_mux_get_close_and_live_acl_reload() {
+        let tcp_echo = spawn_echo_server().await;
+        let udp_echo1 = spawn_udp_echo_server().await;
+        let udp_echo2 = spawn_udp_echo_server().await;
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_dns = dns_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await {
+                if n >= 3 {
+                    buf[2] |= 0x80;
+                }
+                let _ = dns_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        let IpAddr::V4(tcp_v4) = tcp_echo.ip() else {
+            unreachable!()
+        };
+        let IpAddr::V4(udp1_v4) = udp_echo1.ip() else {
+            unreachable!()
+        };
+        let IpAddr::V4(udp2_v4) = udp_echo2.ip() else {
+            unreachable!()
+        };
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                resolve_opts: TargetResolveOptions {
+                    dns_forward_port53: Some(mock_dns),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        let mut dl = TcpStream::connect(srv_addr).await.unwrap();
+        dl.write_all(b"GET /xhttp/muxreload HTTP/1.1\r\nHost: srv\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dl_br = BufReader::new(dl);
+        let mut dl_status = String::new();
+        dl_br.read_line(&mut dl_status).await.unwrap();
+        assert!(dl_status.contains("200 OK"), "downlink got: {dl_status}");
+        loop {
+            let mut h = String::new();
+            dl_br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        // Sub 1 (TCP) and Sub 3 (XUDP with cached override to udp_echo2) succeed while allow_private=true.
+        let mut seq0_mux = encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, tcp_v4, tcp_echo.port())),
+            None,
+            Some(b"before-reload"),
+        );
+        seq0_mux.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_UDP, udp1_v4, udp_echo1.port())),
+            Some([3; 8]),
+            Some(b"udp-pre-1"),
+        ));
+        seq0_mux.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_KEEP,
+            Some((crate::mux::MUX_NET_UDP, udp2_v4, udp_echo2.port())),
+            None,
+            Some(b"udp-pre-2"),
+        ));
+        let seq0 = encode_vless_mux_req(u1, &seq0_mux);
+        let mut p0 = TcpStream::connect(srv_addr).await.unwrap();
+        p0.write_all(
+            format!(
+                "POST /xhttp/muxreload/0 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq0.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p0.write_all(&seq0).await.unwrap();
+        let mut p0_resp = String::new();
+        BufReader::new(p0).read_line(&mut p0_resp).await.unwrap();
+        assert!(p0_resp.contains("200 OK"));
+
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let mut raw = Vec::new();
+        let mut hdr_stripped = false;
+        let mut got_sub1 = Vec::new();
+        let mut got_udp_pre1 = false;
+        let mut got_udp_pre2 = false;
+        while got_sub1.len() < b"before-reload".len() || !got_udp_pre1 || !got_udp_pre2 {
+            let c = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            raw.extend_from_slice(&c);
+            if !hdr_stripped && raw.len() >= 2 {
+                assert_eq!(&raw[..2], &[0x00, 0x00]);
+                raw.drain(..2);
+                hdr_stripped = true;
+            }
+            while let Some(Ok(f)) = crate::mux::try_pop_mux_frame(&mut raw) {
+                match (f.sub_id, f.status) {
+                    (1, crate::mux::MUX_STATUS_KEEP) => {
+                        got_sub1.extend_from_slice(&f.data.unwrap_or_default());
+                    }
+                    (3, crate::mux::MUX_STATUS_KEEP) => match f.data.as_deref() {
+                        Some(b"udp-pre-1") => got_udp_pre1 = true,
+                        Some(b"udp-pre-2") => got_udp_pre2 = true,
+                        other => panic!("unexpected pre-reload UDP reply: {other:?}"),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(got_sub1, b"before-reload");
+
+        // Live reload flips allow_private -> false; BOTH new sub-sessions AND subsequent
+        // MUX_STATUS_KEEP overrides (cached or default) on already-open XUDP sub 3 must fail ACL,
+        // while port-53 DNS forwarding on sub 3 still succeeds as an ordering sentinel.
+        server.reload_config(VlessXhttpConfig {
+            path_prefixes: vec!["/xhttp/".to_string()],
+            clients: vec![VlessClientSpec {
+                uuid: u1,
+                max_ips: 2,
+            }],
+            acl: DestinationAcl {
+                allow_private: false,
+                allow_fakeip: false,
+            },
+            resolve_opts: TargetResolveOptions {
+                dns_forward_port53: Some(mock_dns),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut dns_q = [0u8; 12];
+        dns_q[0] = 0x42;
+        dns_q[1] = 0x42;
+        let mut seq1 = encode_test_mux_frame(
+            2,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, tcp_v4, tcp_echo.port())),
+            None,
+            Some(b"after-reload"),
+        );
+        // Previously cached private override on open XUDP sub 3 -> must be dropped after reload.
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_KEEP,
+            Some((crate::mux::MUX_NET_UDP, udp2_v4, udp_echo2.port())),
+            None,
+            Some(b"blocked-cached-ov"),
+        ));
+        // Default private target on open XUDP sub 3 -> must also be dropped after reload.
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_KEEP,
+            None,
+            None,
+            Some(b"blocked-default"),
+        ));
+        // Allowed port-53 DNS query on open XUDP sub 3 -> must succeed after the two blocked packets.
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            3,
+            crate::mux::MUX_STATUS_KEEP,
+            Some((crate::mux::MUX_NET_UDP, Ipv4Addr::new(1, 1, 1, 1), 53)),
+            None,
+            Some(&dns_q),
+        ));
+        let mut p1 = TcpStream::connect(srv_addr).await.unwrap();
+        p1.write_all(
+            format!(
+                "POST /xhttp/muxreload/1 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq1.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p1.write_all(&seq1).await.unwrap();
+        let mut p1_resp = String::new();
+        BufReader::new(p1).read_line(&mut p1_resp).await.unwrap();
+        assert!(p1_resp.contains("200 OK"));
+
+        let mut got_sub2_err = false;
+        let mut got_post_reload_dns = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !(got_sub2_err && got_post_reload_dns) && tokio::time::Instant::now() < deadline {
+            let c = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            raw.extend_from_slice(&c);
+            while let Some(Ok(f)) = crate::mux::try_pop_mux_frame(&mut raw) {
+                match (f.sub_id, f.status) {
+                    (2, crate::mux::MUX_STATUS_END) => {
+                        assert_ne!(
+                            f.option & crate::mux::MUX_OPT_ERROR,
+                            0,
+                            "live ACL reload must reject new private sub-session with MUX_OPT_ERROR"
+                        );
+                        got_sub2_err = true;
+                    }
+                    (3, crate::mux::MUX_STATUS_KEEP) => {
+                        let data = f.data.unwrap_or_default();
+                        assert_ne!(
+                            data.as_slice(),
+                            b"blocked-cached-ov",
+                            "cached private XUDP override must be blocked after live ACL reload"
+                        );
+                        assert_ne!(
+                            data.as_slice(),
+                            b"blocked-default",
+                            "default private XUDP target must be blocked after live ACL reload"
+                        );
+                        if data.len() >= 12 && data[0] == 0x42 && data[1] == 0x42 {
+                            assert_ne!(data[2] & 0x80, 0);
+                            got_post_reload_dns = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_sub2_err, "missing ACL rejection after live reload");
+        assert!(
+            got_post_reload_dns,
+            "missing post-reload port-53 DNS reply on existing XUDP sub-session"
+        );
+
+        // Closing client GET downlink must immediately cancel open subs and clean up lease + session.
+        drop(dl_br);
+        let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let conns = guard.snapshot_stats()[0].active_conns;
+            let empty = server.sessions.lock().unwrap().sessions.is_empty();
+            if conns == 0 && empty {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < clean_deadline,
+                "client GET close must release lease and session promptly (conns={conns}, empty={empty})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn e2e_xhttp_packet_up_mux_rejected_new_burst_followed_by_tcp_data() {
+        let tcp_echo = spawn_echo_server().await;
+        let IpAddr::V4(tcp_v4) = tcp_echo.ip() else {
+            unreachable!()
+        };
+        let u1 = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let server = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            Arc::clone(&guard),
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 2,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&server);
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        let mut dl = TcpStream::connect(srv_addr).await.unwrap();
+        dl.write_all(b"GET /xhttp/muxctrl HTTP/1.1\r\nHost: srv\r\n\r\n")
+            .await
+            .unwrap();
+        let mut dl_br = BufReader::new(dl);
+        let mut dl_status = String::new();
+        dl_br.read_line(&mut dl_status).await.unwrap();
+        assert!(dl_status.contains("200 OK"), "downlink got: {dl_status}");
+        loop {
+            let mut h = String::new();
+            dl_br.read_line(&mut h).await.unwrap();
+            if h.trim().is_empty() {
+                break;
+            }
+        }
+
+        // Authenticate seq=0 first so seq=1 can carry a large burst.
+        let seq0 = encode_vless_mux_req(u1, &[]);
+        let mut p0 = TcpStream::connect(srv_addr).await.unwrap();
+        p0.write_all(
+            format!(
+                "POST /xhttp/muxctrl/0 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq0.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p0.write_all(&seq0).await.unwrap();
+        let mut p0_resp = String::new();
+        BufReader::new(p0).read_line(&mut p0_resp).await.unwrap();
+        assert!(p0_resp.contains("200 OK"));
+
+        let mut cr = HttpBodyReader::new(true, None, true);
+        let mut raw = Vec::new();
+        while raw.len() < 2 {
+            let c = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            raw.extend_from_slice(&c);
+        }
+        assert_eq!(&raw[..2], &[0x00, 0x00]);
+        raw.drain(..2);
+
+        // R2-M1 regression: 2,200 targetless MUX_STATUS_NEW frames trigger `paused_for_ctrl`
+        // 17+ times inside one POST, followed by a 32 KiB valid TCP sub-session.
+        const REJECTED_COUNT: usize = 2_200;
+        let tcp_payload: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let mut seq1 = Vec::with_capacity(REJECTED_COUNT * 6 + tcp_payload.len() + 64);
+        for i in 0..REJECTED_COUNT {
+            let sid = 100u16.wrapping_add((i % 500) as u16);
+            seq1.extend_from_slice(&encode_test_mux_frame(
+                sid,
+                crate::mux::MUX_STATUS_NEW,
+                None,
+                None,
+                None,
+            ));
+        }
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_NEW,
+            Some((crate::mux::MUX_NET_TCP, tcp_v4, tcp_echo.port())),
+            None,
+            Some(&tcp_payload[..16 * 1024]),
+        ));
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_KEEP,
+            None,
+            None,
+            Some(&tcp_payload[16 * 1024..]),
+        ));
+        seq1.extend_from_slice(&encode_test_mux_frame(
+            1,
+            crate::mux::MUX_STATUS_END,
+            None,
+            None,
+            None,
+        ));
+        assert!(seq1.len() <= MAX_PACKET_UP_BODY_BYTES);
+
+        let mut p1 = TcpStream::connect(srv_addr).await.unwrap();
+        p1.write_all(
+            format!(
+                "POST /xhttp/muxctrl/1 HTTP/1.1\r\nHost: srv\r\nContent-Length: {}\r\n\r\n",
+                seq1.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        p1.write_all(&seq1).await.unwrap();
+        let mut p1_resp = String::new();
+        BufReader::new(p1).read_line(&mut p1_resp).await.unwrap();
+        assert!(p1_resp.contains("200 OK"), "seq=1 burst got: {p1_resp}");
+
+        let mut err_ends = 0usize;
+        let mut got_tcp = Vec::with_capacity(tcp_payload.len());
+        let mut got_tcp_end = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while !(err_ends == REJECTED_COUNT && got_tcp_end) && tokio::time::Instant::now() < deadline
+        {
+            let c = timeout(Duration::from_secs(2), cr.read_chunk(&mut dl_br))
+                .await
+                .expect("rejected NEW burst + trailing TCP payload must drain without stalling")
+                .unwrap()
+                .expect("downlink unexpectedly closed");
+            raw.extend_from_slice(&c);
+            while let Some(res) = crate::mux::try_pop_mux_frame(&mut raw) {
+                let f = res.expect("valid mux frame");
+                match (f.sub_id, f.status) {
+                    (1, crate::mux::MUX_STATUS_KEEP) => {
+                        got_tcp.extend_from_slice(&f.data.unwrap_or_default());
+                    }
+                    (1, crate::mux::MUX_STATUS_END) => {
+                        assert_eq!(f.option & crate::mux::MUX_OPT_ERROR, 0);
+                        got_tcp_end = true;
+                    }
+                    (_, crate::mux::MUX_STATUS_END) => {
+                        assert_ne!(f.option & crate::mux::MUX_OPT_ERROR, 0);
+                        err_ends += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(err_ends, REJECTED_COUNT);
+        assert!(got_tcp_end);
+        assert_eq!(got_tcp, tcp_payload);
+
+        drop(dl_br);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
         shutdown.cancel();
     }
 }

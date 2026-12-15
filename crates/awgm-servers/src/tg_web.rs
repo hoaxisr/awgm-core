@@ -616,18 +616,32 @@ pub enum TokenClass {
     Session = 2,
 }
 
+const LENIENT_B64URL: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+fn find_capability<'a>(
+    profiles: &'a [CompiledProfile],
+    candidate32: &[u8],
+) -> Option<&'a CompiledProfile> {
+    if candidate32.len() != 32 {
+        return None;
+    }
+    let prefix = u64::from_le_bytes(candidate32[..8].try_into().ok()?);
+    profiles
+        .iter()
+        .find(|p| p.capability_prefix == prefix && bool::from(p.capability.ct_eq(candidate32)))
+}
+
 /// 32-byte `tproxy` token signing key (`token.key`) with AES-128-ECB 4-byte filter tag
 /// and HMAC-SHA256 verification (100% parity with `tproxy/session/token.go`).
 #[derive(Clone)]
 pub struct TokenSigner {
     key: SecretKey32,
-    filter_key: [u8; 16],
-}
-
-impl Drop for TokenSigner {
-    fn drop(&mut self) {
-        self.filter_key.zeroize();
-    }
+    filter: Aes128,
 }
 
 impl TokenSigner {
@@ -638,7 +652,9 @@ impl TokenSigner {
         let digest = mac.finalize().into_bytes();
         let mut filter_key = [0u8; 16];
         filter_key.copy_from_slice(&digest[..16]);
-        Ok(Self { key, filter_key })
+        let filter = Aes128::new((&filter_key).into());
+        filter_key.zeroize();
+        Ok(Self { key, filter })
     }
 
     pub fn random() -> Result<Self> {
@@ -650,10 +666,9 @@ impl TokenSigner {
     }
 
     fn compute_filter_tag(&self, prefix12: &[u8]) -> [u8; 4] {
-        let cipher = Aes128::new((&self.filter_key).into());
         let mut block = [0u8; 16];
         block[..12].copy_from_slice(&prefix12[..12]);
-        cipher.encrypt_block((&mut block).into());
+        self.filter.encrypt_block((&mut block).into());
         [block[0], block[1], block[2], block[3]]
     }
 
@@ -2582,17 +2597,8 @@ impl TgWebProxyServer {
     }
 
     fn match_capability(&self, candidate32: &[u8]) -> Option<CompiledProfile> {
-        if candidate32.len() != 32 {
-            return None;
-        }
-        let prefix = u64::from_le_bytes(candidate32[..8].try_into().ok()?);
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-        for p in &st.profiles {
-            if p.capability_prefix == prefix && bool::from(p.capability.ct_eq(candidate32)) {
-                return Some(p.clone());
-            }
-        }
-        None
+        find_capability(&st.profiles, candidate32).cloned()
     }
 
     /// Secret-first gate (`secrets.go`): inspects URL, Host, and all header names/values using a
@@ -2639,6 +2645,7 @@ impl TgWebProxyServer {
     }
 
     fn scan_string_for_secret(&self, raw: &str) -> bool {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         let unescaped = single_percent_unescape(raw);
         let bytes = unescaped.as_bytes();
         let mut i = 0;
@@ -2657,12 +2664,6 @@ impl TgWebProxyServer {
             }
             // Use lenient trailing-bits base64url decoder inside the secret scanner so
             // trailing unrelated characters after a 43-char secret never cause false negatives.
-            let lenient_b64 = GeneralPurpose::new(
-                &base64::alphabet::URL_SAFE,
-                GeneralPurposeConfig::new()
-                    .with_decode_allow_trailing_bits(true)
-                    .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-            );
             for phase in 0..4usize {
                 if run.len() < phase + 43 {
                     break;
@@ -2674,12 +2675,12 @@ impl TgWebProxyServer {
                 if sub.len() < 43 {
                     continue;
                 }
-                if let Ok(decoded) = lenient_b64.decode(sub) {
+                if let Ok(decoded) = LENIENT_B64URL.decode(sub) {
                     let mut off = 0usize;
                     while off + 32 <= decoded.len() {
                         let slice = &decoded[off..off + 32];
                         if self.token_signer.classify(slice) != TokenClass::External
-                            || self.match_capability(slice).is_some()
+                            || find_capability(&st.profiles, slice).is_some()
                         {
                             return true;
                         }
@@ -6543,5 +6544,72 @@ mod tests {
         );
 
         shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+mod scan_cost {
+    use super::*;
+
+    #[test]
+    fn filter_tag_is_aes_of_the_hmac_derived_key() {
+        let raw: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let signer = TokenSigner::new(SecretKey32::new(raw)).unwrap();
+        let prefix: Vec<u8> = (100..112).collect();
+        assert_eq!(signer.compute_filter_tag(&prefix), [0xcd, 0xda, 0x78, 0x26]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_secret_scan_of_a_16k_head() {
+        let profiles = (0..16u8)
+            .map(|i| TgWebProfile {
+                name: format!("p{i}"),
+                user_id: Some(format!("u{i}")),
+                secret: decode_profile_secret(&format!("dd{i:02x}112233445566778899aabbccddeeff"))
+                    .unwrap(),
+                carrier_mode: CarrierMode::Https,
+                backend: TgWebBackend::Tcp("127.0.0.1:1".parse().unwrap()),
+                carrier_batch_bytes: MAX_CARRIER_BATCH_BYTES,
+            })
+            .collect();
+        let srv = TgWebProxyServer::new(
+            TgWebConfig {
+                public_hostname: "sec.example.com".to_string(),
+                base_path: String::new(),
+                token_signer: TokenSigner::random().unwrap(),
+                cover: PublicCoverMode::NotFound,
+                limits: TgWebLimits::default(),
+                timeouts: TgWebTimeouts::default(),
+                profiles,
+                self_hop_label: "tproxy:sec".to_string(),
+                trusted_proxies: Vec::new(),
+                trust_cf_connecting_ip: false,
+            },
+            None,
+        )
+        .unwrap();
+        let junk: String = (0..16_384u32)
+            .map(|i| {
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                    [(i * 7 % 64) as usize] as char
+            })
+            .collect();
+        let req = ParsedHttpReq {
+            method: "GET".to_string(),
+            raw_target: "/".to_string(),
+            path: "/".to_string(),
+            raw_query: String::new(),
+            has_force_query: false,
+            headers: vec![("Cookie".to_string(), junk)],
+            content_len: 0,
+            chunked: false,
+        };
+        let n = 20u32;
+        let t = Instant::now();
+        for _ in 0..n {
+            assert!(!srv.has_internal_secret(&req));
+        }
+        println!("scan_16k_us={}", t.elapsed().as_micros() / u128::from(n));
     }
 }

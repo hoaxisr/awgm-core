@@ -416,10 +416,8 @@ fn parse_ech_config_contents(
     }
     let public_name_bytes = &contents[p..p + name_len];
     p += name_len;
-    let public_name = std::str::from_utf8(public_name_bytes)
-        .context("ECHConfig public_name is not valid UTF-8")?
-        .to_string();
-    validate_ech_public_name(&public_name)?;
+    let public_name = String::from_utf8_lossy(public_name_bytes).into_owned();
+    let name_ok = valid_dns_name(public_name_bytes);
 
     let exts_len = u16::from_be_bytes([contents[p], contents[p + 1]]) as usize;
     p += 2;
@@ -445,7 +443,7 @@ fn parse_ech_config_contents(
         }
     }
 
-    if kem_id != HPKE_KEM_X25519_SHA256 || pk_slice.len() != 32 {
+    if !name_ok || kem_id != HPKE_KEM_X25519_SHA256 || pk_slice.len() != 32 {
         return Ok(None);
     }
     let Some(suite) = selected_suite else {
@@ -464,30 +462,15 @@ fn parse_ech_config_contents(
     }))
 }
 
-/// Validates RFC 9849 §4 `public_name`: must be a non-IP DNS hostname (labels 1..=63,
-/// ASCII LDH without leading/trailing hyphens or empty/leading/trailing dots, total <= 253).
-fn validate_ech_public_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 253
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || name.parse::<std::net::IpAddr>().is_ok()
-    {
-        bail!("invalid ECHConfig public_name '{name}'");
-    }
-    for label in name.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            bail!("invalid DNS label '{label}' in ECHConfig public_name '{name}'");
-        }
-    }
-    Ok(())
+fn valid_dns_name(name: &[u8]) -> bool {
+    name.len() <= 253
+        && name.contains(&b'.')
+        && name.split(|&b| b == b'.').all(|l| {
+            !l.is_empty()
+                && l.first() != Some(&b'-')
+                && l.last() != Some(&b'-')
+                && l.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Computes the exact RFC 9849 §6.1.3 zero-padding length for `EncodedClientHelloInner`.
@@ -679,6 +662,49 @@ pub fn verify_hrr_ech_confirmation(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn configs_with_names_go_rejects_are_skipped_not_fatal() {
+        let cfg = |name: &[u8]| {
+            let mut c = vec![1u8];
+            c.extend_from_slice(&HPKE_KEM_X25519_SHA256.to_be_bytes());
+            c.extend_from_slice(&32u16.to_be_bytes());
+            c.extend_from_slice(&[9u8; 32]);
+            c.extend_from_slice(&4u16.to_be_bytes());
+            c.extend_from_slice(&HPKE_KDF_SHA256.to_be_bytes());
+            c.extend_from_slice(&HPKE_AEAD_AES_128_GCM.to_be_bytes());
+            c.push(0);
+            c.push(name.len() as u8);
+            c.extend_from_slice(name);
+            c.extend_from_slice(&0u16.to_be_bytes());
+            let mut out = ECH_VERSION.to_be_bytes().to_vec();
+            out.extend_from_slice(&(c.len() as u16).to_be_bytes());
+            out.extend_from_slice(&c);
+            out
+        };
+        let pick = |names: &[&[u8]]| {
+            let body: Vec<u8> = names.iter().flat_map(|n| cfg(n)).collect();
+            let mut wire = (body.len() as u16).to_be_bytes().to_vec();
+            wire.extend_from_slice(&body);
+            select_ech_config(&wire)
+                .map(|c| c.public_name)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            pick(&[b"localhost", b"good.example"]),
+            Ok("good.example".into())
+        );
+        assert_eq!(pick(&[b"bad\xff.example", b"a.b"]), Ok("a.b".into()));
+        assert_eq!(
+            pick(&[b"-x.example", b"x..y", b"x.example."]).unwrap_err(),
+            "no supported ECHConfig found in ECHConfigList"
+        );
+        assert_eq!(pick(&[b"1.2.3.4"]), Ok("1.2.3.4".into()));
+        let long = format!("{}.example", "a".repeat(64));
+        assert_eq!(pick(&[long.as_bytes()]), Ok(long.clone()));
+        let huge = format!("{}bb", "a.".repeat(126));
+        assert_eq!(pick(&[huge.as_bytes(), b"c.d"]), Ok("c.d".into()));
+    }
+
+    #[test]
     fn grease_ech_payloads_take_the_boringssl_sizes() {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..400 {
@@ -831,13 +857,5 @@ mod tests {
         assert!(verify_server_hello_ech_confirmation(false, &inner_rand, inner_ch, &sh).unwrap());
         sh[4 + 2 + 31] ^= 0x01;
         assert!(!verify_server_hello_ech_confirmation(false, &inner_rand, inner_ch, &sh).unwrap());
-
-        // RFC 9849 §4 public_name validation (reject IPs, empty labels, leading/trailing dots/hyphens)
-        assert!(validate_ech_public_name("cloudflare-ech.com").is_ok());
-        assert!(validate_ech_public_name("1.2.3.4").is_err());
-        assert!(validate_ech_public_name("::1").is_err());
-        assert!(validate_ech_public_name(".example.com").is_err());
-        assert!(validate_ech_public_name("example..com").is_err());
-        assert!(validate_ech_public_name("-bad.example.com").is_err());
     }
 }

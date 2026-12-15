@@ -170,7 +170,7 @@ impl L3Dispatcher {
 /// Extracts the destination port (TCP/UDP) or ICMP Echo ID (or embedded original source
 /// port/ID in ICMP Error replies) used to demux inbound tunnel packets between
 /// `VirtualIpStack` (`10_000..=39_999`) and `L3Hub` NAT slots (`40_000..=63_999`).
-fn extract_inbound_l3_demux_port(pkt: &[u8]) -> Option<u16> {
+pub(crate) fn extract_inbound_l3_demux_port(pkt: &[u8]) -> Option<u16> {
     if pkt.is_empty() {
         return None;
     }

@@ -962,7 +962,7 @@ async fn run_masque_h3_session(
     let qsid = h3.quarter_stream_id;
 
     if let Some(mut first) = pending_first.take() {
-        send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first)?;
+        send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first, inbound_disp)?;
     }
 
     // Hoist network-change waiter outside the hot per-packet loop (zero Notify mutex churn per packet).
@@ -978,7 +978,7 @@ async fn run_masque_h3_session(
                 let Some(mut pkt) = maybe_pkt else {
                     return Ok(MasqueSessionOutcome::Shutdown);
                 };
-                send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut pkt)?;
+                send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut pkt, inbound_disp)?;
             }
             dg_res = h3.conn.read_datagram() => {
                 let dg = dg_res.context("masque H3 datagram recv closed")?;
@@ -1004,6 +1004,7 @@ fn send_h3_ip_datagram(
     conn: &Connection,
     quarter_stream_id: u64,
     pkt: &mut [u8],
+    inbound_disp: &L3Dispatcher,
 ) -> Result<()> {
     if decrement_ip_ttl_in_place(pkt).is_err() {
         return Ok(());
@@ -1013,13 +1014,53 @@ fn send_h3_ip_datagram(
         Ok(()) => Ok(()),
         Err(quinn::SendDatagramError::TooLarge) => {
             log::debug!(
-                "masque '{tag}' (H3) dropped {}B IP packet exceeding QUIC max datagram size ({:?})",
+                "masque '{tag}' (H3) {}B IP packet exceeds QUIC max datagram size ({:?})",
                 pkt.len(),
                 conn.max_datagram_size()
             );
+            if let Some(icmp) = icmp_too_big(pkt) {
+                inbound_disp.dispatch(icmp);
+            }
             Ok(())
         }
         Err(e) => Err(e).context("masque H3 send_datagram failed"),
+    }
+}
+
+fn icmp_too_big(pkt: &[u8]) -> Option<Vec<u8>> {
+    use crate::ip_stack::{internet_checksum_fold, internet_checksum_sum};
+    const MIN_MTU: u32 = 1280;
+    match pkt.first()? >> 4 {
+        4 if pkt.len() >= 20 => {
+            let mut icmp = vec![3, 4, 0, 0];
+            icmp.extend_from_slice(&MIN_MTU.to_be_bytes());
+            icmp.extend_from_slice(&pkt[..pkt.len().min(28)]);
+            let c = internet_checksum_fold(internet_checksum_sum(&icmp));
+            icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            let mut out = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0];
+            out[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+            out.extend_from_slice(&pkt[16..20]);
+            out.extend_from_slice(&pkt[12..16]);
+            let c = internet_checksum_fold(internet_checksum_sum(&out));
+            out[10..12].copy_from_slice(&c.to_be_bytes());
+            out.extend_from_slice(&icmp);
+            Some(out)
+        }
+        6 if pkt.len() >= 40 => {
+            let mut out = vec![0x60, 0, 0, 0, 0, 0, 58, 64];
+            out.extend_from_slice(&pkt[24..40]);
+            out.extend_from_slice(&pkt[8..24]);
+            out.extend_from_slice(&[2, 0, 0, 0]);
+            out.extend_from_slice(&MIN_MTU.to_be_bytes());
+            out.extend_from_slice(&pkt[..pkt.len().min(1232)]);
+            let len = out.len() - 40;
+            out[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            let sum = internet_checksum_sum(&out[8..40]) + len as u32 + 58;
+            let c = internet_checksum_fold(sum + internet_checksum_sum(&out[40..]));
+            out[42..44].copy_from_slice(&c.to_be_bytes());
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -1812,6 +1853,56 @@ fn hpack_huffman_decode(src: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_packets_get_the_connect_ip_packet_too_big_reply() {
+        use crate::ip_stack::{internet_checksum_fold, internet_checksum_sum};
+        let mut v4 = vec![
+            0x45, 0, 0, 60, 0, 0, 0, 0, 64, 6, 0, 0, 192, 168, 1, 1, 8, 8, 8, 8,
+        ];
+        v4.extend((0..40).map(|i| i as u8));
+        let r = icmp_too_big(&v4).unwrap();
+        assert_eq!(r.len(), 56);
+        assert_eq!(&r[..12], &[0x45, 0, 0, 56, 0, 0, 0, 0, 64, 1, r[10], r[11]]);
+        assert_eq!(&r[12..20], &[8, 8, 8, 8, 192, 168, 1, 1]);
+        assert_eq!(internet_checksum_fold(internet_checksum_sum(&r[..20])), 0);
+        assert_eq!(&r[20..22], &[3, 4]);
+        assert_eq!(&r[24..28], &[0, 0, 0x05, 0x00]);
+        assert_eq!(&r[28..], &v4[..28]);
+        assert_eq!(internet_checksum_fold(internet_checksum_sum(&r[20..])), 0);
+        assert_eq!(
+            crate::ip_stack::extract_inbound_l3_demux_port(&r),
+            Some(0x0001)
+        );
+
+        let src: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: std::net::Ipv6Addr = "1:2:3:4::5".parse().unwrap();
+        let mut v6 = vec![0x60, 0, 0, 0, 0x05, 0x14, 17, 42];
+        v6.extend_from_slice(&src.octets());
+        v6.extend_from_slice(&dst.octets());
+        v6.extend(std::iter::repeat_n(0xab, 1300));
+        let r = icmp_too_big(&v6).unwrap();
+        assert_eq!(r.len(), 40 + 8 + 1232);
+        assert_eq!(&r[..8], &[0x60, 0, 0, 0, 0x04, 0xd8, 58, 64]);
+        assert_eq!(&r[8..24], &dst.octets());
+        assert_eq!(&r[24..40], &src.octets());
+        assert_eq!(&r[40..42], &[2, 0]);
+        assert_eq!(&r[44..48], &[0, 0, 0x05, 0x00]);
+        assert_eq!(&r[48..], &v6[..1232]);
+        let pseudo = internet_checksum_sum(&r[8..40]) + (r.len() - 40) as u32 + 58;
+        assert_eq!(
+            internet_checksum_fold(pseudo + internet_checksum_sum(&r[40..])),
+            0
+        );
+        assert_eq!(
+            crate::ip_stack::extract_inbound_l3_demux_port(&r),
+            Some(0xabab)
+        );
+
+        assert!(icmp_too_big(&v4[..19]).is_none());
+        assert!(icmp_too_big(&v6[..39]).is_none());
+        assert_eq!(icmp_too_big(&v4[..20]).unwrap().len(), 48);
+    }
     use crate::ip_stack::build_ipv4_udp_packet;
     use rustls::pki_types::PrivateKeyDer;
 

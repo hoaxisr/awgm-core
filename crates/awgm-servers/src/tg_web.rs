@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use aes::Aes128;
@@ -1263,7 +1263,7 @@ impl LaneState {
 }
 
 struct LogicalStreamHandle {
-    up_tx: mpsc::Sender<Vec<u8>>,
+    up_tx: mpsc::Sender<UpChunk>,
     receive_window: u32,
     send_credit: Arc<AtomicU64>,
     credit_notify: Arc<Notify>,
@@ -1582,6 +1582,19 @@ impl Session {
         Some(notify)
     }
 
+    fn release_pending(&self, cost: u64) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return;
+            }
+            g.pending_bytes = g.pending_bytes.saturating_sub(cost as usize);
+            self.metrics.pending_bytes.fetch_sub(cost, Ordering::AcqRel);
+        }
+        self.space_notify.notify_waiters();
+        self.global_space_notify.notify_waiters();
+    }
+
     fn queue_downlink_data(&self, frame: Frame) -> bool {
         let notify = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1712,7 +1725,7 @@ impl Session {
 
         struct PendingStreamSpawn {
             stream_id: u32,
-            up_rx: mpsc::Receiver<Vec<u8>>,
+            up_rx: mpsc::Receiver<UpChunk>,
             send_credit: Arc<AtomicU64>,
             credit_notify: Arc<Notify>,
             stream_cancel: CancellationToken,
@@ -1723,7 +1736,7 @@ impl Session {
         //    No state (`streams`, `receive_window`, `last_up_seq`) is mutated until EVERY frame
         //    validates and EVERY `DATA` permit succeeds, preventing lost payloads on Backpressure retries
         //    and eliminating concurrent-`seq` races.
-        let mut to_send: Vec<(mpsc::OwnedPermit<Vec<u8>>, Vec<u8>)> = Vec::new();
+        let mut to_send: Vec<(mpsc::OwnedPermit<UpChunk>, Vec<u8>)> = Vec::new();
         let mut to_spawn: Vec<PendingStreamSpawn> = Vec::new();
         let mut to_close_streams: Vec<u32> = Vec::new();
         let mut lane_notifies: Vec<Arc<Notify>> = Vec::new();
@@ -1845,7 +1858,7 @@ impl Session {
                             planned_rejected.insert(f.stream_id);
                             continue;
                         }
-                        let (up_tx, up_rx) = mpsc::channel::<Vec<u8>>(64);
+                        let (up_tx, up_rx) = mpsc::channel::<UpChunk>(64);
                         let send_credit = Arc::new(AtomicU64::new(INITIAL_STREAM_WINDOW as u64));
                         let credit_notify = Arc::new(Notify::new());
                         let stream_cancel = self.cancel.child_token();
@@ -1966,9 +1979,21 @@ impl Session {
                 }
             }
 
+            let up_cost: u64 = to_send
+                .iter()
+                .map(|(_, c)| (c.len() + QUEUE_ITEM_COST) as u64)
+                .sum();
+            if up_cost > 0 && !self.reserve_locked(g, up_cost, true) {
+                return Err(ProcessUpError::Backpressure);
+            }
+            g.pending_bytes += up_cost as usize;
             let reject_cost =
                 (planned_rejected.len() * (FRAME_HEADER_SIZE + QUEUE_ITEM_COST)) as u64;
             if reject_cost > 0 && !self.reserve_locked(g, reject_cost, false) {
+                g.pending_bytes -= up_cost as usize;
+                self.metrics
+                    .pending_bytes
+                    .fetch_sub(up_cost, Ordering::AcqRel);
                 return Err(ProcessUpError::Backpressure);
             }
 
@@ -2048,9 +2073,15 @@ impl Session {
         // 3. Deliver reserved payloads BEFORE spawning new stream tasks (so `up_rx` already
         //    contains any coalesced `DATA` before `run_logical_stream` runs its dial/cancel check),
         //    then spawn tasks and emit control frames strictly outside lock.
-        for (permit, payload) in to_send {
-            let n = payload.len() as u64;
-            permit.send(payload);
+        for (permit, data) in to_send {
+            let n = data.len() as u64;
+            permit.send(UpChunk {
+                charge: UpCharge {
+                    session: Arc::downgrade(self),
+                    cost: n + QUEUE_ITEM_COST as u64,
+                },
+                data,
+            });
             self.metrics.bytes_up_total.fetch_add(n, Ordering::Relaxed);
         }
 
@@ -2246,7 +2277,7 @@ enum PollResult {
 async fn run_logical_stream(
     session: Arc<Session>,
     stream_id: u32,
-    mut up_rx: mpsc::Receiver<Vec<u8>>,
+    mut up_rx: mpsc::Receiver<UpChunk>,
     send_credit: Arc<AtomicU64>,
     credit_notify: Arc<Notify>,
     cancel: CancellationToken,
@@ -2363,16 +2394,19 @@ async fn run_logical_stream(
     let up_task = tokio::spawn(async move {
         // Drain every already-queued uplink payload (including `DATA` coalesced with `CLOSE`)
         // until `up_rx` reaches clean EOF (`None`) or the whole session cancels.
-        while let Some(mut chunk) = tokio::select! {
+        while let Some(first) = tokio::select! {
             biased;
             _ = sess_cancel_up.cancelled() => None,
             v = up_rx.recv() => v,
         } {
+            let mut chunk = first.data;
+            let mut charges = vec![first.charge];
             // Coalesce adjacent queued uplink chunks up to 64 KiB.
             while chunk.len() < DATA_CHUNK_SIZE {
                 match up_rx.try_recv() {
-                    Ok(next) if chunk.len() + next.len() <= DATA_CHUNK_SIZE => {
-                        chunk.extend_from_slice(&next);
+                    Ok(next) if chunk.len() + next.data.len() <= DATA_CHUNK_SIZE => {
+                        chunk.extend_from_slice(&next.data);
+                        charges.push(next.charge);
                     }
                     Ok(next) => {
                         if !matches!(
@@ -2390,11 +2424,13 @@ async fn run_logical_stream(
                         if track_tcp_lease {
                             sess_up.record_lease_activity(chunk.len() as u64, 0);
                         }
+                        charges.clear();
                         if !restore_receive_window(&sess_up, stream_id, chunk.len() as u32) {
                             cancel_up.cancel();
                             return;
                         }
-                        chunk = next;
+                        chunk = next.data;
+                        charges.push(next.charge);
                         break;
                     }
                     Err(_) => break,
@@ -2410,6 +2446,7 @@ async fn run_logical_stream(
             if track_tcp_lease {
                 sess_up.record_lease_activity(chunk.len() as u64, 0);
             }
+            drop(charges);
             if !restore_receive_window(&sess_up, stream_id, chunk.len() as u32) {
                 cancel_up.cancel();
                 return;
@@ -2490,6 +2527,24 @@ async fn run_logical_stream(
         }
     }
     backend_stop.cancel();
+}
+
+struct UpChunk {
+    data: Vec<u8>,
+    charge: UpCharge,
+}
+
+struct UpCharge {
+    session: Weak<Session>,
+    cost: u64,
+}
+
+impl Drop for UpCharge {
+    fn drop(&mut self) {
+        if let Some(s) = self.session.upgrade() {
+            s.release_pending(self.cost);
+        }
+    }
 }
 
 fn control_reserve(limits: &TgWebLimits) -> u64 {
@@ -6934,6 +6989,91 @@ mod scan_cost {
         lane.windows.clear();
         drop(g);
         assert!(!restore_receive_window(&s, 1, 10));
+        s.close();
+    }
+
+    #[tokio::test]
+    async fn uplink_queued_for_a_stalled_backend_hits_backpressure() {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(4096).unwrap();
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let lis = sock.listen(8).unwrap();
+        let backend = lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((c, _)) = lis.accept().await {
+                held.push(c);
+            }
+        });
+        let limits = TgWebLimits {
+            max_pending_per_session: 400_000,
+            max_streams_per_session: 4,
+            ..TgWebLimits::default()
+        };
+        let srv = server_with(1, limits, TgWebBackend::Tcp(backend));
+        let s = session(&srv);
+        let open = Frame::open(1).encode();
+        assert!(
+            s.process_up_batch(0, 1, &open, None, "198.51.100.1")
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut seq = 2;
+        let mut hit = false;
+        for _ in 0..56 {
+            let data = Frame::data(1, vec![1u8; 65_536]).encode();
+            match s.process_up_batch(0, seq, &data, None, "198.51.100.1") {
+                Ok(()) => seq += 1,
+                Err(ProcessUpError::Backpressure) => {
+                    hit = true;
+                    break;
+                }
+                Err(_) => panic!("unexpected error"),
+            }
+            assert!(s.inner.lock().unwrap().pending_bytes <= 400_000);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(hit);
+        s.close();
+    }
+
+    #[tokio::test]
+    async fn uplink_written_to_the_backend_gives_its_budget_back() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = lis.local_addr().unwrap();
+        let (got_tx, mut got_rx) = mpsc::channel::<usize>(1);
+        tokio::spawn(async move {
+            let (mut c, _) = lis.accept().await.unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let mut total = 0;
+            while total < 3 * 40_000 {
+                total += c.read(&mut buf).await.unwrap();
+            }
+            got_tx.send(total).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let srv = server_with(1, TgWebLimits::default(), TgWebBackend::Tcp(backend));
+        let s = session(&srv);
+        let open = Frame::open(1).encode();
+        assert!(
+            s.process_up_batch(0, 1, &open, None, "198.51.100.1")
+                .is_ok()
+        );
+        for seq in 2..5 {
+            let data = Frame::data(1, vec![2u8; 40_000]).encode();
+            assert!(
+                s.process_up_batch(0, seq, &data, None, "198.51.100.1")
+                    .is_ok()
+            );
+        }
+        assert_eq!(got_rx.recv().await, Some(3 * 40_000));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let lane_cost: usize = s.inner.lock().unwrap().lanes[&0]
+            .pending_frames
+            .iter()
+            .map(|f| f.wire_len() + QUEUE_ITEM_COST)
+            .sum();
+        assert_eq!(s.inner.lock().unwrap().pending_bytes, lane_cost);
         s.close();
     }
 

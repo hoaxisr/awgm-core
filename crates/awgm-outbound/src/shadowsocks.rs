@@ -818,14 +818,12 @@ impl PacketStream for ShadowsocksUdpStream {
                     "SS-2022 ChaCha20 UDP is not supported",
                 ));
             }
-            let mut raw = Vec::new();
+            let mut raw = vec![0u8; 65_535];
             loop {
+                raw.resize(65_535, 0);
                 let n = match &self.backend {
-                    SsUdpBackend::Direct(sock) => crate::direct::recv_lazy(sock, &mut raw).await?,
-                    SsUdpBackend::Detour(ps, _) => {
-                        raw.resize(65_535, 0);
-                        ps.recv_from(&mut raw).await?.0
-                    }
+                    SsUdpBackend::Direct(sock) => sock.recv(&mut raw).await?,
+                    SsUdpBackend::Detour(ps, _) => ps.recv_from(&mut raw).await?.0,
                 };
                 raw.truncate(n);
 

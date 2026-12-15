@@ -656,17 +656,6 @@ async fn resolve_via_resolv_conf_udp(
     Ok(Vec::new())
 }
 
-pub(crate) async fn recv_lazy(sock: &UdpSocket, raw: &mut Vec<u8>) -> io::Result<usize> {
-    loop {
-        sock.readable().await?;
-        raw.resize(65_535, 0);
-        match sock.try_recv(raw) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            r => return r,
-        }
-    }
-}
-
 pub async fn dial_tcp_with_opts(target: &TargetAddr, opts: &DialOptions) -> Result<TcpStream> {
     dial_tcp_with_hook(target, opts, &|_, _| Ok(())).await
 }
@@ -1060,24 +1049,6 @@ impl PacketStream for DirectPacketStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn lazy_udp_recv_allocates_only_once_a_datagram_is_ready() {
-        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sock.connect(peer.local_addr().unwrap()).await.unwrap();
-        let mut raw = Vec::new();
-        let idle =
-            tokio::time::timeout(Duration::from_millis(50), recv_lazy(&sock, &mut raw)).await;
-        assert!(idle.is_err());
-        assert_eq!(raw.capacity(), 0);
-        let big = vec![0x5a; 60_000];
-        peer.send_to(&big, sock.local_addr().unwrap())
-            .await
-            .unwrap();
-        let n = recv_lazy(&sock, &mut raw).await.unwrap();
-        assert_eq!(&raw[..n], &big[..]);
-    }
 
     fn assert_reference_keepalive(s: &TcpStream) {
         let r = socket2::SockRef::from(s);

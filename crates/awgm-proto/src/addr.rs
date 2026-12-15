@@ -265,6 +265,16 @@ impl TargetAddr {
     }
 }
 
+pub fn parse_zoned_ip(s: &str) -> Option<(IpAddr, Option<&str>)> {
+    match s.split_once('%') {
+        Some((ip, zone)) if !zone.is_empty() => {
+            Some((IpAddr::V6(ip.parse::<Ipv6Addr>().ok()?), Some(zone)))
+        }
+        Some(_) => None,
+        None => Some((s.parse().ok()?, None)),
+    }
+}
+
 impl fmt::Display for TargetAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_host_port())

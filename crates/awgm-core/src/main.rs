@@ -368,6 +368,18 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         if let Some(Value::Array(obs)) = obj.get_mut("outbounds") {
             obs.iter_mut().for_each(split_desync_strategy);
         }
+        if let Some(Value::Array(ins)) = obj.get("inbounds") {
+            for (i, v) in ins.iter().enumerate() {
+                if let Some(listen) = v.get("listen").and_then(Value::as_str)
+                    && awgm_proto::addr::parse_zoned_ip(listen).is_none()
+                {
+                    bail!(
+                        "decode config at {}: inbounds[{i}].listen: ParseAddr({listen:?}): unable to parse IP",
+                        path.display()
+                    );
+                }
+            }
+        }
         if let Some(Value::Array(obs)) = obj.get("outbounds") {
             for (i, v) in obs.iter().enumerate() {
                 decode_outbound(v).with_context(|| {
@@ -1384,6 +1396,50 @@ mod tests {
         }
         let err = format!("{:#}", load_config_files(&paths).unwrap_err());
         (dir, err)
+    }
+
+    #[test]
+    fn inbound_listen_must_be_an_ip_like_the_reference() {
+        for (n, listen) in [
+            "not-an-ip",
+            "",
+            "localhost",
+            "[::1]",
+            "1.2.3.4 ",
+            "fe80::1%",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = serde_json::json!({"inbounds": [
+                {"type": "socks", "tag": "a", "listen": "::", "listen_port": 1},
+                {"type": "socks", "tag": "b", "listen": listen, "listen_port": 2}
+            ]})
+            .to_string();
+            let (dir, err) = load_err(&format!("listen{n}"), &[("c.json", &body)]);
+            assert_eq!(
+                err,
+                format!(
+                    "decode config at {}: inbounds[1].listen: ParseAddr({listen:?}): unable to parse IP",
+                    dir.join("c.json").display()
+                )
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let dir = std::env::temp_dir().join(format!("awgm-listen-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        for listen in ["::", "0.0.0.0", "127.0.0.1", "fe80::1%br0"] {
+            let body = serde_json::json!({"inbounds": [
+                {"type": "socks", "tag": "a", "listen": listen, "listen_port": 1}
+            ]});
+            std::fs::write(&path, body.to_string()).unwrap();
+            assert!(
+                load_config_files(std::slice::from_ref(&path)).is_ok(),
+                "{listen}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "desync")]

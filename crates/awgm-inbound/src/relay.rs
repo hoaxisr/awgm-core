@@ -33,11 +33,18 @@ pub struct InboundRuntime {
 
 /// Parses a sing-box `listen` string (supporting unbracketed IPv6 like `::` or `::1`) + port.
 pub fn parse_listen_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let ip: IpAddr = clean
-        .parse()
+    let (ip, zone) = awgm_proto::addr::parse_zoned_ip(host)
         .with_context(|| format!("invalid listen IP '{host}'"))?;
-    Ok(SocketAddr::new(ip, port))
+    let (IpAddr::V6(v6), Some(zone)) = (ip, zone) else {
+        return Ok(SocketAddr::new(ip, port));
+    };
+    let name = std::ffi::CString::new(zone).context("invalid listen zone")?;
+    // SAFETY: name is a valid NUL-terminated C string.
+    let scope = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    anyhow::ensure!(scope != 0, "unknown listen zone '{zone}'");
+    Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
+        v6, port, 0, scope,
+    )))
 }
 
 /// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) from dual-stack `[::]` listeners
@@ -754,6 +761,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_zones_bind_to_their_interface() {
+        let SocketAddr::V6(a) = parse_listen_addr("fe80::1%lo", 1080).unwrap() else {
+            panic!()
+        };
+        assert_eq!((a.port(), a.scope_id()), (1080, 1));
+        assert!(parse_listen_addr("fe80::1%no-such-if0", 1).is_err());
+        assert!(parse_listen_addr("[::1]", 1).is_err());
+        assert!(parse_listen_addr("1.2.3.4%lo", 1).is_err());
+    }
 
     fn sniff_rt(rules: &str) -> Arc<InboundRuntime> {
         let cfg = awgm_proto::Config::from_json_str(&format!(

@@ -34,9 +34,7 @@ use awgm_crypto::{decode_reality_key, decode_short_id};
 use awgm_proto::config::{TlsConfig, TransportConfig};
 use awgm_proto::{ProxyStream, TargetAddr};
 
-use crate::xhttp::{
-    XHTTP_H2_CONN_WINDOW, XHTTP_H2_STREAM_WINDOW, XhttpConfig, connect_xhttp, open_xhttp_stream,
-};
+use crate::xhttp::{XhttpConfig, XhttpDialer, connect_xhttp};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_UPGRADE_HDR: usize = 16_384;
@@ -128,12 +126,9 @@ pub struct GrpcConfig {
 const H2_POOL_MAX_CONNS: usize = 8;
 #[cfg(not(target_pointer_width = "64"))]
 const H2_POOL_MAX_CONNS: usize = 4;
-/// Conservative per-connection stream cap for 1-stream-per-flow transports (`gRPC`, `XHTTP stream-one`),
+/// Conservative per-connection stream cap for 1-stream-per-flow transports (`gRPC`),
 /// keeping safely below standard server `SETTINGS_MAX_CONCURRENT_STREAMS` (100–128).
 const H2_POOL_MAX_STREAMS_SINGLE: usize = 64;
-/// Per-connection logical flow cap for `XHTTP packet-up` (each flow holds 1 GET + up to 16 POST
-/// streams: `5 * 17 = 85 < 100`), guaranteeing POST uploaders always have stream-slot headroom.
-const H2_POOL_MAX_FLOWS_PACKET_UP: usize = 5;
 
 struct H2StreamGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -376,10 +371,100 @@ impl H2TransportPool {
 #[derive(Debug, Clone)]
 pub enum StreamTransport {
     None,
-    Xhttp(XhttpConfig, Arc<H2TransportPool>),
+    Xhttp(XhttpConfig),
     Ws(WsConfig),
     HttpUpgrade(HttpUpgradeConfig),
     Grpc(GrpcConfig, Arc<H2TransportPool>),
+}
+
+fn xhttp_endpoint(raw_host: &str, raw_path: &str) -> Result<(String, String, String)> {
+    fn trim_ows(s: &str) -> &str {
+        s.trim_matches([' ', '\t'])
+    }
+    validate_header_val("Host", raw_host)?;
+    let xhost = format_uri_host(raw_host);
+    let auth: http::uri::Authority = xhost
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid XHTTP host authority '{raw_host}'"))?;
+    let auth_host = auth.host();
+    let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
+        && auth_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_none_or(|inner| inner.parse::<std::net::Ipv6Addr>().is_err());
+    if auth_host.is_empty() || xhost.contains('@') || invalid_brackets {
+        bail!("invalid XHTTP host authority '{raw_host}'");
+    }
+    let raw_path = trim_ows(raw_path);
+    if raw_path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        bail!("invalid whitespace or control char in XHTTP path '{raw_path}'");
+    }
+    let xpath = normalize_http_path(raw_path)?;
+    let pq = xpath
+        .split_once('#')
+        .map_or(xpath.as_str(), |(before, _)| before);
+    let has_illegal_uri_char = pq.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+    });
+    if has_illegal_uri_char
+        || pq.parse::<http::uri::PathAndQuery>().is_err()
+        || format!("https://{xhost}{pq}").parse::<http::Uri>().is_err()
+    {
+        bail!("invalid XHTTP path '{raw_path}'");
+    }
+    let pq = pq.to_string();
+    Ok((xhost, xpath, pq))
+}
+
+fn xhttp_download(d: awgm_proto::xhttp::XhttpDownload) -> Result<crate::xhttp::XhttpDownloadCfg> {
+    let t = d.target;
+    let server = t.server.clone().unwrap_or_default();
+    let tls = t.tls.filter(|t| t.enabled).map(|mut t| {
+        if t.alpn.0.is_empty() {
+            t.alpn.0 = vec!["h2".into()];
+        }
+        t
+    });
+    let sni = tls
+        .as_ref()
+        .and_then(|t| t.server_name.clone())
+        .filter(|s| !s.is_empty());
+    let raw_host = Some(d.base.host.clone())
+        .filter(|h| !h.is_empty())
+        .or(sni)
+        .unwrap_or_else(|| server.clone());
+    let path = if d.base.path.is_empty() {
+        "/"
+    } else {
+        d.base.path.as_str()
+    };
+    let (xhost, xpath, pq) = if raw_host.is_empty() {
+        (String::new(), path.to_string(), path.to_string())
+    } else {
+        xhttp_endpoint(&raw_host, path)?
+    };
+    let mut opts = d.base;
+    opts.path = pq;
+    let security = StreamSecurity::from_config(tls.as_ref(), &server, &StreamTransport::None)?;
+    Ok(crate::xhttp::XhttpDownloadCfg {
+        cfg: XhttpConfig::new(
+            xhost,
+            xpath,
+            String::new(),
+            opts,
+            tls.as_ref().map(|t| t.alpn.0.as_slice()),
+        ),
+        server: t
+            .server_port
+            .filter(|&p| p != 0)
+            .filter(|_| !server.is_empty())
+            .map(|p| awgm_proto::TargetAddr::from_host_port(&server, p)),
+        security,
+        detour: t.detour,
+    })
 }
 
 impl StreamTransport {
@@ -389,7 +474,7 @@ impl StreamTransport {
 
     pub fn preferred_alpn(&self) -> Option<&'static str> {
         match self {
-            StreamTransport::Xhttp(_, _) | StreamTransport::Grpc(_, _) => Some("h2"),
+            StreamTransport::Xhttp(_) | StreamTransport::Grpc(_, _) => Some("h2"),
             StreamTransport::Ws(_) | StreamTransport::HttpUpgrade(_) => Some("http/1.1"),
             StreamTransport::None => None,
         }
@@ -397,7 +482,13 @@ impl StreamTransport {
 
     pub fn on_network_change(&self) {
         match self {
-            StreamTransport::Xhttp(_, pool) | StreamTransport::Grpc(_, pool) => {
+            StreamTransport::Xhttp(cfg) => {
+                cfg.xmux.on_network_change();
+                if let Some(d) = &cfg.download {
+                    d.cfg.xmux.on_network_change();
+                }
+            }
+            StreamTransport::Grpc(_, pool) => {
                 pool.on_network_change();
             }
             _ => {}
@@ -433,56 +524,24 @@ impl StreamTransport {
                     .filter(|s| !s.is_empty())
                     .or(sni_host)
                     .unwrap_or_else(|| trim_ows(default_host));
-                validate_header_val("Host", raw_host)?;
-                let xhost = format_uri_host(raw_host);
-                let auth: http::uri::Authority = xhost
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("invalid XHTTP host authority '{raw_host}'"))?;
-                let auth_host = auth.host();
-                let invalid_brackets = (auth_host.starts_with('[') || auth_host.ends_with(']'))
-                    && !auth_host
-                        .strip_prefix('[')
-                        .and_then(|s| s.strip_suffix(']'))
-                        .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
-                if auth_host.is_empty() || xhost.contains('@') || invalid_brackets {
-                    bail!("invalid XHTTP host authority '{raw_host}'");
-                }
-                let raw_path = trim_ows(tr.path.as_deref().unwrap_or("/"));
-                if raw_path.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-                    bail!("invalid whitespace or control char in XHTTP path '{raw_path}'");
-                }
-                let xpath = normalize_http_path(raw_path)?;
-                let pq = xpath
-                    .split_once('#')
-                    .map_or(xpath.as_str(), |(before, _)| before);
-                let has_illegal_uri_char = pq.bytes().any(|b| {
-                    matches!(
-                        b,
-                        b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
-                    )
-                });
-                if has_illegal_uri_char
-                    || pq.parse::<http::uri::PathAndQuery>().is_err()
-                    || format!("https://{xhost}{pq}").parse::<http::Uri>().is_err()
-                {
-                    bail!("invalid XHTTP path '{raw_path}'");
-                }
-                let xmode = tr.mode.clone().unwrap_or_else(|| "auto".to_string());
-                let no_grpc = tr
+                let (xhost, xpath, pq) =
+                    xhttp_endpoint(raw_host, tr.path.as_deref().unwrap_or("/"))?;
+                let xo = awgm_proto::xhttp::XhttpOptions::from_transport(tr)?;
+                let mut opts = xo.base;
+                opts.path = pq;
+                if tr
                     .extra
                     .as_ref()
                     .and_then(|v| v.get("noGRPCHeader"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                Ok(StreamTransport::Xhttp(
-                    XhttpConfig {
-                        host: xhost,
-                        path: xpath,
-                        mode: xmode,
-                        no_grpc,
-                    },
-                    H2TransportPool::new(),
-                ))
+                    .unwrap_or(false)
+                {
+                    opts.no_grpc_header = true;
+                }
+                let alpn = tls.filter(|t| t.enabled).map(|t| t.alpn.0.as_slice());
+                let mut cfg = XhttpConfig::new(xhost, xpath, xo.mode, opts, alpn);
+                cfg.download = xo.download.map(xhttp_download).transpose()?.map(Arc::new);
+                Ok(StreamTransport::Xhttp(cfg))
             }
             "ws" | "websocket" => {
                 let (hdr_host, custom_headers) = extract_headers(&tr.headers)?;
@@ -676,67 +735,62 @@ impl StreamTransport {
                 }
                 unreachable!()
             }
-            StreamTransport::Xhttp(cfg, pool) => {
-                let is_reality = security.is_reality();
-                let is_stream_one =
-                    cfg.mode == "stream-one" || (cfg.mode != "packet-up" && is_reality);
-                let max_streams = if is_stream_one {
-                    H2_POOL_MAX_STREAMS_SINGLE
-                } else {
-                    H2_POOL_MAX_FLOWS_PACKET_UP
-                };
-                let retry_min_gen = pool.conn_gen.load(Ordering::Acquire);
-                let mut min_gen_id = 0u64;
-                for attempt in 0..2 {
-                    let (sender, gen_id, reused, stream_guard) = pool
-                        .get_sender(
-                            security,
-                            server,
-                            dial_opts,
-                            hs_timeout,
-                            label,
-                            XHTTP_H2_STREAM_WINDOW,
-                            XHTTP_H2_CONN_WINDOW,
-                            max_streams,
-                            min_gen_id,
-                        )
-                        .await?;
-                    match tokio::time::timeout(
-                        hs_timeout,
-                        open_xhttp_stream(sender, cfg, is_reality),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => {
-                            return Ok((
-                                Box::new(GuardedH2Stream {
-                                    inner: stream,
-                                    _guard: stream_guard,
-                                }) as ProxyStream,
-                                0,
-                            ));
-                        }
-                        Ok(Err(e)) => {
-                            drop(stream_guard);
-                            pool.evict(gen_id).await;
-                            if attempt == 0 && reused {
-                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
-                                continue;
+            StreamTransport::Xhttp(cfg) => {
+                let (server_c, sec_c, opts_c, label_c) = (
+                    server.clone(),
+                    security.clone(),
+                    dial_opts.clone(),
+                    label.to_owned(),
+                );
+                let dial: XhttpDialer = Arc::new(move || {
+                    let (server, sec, o, l) = (
+                        server_c.clone(),
+                        sec_c.clone(),
+                        opts_c.clone(),
+                        label_c.clone(),
+                    );
+                    Box::pin(async move {
+                        sec.dial_and_wrap_with_resolver(&server, &o, o.connect_timeout, &l)
+                            .await
+                    })
+                });
+                let dial2 = cfg.download.as_ref().map(|d| {
+                    let (dl_server, dl_sec, dl_opts, dl_label, dl_detour) = (
+                        d.server.clone(),
+                        d.security.clone(),
+                        dial_opts.clone(),
+                        label.to_owned(),
+                        d.detour.clone(),
+                    );
+                    let dial: XhttpDialer = Arc::new(move || {
+                        let (server, sec, o, l, detour) = (
+                            dl_server.clone(),
+                            dl_sec.clone(),
+                            dl_opts.clone(),
+                            dl_label.clone(),
+                            dl_detour.clone(),
+                        );
+                        Box::pin(async move {
+                            if let Some(tag) = detour {
+                                bail!("{l} xhttp download detour '{tag}' is not supported");
                             }
-                            return Err(e);
-                        }
-                        Err(_) => {
-                            drop(stream_guard);
-                            pool.evict(gen_id).await;
-                            if attempt == 0 && reused {
-                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
-                                continue;
-                            }
-                            bail!("{label} XHTTP stream open timeout");
-                        }
-                    }
-                }
-                unreachable!()
+                            let Some(server) = server else {
+                                bail!("{l} xhttp download server is not set");
+                            };
+                            sec.dial_and_wrap_with_resolver(&server, &o, o.connect_timeout, &l)
+                                .await
+                        })
+                    });
+                    dial
+                });
+                let s = tokio::time::timeout(
+                    hs_timeout,
+                    connect_xhttp(dial, dial2, cfg, security.is_reality()),
+                )
+                .await
+                .context("XHTTP handshake timeout")?
+                .with_context(|| format!("{label} transport handshake failed"))?;
+                Ok((s, 0))
             }
             _ => {
                 let secured = security
@@ -753,18 +807,13 @@ impl StreamTransport {
     pub async fn wrap(
         &self,
         stream: ProxyStream,
-        is_reality: bool,
+        _is_reality: bool,
         early_data: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<(ProxyStream, usize)> {
         match self {
             StreamTransport::None => Ok((stream, 0)),
-            StreamTransport::Xhttp(cfg, _) => {
-                let s = tokio::time::timeout(timeout, connect_xhttp(stream, cfg, is_reality))
-                    .await
-                    .context("XHTTP handshake timeout")??;
-                Ok((s, 0))
-            }
+            StreamTransport::Xhttp(_) => bail!("xhttp is dialed through its pool"),
             StreamTransport::Ws(cfg) => {
                 tokio::time::timeout(timeout, connect_ws(stream, cfg, early_data))
                     .await
@@ -863,6 +912,7 @@ pub fn build_utls_client_config_from_tls(
             ech_config_list,
             pq_enabled: true,
             record_fragment: tls.fragment || tls.record_fragment,
+            quic_parrot: false,
         },
         ech_query_domain,
     ))
@@ -877,8 +927,21 @@ pub struct ResolvedQuicCrypto {
 }
 
 impl ResolvedQuicCrypto {
+    pub fn from_utls(utls: Arc<awgm_crypto::quic_crypto::UtlsQuicClientConfig>) -> Self {
+        let crypto = Arc::clone(&utls) as Arc<dyn quinn::crypto::ClientConfig>;
+        Self {
+            crypto,
+            utls: Some(utls),
+        }
+    }
+
     pub fn as_client_config(&self) -> Arc<dyn quinn::crypto::ClientConfig> {
         Arc::clone(&self.crypto)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_utls(&self) -> bool {
+        self.utls.is_some()
     }
 }
 
@@ -1027,6 +1090,86 @@ pub async fn connect_quic_with_ech_retry(
                 .await
                 .with_context(|| format!("{label} QUIC ECH retry handshake timeout"))?
                 .with_context(|| format!("{label} QUIC ECH retry handshake failed"))
+        }
+    }
+}
+
+/// Same as [`connect_quic_with_ech_retry`], optionally overriding the initial DCID length to
+/// 8 random bytes for Chrome QUIC parroting (`parrot_dcid = true`) and constructing a fresh
+/// [`quinn::Endpoint`] on ECH retry so zero-length local CIDs never collide with a draining
+/// first attempt in `quinn-proto`'s `outgoing_connection_remotes` map.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_quic_with_ech_retry_parrot<T>(
+    mut make_endpoint: impl FnMut() -> Result<(quinn::Endpoint, T)>,
+    quic_crypto: &ResolvedQuicCrypto,
+    transport: Arc<quinn::TransportConfig>,
+    server_sa: std::net::SocketAddr,
+    sni: &str,
+    timeout: Duration,
+    label: &str,
+    parrot_dcid: bool,
+) -> Result<(quinn::Endpoint, quinn::Connection, T)> {
+    let apply_parrot = |cfg: &mut quinn::ClientConfig| {
+        if parrot_dcid {
+            cfg.initial_dst_cid_provider(Arc::new(|| {
+                let mut id = [0u8; 8];
+                let _ = awgm_crypto::random_bytes(&mut id);
+                quinn::ConnectionId::new(&id)
+            }));
+        }
+    };
+    let (endpoint, meta) = make_endpoint()?;
+    let attempt_utls = quic_crypto.utls.as_ref().map(|u| Arc::new(u.clone_fresh()));
+    let first_crypto: Arc<dyn quinn::crypto::ClientConfig> = match &attempt_utls {
+        Some(u) => Arc::clone(u) as Arc<dyn quinn::crypto::ClientConfig>,
+        None => quic_crypto.as_client_config(),
+    };
+    let mut client_cfg = quinn::ClientConfig::new(first_crypto);
+    apply_parrot(&mut client_cfg);
+    client_cfg.transport_config(Arc::clone(&transport));
+
+    let connecting = endpoint
+        .connect_with(client_cfg, server_sa, sni)
+        .with_context(|| format!("{label} QUIC connect init failed"))?;
+    let first_res = tokio::time::timeout(timeout, connecting)
+        .await
+        .with_context(|| format!("{label} QUIC handshake timeout"))?;
+
+    match first_res {
+        Ok(conn) => Ok((endpoint, conn, meta)),
+        Err(first_conn_err) => {
+            let first_err = anyhow::Error::new(first_conn_err)
+                .context(format!("{label} QUIC handshake failed"));
+            let Some(attempt_u) = attempt_utls.as_ref() else {
+                return Err(first_err);
+            };
+            let Some(retry_cfgs) = attempt_u
+                .take_ech_retry_configs()
+                .filter(|b| awgm_crypto::ech::select_ech_config(b).is_ok())
+            else {
+                return Err(first_err);
+            };
+            log::debug!(
+                "{label}: QUIC ECH rejected by {server_sa}; retrying once on fresh endpoint with {}B retry_configs",
+                retry_cfgs.len()
+            );
+            endpoint.close(0u32.into(), b"ech retry");
+            drop(endpoint);
+            drop(meta);
+            let (retry_ep, retry_meta) = make_endpoint()?;
+            let retry_utls = Arc::new(attempt_u.with_ech_retry_configs(retry_cfgs));
+            let mut retry_cfg =
+                quinn::ClientConfig::new(retry_utls as Arc<dyn quinn::crypto::ClientConfig>);
+            apply_parrot(&mut retry_cfg);
+            retry_cfg.transport_config(transport);
+            let retry_conn = retry_ep
+                .connect_with(retry_cfg, server_sa, sni)
+                .with_context(|| format!("{label} QUIC ECH retry connect init failed"))?;
+            let conn = tokio::time::timeout(timeout, retry_conn)
+                .await
+                .with_context(|| format!("{label} QUIC ECH retry handshake timeout"))?
+                .with_context(|| format!("{label} QUIC ECH retry handshake failed"))?;
+            Ok((retry_ep, conn, retry_meta))
         }
     }
 }
@@ -3269,7 +3412,7 @@ mod tests {
             ..Default::default()
         };
         match StreamTransport::from_config(Some(&ok_tr), None, "fallback.com").unwrap() {
-            StreamTransport::Xhttp(cfg, _) => {
+            StreamTransport::Xhttp(cfg) => {
                 assert_eq!(cfg.host, "example.com");
                 assert_eq!(cfg.path, "/abc");
             }
@@ -3350,7 +3493,7 @@ mod tests {
         match StreamTransport::from_config(Some(&ipv6_tr), Some(&ws_sni_tls), "[2001:db8::1]:8443")
             .unwrap()
         {
-            StreamTransport::Xhttp(cfg, _) => assert_eq!(cfg.host, "[2001:db8::1]:8443"),
+            StreamTransport::Xhttp(cfg) => assert_eq!(cfg.host, "[2001:db8::1]:8443"),
             other => panic!("expected Xhttp, got {other:?}"),
         }
     }

@@ -1,27 +1,16 @@
+use portable_atomic::AtomicU64;
 use std::collections::HashMap;
-use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
-#[cfg(not(target_os = "linux"))]
-use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
 use bytes::Bytes;
-use quinn::udp::{RecvMeta, Transmit};
-use quinn::{
-    AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, UdpPoller,
-};
-#[cfg(target_os = "linux")]
-use std::os::unix::io::AsRawFd;
-#[cfg(target_os = "linux")]
-use tokio::io::Interest;
+use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
@@ -33,7 +22,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts, tune_udp_sockbuf};
 use crate::transport::{
-    ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry,
+    ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry_parrot,
     resolve_dynamic_quic_crypto,
 };
 
@@ -111,6 +100,10 @@ pub struct Hysteria2Outbound {
     down_bps: u64,
     salamander_psk: Option<Vec<u8>>,
     dial_opts: DialOptions,
+    quic: Hy2Quic,
+    send_bps: u64,
+    ports: Arc<[u16]>,
+    hop: (Duration, Duration),
     conn: Mutex<Option<Arc<Hy2Session>>>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
@@ -124,12 +117,157 @@ struct Hy2Session {
     udp_enabled: bool,
     udp_demux: UdpDemuxMap,
     demux_task: tokio::task::JoinHandle<()>,
+    hop_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Hy2Session {
     fn drop(&mut self) {
         self.conn.close(0u32.into(), b"");
         self.demux_task.abort();
+        if let Some(t) = &self.hop_task {
+            t.abort();
+        }
+    }
+}
+
+fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = random_bytes(&mut b);
+    u64::from_le_bytes(b)
+}
+
+fn pick_port(ports: &[u16]) -> u16 {
+    ports[(rand_u64() % ports.len() as u64) as usize]
+}
+
+fn spawn_hop(
+    sock: std::sync::Weak<crate::hy2_socket::Hy2Socket>,
+    server: SocketAddr,
+    ports: Arc<[u16]>,
+    (min, max): (Duration, Duration),
+    opts: DialOptions,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::hy2_socket::next_hop_interval(min, max, rand_u64())).await;
+            let Some(sock) = sock.upgrade() else {
+                return;
+            };
+            let next = SocketAddr::new(server.ip(), pick_port(&ports));
+            if let Ok(fresh) = open_quic_socket(next, &opts, true) {
+                let _ = sock.hop_to(fresh);
+            }
+        }
+    })
+}
+
+fn open_quic_socket(
+    server: SocketAddr,
+    opts: &DialOptions,
+    connect: bool,
+) -> Result<std::net::UdpSocket> {
+    let sock = bind_udp_with_opts(server.is_ipv6(), opts)?.into_std()?;
+    tune_udp_sockbuf(&sock);
+    if connect {
+        sock.connect(server)?;
+    }
+    Ok(sock)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Hy2Quic {
+    idle: Duration,
+    keep_alive: Duration,
+    stream_window: u64,
+    conn_window: u64,
+    max_streams: Option<u32>,
+    initial_mtu: Option<u16>,
+    mtu_discovery: bool,
+    parrot: bool,
+}
+
+impl Hy2Quic {
+    fn from_config(cfg: &OutboundConfig) -> Result<Self> {
+        let dur = |raw: &Option<String>, field: &str, default: Duration| -> Result<Duration> {
+            match raw.as_deref() {
+                Some(r) => {
+                    let d = crate::direct::parse_go_duration_strict(r, field)?;
+                    Ok(if d.is_zero() { default } else { d })
+                }
+                None => Ok(default),
+            }
+        };
+        let window = |v: Option<awgm_proto::bytes::MemoryBytes>, default: u64| match v {
+            Some(m) if m.0 != 0 => m.0,
+            _ => default,
+        };
+        let initial_mtu = match cfg.initial_packet_size.filter(|&n| n > 0) {
+            Some(mtu) if mtu < 1200 => {
+                bail!("initial_packet_size must be at least 1200, got {mtu}")
+            }
+            other => other,
+        };
+        Ok(Self {
+            idle: dur(&cfg.idle_timeout, "idle_timeout", Duration::from_secs(30))?,
+            keep_alive: dur(
+                &cfg.keep_alive_period,
+                "keep_alive_period",
+                Duration::from_secs(10),
+            )?,
+            stream_window: window(cfg.stream_receive_window, 2_097_152),
+            conn_window: window(cfg.connection_receive_window, 20_971_520),
+            max_streams: cfg.max_concurrent_streams.filter(|&n| n > 0),
+            initial_mtu,
+            mtu_discovery: !cfg.disable_path_mtu_discovery,
+            parrot: false,
+        }
+        .pinned(!cfg.disable_chrome_parrot))
+    }
+
+    fn pinned(self, parrot: bool) -> Self {
+        if !parrot {
+            return self;
+        }
+        Self {
+            idle: Duration::from_secs(30),
+            stream_window: 6_291_456,
+            conn_window: 15_728_640,
+            max_streams: Some(100),
+            initial_mtu: Some(1250),
+            parrot: true,
+            ..self
+        }
+    }
+
+    fn transport(&self) -> Result<TransportConfig> {
+        #[cfg(target_pointer_width = "64")]
+        const HY2_DGRAM_BUF: usize = 2 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "64"))]
+        const HY2_DGRAM_BUF: usize = 512 * 1024;
+
+        let mut t = TransportConfig::default();
+        t.max_idle_timeout(Some(self.idle.try_into()?));
+        t.keep_alive_interval(Some(self.keep_alive));
+        t.stream_receive_window(quinn::VarInt::from_u64(self.stream_window)?);
+        t.receive_window(quinn::VarInt::from_u64(self.conn_window)?);
+        if let Some(n) = self.max_streams {
+            t.max_concurrent_bidi_streams(n.into());
+        }
+        if self.parrot {
+            t.max_concurrent_uni_streams(103u32.into());
+        }
+        if let Some(mtu) = self.initial_mtu {
+            if mtu < 1200 {
+                bail!("initial_packet_size must be at least 1200, got {mtu}");
+            }
+            t.initial_mtu(mtu);
+        }
+        if !self.mtu_discovery {
+            t.mtu_discovery_config(None);
+        }
+        t.datagram_receive_buffer_size(Some(HY2_DGRAM_BUF));
+        t.datagram_send_buffer_size(HY2_DGRAM_BUF);
+        Ok(t)
     }
 }
 
@@ -143,10 +281,22 @@ impl Hysteria2Outbound {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?;
-        let port = cfg
-            .server_port
-            .filter(|&p| p != 0)
-            .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server_port", cfg.tag))?;
+        let ports: Arc<[u16]> = crate::hy2_socket::parse_ports(&cfg.server_ports.0)?.into();
+        let port = match cfg.server_port.filter(|&p| p != 0) {
+            Some(p) => p,
+            None if !ports.is_empty() => 0,
+            None => bail!("hysteria2 '{}' missing server_port", cfg.tag),
+        };
+        let hop_dur = |raw: &Option<String>, field: &str| -> Result<Duration> {
+            raw.as_deref()
+                .map(|r| crate::direct::parse_go_duration_strict(r, field))
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        let hop = (
+            hop_dur(&cfg.hop_interval, "hop_interval")?,
+            hop_dur(&cfg.hop_interval_max, "hop_interval_max")?,
+        );
         let password = cfg.password.clone().unwrap_or_default();
         let sni = cfg
             .tls
@@ -157,8 +307,21 @@ impl Hysteria2Outbound {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let (quic_crypto, dynamic_ech) =
-            build_outbound_quic_crypto(cfg.tls.as_ref(), &sni, &["h3".to_string()], None, None)?;
+        let alpn = vec!["h3".to_string()];
+        let (quic_crypto, dynamic_ech) = if !cfg.disable_chrome_parrot {
+            let default_tls = awgm_proto::config::TlsConfig::default();
+            let t = cfg.tls.as_ref().unwrap_or(&default_tls);
+            let (mut ucfg, ech_query) =
+                crate::transport::build_utls_client_config_from_tls(t, &sni, alpn, None, None)?;
+            ucfg.fingerprint = awgm_crypto::utls::UtlsFingerprint::Chrome;
+            ucfg.pq_enabled = true;
+            ucfg.quic_parrot = true;
+            let dynamic_ech = ech_query.map(|dom| (ucfg.clone(), dom));
+            let utls = awgm_crypto::tls::build_utls_quic_client_config(ucfg);
+            (ResolvedQuicCrypto::from_utls(utls), dynamic_ech)
+        } else {
+            build_outbound_quic_crypto(cfg.tls.as_ref(), &sni, &alpn, None, None)?
+        };
         let salamander_psk = match cfg.obfs.as_ref() {
             None => None,
             Some(o) => {
@@ -183,6 +346,14 @@ impl Hysteria2Outbound {
             }
         };
         let down_bps = cfg.down_mbps.unwrap_or(0).saturating_mul(125_000);
+        if let Some(p) = cfg.bbr_profile.as_deref().filter(|p| !p.is_empty())
+            && !matches!(p, "standard" | "conservative" | "aggressive")
+        {
+            bail!("unsupported BBR profile: {p}");
+        }
+        let quic = Hy2Quic::from_config(cfg)?;
+        quic.transport()?;
+        let send_bps = cfg.up_mbps.unwrap_or(0).saturating_mul(125_000);
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -194,6 +365,10 @@ impl Hysteria2Outbound {
             down_bps,
             salamander_psk,
             dial_opts,
+            quic,
+            send_bps,
+            ports,
+            hop,
             conn: Mutex::new(None),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
@@ -202,6 +377,9 @@ impl Hysteria2Outbound {
 
     async fn evict_session(&self, dead: &Arc<Hy2Session>) {
         dead.conn.close(0u32.into(), b"evict");
+        if let Some(t) = &dead.hop_task {
+            t.abort();
+        }
         let mut guard = self.conn.lock().await;
         if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, dead)) {
             *guard = None;
@@ -254,37 +432,11 @@ impl Hysteria2Outbound {
         quic_crypto: ResolvedQuicCrypto,
         epoch: u32,
     ) -> Result<Hy2Session> {
-        #[cfg(target_pointer_width = "64")]
-        const HY2_STREAM_RECV_WINDOW: u32 = 1024 * 1024;
-        #[cfg(not(target_pointer_width = "64"))]
-        const HY2_STREAM_RECV_WINDOW: u32 = 512 * 1024;
-
-        #[cfg(target_pointer_width = "64")]
-        const HY2_CONN_RECV_WINDOW: u32 = 4 * 1024 * 1024;
-        #[cfg(not(target_pointer_width = "64"))]
-        const HY2_CONN_RECV_WINDOW: u32 = 2 * 1024 * 1024;
-
-        #[cfg(target_pointer_width = "64")]
-        const HY2_SEND_WINDOW: u64 = 4 * 1024 * 1024;
-        #[cfg(not(target_pointer_width = "64"))]
-        const HY2_SEND_WINDOW: u64 = 2 * 1024 * 1024;
-
-        #[cfg(target_pointer_width = "64")]
-        const HY2_DGRAM_BUF: usize = 2 * 1024 * 1024;
-        #[cfg(not(target_pointer_width = "64"))]
-        const HY2_DGRAM_BUF: usize = 512 * 1024;
-
-        let mut transport = TransportConfig::default();
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.max_concurrent_bidi_streams(0u32.into());
-        transport.max_concurrent_uni_streams(4u32.into());
-        transport.stream_receive_window(HY2_STREAM_RECV_WINDOW.into());
-        transport.receive_window(HY2_CONN_RECV_WINDOW.into());
-        transport.send_window(HY2_SEND_WINDOW);
-        transport.datagram_receive_buffer_size(Some(HY2_DGRAM_BUF));
-        transport.datagram_send_buffer_size(HY2_DGRAM_BUF);
+        let rate: crate::hy2_cc::BrutalRate = Arc::new(AtomicU64::new(0));
+        let mut transport = self.quic.transport()?;
+        transport.congestion_controller_factory(Arc::new(crate::hy2_cc::Hy2CcFactory {
+            rate: Arc::clone(&rate),
+        }));
         let transport = Arc::new(transport);
         let label = format!("hysteria2 '{}'", self.tag);
 
@@ -305,43 +457,67 @@ impl Hysteria2Outbound {
             }
             let step_timeout = self.dial_opts.connect_timeout.min(remaining);
             let res = async {
-                let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
-                let std_udp = tokio_udp.into_std()?;
-                tune_udp_sockbuf(&std_udp);
-                let ep_cfg = new_pure_endpoint_config()?;
-                let endpoint = if let Some(psk) = &self.salamander_psk {
-                    let obfs_sock = SalamanderUdpSocket::new(std_udp, psk.clone())?;
-                    Endpoint::new_with_abstract_socket(
-                        ep_cfg,
-                        None,
-                        Arc::new(obfs_sock),
-                        Arc::new(quinn::TokioRuntime),
-                    )?
+                let hop = if self.ports.is_empty() {
+                    None
                 } else {
-                    Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?
+                    Some(crate::hy2_socket::hop_intervals(self.hop.0, self.hop.1)?)
                 };
-                let conn = connect_quic_with_ech_retry(
-                    &endpoint,
+                let server_sa = match hop {
+                    Some(_) => SocketAddr::new(server_sa.ip(), pick_port(&self.ports)),
+                    None => server_sa,
+                };
+                let use_hy2_socket = hop.is_some() || self.salamander_psk.is_some();
+                let make_endpoint = || -> Result<_> {
+                    let std_udp = open_quic_socket(server_sa, &self.dial_opts, use_hy2_socket)?;
+                    let mut ep_cfg = new_pure_endpoint_config()?;
+                    if self.quic.parrot {
+                        ep_cfg.cid_generator(|| {
+                            Box::new(quinn_proto::RandomConnectionIdGenerator::new(0))
+                        });
+                    }
+                    if use_hy2_socket {
+                        let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
+                            std_udp,
+                            server_sa,
+                            self.salamander_psk.clone(),
+                        )?);
+                        let hop_setup =
+                            hop.map(|bounds| (Arc::downgrade(&sock), server_sa, bounds));
+                        let ep = Endpoint::new_with_abstract_socket(
+                            ep_cfg,
+                            None,
+                            sock,
+                            Arc::new(quinn::TokioRuntime),
+                        )?;
+                        Ok((ep, hop_setup))
+                    } else {
+                        let ep =
+                            Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
+                        Ok((ep, None))
+                    }
+                };
+                connect_quic_with_ech_retry_parrot(
+                    make_endpoint,
                     &quic_crypto,
                     Arc::clone(&transport),
                     server_sa,
                     &self.sni,
                     step_timeout,
                     &label,
+                    self.quic.parrot,
                 )
-                .await?;
-                Ok::<(Endpoint, Connection), anyhow::Error>((endpoint, conn))
+                .await
             }
             .await;
             match res {
-                Ok(pair) => {
-                    connected = Some(pair);
+                Ok(triple) => {
+                    connected = Some(triple);
                     break;
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        let (endpoint, conn) = connected
+        let (endpoint, conn, hop_setup) = connected
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("hysteria2 dial failed")))?;
 
         let hs_timeout = self.dial_opts.connect_timeout;
@@ -377,13 +553,29 @@ impl Hysteria2Outbound {
             .context("hysteria2 auth response timeout")?
             .context("hysteria2 auth response read failed")?;
         let _ = &mut ctrl;
-        let (status, udp_enabled) = parse_hy2_auth_response(&resp_bytes)?;
+        let auth = parse_hy2_auth_response(&resp_bytes)?;
+        let (status, udp_enabled) = (auth.status, auth.udp_enabled);
+        if status == HY2_AUTH_OK_STATUS
+            && let Some(bps) = brutal_rate(&auth, self.send_bps)
+        {
+            rate.store(bps, Ordering::Relaxed);
+        }
         if status != HY2_AUTH_OK_STATUS {
             bail!(
                 "hysteria2 '{}' auth rejected with HTTP/3 status {status}",
                 self.tag
             );
         }
+
+        let hop_task = hop_setup.map(|(weak_sock, server_sa, bounds)| {
+            spawn_hop(
+                weak_sock,
+                server_sa,
+                Arc::clone(&self.ports),
+                bounds,
+                self.dial_opts.clone(),
+            )
+        });
 
         // H6 + M3: Single per-session UDP datagram demux + fragment reassembly task
         let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(Hy2UdpDemux {
@@ -400,6 +592,7 @@ impl Hysteria2Outbound {
             udp_enabled,
             udp_demux,
             demux_task,
+            hop_task,
         })
     }
 }
@@ -759,6 +952,14 @@ impl Outbound for Hysteria2Outbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.conn.try_lock()
+            && let Some(sess) = guard.take()
+        {
+            sess.conn.close(0u32.into(), b"network changed");
+            if let Some(t) = &sess.hop_task {
+                t.abort();
+            }
+        }
     }
 }
 
@@ -1136,7 +1337,28 @@ fn qpack_read_str(d: &[u8], pos: &mut usize, bits: u8) -> Option<String> {
     }
 }
 
-fn parse_hy2_auth_response(data: &[u8]) -> Result<(u16, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hy2AuthResponse {
+    status: u16,
+    udp_enabled: bool,
+    rx: u64,
+    rx_auto: bool,
+}
+
+fn brutal_rate(auth: &Hy2AuthResponse, send_bps: u64) -> Option<u64> {
+    let tx = if auth.rx == 0 || auth.rx > send_bps {
+        send_bps
+    } else {
+        auth.rx
+    };
+    (!auth.rx_auto && tx > 0).then_some(tx)
+}
+
+fn go_parse_bool(v: &str) -> bool {
+    matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True")
+}
+
+fn parse_hy2_auth_response(data: &[u8]) -> Result<Hy2AuthResponse> {
     let mut off = 0usize;
     while off < data.len() {
         let Some((ftype, k1)) = get_varint(&data[off..]) else {
@@ -1171,7 +1393,7 @@ fn parse_hy2_auth_response(data: &[u8]) -> Result<(u16, bool)> {
     bail!("hysteria2 auth response missing HTTP/3 HEADERS frame")
 }
 
-fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
+fn decode_qpack_auth_headers(sec: &[u8]) -> Result<Hy2AuthResponse> {
     let mut pos = 0usize;
     let ric = qpack_read_int(sec, &mut pos, 8)
         .ok_or_else(|| anyhow::anyhow!("bad QPACK required insert count"))?;
@@ -1183,6 +1405,8 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
 
     let mut status: Option<u16> = None;
     let mut udp = false;
+    let mut rx = 0u64;
+    let mut rx_auto = false;
 
     while pos < sec.len() {
         let b = sec[pos];
@@ -1234,7 +1458,10 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
                     status = Some(code);
                 }
             } else if name.eq_ignore_ascii_case("hysteria-udp") {
-                udp = val.trim().eq_ignore_ascii_case("true");
+                udp = go_parse_bool(&val);
+            } else if name.eq_ignore_ascii_case("hysteria-cc-rx") {
+                rx_auto = val == "auto";
+                rx = if rx_auto { 0 } else { val.parse().unwrap_or(0) };
             }
         } else {
             bail!("unsupported QPACK line prefix {b:#04x}");
@@ -1242,462 +1469,342 @@ fn decode_qpack_auth_headers(sec: &[u8]) -> Result<(u16, bool)> {
     }
 
     let code = status.ok_or_else(|| anyhow::anyhow!("Hysteria2 auth response missing :status"))?;
-    Ok((code, udp))
+    Ok(Hy2AuthResponse {
+        status: code,
+        udp_enabled: udp,
+        rx,
+        rx_auto,
+    })
 }
 
 fn hpack_huff_decode(src: &[u8]) -> Option<String> {
     crate::naive::hpack_huff_decode_ascii(src)
 }
 
-// ---- Salamander UDP obfuscation socket wrapper for quinn ----
-
-thread_local! {
-    /// Batched 8-byte Salamander salt pool (64 salts per OS `getrandom` call).
-    static SALAMANDER_SALT_POOL: std::cell::RefCell<([u8; 512], usize)> =
-        const { std::cell::RefCell::new(([0u8; 512], 512)) };
-    /// Thread-local TX obfuscation scratch buffer (avoids mutex contention & per-packet alloc).
-    static SALAMANDER_TX_BUF: std::cell::RefCell<Vec<u8>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[inline]
-fn next_salamander_salt() -> io::Result<[u8; 8]> {
-    SALAMANDER_SALT_POOL.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.1 + 8 > guard.0.len() {
-            random_bytes(&mut guard.0).map_err(|e| io::Error::other(e.to_string()))?;
-            guard.1 = 0;
-        }
-        let mut salt = [0u8; 8];
-        salt.copy_from_slice(&guard.0[guard.1..guard.1 + 8]);
-        guard.1 += 8;
-        Ok(salt)
-    })
-}
-
-/// Endian-agnostic word-at-a-time XOR of `src` with repeating 32-byte `key` into `dst`
-/// (`dst.len() == src.len()`). Eliminates per-byte `% 32` modulo & bounds checks on MIPS/ARM64.
-#[inline]
-fn salamander_xor_into(src: &[u8], key: &[u8; 32], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
-    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
-    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
-    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
-
-    let (s_chunks, s_rem) = src.as_chunks::<32>();
-    let (d_chunks, d_rem) = dst.as_chunks_mut::<32>();
-    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
-        let w0 = u64::from_ne_bytes(sc[0..8].try_into().unwrap()) ^ k0;
-        let w1 = u64::from_ne_bytes(sc[8..16].try_into().unwrap()) ^ k1;
-        let w2 = u64::from_ne_bytes(sc[16..24].try_into().unwrap()) ^ k2;
-        let w3 = u64::from_ne_bytes(sc[24..32].try_into().unwrap()) ^ k3;
-        dc[0..8].copy_from_slice(&w0.to_ne_bytes());
-        dc[8..16].copy_from_slice(&w1.to_ne_bytes());
-        dc[16..24].copy_from_slice(&w2.to_ne_bytes());
-        dc[24..32].copy_from_slice(&w3.to_ne_bytes());
-    }
-    let mut off = 0usize;
-    let kw = [k0, k1, k2, k3];
-    let mut wi = 0usize;
-    while off + 8 <= s_rem.len() {
-        let w = u64::from_ne_bytes(s_rem[off..off + 8].try_into().unwrap()) ^ kw[wi];
-        d_rem[off..off + 8].copy_from_slice(&w.to_ne_bytes());
-        off += 8;
-        wi += 1;
-    }
-    for i in off..s_rem.len() {
-        d_rem[i] = s_rem[i] ^ key[i];
-    }
-}
-
-/// In-place word-at-a-time XOR of `buf` with repeating 32-byte `key` (zero-copy RX path).
-#[cfg(target_os = "linux")]
-#[inline]
-fn salamander_xor_in_place(buf: &mut [u8], key: &[u8; 32]) {
-    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
-    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
-    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
-    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
-
-    let (chunks, rem) = buf.as_chunks_mut::<32>();
-    for c in chunks {
-        let w0 = u64::from_ne_bytes(c[0..8].try_into().unwrap()) ^ k0;
-        let w1 = u64::from_ne_bytes(c[8..16].try_into().unwrap()) ^ k1;
-        let w2 = u64::from_ne_bytes(c[16..24].try_into().unwrap()) ^ k2;
-        let w3 = u64::from_ne_bytes(c[24..32].try_into().unwrap()) ^ k3;
-        c[0..8].copy_from_slice(&w0.to_ne_bytes());
-        c[8..16].copy_from_slice(&w1.to_ne_bytes());
-        c[16..24].copy_from_slice(&w2.to_ne_bytes());
-        c[24..32].copy_from_slice(&w3.to_ne_bytes());
-    }
-    let kw = [k0, k1, k2, k3];
-    let mut off = 0usize;
-    let mut wi = 0usize;
-    while off + 8 <= rem.len() {
-        let w = u64::from_ne_bytes(rem[off..off + 8].try_into().unwrap()) ^ kw[wi];
-        rem[off..off + 8].copy_from_slice(&w.to_ne_bytes());
-        off += 8;
-        wi += 1;
-    }
-    for i in off..rem.len() {
-        rem[i] ^= key[i];
-    }
-}
-
-#[cfg(target_os = "linux")]
-const SALAMANDER_RECVMMSG_BATCH: usize = 32;
-
-#[cfg(target_os = "linux")]
-struct SalamanderRxScratch {
-    salts: [[u8; 8]; SALAMANDER_RECVMMSG_BATCH],
-    addrs: [libc::sockaddr_storage; SALAMANDER_RECVMMSG_BATCH],
-    iovs: [[libc::iovec; 2]; SALAMANDER_RECVMMSG_BATCH],
-    hdrs: [libc::mmsghdr; SALAMANDER_RECVMMSG_BATCH],
-}
-
-#[cfg(target_os = "linux")]
-impl SalamanderRxScratch {
-    fn new_boxed() -> Box<Self> {
-        Box::new(unsafe { std::mem::zeroed() })
-    }
-}
-
-#[cfg(target_os = "linux")]
-thread_local! {
-    /// Reusable per-thread `recvmmsg` control arrays (avoids zeroing ~7.5 KiB on stack per poll).
-    static SALAMANDER_RX_SCRATCH: std::cell::RefCell<Option<Box<SalamanderRxScratch>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(target_os = "linux")]
-#[inline]
-fn sockaddr_storage_to_socket_addr(
-    ss: &libc::sockaddr_storage,
-    namelen: libc::socklen_t,
-) -> Option<SocketAddr> {
-    let namelen = namelen as usize;
-    if namelen < std::mem::size_of::<libc::sa_family_t>() {
-        return None;
-    }
-    match ss.ss_family as libc::c_int {
-        libc::AF_INET => {
-            if namelen < std::mem::size_of::<libc::sockaddr_in>() {
-                return None;
-            }
-            let sin: libc::sockaddr_in =
-                unsafe { std::ptr::read_unaligned(ss as *const _ as *const libc::sockaddr_in) };
-            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            let port = u16::from_be(sin.sin_port);
-            Some(SocketAddr::from((ip, port)))
-        }
-        libc::AF_INET6 => {
-            if namelen < std::mem::size_of::<libc::sockaddr_in6>() {
-                return None;
-            }
-            let sin6: libc::sockaddr_in6 =
-                unsafe { std::ptr::read_unaligned(ss as *const _ as *const libc::sockaddr_in6) };
-            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            let port = u16::from_be(sin6.sin6_port);
-            let flowinfo = u32::from_be(sin6.sin6_flowinfo);
-            let scope_id = sin6.sin6_scope_id;
-            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-                ip, port, flowinfo, scope_id,
-            )))
-        }
-        _ => None,
-    }
-}
-
-struct SalamanderUdpSocket {
-    inner: Arc<tokio::net::UdpSocket>,
-    /// Pre-absorbed `Blake2b(psk)` state cloned per packet (avoids re-hashing PSK every datagram).
-    psk_hasher: Blake2b<U32>,
-    #[cfg(not(target_os = "linux"))]
-    rx_scratch: StdMutex<Vec<u8>>,
-}
-
-impl fmt::Debug for SalamanderUdpSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SalamanderUdpSocket").finish()
-    }
-}
-
-impl SalamanderUdpSocket {
-    fn new(std_sock: std::net::UdpSocket, psk: Vec<u8>) -> Result<Self> {
-        std_sock.set_nonblocking(true)?;
-        let mut psk_hasher = Blake2b::<U32>::new();
-        psk_hasher.update(&psk);
-        Ok(Self {
-            inner: Arc::new(tokio::net::UdpSocket::from_std(std_sock)?),
-            psk_hasher,
-            #[cfg(not(target_os = "linux"))]
-            rx_scratch: StdMutex::new(vec![0u8; 65_535]),
-        })
-    }
-
-    #[inline]
-    fn key_for_salt(&self, salt: &[u8]) -> [u8; 32] {
-        let mut h = self.psk_hasher.clone();
-        h.update(salt);
-        h.finalize().into()
-    }
-}
-
-struct SalamanderPoller {
-    sock: Arc<tokio::net::UdpSocket>,
-}
-
-impl fmt::Debug for SalamanderPoller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SalamanderPoller").finish()
-    }
-}
-
-impl UdpPoller for SalamanderPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.sock.poll_send_ready(cx)
-    }
-}
-
-impl AsyncUdpSocket for SalamanderUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(SalamanderPoller {
-            sock: Arc::clone(&self.inner),
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let salt = next_salamander_salt()?;
-        let key = self.key_for_salt(&salt);
-        let total = 8 + transmit.contents.len();
-        SALAMANDER_TX_BUF.with(|cell| {
-            let mut obfs = cell.borrow_mut();
-            if obfs.len() < total {
-                obfs.resize(total, 0);
-            }
-            obfs[..8].copy_from_slice(&salt);
-            salamander_xor_into(transmit.contents, &key, &mut obfs[8..total]);
-            self.inner
-                .try_send_to(&obfs[..total], transmit.destination)?;
-            Ok(())
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn poll_recv(
-        &self,
-        cx: &mut TaskContext<'_>,
-        bufs: &mut [io::IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let max_batch = bufs.len().min(meta.len()).min(SALAMANDER_RECVMMSG_BATCH);
-        if max_batch == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let max_runt_rounds = 4usize;
-        for _ in 0..max_runt_rounds {
-            match self.inner.poll_recv_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
-            }
-
-            let fd = self.inner.as_raw_fd();
-            let recv_outcome = SALAMANDER_RX_SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let scratch = guard.get_or_insert_with(SalamanderRxScratch::new_boxed);
-                let s: &mut SalamanderRxScratch = scratch;
-                // Pass 1: populate iovecs with disjoint element borrows (Stacked Borrows safe).
-                for ((iov, salt), buf) in s.iovs[..max_batch]
-                    .iter_mut()
-                    .zip(s.salts[..max_batch].iter_mut())
-                    .zip(bufs[..max_batch].iter_mut())
-                {
-                    iov[0] = libc::iovec {
-                        iov_base: salt.as_mut_ptr().cast::<libc::c_void>(),
-                        iov_len: 8,
-                    };
-                    iov[1] = libc::iovec {
-                        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
-                        iov_len: buf.len(),
-                    };
-                }
-                // Pass 2: derive base raw pointers once so later slots never invalidate earlier provenance.
-                let addrs_ptr = s.addrs.as_mut_ptr();
-                let iovs_ptr = s.iovs.as_mut_ptr();
-                for (i, hdr) in s.hdrs[..max_batch].iter_mut().enumerate() {
-                    hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast::<libc::c_void>();
-                    hdr.msg_hdr.msg_namelen =
-                        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                    hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) }.cast::<libc::iovec>();
-                    hdr.msg_hdr.msg_iovlen = 2;
-                    hdr.msg_hdr.msg_control = std::ptr::null_mut();
-                    hdr.msg_hdr.msg_controllen = 0;
-                    hdr.msg_hdr.msg_flags = 0;
-                    hdr.msg_len = 0;
-                }
-
-                let recv_res = self.inner.try_io(Interest::READABLE, || loop {
-                    let n = unsafe {
-                        libc::recvmmsg(
-                            fd,
-                            s.hdrs.as_mut_ptr(),
-                            max_batch as libc::c_uint,
-                            libc::MSG_DONTWAIT as _,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if n >= 0 {
-                        return Ok((n as usize).min(max_batch));
-                    }
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
-                });
-
-                match recv_res {
-                    Err(e) => Err(e),
-                    Ok(0) => Ok(0usize),
-                    Ok(n_msgs) => {
-                        let mut out_idx = 0usize;
-                        for i in 0..n_msgs {
-                            let raw_len = s.hdrs[i].msg_len as usize;
-                            if (s.hdrs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || raw_len < 9 {
-                                continue;
-                            }
-                            let Some(addr) = sockaddr_storage_to_socket_addr(
-                                &s.addrs[i],
-                                s.hdrs[i].msg_hdr.msg_namelen,
-                            ) else {
-                                continue;
-                            };
-                            let plain_len = (raw_len - 8).min(bufs[i].len());
-                            if plain_len == 0 {
-                                continue;
-                            }
-                            let key = self.key_for_salt(&s.salts[i]);
-                            if out_idx == i {
-                                salamander_xor_in_place(&mut bufs[i][..plain_len], &key);
-                            } else {
-                                let (left, right) = bufs.split_at_mut(i);
-                                if plain_len > left[out_idx].len() {
-                                    continue;
-                                }
-                                salamander_xor_into(
-                                    &right[0][..plain_len],
-                                    &key,
-                                    &mut left[out_idx][..plain_len],
-                                );
-                            }
-                            meta[out_idx] = RecvMeta {
-                                addr,
-                                len: plain_len,
-                                stride: plain_len,
-                                ecn: None,
-                                dst_ip: None,
-                            };
-                            out_idx += 1;
-                        }
-                        Ok(out_idx)
-                    }
-                }
-            });
-
-            match recv_outcome {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Poll::Ready(Err(e)),
-                Ok(0) => continue,
-                Ok(out_idx) => return Poll::Ready(Ok(out_idx)),
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn poll_recv(
-        &self,
-        cx: &mut TaskContext<'_>,
-        bufs: &mut [io::IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let max_batch = bufs.len().min(meta.len());
-        if max_batch == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut raw = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let max_attempts = max_batch.saturating_mul(2).max(16);
-        let mut runt_drops = 0usize;
-        let mut count = loop {
-            let mut rbuf = ReadBuf::new(&mut raw);
-            match self.inner.poll_recv_from(cx, &mut rbuf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(addr)) => {
-                    let filled = rbuf.filled();
-                    if filled.len() < 9 {
-                        runt_drops += 1;
-                        if runt_drops >= max_attempts {
-                            cx.waker().wake_by_ref();
-                            return Poll::Pending;
-                        }
-                        continue;
-                    }
-                    let key = self.key_for_salt(&filled[..8]);
-                    let plain_len = (filled.len() - 8).min(bufs[0].len());
-                    salamander_xor_into(&filled[8..8 + plain_len], &key, &mut bufs[0][..plain_len]);
-                    meta[0] = RecvMeta {
-                        addr,
-                        len: plain_len,
-                        stride: plain_len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    break 1usize;
-                }
-            }
-        };
-        let mut attempts = 0usize;
-        while count < max_batch && attempts < max_attempts {
-            attempts += 1;
-            match self.inner.try_recv_from(&mut raw) {
-                Ok((n, addr)) => {
-                    if n < 9 {
-                        continue;
-                    }
-                    let key = self.key_for_salt(&raw[..8]);
-                    let plain_len = (n - 8).min(bufs[count].len());
-                    salamander_xor_into(
-                        &raw[8..8 + plain_len],
-                        &key,
-                        &mut bufs[count][..plain_len],
-                    );
-                    meta[count] = RecvMeta {
-                        addr,
-                        len: plain_len,
-                        stride: plain_len,
-                        ecn: None,
-                        dst_ip: None,
-                    };
-                    count += 1;
-                }
-                Err(_) => break,
-            }
-        }
-        Poll::Ready(Ok(count))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quic_of(extra: serde_json::Value) -> Result<Hy2Quic> {
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        Hy2Quic::from_config(&serde_json::from_value(v).unwrap())
+    }
+
+    fn build(v: serde_json::Value) -> Result<Hysteria2Outbound> {
+        let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+        Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+    }
+
+    #[tokio::test]
+    async fn quic_socket_is_connected_to_the_server() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sa = server.local_addr().unwrap();
+        let sock = open_quic_socket(sa, &DialOptions::default(), true).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), sa);
+    }
+
+    fn auth_section(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut sec = vec![0, 0];
+        qpack_put_literal_field(&mut sec, ":status", "233");
+        for (n, v) in fields {
+            qpack_put_literal_field(&mut sec, n, v);
+        }
+        sec
+    }
+
+    fn auth(fields: &[(&str, &str)]) -> Hy2AuthResponse {
+        decode_qpack_auth_headers(&auth_section(fields)).unwrap()
+    }
+
+    #[test]
+    fn auth_response_reads_rx_and_udp() {
+        assert_eq!(
+            auth(&[("hysteria-udp", "true"), ("hysteria-cc-rx", "1250000")]),
+            Hy2AuthResponse {
+                status: 233,
+                udp_enabled: true,
+                rx: 1_250_000,
+                rx_auto: false,
+            }
+        );
+    }
+
+    #[test]
+    fn auth_response_rx_auto_requests_bandwidth_detection() {
+        let r = auth(&[("hysteria-cc-rx", "auto")]);
+        assert!(r.rx_auto);
+        assert_eq!(r.rx, 0);
+    }
+
+    #[test]
+    fn auth_response_udp_follows_go_parse_bool() {
+        assert!(!auth(&[]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "1")]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "T")]).udp_enabled);
+        assert!(auth(&[("hysteria-udp", "TRUE")]).udp_enabled);
+        assert!(!auth(&[("hysteria-udp", "yes")]).udp_enabled);
+        assert!(!auth(&[("hysteria-udp", "tRUE")]).udp_enabled);
+    }
+
+    #[test]
+    fn auth_response_bad_rx_is_zero() {
+        assert_eq!(auth(&[("hysteria-cc-rx", "12x")]).rx, 0);
+    }
+
+    fn resp(rx: u64, rx_auto: bool) -> Hy2AuthResponse {
+        Hy2AuthResponse {
+            status: 233,
+            udp_enabled: true,
+            rx,
+            rx_auto,
+        }
+    }
+
+    #[test]
+    fn brutal_rate_takes_the_lower_of_server_rx_and_up() {
+        assert_eq!(brutal_rate(&resp(500, false), 1000), Some(500));
+        assert_eq!(brutal_rate(&resp(2000, false), 1000), Some(1000));
+        assert_eq!(brutal_rate(&resp(0, false), 1000), Some(1000));
+    }
+
+    #[test]
+    fn brutal_rate_is_off_for_rx_auto_or_nothing_to_send() {
+        assert_eq!(brutal_rate(&resp(500, true), 1000), None);
+        assert_eq!(brutal_rate(&resp(0, false), 0), None);
+        assert_eq!(brutal_rate(&resp(500, false), 0), None);
+    }
+
+    #[test]
+    fn server_ports_stand_in_for_server_port() {
+        let ob = build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["20000:20002"], "hop_interval": "10s"})).unwrap();
+        assert_eq!(&*ob.ports, &[20000, 20001, 20002]);
+        assert_eq!(ob.hop, (Duration::from_secs(10), Duration::ZERO));
+        assert!(
+            build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bad_server_ports_or_hop_interval_fail_the_outbound() {
+        let e = build(
+            serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": "443"}),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(e.to_string(), "bad port range: 443");
+        assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "ten"})).is_err());
+    }
+
+    #[test]
+    fn hop_interval_limits_are_checked_at_dial_not_at_build() {
+        assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "1s"})).is_ok());
+    }
+
+    #[test]
+    fn unknown_bbr_profile_is_rejected_like_sing_quic() {
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+        v["bbr_profile"] = "fast".into();
+        let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+        let err = Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), "unsupported BBR profile: fast");
+        for ok in ["standard", "conservative", "aggressive"] {
+            let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
+            v["bbr_profile"] = ok.into();
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            assert!(Hysteria2Outbound::from_config(&cfg, DialOptions::default()).is_ok());
+        }
+    }
+
+    #[test]
+    fn quic_defaults_follow_sing_quic_except_a_2mib_stream_window() {
+        assert_eq!(
+            quic_of(serde_json::json!({"disable_chrome_parrot": true})).unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(30),
+                keep_alive: Duration::from_secs(10),
+                stream_window: 2_097_152,
+                conn_window: 20_971_520,
+                max_streams: None,
+                initial_mtu: None,
+                mtu_discovery: true,
+                parrot: false,
+            }
+        );
+    }
+
+    #[test]
+    fn quic_options_override_defaults() {
+        assert_eq!(
+            quic_of(serde_json::json!({
+                "idle_timeout": "1m30s",
+                "keep_alive_period": "250ms",
+                "stream_receive_window": "1MB",
+                "connection_receive_window": 3145728,
+                "max_concurrent_streams": 7,
+                "initial_packet_size": 1350,
+                "disable_path_mtu_discovery": true,
+                "disable_chrome_parrot": true
+            }))
+            .unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(90),
+                keep_alive: Duration::from_millis(250),
+                stream_window: 1_048_576,
+                conn_window: 3_145_728,
+                max_streams: Some(7),
+                initial_mtu: Some(1350),
+                mtu_discovery: false,
+                parrot: false,
+            }
+        );
+    }
+
+    #[test]
+    fn the_chrome_parrot_pins_chrome_quic_values_over_the_options() {
+        assert_eq!(
+            quic_of(serde_json::json!({
+                "idle_timeout": "1m30s",
+                "keep_alive_period": "250ms",
+                "stream_receive_window": "1MB",
+                "connection_receive_window": 3145728,
+                "max_concurrent_streams": 7,
+                "initial_packet_size": 1350,
+                "disable_path_mtu_discovery": true
+            }))
+            .unwrap(),
+            Hy2Quic {
+                idle: Duration::from_secs(30),
+                keep_alive: Duration::from_millis(250),
+                stream_window: 6_291_456,
+                conn_window: 15_728_640,
+                max_streams: Some(100),
+                initial_mtu: Some(1250),
+                mtu_discovery: false,
+                parrot: true,
+            }
+        );
+    }
+
+    async fn first_initial(extra: serde_json::Value) -> (usize, usize, Vec<u8>) {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "127.0.0.1",
+            "server_port": server.local_addr().unwrap().port(), "password": "x",
+            "idle_timeout": "1m",
+            "tls": {"enabled": true, "server_name": "hy2.example.com", "insecure": true}});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        let ob = Hysteria2Outbound::from_config(
+            &serde_json::from_value(v).unwrap(),
+            DialOptions::default(),
+        )
+        .unwrap();
+        let dial = tokio::spawn(async move {
+            let _ = ob
+                .dial_tcp(&TargetAddr::Domain("example.com".into(), 80))
+                .await;
+        });
+        let mut buf = vec![0u8; 2048];
+        let mut reasm = awgm_desync::parser::QuicCryptoReassembler::new();
+        let mut cids = None;
+        loop {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let d = awgm_desync::parser::decrypt_quic_initial(&buf[..n]).unwrap();
+            cids.get_or_insert((d.header.dcid.len(), d.header.scid.len()));
+            if reasm.add_decrypted_initial(&d).unwrap() {
+                break;
+            }
+        }
+        dial.abort();
+        let (dcid, scid) = cids.unwrap();
+        (dcid, scid, reasm.handshake_bytes().unwrap().to_vec())
+    }
+
+    fn hello_exts(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut p = 4 + 2 + 32;
+        p += 1 + hello[p] as usize;
+        p += 2 + u16::from_be_bytes([hello[p], hello[p + 1]]) as usize;
+        p += 1 + hello[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hello[p], hello[p + 1]]) as usize;
+        p += 2;
+        let mut out = Vec::new();
+        while p + 4 <= end {
+            let k = u16::from_be_bytes([hello[p], hello[p + 1]]);
+            let l = u16::from_be_bytes([hello[p + 2], hello[p + 3]]) as usize;
+            out.push((k, hello[p + 4..p + 4 + l].to_vec()));
+            p += 4 + l;
+        }
+        out
+    }
+
+    fn tp_ids(tp: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        while p < tp.len() {
+            let (id, a) = awgm_desync::parser::read_varint(tp, p).unwrap();
+            p += a;
+            let (n, b) = awgm_desync::parser::read_varint(tp, p).unwrap();
+            p += b;
+            out.push((id, tp[p..p + n as usize].to_vec()));
+            p += n as usize;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn the_first_flight_parrots_chrome_by_default() {
+        let (dcid, scid, hello) = first_initial(serde_json::json!({})).await;
+        assert_eq!(dcid, 8);
+        assert_eq!(scid, 0);
+        let exts = hello_exts(&hello);
+        assert!(exts.iter().any(|(k, _)| *k == 0xca34));
+        let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
+        let get = |id: u64| tp.iter().find(|(k, _)| *k == id).map(|(_, v)| v.clone());
+        assert_eq!(get(0x3128).as_deref(), Some(&b"ORIG"[..]));
+        assert_eq!(get(0xf).as_deref(), Some(&[][..]));
+        assert_eq!(get(0x1).as_deref(), Some(&[0x80, 0x00, 0x75, 0x30][..]));
+        assert_eq!(get(0x9).as_deref(), Some(&[0x40, 0x67][..]));
+        assert_eq!(get(0x20).as_deref(), Some(&[0x80, 0x01, 0x00, 0x00][..]));
+        assert_eq!(get(0xe), None);
+    }
+
+    #[tokio::test]
+    async fn disable_chrome_parrot_keeps_the_plain_quic_flight() {
+        let (_, scid, hello) =
+            first_initial(serde_json::json!({"disable_chrome_parrot": true})).await;
+        assert!(scid > 0);
+        let exts = hello_exts(&hello);
+        assert!(!exts.iter().any(|(k, _)| *k == 0xca34));
+        let tp = tp_ids(&exts.iter().find(|(k, _)| *k == 0x39).unwrap().1);
+        assert!(!tp.iter().any(|(k, _)| *k == 0x3128));
+    }
+
+    #[test]
+    fn zero_quic_options_keep_defaults() {
+        let q = quic_of(serde_json::json!({
+            "idle_timeout": "0s",
+            "keep_alive_period": "0s",
+            "stream_receive_window": 0,
+            "max_concurrent_streams": 0,
+            "initial_packet_size": 0
+        }))
+        .unwrap();
+        assert_eq!(q, quic_of(serde_json::json!({})).unwrap());
+    }
+
+    #[test]
+    fn bad_quic_duration_is_rejected() {
+        assert!(quic_of(serde_json::json!({"idle_timeout": "30x"})).is_err());
+    }
 
     #[test]
     fn qpack_read_str_rejects_huge_integer_without_panic() {
@@ -1710,22 +1817,22 @@ mod tests {
     #[test]
     fn decode_qpack_auth_headers_checks_ric_and_static_bit() {
         // Valid static :status 200 (0x00, 0x00, 0xc0 | 25 = 0xd9); absent Hysteria-UDP -> false per spec.
-        let (code, udp) = decode_qpack_auth_headers(&[0x00, 0x00, 0xd9]).unwrap();
-        assert_eq!(code, 200);
-        assert!(!udp);
+        let r = decode_qpack_auth_headers(&[0x00, 0x00, 0xd9]).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(!r.udp_enabled);
 
         // Explicit Hysteria-UDP: true -> enabled; Hysteria-UDP: false / other -> disabled.
         let mut with_udp_true = vec![0x00, 0x00, 0xd9];
         qpack_put_literal_field(&mut with_udp_true, "hysteria-udp", "true");
-        let (code, udp) = decode_qpack_auth_headers(&with_udp_true).unwrap();
-        assert_eq!(code, 200);
-        assert!(udp);
+        let r = decode_qpack_auth_headers(&with_udp_true).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(r.udp_enabled);
 
         let mut with_udp_false = vec![0x00, 0x00, 0xd9];
         qpack_put_literal_field(&mut with_udp_false, "hysteria-udp", "false");
-        let (code, udp) = decode_qpack_auth_headers(&with_udp_false).unwrap();
-        assert_eq!(code, 200);
-        assert!(!udp);
+        let r = decode_qpack_auth_headers(&with_udp_false).unwrap();
+        assert_eq!(r.status, 200);
+        assert!(!r.udp_enabled);
 
         // Non-zero Required Insert Count must be rejected.
         assert!(decode_qpack_auth_headers(&[0x01, 0x00, 0xd9]).is_err());
@@ -1737,8 +1844,8 @@ mod tests {
         assert!(decode_qpack_auth_headers(&[0x00, 0x00, 0x40, 0x03, b'2', b'3', b'3']).is_err());
 
         // Multi-byte delta_base (0x7f, 0x01) followed by static :status 200 must parse cleanly.
-        let (code, _) = decode_qpack_auth_headers(&[0x00, 0x7f, 0x01, 0xd9]).unwrap();
-        assert_eq!(code, 200);
+        let r = decode_qpack_auth_headers(&[0x00, 0x7f, 0x01, 0xd9]).unwrap();
+        assert_eq!(r.status, 200);
     }
 
     #[test]
@@ -1765,98 +1872,23 @@ mod tests {
     }
 
     #[test]
-    fn salamander_word_xor_matches_reference_all_lengths() {
-        let mut key = [0u8; 32];
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
-        }
-        for len in 0..=129 {
-            let src: Vec<u8> = (0..len)
-                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
-                .collect();
-            let expected: Vec<u8> = src
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| b ^ key[i % 32])
-                .collect();
-            let mut actual = vec![0u8; len];
-            salamander_xor_into(&src, &key, &mut actual);
-            assert_eq!(actual, expected, "mismatch at len={len}");
-            #[cfg(target_os = "linux")]
-            {
-                let mut in_place = src.clone();
-                salamander_xor_in_place(&mut in_place, &key);
-                assert_eq!(in_place, expected, "in-place mismatch at len={len}");
-            }
-        }
-    }
+    fn small_initial_packet_size_is_rejected_and_tls_none_still_parrots() {
+        let mut cfg = OutboundConfig {
+            tag: "hy2-mtu".to_string(),
+            outbound_type: "hysteria2".to_string(),
+            server: Some("127.0.0.1".to_string()),
+            server_port: Some(443),
+            initial_packet_size: Some(500),
+            disable_chrome_parrot: true,
+            ..OutboundConfig::default()
+        };
+        assert!(Hysteria2Outbound::from_config(&cfg, DialOptions::default()).is_err());
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn salamander_recvmmsg_roundtrip_and_runt_skip() {
-        let psk = b"test-salamander-psk".to_vec();
-        let recv_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let recv_addr = recv_std.local_addr().unwrap();
-        let recv_sock = SalamanderUdpSocket::new(recv_std, psk.clone()).unwrap();
-
-        let send_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let send_addr = send_std.local_addr().unwrap();
-        let send_sock = SalamanderUdpSocket::new(send_std, psk).unwrap();
-
-        let raw_sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        // Wait for Tokio's initial epoll writable readiness (mirrors quinn's UdpPoller).
-        send_sock.inner.writable().await.unwrap();
-        // 1. Valid packet at slot 0 (exercises out_idx == i in-place path)
-        let p0 = b"hello salamander packet zero with >32 bytes payload 0123456789abcdef";
-        send_sock
-            .try_send(&Transmit {
-                destination: recv_addr,
-                ecn: None,
-                contents: p0,
-                segment_size: None,
-                src_ip: None,
-            })
-            .unwrap();
-        // 2. Runt (< 9 bytes) at slot 1 (must be skipped so slot 2 compacts into out_idx == 1 != 2)
-        raw_sender.send_to(&[1, 2, 3, 4, 5, 6, 7, 8], recv_addr).unwrap();
-        // 3. Valid packet at slot 2 (exercises out_idx != i compaction path)
-        let p2 = b"second packet after runt";
-        send_sock
-            .try_send(&Transmit {
-                destination: recv_addr,
-                ecn: None,
-                contents: p2,
-                segment_size: None,
-                src_ip: None,
-            })
-            .unwrap();
-
-        // Collect both valid packets across one or more poll_recv calls.
-        let mut received: Vec<Vec<u8>> = Vec::new();
-        while received.len() < 2 {
-            let mut b0 = [0u8; 256];
-            let mut b1 = [0u8; 256];
-            let mut b2 = [0u8; 256];
-            let mut b3 = [0u8; 256];
-            let mut bufs = [
-                io::IoSliceMut::new(&mut b0),
-                io::IoSliceMut::new(&mut b1),
-                io::IoSliceMut::new(&mut b2),
-                io::IoSliceMut::new(&mut b3),
-            ];
-            let mut meta = [RecvMeta::default(); 4];
-            let n = std::future::poll_fn(|cx| recv_sock.poll_recv(cx, &mut bufs, &mut meta))
-                .await
-                .unwrap();
-            assert!(n > 0);
-            for i in 0..n {
-                assert_eq!(meta[i].addr, send_addr);
-                assert_eq!(meta[i].len, meta[i].stride);
-                received.push(bufs[i][..meta[i].len].to_vec());
-            }
-        }
-        assert_eq!(received.len(), 2);
-        assert_eq!(received[0].as_slice(), p0);
-        assert_eq!(received[1].as_slice(), p2);
+        cfg.initial_packet_size = None;
+        cfg.disable_chrome_parrot = false;
+        cfg.tls = None;
+        let ob = Hysteria2Outbound::from_config(&cfg, DialOptions::default()).unwrap();
+        assert!(ob.quic.parrot);
+        assert!(ob.quic_crypto.has_utls());
     }
 }

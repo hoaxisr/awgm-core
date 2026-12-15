@@ -25,6 +25,7 @@ h2.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 uuid.workspace = true
 base64.workspace = true
 hex.workspace = true
@@ -51,3 +52,5 @@ awgm-crypto.workspace = true
 awgm-desync = { workspace = true, optional = true }
 [dev-dependencies]
 hkdf.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+awgm-desync.workspace = true

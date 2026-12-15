@@ -745,6 +745,26 @@ pub struct OutboundConfig {
     pub tolerance: Option<u16>,
     #[serde(default)]
     pub idle_timeout: Option<String>,
+    #[serde(default)]
+    pub keep_alive_period: Option<String>,
+    #[serde(default)]
+    pub stream_receive_window: Option<crate::bytes::MemoryBytes>,
+    #[serde(default)]
+    pub connection_receive_window: Option<crate::bytes::MemoryBytes>,
+    #[serde(default)]
+    pub max_concurrent_streams: Option<u32>,
+    #[serde(default)]
+    pub disable_path_mtu_discovery: bool,
+    #[serde(default)]
+    pub bbr_profile: Option<String>,
+    #[serde(default)]
+    pub hop_interval: Option<String>,
+    #[serde(default)]
+    pub hop_interval_max: Option<String>,
+    #[serde(default)]
+    pub brutal_debug: bool,
+    #[serde(default)]
+    pub disable_chrome_parrot: bool,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]
@@ -1311,6 +1331,8 @@ pub struct TransportConfig {
     pub early_data_header_name: Option<String>,
     #[serde(default)]
     pub method: Option<String>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2080,6 +2102,11 @@ impl Config {
             if !outbound_tags.insert(ob.tag.as_str()) {
                 bail!("duplicate outbound tag '{}'", ob.tag);
             }
+            if let Some(tr) = ob.transport.as_ref().and_then(TransportField::as_config)
+                && tr.transport_type == "xhttp"
+            {
+                crate::xhttp::XhttpOptions::from_transport(tr)?;
+            }
             match ob.outbound_type.as_str() {
                 "direct" | "block" | "dns" => {}
                 "shadowsocks" => {
@@ -2201,7 +2228,7 @@ impl Config {
                     if ob.server.as_deref().unwrap_or("").is_empty() {
                         bail!("hysteria2 outbound '{}' missing server", ob.tag);
                     }
-                    if ob.server_port.unwrap_or(0) == 0 {
+                    if ob.server_port.unwrap_or(0) == 0 && ob.server_ports.0.is_empty() {
                         bail!("hysteria2 outbound '{}' missing server_port", ob.tag);
                     }
                 }
@@ -3514,5 +3541,23 @@ mod tests {
         }}"#
         );
         assert!(Config::from_json_str(&wg_over_l4).is_err());
+    }
+
+    #[test]
+    fn hysteria2_with_server_ports_needs_no_server_port() {
+        let ok = r#"{"outbounds":[{"type":"hysteria2","tag":"h","server":"a.test","server_ports":["20000:20009"]}]}"#;
+        assert!(Config::from_json_str(ok).is_ok());
+        let bad = r#"{"outbounds":[{"type":"hysteria2","tag":"h","server":"a.test"}]}"#;
+        assert!(Config::from_json_str(bad).is_err());
+    }
+
+    #[test]
+    fn xhttp_transport_options_are_checked_at_load() {
+        let bad = r#"{"outbounds":[{"type":"vless","tag":"v","server":"a.test","server_port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","transport":{"type":"xhttp","mode":"stream-one","download":{"path":"/d"}}}]}"#;
+        let e = Config::from_json_str(bad).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(r#"can not use "download" in "stream-one" mode"#),
+            "{e:#}"
+        );
     }
 }

@@ -5,6 +5,8 @@ pub mod desync;
 pub mod direct;
 pub mod finiteproto;
 pub mod group;
+mod hy2_cc;
+mod hy2_socket;
 pub mod hysteria2;
 pub mod ip_stack;
 pub mod masque;
@@ -25,6 +27,8 @@ pub mod vless;
 pub mod vmess;
 pub mod wireguard;
 pub mod xhttp;
+mod xhttp_h1;
+mod xhttp_req;
 
 pub use registry::{
     DelayHistoryEntry, OutboundRegistry, ProxyDelayResult, ProxySnapshot, build_endpoint_outbound,

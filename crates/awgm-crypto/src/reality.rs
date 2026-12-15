@@ -909,6 +909,7 @@ pub struct Tls13Stream<S = TcpStream> {
     enc_out: Vec<u8>,
     enc_out_pos: usize,
     write_direct: bool,
+    close_notify_sent: bool,
 
     suite: Tls13Suite,
     server_secret: Vec<u8>,
@@ -1189,6 +1190,7 @@ impl<S> Tls13Stream<S> {
             client_secret,
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
+            close_notify_sent: false,
         })
     }
 
@@ -1618,6 +1620,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if !this.close_notify_sent && !this.write_direct {
+            encrypt_tls13_record_into(
+                &this.write_cipher,
+                &this.write_iv,
+                &mut this.write_seq,
+                0x15,
+                &[1, 0],
+                &mut this.enc_out,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            this.close_notify_sent = true;
+        }
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -2028,6 +2043,45 @@ mod tests {
         assert!(parse_server_hello(&make_sh(&trailing_inner, &[]), all_suites, &[]).is_err());
     }
 
+    #[tokio::test]
+    async fn shutdown_sends_one_close_notify_before_fin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (key, iv) = ([0x55u8; 16], [0x66u8; 12]);
+        let (cli_io, mut srv_io) = tokio::io::duplex(4096);
+        let mut stream = make_test_tls13_stream(cli_io, key, iv);
+        stream.write_all(b"hi").await.unwrap();
+        stream.shutdown().await.unwrap();
+        stream.shutdown().await.unwrap();
+        let cip = AeadCipher::new_aes128_gcm(&key);
+        let mut wire = Vec::new();
+        srv_io.read_to_end(&mut wire).await.unwrap();
+        let mut seq = 0u64;
+        let mut got = Vec::new();
+        let mut at = 0;
+        while at < wire.len() {
+            let hdr: [u8; 5] = wire[at..at + 5].try_into().unwrap();
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut body = wire[at + 5..at + 5 + len].to_vec();
+            let (t, p) = decrypt_tls13_record_slice(&cip, &iv, &mut seq, &hdr, &mut body).unwrap();
+            got.push((t, p.to_vec()));
+            at += 5 + len;
+        }
+        assert_eq!(got, vec![(0x17, b"hi".to_vec()), (0x15, vec![1, 0])]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_vision_direct_sends_no_alert() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (cli_io, mut srv_io) = tokio::io::duplex(4096);
+        let mut stream = make_test_tls13_stream(cli_io, [0x55u8; 16], [0x66u8; 12]);
+        stream.enable_write_direct();
+        stream.write_all(b"raw").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        srv_io.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, b"raw");
+    }
+
     fn make_test_tls13_stream<S>(io: S, key: [u8; 16], iv: [u8; 12]) -> Tls13Stream<S> {
         Tls13Stream {
             io,
@@ -2053,6 +2107,7 @@ mod tests {
             client_secret: Vec::new(),
             post_hs_buf: Vec::new(),
             pending_key_updates: 0,
+            close_notify_sent: false,
         }
     }
 

@@ -2716,6 +2716,7 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         write_buf: Vec::new(),
         write_pos: 0,
         pending_key_updates: 0,
+        close_notify_sent: false,
     })
 }
 
@@ -2749,6 +2750,7 @@ pub struct UtlsStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_key_updates: u8,
+    close_notify_sent: bool,
 }
 
 impl<S> UtlsStream<S> {
@@ -3220,6 +3222,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if !this.close_notify_sent {
+            encrypt_tls13_record_into(
+                &this.write_cipher,
+                &this.write_iv,
+                &mut this.write_seq,
+                0x15,
+                &[1, 0],
+                &mut this.write_buf,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            this.close_notify_sent = true;
+        }
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -3232,6 +3247,69 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_sends_one_close_notify_before_fin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let s_secret = vec![0x11u8; 32];
+        let c_secret = vec![0x22u8; 32];
+        let (r_cip, r_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+        let (cli_io, mut srv_io) = tokio::io::duplex(4096);
+        let mut stream = UtlsStream {
+            inner: cli_io,
+            suite,
+            info: UtlsConnectionInfo {
+                cipher_suite: suite,
+                key_exchange_group: GROUP_X25519,
+                alpn: Some(b"h2".to_vec()),
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: 1024,
+            read_cipher: r_cip,
+            read_iv: r_iv,
+            read_seq: 0,
+            server_app_secret: s_secret.clone(),
+            write_cipher: w_cip,
+            write_iv: w_iv,
+            write_seq: 0,
+            client_app_secret: c_secret,
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            close_notify_sent: false,
+        };
+        stream.write_all(b"hi").await.unwrap();
+        stream.shutdown().await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (cip, iv) = derive_traffic_keys(suite, &[0x22u8; 32]).unwrap();
+        let mut wire = Vec::new();
+        srv_io.read_to_end(&mut wire).await.unwrap();
+        let mut seq = 0u64;
+        let mut got = Vec::new();
+        let mut at = 0;
+        while at < wire.len() {
+            let hdr: [u8; 5] = wire[at..at + 5].try_into().unwrap();
+            let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut body = wire[at + 5..at + 5 + len].to_vec();
+            let (t, p) = decrypt_tls13_record_slice(&cip, &iv, &mut seq, &hdr, &mut body).unwrap();
+            got.push((t, p.to_vec()));
+            at += 5 + len;
+        }
+        assert_eq!(got, vec![(0x17, b"hi".to_vec()), (0x15, vec![1, 0])]);
+    }
+
     use crate::tls::{
         build_server_cert_verifier, generate_self_signed_p256_cert, parse_ec_p256_private_key,
     };
@@ -3711,6 +3789,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            close_notify_sent: false,
         };
 
         // 1. Fragmented NewSessionTicket (0x04) across two post-handshake records reassembles cleanly,
@@ -3785,6 +3864,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            close_notify_sent: false,
         };
         srv2.write_all(&[0x17, 0x03, 0x03, 0x00, 0x20, 0xde, 0xad])
             .await
@@ -3861,6 +3941,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            close_notify_sent: false,
         };
 
         // Coalesce two valid encrypted records followed by an encrypted fatal alert in one write.

@@ -342,7 +342,7 @@ impl PacketStream for Socks5UdpStream {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let mut raw = vec![0u8; 65_535];
+            let mut raw = Vec::new();
             let mut closed_rx = self.ctrl_closed_rx.clone();
             loop {
                 if *closed_rx.borrow() {
@@ -351,7 +351,6 @@ impl PacketStream for Socks5UdpStream {
                         "SOCKS5 UDP control TCP connection closed",
                     ));
                 }
-                raw.resize(65_535, 0);
                 let n = match &self.backend {
                     SocksUdpBackend::Direct(sock) => {
                         tokio::select! {
@@ -362,7 +361,7 @@ impl PacketStream for Socks5UdpStream {
                                     "SOCKS5 UDP control TCP connection closed",
                                 ));
                             }
-                            res = sock.recv(&mut raw) => res?,
+                            res = crate::direct::recv_lazy(sock, &mut raw) => res?,
                         }
                     }
                     SocksUdpBackend::Detour(ps, relay) => {
@@ -374,7 +373,10 @@ impl PacketStream for Socks5UdpStream {
                                     "SOCKS5 UDP control TCP connection closed",
                                 ));
                             }
-                            res = ps.recv_from(&mut raw) => res?,
+                            res = async {
+                                raw.resize(65_535, 0);
+                                ps.recv_from(&mut raw).await
+                            } => res?,
                         };
                         if !socks_relay_matches(relay, &from_addr) {
                             continue;

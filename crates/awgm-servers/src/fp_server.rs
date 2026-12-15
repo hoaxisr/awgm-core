@@ -95,7 +95,7 @@ const FP_MAX_QUERY_BYTES: usize = 4095;
 const FP_MAX_REQUEST_LINE_BYTES: usize = FP_MAX_PATH_BYTES + FP_MAX_QUERY_BYTES + 64;
 const FP_MAX_HEADERS: usize = 128;
 const FP_MAX_HEADER_BYTES: usize = 65_536;
-const FP_MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const FP_MAX_HTTP_BODY_BYTES: usize = FP_REQ_HEADER_SIZE + FP_MAX_REQ_PAYLOAD;
 const FP_MAX_HEADER_DATA_BYTES: usize = 65_536;
 const FP_MAX_CHUNK_LINE_BYTES: usize = 128;
 const FP_MAX_TRAILER_LINES: usize = 32;
@@ -3845,6 +3845,29 @@ async fn write_fp_response<W: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn bodies_past_the_largest_fp_request_are_refused_before_reading() {
+        let max = FP_REQ_HEADER_SIZE + FP_MAX_REQ_PAYLOAD;
+        let body = vec![1u8; max];
+        let mut r = tokio::io::BufReader::new(&body[..]);
+        assert!(
+            matches!(read_http_body_incremental(&mut r, false, Some(max)).await, Ok(b) if b.len() == max)
+        );
+        let mut r = tokio::io::BufReader::new(&body[..]);
+        assert!(matches!(
+            read_http_body_incremental(&mut r, false, Some(max + 1)).await,
+            Err(HttpParseError::PayloadTooLarge)
+        ));
+        let mut chunked = format!("{:x}\r\n", max + 1).into_bytes();
+        chunked.extend(vec![1u8; max + 1]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let mut r = tokio::io::BufReader::new(&chunked[..]);
+        assert!(matches!(
+            read_http_body_incremental(&mut r, true, None).await,
+            Err(HttpParseError::PayloadTooLarge)
+        ));
+    }
     use super::*;
     use awgm_proto::{BoxFuture, PacketStream, ProxyStream};
     use tokio::net::{TcpStream, UdpSocket};

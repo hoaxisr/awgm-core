@@ -1657,18 +1657,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut tmp = vec![0u8; 4096];
+    let mut pos: usize = 0;
     loop {
-        while buf.len() >= 2 {
-            let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        while buf.len() - pos >= 2 {
+            let msg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
             if msg_len == 0 || msg_len > 4096 {
                 return Ok(());
             }
-            if buf.len() < 2 + msg_len {
+            if buf.len() - pos < 2 + msg_len {
                 break;
             }
-            let query = buf[2..2 + msg_len].to_vec();
-            buf.drain(..2 + msg_len);
-            if let Some(reply) = dns.handle_query_with_client(&query, client_ip).await
+            let query_start = pos + 2;
+            let query_end = query_start + msg_len;
+            pos = query_end;
+            if let Some(reply) = dns
+                .handle_query_with_client(&buf[query_start..query_end], client_ip)
+                .await
                 && reply.len() <= u16::MAX as usize
             {
                 let mut frame = Vec::with_capacity(2 + reply.len());
@@ -1683,6 +1687,15 @@ where
                     io::Error::new(io::ErrorKind::TimedOut, "hijacked TCP DNS write timeout")
                 })??;
             }
+        }
+        if pos >= buf.len() {
+            buf.clear();
+            pos = 0;
+        } else if pos > 0 {
+            let rem = buf.len() - pos;
+            buf.copy_within(pos.., 0);
+            buf.truncate(rem);
+            pos = 0;
         }
         match tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await {
             Ok(Ok(0)) | Err(_) => return Ok(()),

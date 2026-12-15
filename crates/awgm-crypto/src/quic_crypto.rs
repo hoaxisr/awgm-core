@@ -2,6 +2,12 @@ use std::any::Any;
 use std::io;
 use std::sync::Arc;
 
+#[cfg(all(
+    not(feature = "aws-lc"),
+    target_arch = "mips",
+    target_endian = "little"
+))]
+use crate::mips32r2_chacha::{MIPS_TLS13_CHACHA20_POLY1305, MipsChaCha20Poly1305};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::{Aes128, Aes256};
 #[cfg(not(feature = "aws-lc"))]
@@ -15,8 +21,6 @@ use bytes::BytesMut;
     not(all(target_arch = "mips", target_endian = "little"))
 ))]
 use chacha20poly1305::ChaCha20Poly1305;
-#[cfg(all(not(feature = "aws-lc"), target_arch = "mips", target_endian = "little"))]
-use crate::mips32r2_chacha::{MIPS_TLS13_CHACHA20_POLY1305, MipsChaCha20Poly1305};
 use quinn_proto::crypto::{
     self, CryptoError, ExportKeyingMaterialError, HeaderKey, HmacKey, KeyPair, Keys, PacketKey,
     Session,
@@ -292,7 +296,8 @@ mod pure_quic_suites {
                 )),
                 QuicAeadAlg::ChaCha20Poly1305 => {
                     #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
-                    let c = ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("valid chacha key");
+                    let c =
+                        ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("valid chacha key");
                     #[cfg(all(target_arch = "mips", target_endian = "little"))]
                     let c = MipsChaCha20Poly1305::new_from_slice(key.as_ref())
                         .expect("valid chacha key");
@@ -1137,6 +1142,7 @@ impl crypto::ClientConfig for UtlsQuicClientConfig {
             engine,
             version: qver,
             hs_rx_buf: Vec::with_capacity(4096),
+            post_hs_msgs: 0,
             got_handshake_data: false,
             app_suite: None,
             client_app_secret: Zeroizing::new(Vec::new()),
@@ -1150,6 +1156,7 @@ struct UtlsQuicSession {
     engine: UtlsTls13Engine,
     version: quic::Version,
     hs_rx_buf: Vec<u8>,
+    post_hs_msgs: usize,
     got_handshake_data: bool,
     app_suite: Option<Tls13CipherSuite>,
     client_app_secret: Zeroizing<Vec<u8>>,
@@ -1251,6 +1258,7 @@ impl Session for UtlsQuicSession {
 
     fn read_handshake(&mut self, buf: &[u8]) -> std::result::Result<bool, TransportError> {
         const MAX_QUIC_HS_BUF: usize = 256 * 1024;
+        const MAX_QUIC_POST_HS_MSGS: usize = 64;
         // RFC 9001 §4.1.4: reject additional handshake data while an encryption-level key change
         // or queued outbound handshake flight (e.g. CH2 after HRR) has not yet been flushed by Quinn.
         if self.engine.has_pending_handshake_keys()
@@ -1272,32 +1280,51 @@ impl Session for UtlsQuicSession {
             });
         }
         self.hs_rx_buf.extend_from_slice(buf);
-        while self.hs_rx_buf.len() >= 4 {
-            let msg_len = ((self.hs_rx_buf[1] as usize) << 16)
-                | ((self.hs_rx_buf[2] as usize) << 8)
-                | (self.hs_rx_buf[3] as usize);
+        let mut pos = 0usize;
+        let mut loop_err: Option<TransportError> = None;
+        while self.hs_rx_buf.len() - pos >= 4 {
+            let msg_len = ((self.hs_rx_buf[pos + 1] as usize) << 16)
+                | ((self.hs_rx_buf[pos + 2] as usize) << 8)
+                | (self.hs_rx_buf[pos + 3] as usize);
             if 4 + msg_len > MAX_QUIC_HS_BUF {
-                return Err(TransportError {
+                loop_err = Some(TransportError {
                     code: TransportErrorCode::crypto(0x50),
                     frame: None,
                     reason: "QUIC TLS handshake message too large".to_string(),
                 });
-            }
-            if self.hs_rx_buf.len() < 4 + msg_len {
                 break;
             }
-            let msg: Vec<u8> = self.hs_rx_buf.drain(..4 + msg_len).collect();
-            self.engine
-                .process_handshake_message(&msg)
-                .map_err(|e| map_utls_handshake_error(e, &self.retry_slot))?;
+            if self.hs_rx_buf.len() - pos < 4 + msg_len {
+                break;
+            }
+            if self.engine.is_connected() {
+                if self.post_hs_msgs >= MAX_QUIC_POST_HS_MSGS {
+                    loop_err = Some(TransportError {
+                        code: TransportErrorCode::crypto(0x0a),
+                        frame: None,
+                        reason: "excessive post-handshake QUIC CRYPTO messages".to_string(),
+                    });
+                    break;
+                }
+                self.post_hs_msgs += 1;
+            }
+            let msg_end = pos + 4 + msg_len;
+            if let Err(e) = self
+                .engine
+                .process_handshake_message(&self.hs_rx_buf[pos..msg_end])
+            {
+                loop_err = Some(map_utls_handshake_error(e, &self.retry_slot));
+                break;
+            }
+            pos = msg_end;
             // RFC 9001 §4.1.4: a CRYPTO frame MUST NOT pack messages across an encryption level
             // or flight boundary (e.g. ServerHello + EE in Initial, or HRR + ServerHello before CH2).
             if self.engine.has_pending_handshake_keys()
                 || self.engine.has_pending_application_keys()
                 || self.engine.has_pending_handshake_out()
             {
-                if !self.hs_rx_buf.is_empty() {
-                    return Err(TransportError {
+                if pos < self.hs_rx_buf.len() {
+                    loop_err = Some(TransportError {
                         code: TransportErrorCode::crypto(0x0a), // unexpected_message
                         frame: None,
                         reason: "QUIC handshake bytes crossed encryption level or flight boundary"
@@ -1306,6 +1333,14 @@ impl Session for UtlsQuicSession {
                 }
                 break;
             }
+        }
+        if pos >= self.hs_rx_buf.len() {
+            self.hs_rx_buf.clear();
+        } else if pos > 0 {
+            self.hs_rx_buf.drain(..pos);
+        }
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         if self.hs_rx_buf.is_empty() {
             if self.engine.is_connected() {

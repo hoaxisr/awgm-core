@@ -1036,6 +1036,7 @@ fn encrypt_tls13_record_into(
 }
 
 const MAX_POST_HS_BUF: usize = 65_536;
+const MAX_CONSECUTIVE_POST_HS_MSGS: usize = 64;
 const MAX_PENDING_KEY_UPDATES: usize = 8;
 /// RFC 8446 §5.5: rotate AES-GCM write key proactively well before the 2^24.5-record confidentiality limit.
 const AES_GCM_KEY_UPDATE_SEQ: u64 = 1 << 23;
@@ -1060,6 +1061,7 @@ pub struct Tls13Stream<S = TcpStream> {
     plain_in: Vec<u8>,
     plain_in_pos: usize,
     post_hs_buf: Vec<u8>,
+    consecutive_post_hs_msgs: usize,
     pending_key_updates: usize,
     read_eof: bool,
     read_fatal: bool,
@@ -1416,6 +1418,7 @@ impl<S> Tls13Stream<S> {
             plain_in: Vec::new(),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
+            consecutive_post_hs_msgs: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -1508,6 +1511,7 @@ impl<S> Tls13Stream<S> {
             plain_in: Vec::with_capacity(32 * 1024),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
+            consecutive_post_hs_msgs: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -1573,82 +1577,122 @@ impl<S> Tls13Stream<S> {
             ));
         }
         self.post_hs_buf.extend_from_slice(data);
-        while self.post_hs_buf.len() >= 4 {
-            let hs_type = self.post_hs_buf[0];
-            let hs_len = ((self.post_hs_buf[1] as usize) << 16)
-                | ((self.post_hs_buf[2] as usize) << 8)
-                | (self.post_hs_buf[3] as usize);
+        let mut pos = 0usize;
+        let mut loop_err: Option<io::Error> = None;
+        while self.post_hs_buf.len() - pos >= 4 {
+            let hs_type = self.post_hs_buf[pos];
+            let hs_len = ((self.post_hs_buf[pos + 1] as usize) << 16)
+                | ((self.post_hs_buf[pos + 2] as usize) << 8)
+                | (self.post_hs_buf[pos + 3] as usize);
             if 4 + hs_len > MAX_POST_HS_BUF {
-                return Err(io::Error::new(
+                loop_err = Some(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "post-handshake TLS message exceeds limit",
                 ));
-            }
-            if self.post_hs_buf.len() < 4 + hs_len {
                 break;
             }
-            let msg: Vec<u8> = self.post_hs_buf.drain(..4 + hs_len).collect();
-            let body = &msg[4..];
+            if self.post_hs_buf.len() - pos < 4 + hs_len {
+                break;
+            }
+            let body_start = pos + 4;
+            let msg_end = body_start + hs_len;
+            pos = msg_end;
+            if self.consecutive_post_hs_msgs >= MAX_CONSECUTIVE_POST_HS_MSGS {
+                loop_err = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "excessive consecutive post-handshake TLS messages without application data",
+                ));
+                break;
+            }
+            self.consecutive_post_hs_msgs += 1;
             match hs_type {
                 0x04 => {
                     // NewSessionTicket — safely ignored
                 }
                 0x18 => {
                     // RFC 8446 §4.6.3: KeyUpdate body must be exactly 1 byte in {0, 1}.
-                    if body.len() != 1 || body[0] > 1 {
-                        return Err(io::Error::new(
+                    let ku_req = if hs_len == 1 {
+                        self.post_hs_buf[body_start]
+                    } else {
+                        u8::MAX
+                    };
+                    if ku_req > 1 {
+                        loop_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "invalid TLS 1.3 KeyUpdate payload",
                         ));
+                        break;
                     }
                     // RFC 8446 §5.1: KeyUpdate MUST NOT share a record with trailing handshake bytes.
-                    if !self.post_hs_buf.is_empty() {
-                        return Err(io::Error::new(
+                    if pos < self.post_hs_buf.len() {
+                        loop_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "trailing handshake bytes after TLS 1.3 KeyUpdate in same record",
                         ));
+                        break;
                     }
-                    let next_s = Zeroizing::new(
-                        hkdf_expand_label(
-                            self.suite,
-                            &self.server_app_secret,
-                            b"traffic upd",
-                            &[],
-                            self.suite.hash_len(),
-                        )
-                        .map_err(|e| io::Error::other(e.to_string()))?,
-                    );
-                    let (new_cip, new_iv) = derive_traffic_keys(self.suite, &next_s)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    let next_s = match hkdf_expand_label(
+                        self.suite,
+                        &self.server_app_secret,
+                        b"traffic upd",
+                        &[],
+                        self.suite.hash_len(),
+                    ) {
+                        Ok(v) => Zeroizing::new(v),
+                        Err(e) => {
+                            loop_err = Some(io::Error::other(e.to_string()));
+                            break;
+                        }
+                    };
+                    let (new_cip, new_iv) = match derive_traffic_keys(self.suite, &next_s) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            loop_err = Some(io::Error::other(e.to_string()));
+                            break;
+                        }
+                    };
                     self.read_cipher = new_cip;
                     self.read_iv = new_iv;
                     self.read_seq = 0;
                     self.server_app_secret = next_s;
 
-                    if body[0] == 1 && !self.write_direct && !self.write_shutdown {
+                    if ku_req == 1 && !self.write_direct && !self.write_shutdown {
                         if self.pending_key_updates >= MAX_PENDING_KEY_UPDATES
                             || self.enc_out.len().saturating_sub(self.enc_out_pos)
                                 >= MAX_TLS_PLAINTEXT * 2
                         {
-                            return Err(io::Error::new(
+                            loop_err = Some(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "excessive unacknowledged peer KeyUpdate requests",
                             ));
+                            break;
                         }
                         self.pending_key_updates += 1;
-                        self.enqueue_client_key_update()?;
+                        if let Err(e) = self.enqueue_client_key_update() {
+                            loop_err = Some(e);
+                            break;
+                        }
                     }
                 }
                 other => {
-                    return Err(io::Error::new(
+                    loop_err = Some(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unexpected post-handshake TLS message type {other:#04x}"),
                     ));
+                    break;
                 }
             }
         }
+        if pos >= self.post_hs_buf.len() {
+            self.post_hs_buf.clear();
+        } else if pos > 0 {
+            self.post_hs_buf.drain(..pos);
+        }
         if self.post_hs_buf.is_empty() && self.post_hs_buf.capacity() > 0 {
             self.post_hs_buf = Vec::new();
+        }
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1813,6 +1857,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                         }
                                         continue;
                                     }
+                                    this.consecutive_post_hs_msgs = 0;
                                     let n = plain.len().min(buf.remaining());
                                     buf.put_slice(&plain[..n]);
                                     if n < plain.len() {
@@ -2403,6 +2448,7 @@ mod tests {
             plain_in: Vec::with_capacity(32 * 1024),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
+            consecutive_post_hs_msgs: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -2620,6 +2666,7 @@ mod tests {
             plain_in: Vec::with_capacity(32 * 1024),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
+            consecutive_post_hs_msgs: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -2737,6 +2784,7 @@ mod tests {
             plain_in: Vec::new(),
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
+            consecutive_post_hs_msgs: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,

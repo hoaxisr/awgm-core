@@ -136,6 +136,8 @@ struct UdpPortTableInner {
     ports: HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     next_port: u16,
     closed: bool,
+    last_prune: Option<Instant>,
+    empty_prune_streak: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,8 @@ impl UdpBypassTable {
                 ports: HashMap::new(),
                 next_port: EPHEMERAL_PORT_MIN,
                 closed: false,
+                last_prune: None,
+                empty_prune_streak: 0,
             }),
             has_any: AtomicBool::new(false),
         })
@@ -187,16 +191,34 @@ impl UdpBypassTable {
     }
 
     fn bind(&self, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) -> Result<u16> {
+        const UDP_PORTS_CAP_PRUNE_INTERVAL: Duration = Duration::from_millis(500);
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             bail!("virtual IP stack stopped");
         }
-        guard.ports.retain(|_, existing| !existing.is_closed());
+        if guard.ports.len() >= MAX_STACK_UDP_PORTS {
+            let now = Instant::now();
+            if guard.empty_prune_streak < 4
+                || guard.last_prune.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= UDP_PORTS_CAP_PRUNE_INTERVAL
+                })
+            {
+                let before = guard.ports.len();
+                guard.ports.retain(|_, existing| !existing.is_closed());
+                guard.last_prune = Some(now);
+                if guard.ports.len() < before {
+                    guard.empty_prune_streak = 0;
+                } else {
+                    guard.empty_prune_streak = guard.empty_prune_streak.saturating_add(1);
+                }
+            }
+        }
         if guard.ports.len() >= MAX_STACK_UDP_PORTS {
             self.has_any
                 .store(!guard.ports.is_empty(), Ordering::Release);
             bail!("virtual IP stack UDP port limit ({MAX_STACK_UDP_PORTS}) reached");
         }
+        guard.empty_prune_streak = 0;
         let mut cursor = guard.next_port;
         let Some(port) = alloc_ephemeral_port(&mut cursor, |p| guard.ports.contains_key(&p)) else {
             guard.next_port = cursor;
@@ -357,7 +379,8 @@ impl L3Dispatcher {
         }
 
         let hub = self.hub.as_ref().unwrap();
-        let mut slot_batches: [Vec<L3RxPacket>; L3_NAT_SLOTS] = [const { Vec::new() }; L3_NAT_SLOTS];
+        let mut slot_batches: [Vec<L3RxPacket>; L3_NAT_SLOTS] =
+            [const { Vec::new() }; L3_NAT_SLOTS];
         let mut fallback: Vec<L3RxPacket> = Vec::new();
         for pkt in pkts.drain(..) {
             if let Some(port) = extract_inbound_l3_demux_port(pkt.as_slice())

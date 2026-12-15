@@ -380,18 +380,22 @@ fn try_dispatch_socks_udp_upstream(
 }
 
 /// Ensures room for a new SOCKS5 UDP upstream session by reaping finished tasks first before
-/// falling back to oldest-used live LRU eviction.
+/// falling back to batched oldest-used live LRU eviction (amortizing scans on larger caps while
+/// preserving single-entry eviction on tiny caps like 2).
 fn make_room_for_socks_udp_upstream(upstreams: &mut HashMap<String, UdpUpstreamEntry>, cap: usize) {
     if upstreams.len() >= cap {
         upstreams.retain(|_, v| !v.task.0.is_finished());
     }
-    if upstreams.len() >= cap
-        && let Some(oldest_key) = upstreams
+    if upstreams.len() >= cap && !upstreams.is_empty() {
+        let batch = (cap / 8).max(1).min(upstreams.len());
+        let mut order: Vec<(Instant, String)> = upstreams
             .iter()
-            .min_by_key(|(_, v)| v.last_used)
-            .map(|(k, _)| k.clone())
-    {
-        upstreams.remove(&oldest_key);
+            .map(|(k, v)| (v.last_used, k.clone()))
+            .collect();
+        order.select_nth_unstable_by_key(batch - 1, |(ts, _)| *ts);
+        for (_, k) in order.into_iter().take(batch) {
+            upstreams.remove(&k);
+        }
     }
 }
 
@@ -956,5 +960,10 @@ mod tests {
         make_room_for_socks_udp_upstream(&mut upstreams, 2);
         assert!(!upstreams.contains_key("older-live"));
         assert!(upstreams.contains_key("newer-live"));
+
+        // 6. Calling with cap == 0 on an empty map must be a safe no-op (no underflow panic).
+        let mut empty_upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+        make_room_for_socks_udp_upstream(&mut empty_upstreams, 0);
+        assert!(empty_upstreams.is_empty());
     }
 }

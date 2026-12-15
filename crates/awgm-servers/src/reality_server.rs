@@ -3073,15 +3073,17 @@ impl RealityVlessServer {
         idle.touch();
 
         loop {
-            // Drain complete `[u16_be len][datagram]` frames from `acc`.
+            // Drain complete `[u16_be len][datagram]` frames from `acc` with an advancing cursor
+            // and a single tail compaction after the batch (O(N) instead of O(N²) per-frame drain).
+            let mut acc_pos = 0usize;
             let mut framed_err = false;
-            while acc.len() >= 2 {
-                let dlen = u16::from_be_bytes([acc[0], acc[1]]) as usize;
-                if acc.len() < 2 + dlen {
+            while acc.len().saturating_sub(acc_pos) >= 2 {
+                let dlen = u16::from_be_bytes([acc[acc_pos], acc[acc_pos + 1]]) as usize;
+                if acc.len() - acc_pos < 2 + dlen {
                     break;
                 }
                 if dlen == 0 {
-                    acc.drain(..2);
+                    acc_pos += 2;
                     empty_frames += 1;
                     if empty_frames > MAX_CONSECUTIVE_EMPTY_UDP_FRAMES {
                         framed_err = true;
@@ -3090,11 +3092,11 @@ impl RealityVlessServer {
                     continue;
                 }
                 empty_frames = 0;
-                let pkt: Vec<u8> = acc.drain(..2 + dlen).skip(2).collect();
+                let pkt = &acc[acc_pos + 2..acc_pos + 2 + dlen];
                 if !matches!(
                     cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop, async {
                         pkt_stream
-                            .send_to(&pkt, &resolved_target)
+                            .send_to(pkt, &resolved_target)
                             .await
                             .map_err(io::Error::other)?;
                         Ok(())
@@ -3105,8 +3107,16 @@ impl RealityVlessServer {
                     framed_err = true;
                     break;
                 }
+                acc_pos += 2 + dlen;
                 idle.touch();
-                lease.record_activity(pkt.len() as u64, 0);
+                lease.record_activity(dlen as u64, 0);
+            }
+            if acc_pos > 0 {
+                if acc_pos >= acc.len() {
+                    acc.clear();
+                } else {
+                    acc.drain(..acc_pos);
+                }
             }
             if framed_err {
                 break;

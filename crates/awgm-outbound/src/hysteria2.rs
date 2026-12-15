@@ -86,6 +86,8 @@ struct Hy2UdpSessionTx {
 struct Hy2UdpDemux {
     closed: bool,
     sessions: HashMap<u32, Hy2UdpSessionTx>,
+    last_prune: Option<Instant>,
+    empty_prune_streak: u8,
 }
 
 type UdpDemuxMap = Arc<RwLock<Hy2UdpDemux>>;
@@ -581,6 +583,8 @@ impl Hysteria2Outbound {
         let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(Hy2UdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            last_prune: None,
+            empty_prune_streak: 0,
         }));
         let demux_task = spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux));
 
@@ -599,6 +603,7 @@ impl Hysteria2Outbound {
 
 struct RasmEntry {
     created: Instant,
+    seq: u64,
     count: u8,
     received: u8,
     total_len: usize,
@@ -609,6 +614,9 @@ struct RasmEntry {
 fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rasm: HashMap<(u32, u16), RasmEntry> = HashMap::new();
+        let mut rasm_order: std::collections::VecDeque<((u32, u16), Instant, u64)> =
+            std::collections::VecDeque::new();
+        let mut rasm_seq: u64 = 0;
         while let Ok(dg) = conn.read_datagram().await {
             if dg.len() < 9 {
                 continue;
@@ -668,24 +676,39 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                 if replace_stale {
                     rasm.remove(&(sid, pkt_id));
                 }
-                if !rasm.contains_key(&(sid, pkt_id)) && rasm.len() >= MAX_RASM_ENTRIES {
-                    rasm.retain(|_, e| {
-                        now.saturating_duration_since(e.created) < Duration::from_secs(5)
-                    });
-                    if rasm.len() >= MAX_RASM_ENTRIES
-                        && let Some(oldest_key) =
-                            rasm.iter().min_by_key(|(_, e)| e.created).map(|(k, _)| *k)
-                    {
-                        rasm.remove(&oldest_key);
+                if !rasm.contains_key(&(sid, pkt_id)) {
+                    // O(1) amortized FIFO TTL + cap eviction (avoiding O(N) retain+min_by_key sawtooth).
+                    while let Some(&(front_key, created, seq)) = rasm_order.front() {
+                        let live = rasm.get(&front_key).is_some_and(|e| e.seq == seq);
+                        if !live {
+                            rasm_order.pop_front();
+                            continue;
+                        }
+                        if now.saturating_duration_since(created) >= Duration::from_secs(5)
+                            || rasm.len() >= MAX_RASM_ENTRIES
+                        {
+                            rasm_order.pop_front();
+                            rasm.remove(&front_key);
+                        } else {
+                            break;
+                        }
+                    }
+                    if rasm_order.len() > MAX_RASM_ENTRIES * 4 {
+                        rasm_order.retain(|(k, _, seq)| rasm.get(k).is_some_and(|e| e.seq == *seq));
                     }
                 }
-                let entry = rasm.entry((sid, pkt_id)).or_insert_with(|| RasmEntry {
-                    created: now,
-                    count: frag_count,
-                    received: 0,
-                    total_len: 0,
-                    addr: target.clone(),
-                    parts: vec![None; frag_count as usize],
+                let entry = rasm.entry((sid, pkt_id)).or_insert_with(|| {
+                    rasm_seq = rasm_seq.wrapping_add(1);
+                    rasm_order.push_back(((sid, pkt_id), now, rasm_seq));
+                    RasmEntry {
+                        created: now,
+                        seq: rasm_seq,
+                        count: frag_count,
+                        received: 0,
+                        total_len: 0,
+                        addr: target.clone(),
+                        parts: vec![None; frag_count as usize],
+                    }
                 });
                 if entry.count != frag_count || (frag_id as usize) >= entry.parts.len() {
                     None
@@ -910,12 +933,29 @@ impl Outbound for Hysteria2Outbound {
                         Hy2UdpReg::Closed
                     } else {
                         if guard.sessions.len() >= MAX_HY2_UDP_SESSIONS {
-                            guard.sessions.retain(|_, s| !s.tx.is_closed());
+                            let now = Instant::now();
+                            if guard.empty_prune_streak < 4
+                                || guard.last_prune.is_none_or(|prev| {
+                                    now.saturating_duration_since(prev)
+                                        >= Duration::from_millis(500)
+                                })
+                            {
+                                let before = guard.sessions.len();
+                                guard.sessions.retain(|_, s| !s.tx.is_closed());
+                                guard.last_prune = Some(now);
+                                if guard.sessions.len() < before {
+                                    guard.empty_prune_streak = 0;
+                                } else {
+                                    guard.empty_prune_streak =
+                                        guard.empty_prune_streak.saturating_add(1);
+                                }
+                            }
                         }
                         if guard.sessions.len() >= MAX_HY2_UDP_SESSIONS {
                             Hy2UdpReg::LimitReached
                         } else {
                             guard.sessions.insert(sid, session_tx);
+                            guard.empty_prune_streak = 0;
                             Hy2UdpReg::Ok
                         }
                     }

@@ -727,12 +727,22 @@ impl PacketUpSession {
     }
 }
 
+type AttachDownlinkResult =
+    std::result::Result<(u64, Arc<Notify>), (u16, &'static str, &'static str)>;
+
 #[derive(Default)]
 struct SessionTable {
     next_gen: u64,
     /// Sum of queued `buffered_bytes` across all sessions plus active in-flight `BufferReservation`s.
     total_buffered_bytes: usize,
     sessions: HashMap<String, PacketUpSession>,
+    auth_sessions: usize,
+    preauth_sessions: usize,
+    post_only_preauth_sessions: usize,
+    /// FIFO queues ordered by creation time (`Instant::now()` is monotonic), allowing O(1)
+    /// amortized `prune_expired` and `evict_oldest_preauth` without scanning `sessions`.
+    preauth_post_only_fifo: std::collections::VecDeque<(String, u64)>,
+    preauth_all_fifo: std::collections::VecDeque<(String, u64)>,
 }
 
 impl SessionTable {
@@ -741,11 +751,99 @@ impl SessionTable {
         self.next_gen
     }
 
+    fn insert_session(&mut self, sid: String, sess: PacketUpSession) {
+        let gen_id = sess.gen_id;
+        let is_auth = sess.authenticated;
+        let is_attached = sess.downlink_attached;
+        if let Some(old) = self.sessions.insert(sid.clone(), sess) {
+            self.total_buffered_bytes =
+                self.total_buffered_bytes.saturating_sub(old.buffered_bytes);
+            if old.authenticated {
+                self.auth_sessions = self.auth_sessions.saturating_sub(1);
+            } else {
+                self.preauth_sessions = self.preauth_sessions.saturating_sub(1);
+                if !old.downlink_attached {
+                    self.post_only_preauth_sessions =
+                        self.post_only_preauth_sessions.saturating_sub(1);
+                }
+            }
+        }
+        if is_auth {
+            self.auth_sessions += 1;
+        } else {
+            self.preauth_sessions += 1;
+            self.preauth_all_fifo.push_back((sid.clone(), gen_id));
+            if !is_attached {
+                self.post_only_preauth_sessions += 1;
+                self.preauth_post_only_fifo.push_back((sid, gen_id));
+            }
+            if self.preauth_all_fifo.len() > MAX_PREAUTH_SESSIONS.saturating_mul(4) {
+                self.compact_preauth_fifos();
+            }
+        }
+    }
+
+    fn compact_preauth_fifos(&mut self) {
+        let sessions = &self.sessions;
+        self.preauth_post_only_fifo.retain(|(sid, g)| {
+            sessions.get(sid).is_some_and(|s| {
+                s.gen_id == *g && !s.closed && !s.authenticated && !s.downlink_attached
+            })
+        });
+        self.preauth_all_fifo.retain(|(sid, g)| {
+            sessions
+                .get(sid)
+                .is_some_and(|s| s.gen_id == *g && !s.closed && !s.authenticated)
+        });
+    }
+
+    fn mark_downlink_attached(&mut self, sid: &str) -> Option<AttachDownlinkResult> {
+        let sess = self.sessions.get_mut(sid)?;
+        if sess.downlink_attached || sess.closed {
+            return Some(Err((409, "Conflict", "duplicate session")));
+        }
+        sess.downlink_attached = true;
+        if !sess.authenticated {
+            self.post_only_preauth_sessions = self.post_only_preauth_sessions.saturating_sub(1);
+        }
+        Some(Ok((sess.gen_id, Arc::clone(&sess.notify))))
+    }
+
+    fn mark_authenticated(&mut self, sid: &str, expected_gen: u64) -> bool {
+        if self.auth_sessions >= MAX_AUTH_SESSIONS {
+            return false;
+        }
+        let Some(sess) = self.sessions.get_mut(sid) else {
+            return false;
+        };
+        if sess.gen_id != expected_gen || sess.closed {
+            return false;
+        }
+        if !sess.authenticated {
+            sess.authenticated = true;
+            self.auth_sessions += 1;
+            self.preauth_sessions = self.preauth_sessions.saturating_sub(1);
+            if !sess.downlink_attached {
+                self.post_only_preauth_sessions = self.post_only_preauth_sessions.saturating_sub(1);
+            }
+        }
+        true
+    }
+
     /// Centralized session removal: decrements ONLY queued `buffered_bytes` from `total_buffered_bytes`
     /// because in-flight `BufferReservation` drop guards independently own and release `reserved_bytes`.
     fn remove_session_entry(&mut self, sid: &str) -> bool {
         if let Some(mut s) = self.sessions.remove(sid) {
             self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(s.buffered_bytes);
+            if s.authenticated {
+                self.auth_sessions = self.auth_sessions.saturating_sub(1);
+            } else {
+                self.preauth_sessions = self.preauth_sessions.saturating_sub(1);
+                if !s.downlink_attached {
+                    self.post_only_preauth_sessions =
+                        self.post_only_preauth_sessions.saturating_sub(1);
+                }
+            }
             s.closed = true;
             s.notify.notify_waiters();
             return true;
@@ -753,22 +851,70 @@ impl SessionTable {
         false
     }
 
+    /// Amortized O(1) expiration sweep over the FIFO-ordered pre-auth queues (never scans live
+    /// authenticated sessions on hot-path `packet-up` POSTs).
     fn prune_expired(&mut self) {
+        if self.preauth_sessions == 0 {
+            if !self.preauth_post_only_fifo.is_empty() {
+                self.preauth_post_only_fifo.clear();
+            }
+            if !self.preauth_all_fifo.is_empty() {
+                self.preauth_all_fifo.clear();
+            }
+            return;
+        }
         let now = Instant::now();
-        let expired_keys: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                s.closed
-                    || (!s.authenticated
-                        && !s.downlink_attached
-                        && now.duration_since(s.created_at) > PREAUTH_POST_ONLY_TIMEOUT)
-                    || (!s.authenticated && now.duration_since(s.created_at) > PREAUTH_GET_TIMEOUT)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for sid in expired_keys {
-            self.remove_session_entry(&sid);
+        while let Some((sid, gen_id)) = self.preauth_post_only_fifo.front() {
+            let action = match self.sessions.get(sid) {
+                Some(s)
+                    if s.gen_id == *gen_id
+                        && !s.closed
+                        && !s.authenticated
+                        && !s.downlink_attached =>
+                {
+                    if now.duration_since(s.created_at) > PREAUTH_POST_ONLY_TIMEOUT {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(false),
+            };
+            match action {
+                Some(true) => {
+                    let (expired_sid, _) = self.preauth_post_only_fifo.pop_front().unwrap();
+                    self.remove_session_entry(&expired_sid);
+                }
+                Some(false) => {
+                    self.preauth_post_only_fifo.pop_front();
+                }
+                None => break,
+            }
+        }
+        while let Some((sid, gen_id)) = self.preauth_all_fifo.front() {
+            let action = match self.sessions.get(sid) {
+                Some(s) if s.gen_id == *gen_id && !s.closed && !s.authenticated => {
+                    if now.duration_since(s.created_at) > PREAUTH_GET_TIMEOUT
+                        || (!s.downlink_attached
+                            && now.duration_since(s.created_at) > PREAUTH_POST_ONLY_TIMEOUT)
+                    {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(false),
+            };
+            match action {
+                Some(true) => {
+                    let (expired_sid, _) = self.preauth_all_fifo.pop_front().unwrap();
+                    self.remove_session_entry(&expired_sid);
+                }
+                Some(false) => {
+                    self.preauth_all_fifo.pop_front();
+                }
+                None => break,
+            }
         }
     }
 
@@ -783,44 +929,37 @@ impl SessionTable {
     }
 
     fn preauth_count(&self) -> usize {
-        self.sessions.values().filter(|s| !s.authenticated).count()
+        self.preauth_sessions
     }
 
     fn post_only_preauth_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|s| !s.authenticated && !s.downlink_attached)
-            .count()
+        self.post_only_preauth_sessions
     }
 
-    /// Evict the oldest unauthenticated session to prevent low-rate pre-auth slot exhaustion DoS.
-    /// Always prefers unattached POST-only sessions first; when `allow_evict_attached == false`,
-    /// never evicts an active `GET` downlink session.
+    /// Evict the oldest unauthenticated session in amortized O(1) to prevent low-rate pre-auth
+    /// slot exhaustion DoS. Always prefers unattached POST-only sessions first; when
+    /// `allow_evict_attached == false`, never evicts an active `GET` downlink session.
     fn evict_oldest_preauth(&mut self, allow_evict_attached: bool) -> bool {
-        let victim_sid = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| !s.authenticated && !s.downlink_attached)
-            .min_by_key(|(_, s)| s.created_at)
-            .map(|(k, _)| k.clone())
-            .or_else(|| {
-                if !allow_evict_attached {
-                    return None;
-                }
-                self.sessions
-                    .iter()
-                    .filter(|(_, s)| !s.authenticated)
-                    .min_by_key(|(_, s)| s.created_at)
-                    .map(|(k, _)| k.clone())
-            });
-        if let Some(sid) = victim_sid {
-            return self.remove_session_entry(&sid);
+        while let Some((sid, gen_id)) = self.preauth_post_only_fifo.pop_front() {
+            if self.sessions.get(&sid).is_some_and(|s| {
+                s.gen_id == gen_id && !s.closed && !s.authenticated && !s.downlink_attached
+            }) {
+                return self.remove_session_entry(&sid);
+            }
+        }
+        if !allow_evict_attached {
+            return false;
+        }
+        while let Some((sid, gen_id)) = self.preauth_all_fifo.pop_front() {
+            if self
+                .sessions
+                .get(&sid)
+                .is_some_and(|s| s.gen_id == gen_id && !s.closed && !s.authenticated)
+            {
+                return self.remove_session_entry(&sid);
+            }
         }
         false
-    }
-
-    fn auth_count(&self) -> usize {
-        self.sessions.values().filter(|s| s.authenticated).count()
     }
 }
 
@@ -2049,9 +2188,10 @@ impl VlessXhttpServer {
                                 Err((503, "Service Unavailable", "too many sessions"))
                             } else {
                                 let gen_id = table.alloc_gen();
-                                table
-                                    .sessions
-                                    .insert(sid.clone(), PacketUpSession::new(gen_id, false));
+                                table.insert_session(
+                                    sid.clone(),
+                                    PacketUpSession::new(gen_id, false),
+                                );
                                 Ok(())
                             }
                         }
@@ -2166,13 +2306,8 @@ impl VlessXhttpServer {
         let attach_res: Result<(u64, Arc<Notify>), (u16, &'static str, &'static str)> = {
             let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             table.prune_expired();
-            if let Some(sess) = table.sessions.get_mut(&sid) {
-                if sess.downlink_attached || sess.closed {
-                    Err((409, "Conflict", "duplicate session"))
-                } else {
-                    sess.downlink_attached = true;
-                    Ok((sess.gen_id, Arc::clone(&sess.notify)))
-                }
+            if let Some(res) = table.mark_downlink_attached(&sid) {
+                res
             } else {
                 if table.preauth_count() >= MAX_PREAUTH_SESSIONS {
                     table.evict_oldest_preauth(true);
@@ -2183,7 +2318,7 @@ impl VlessXhttpServer {
                     let gen_id = table.alloc_gen();
                     let sess = PacketUpSession::new(gen_id, true);
                     let notify = Arc::clone(&sess.notify);
-                    table.sessions.insert(sid.clone(), sess);
+                    table.insert_session(sid.clone(), sess);
                     Ok((gen_id, notify))
                 }
             }
@@ -2283,16 +2418,9 @@ impl VlessXhttpServer {
         // Promote session from pre-auth pool to authenticated pool (ABA-safe via `session_gen`).
         {
             let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if table.auth_count() >= MAX_AUTH_SESSIONS {
+            if !table.mark_authenticated(&sid, session_gen) {
                 return Ok(());
             }
-            let Some(sess) = table.sessions.get_mut(&sid) else {
-                return Ok(());
-            };
-            if sess.gen_id != session_gen || sess.closed {
-                return Ok(());
-            }
-            sess.authenticated = true;
         }
 
         let lease = {
@@ -4654,7 +4782,7 @@ mod tests {
                 s.buffered_bytes = 200 * 1024;
                 s.reserved_bytes = 250 * 1024;
                 t.total_buffered_bytes = 450 * 1024;
-                t.sessions.insert("s1".to_string(), s);
+                t.insert_session("s1".to_string(), s);
             }
             let r1 = BufferReservation {
                 table: &table_arc,
@@ -4986,7 +5114,7 @@ mod tests {
                     .saturating_sub(t.total_buffered_bytes);
                 parked.buffered_bytes = fill;
                 t.total_buffered_bytes += fill;
-                t.sessions.insert("parked_ooo".to_string(), parked);
+                t.insert_session("parked_ooo".to_string(), parked);
             }
 
             // Content-Length OOO POST (seq=4 > next_seq=3) -> 503 in PreCheck
@@ -6331,5 +6459,66 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
         shutdown.cancel();
+    }
+
+    #[test]
+    fn session_table_o1_counters_and_fifo_preauth_eviction() {
+        let mut t = SessionTable::default();
+
+        // Insert 3 post-only pre-auth sessions and 2 GET-attached pre-auth sessions.
+        let g1 = t.alloc_gen();
+        t.insert_session("p1".to_string(), PacketUpSession::new(g1, false));
+        let g2 = t.alloc_gen();
+        t.insert_session("p2".to_string(), PacketUpSession::new(g2, false));
+        let g3 = t.alloc_gen();
+        t.insert_session("g1".to_string(), PacketUpSession::new(g3, true));
+        let g4 = t.alloc_gen();
+        t.insert_session("p3".to_string(), PacketUpSession::new(g4, false));
+        let g5 = t.alloc_gen();
+        t.insert_session("g2".to_string(), PacketUpSession::new(g5, true));
+
+        assert_eq!(t.preauth_count(), 5);
+        assert_eq!(t.post_only_preauth_count(), 3);
+        assert_eq!(t.auth_sessions, 0);
+
+        // Attach downlink to p1 -> post_only drops to 2, preauth remains 5.
+        assert!(matches!(t.mark_downlink_attached("p1"), Some(Ok(_))));
+        assert_eq!(t.preauth_count(), 5);
+        assert_eq!(t.post_only_preauth_count(), 2);
+
+        // Promote g1 to authenticated -> auth=1, preauth=4, post_only=2.
+        assert!(t.mark_authenticated("g1", g3));
+        assert_eq!(t.auth_sessions, 1);
+        assert_eq!(t.preauth_count(), 4);
+        assert_eq!(t.post_only_preauth_count(), 2);
+
+        // Evicting with allow_evict_attached=false must evict post-only in FIFO order (p2, then p3)
+        // and refuse to evict attached p1 / g2.
+        assert!(t.evict_oldest_preauth(false));
+        assert!(!t.sessions.contains_key("p2"));
+        assert!(t.sessions.contains_key("p1"));
+        assert!(t.evict_oldest_preauth(false));
+        assert!(!t.sessions.contains_key("p3"));
+        assert!(!t.evict_oldest_preauth(false));
+        assert_eq!(t.post_only_preauth_count(), 0);
+        assert_eq!(t.preauth_count(), 2);
+
+        // Evicting with allow_evict_attached=true must evict oldest attached preauth (p1, created before g2),
+        // never authenticated g1.
+        assert!(t.evict_oldest_preauth(true));
+        assert!(!t.sessions.contains_key("p1"));
+        assert!(t.sessions.contains_key("g2"));
+        assert!(t.sessions.contains_key("g1"));
+        assert!(t.evict_oldest_preauth(true));
+        assert!(!t.sessions.contains_key("g2"));
+        assert!(!t.evict_oldest_preauth(true));
+        assert_eq!(t.preauth_count(), 0);
+        assert_eq!(t.auth_sessions, 1);
+
+        // Prune with zero preauth clears stale FIFO tails in O(1) while preserving authenticated g1.
+        t.prune_expired();
+        assert!(t.preauth_all_fifo.is_empty());
+        assert!(t.preauth_post_only_fifo.is_empty());
+        assert!(t.sessions.contains_key("g1"));
     }
 }

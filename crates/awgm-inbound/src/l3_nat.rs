@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use awgm_proto::L3TunnelInfo;
 
 const MAX_L3_NAT_ENTRIES: usize = 4096;
+const L3_NAT_EVICT_BATCH: usize = 64;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TCP_CLOSING_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -159,6 +160,27 @@ impl L3NatTable {
         }
     }
 
+    fn evict_oldest_batch(&mut self) {
+        let mut order: Vec<((bool, Instant), (u8, u16))> = self
+            .rev
+            .iter()
+            .map(|(k, e)| ((!e.tcp_closing, e.last_active), *k))
+            .collect();
+        let n = L3_NAT_EVICT_BATCH.min(order.len());
+        if n == 0 {
+            return;
+        }
+        order.select_nth_unstable(n - 1);
+        for (_, k) in &order[..n] {
+            if let Some(e) = self.rev.remove(k) {
+                self.fwd.remove(&e.key);
+                if k.0 == IPPROTO_TCP && self.last_rev_tcp.is_some_and(|(port, _, _)| port == k.1) {
+                    self.last_rev_tcp = None;
+                }
+            }
+        }
+    }
+
     fn get_or_alloc(
         &mut self,
         key: NatFlowKey,
@@ -187,23 +209,8 @@ impl L3NatTable {
                 self.prune_expired(now);
             }
             if self.rev.len() >= MAX_L3_NAT_ENTRIES {
-                // Evict oldest entry to keep router memory strictly bounded.
-                if let Some((&oldest_rev, oldest_entry)) = self
-                    .rev
-                    .iter()
-                    .min_by_key(|(_, e)| (e.tcp_closing as u8 == 0, e.last_active))
-                    .map(|(k, e)| (k, *e))
-                {
-                    self.rev.remove(&oldest_rev);
-                    self.fwd.remove(&oldest_entry.key);
-                    if oldest_rev.0 == IPPROTO_TCP
-                        && self
-                            .last_rev_tcp
-                            .is_some_and(|(port, _, _)| port == oldest_rev.1)
-                    {
-                        self.last_rev_tcp = None;
-                    }
-                }
+                // Batch-evict oldest entries (closing first) to amortize O(N) scans across 64 flows.
+                self.evict_oldest_batch();
             }
         }
 
@@ -1892,5 +1899,92 @@ mod tests {
         );
         ack4[33] = 0x10;
         assert!(nat.translate_inbound_slice(&mut ack4, t0).is_none());
+    }
+
+    #[test]
+    fn full_table_batch_evicts_closing_before_live_and_invalidates_mru() {
+        let info = L3TunnelInfo {
+            local_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
+            local_v6: None,
+            mtu: 1420,
+            nat_port_min: 10_000,
+            nat_port_max: 60_000,
+        };
+        let mut nat = L3NatTable::new(info);
+        let now = Instant::now();
+        let key = |i: u32| NatFlowKey {
+            proto: IPPROTO_TCP,
+            client_ip: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | (i >> 16))),
+            client_port: i as u16,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            dst_port: 443,
+        };
+        let mut first_closing_port = 0u16;
+        for i in 0..MAX_L3_NAT_ENTRIES as u32 {
+            let at = now + Duration::from_millis(u64::from(i));
+            let p = nat.get_or_alloc(key(i), at, i % 2 == 0, false).unwrap();
+            if i == 0 {
+                first_closing_port = p;
+            }
+        }
+        // Populate MRU cache pointing to the oldest closing TCP port; batch eviction must clear it.
+        nat.last_rev_tcp = Some((first_closing_port, key(0), now));
+
+        let later = now + Duration::from_secs(10);
+        for i in 0..200 {
+            nat.get_or_alloc(key(1_000_000 + i), later, false, true)
+                .unwrap();
+        }
+        assert!(
+            (MAX_L3_NAT_ENTRIES - L3_NAT_EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len())
+        );
+        assert!(
+            nat.last_rev_tcp.is_none(),
+            "batch eviction of MRU-cached TCP port must invalidate last_rev_tcp"
+        );
+        let live_kept = (0..MAX_L3_NAT_ENTRIES as u32)
+            .filter(|i| i % 2 == 1 && nat.fwd.contains_key(&key(*i)))
+            .count();
+        assert_eq!(live_kept, MAX_L3_NAT_ENTRIES / 2);
+        let closing_gone: Vec<u32> = (0..MAX_L3_NAT_ENTRIES as u32)
+            .filter(|i| i % 2 == 0 && !nat.fwd.contains_key(&key(*i)))
+            .collect();
+        assert_eq!(closing_gone, (0..256).map(|i| i * 2).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_new_flows_at_capacity() {
+        let info = L3TunnelInfo {
+            local_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
+            local_v6: None,
+            mtu: 1420,
+            nat_port_min: 10_000,
+            nat_port_max: 60_000,
+        };
+        let mut nat = L3NatTable::new(info);
+        let now = Instant::now();
+        let key = |i: u32| NatFlowKey {
+            proto: IPPROTO_UDP,
+            client_ip: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | (i >> 16))),
+            client_port: i as u16,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            dst_port: 53,
+        };
+        for i in 0..MAX_L3_NAT_ENTRIES as u32 {
+            nat.get_or_alloc(key(i), now, false, false).unwrap();
+        }
+        let n = 20_000u32;
+        let t = Instant::now();
+        for i in 0..n {
+            let at = now + Duration::from_millis(u64::from(i));
+            nat.get_or_alloc(key(1_000_000 + i), at, false, false)
+                .unwrap();
+        }
+        let per = t.elapsed().as_nanos() / u128::from(n);
+        assert!(
+            (MAX_L3_NAT_ENTRIES - L3_NAT_EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len())
+        );
+        println!("new_flow_at_capacity_ns={per}");
     }
 }

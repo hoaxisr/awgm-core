@@ -1156,6 +1156,7 @@ impl FramedMuxSession {
                 batch_data_frames.clear();
                 let pending_ping = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let mut single_frame: Option<Vec<u8>> = None;
+                let mut check_defer = !pending_defer.is_empty();
                 if let Some(val) = pending_ping {
                     single_frame = Some(encode_yamux_frame(
                         YAMUX_TYPE_PING,
@@ -1170,8 +1171,9 @@ impl FramedMuxSession {
                     .iter()
                     .position(|d| d.in_flight.load(Ordering::Acquire) == 0)
                 {
-                    single_frame = Some(pending_defer.remove(pos).unwrap().frame);
+                    single_frame = Some(pending_defer.swap_remove_back(pos).unwrap().frame);
                 } else {
+                    check_defer = false;
                     tokio::select! {
                         biased;
                         _ = shutdown_rx_w.changed() => {
@@ -1222,11 +1224,20 @@ impl FramedMuxSession {
                 let mut coalesced = false;
                 while batched < 16 && total_len < 48 * 1024 {
                     let next_ctrl = rx_ctrl.try_recv().ok();
-                    let next_defer = if next_ctrl.is_none() {
-                        pending_defer
+                    let next_defer = if next_ctrl.is_none() && check_defer {
+                        match pending_defer
                             .iter()
                             .position(|d| d.in_flight.load(Ordering::Acquire) == 0)
-                            .map(|pos| pending_defer.remove(pos).unwrap().frame)
+                        {
+                            Some(pos) => Some(pending_defer.swap_remove_back(pos).unwrap().frame),
+                            None => {
+                                // `batch_data_frames` is only dropped after `write_all`, so no
+                                // pending defer entry can transition to `in_flight == 0` during
+                                // this coalescing pass.
+                                check_defer = false;
+                                None
+                            }
+                        }
                     } else {
                         None
                     };

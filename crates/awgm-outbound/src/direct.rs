@@ -1095,19 +1095,21 @@ impl DirectPacketStream {
 
     fn cache_domain(&self, host: &str, port: u16, sa: SocketAddr) {
         let now = std::time::Instant::now();
+        let key = (host.to_string(), port);
         let mut g = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= DIRECT_UDP_DNS_CACHE_CAP {
+        if !g.contains_key(&key) && g.len() >= DIRECT_UDP_DNS_CACHE_CAP {
             g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < DIRECT_UDP_DNS_CACHE_TTL);
-            if g.len() >= DIRECT_UDP_DNS_CACHE_CAP
-                && let Some(oldest) = g
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(k, _)| k.clone())
-            {
-                g.remove(&oldest);
+            if g.len() >= DIRECT_UDP_DNS_CACHE_CAP {
+                let batch = (DIRECT_UDP_DNS_CACHE_CAP / 4).max(1).min(g.len());
+                let mut order: Vec<(std::time::Instant, (String, u16))> =
+                    g.iter().map(|(k, (_, ts))| (*ts, k.clone())).collect();
+                order.select_nth_unstable_by_key(batch - 1, |(ts, _)| *ts);
+                for (_, k) in order.into_iter().take(batch) {
+                    g.remove(&k);
+                }
             }
         }
-        g.insert((host.to_string(), port), (sa, now));
+        g.insert(key, (sa, now));
     }
 
     fn evict_cached_domain(&self, host: &str, port: u16) {

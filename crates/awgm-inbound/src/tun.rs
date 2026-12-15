@@ -42,6 +42,12 @@ const MAX_TUN_UDP_FLOWS: usize = 1024;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
 const MAX_TUN_UDP_FLOWS: usize = 256;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const TUN_UDP_EVICT_BATCH: usize = 32;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const TUN_UDP_EVICT_BATCH: usize = 16;
+#[cfg(target_os = "linux")]
+const TUN_UDP_CAP_PRUNE_MIN_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const TUN_UDP_CHAN_CAP: usize = 32;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
 const TUN_UDP_CHAN_CAP: usize = 16;
@@ -140,7 +146,10 @@ static TUN_CHAN_BUF_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new
 #[inline]
 fn tun_chan_buf_take_copy(src: &[u8]) -> Vec<u8> {
     let pooled = if src.len() <= TUN_CHAN_CHUNK_BYTES {
-        TUN_CHAN_BUF_POOL.lock().ok().and_then(|mut pool| pool.pop())
+        TUN_CHAN_BUF_POOL
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
     } else {
         None
     };
@@ -544,6 +553,10 @@ async fn run_tun_loop(
         Vec::new()
     };
     let mut need_rx_poll = true;
+    let mut tcp_dirty = true;
+    let mut dead_flows: Vec<FlowKey> = Vec::new();
+    let mut aborted_flows: Vec<FlowKey> = Vec::new();
+    let mut last_udp_cap_prune: Option<Instant> = None;
     let mut next_smol_poll: Option<SmolInstant> = Some(SmolInstant::ZERO);
     let mut next_sleep_at = tokio::time::Instant::now() + Duration::from_secs(2);
     let loop_sleep = tokio::time::sleep_until(next_sleep_at);
@@ -556,233 +569,244 @@ async fn run_tun_loop(
             need_rx_poll = true;
         }
         let now = smol_now(start_instant);
-        if should_poll_smoltcp(
-            need_rx_poll,
-            !device.rx_queue.is_empty(),
-            !tcp_flows.is_empty(),
-            now,
-            next_smol_poll,
-        ) {
-            poll_smoltcp_burst(&mut iface, now, &mut device, &mut sockets);
-            need_rx_poll = false;
+        if !tcp_dirty && !tcp_flows.is_empty() && next_smol_poll.is_some_and(|at| at <= now) {
+            tcp_dirty = true;
         }
-
-        let mut any_tcp_activity = false;
-        let mut dead_flows = Vec::new();
-        let mut aborted_flows = Vec::new();
-        let loop_now = Instant::now();
-        for (key, flow) in tcp_flows.iter_mut() {
-            let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
-            let mut aborted_now = false;
-
-            // Spawn deferred `relay_tcp` only once the client completes the 3-way TCP handshake
-            // (leaving `SynReceived`), preventing half-open SYN floods or immediately-reset
-            // `Closed` sockets (with no unread data) from dialing upstreams.
-            if sock.state() == TcpState::Closed && !sock.can_recv() {
-                flow.pending_relay = None;
-            } else if !matches!(sock.state(), TcpState::SynReceived | TcpState::Listen)
-                && let Some(stream) = flow.pending_relay.take()
-            {
-                if let Ok(permit) = Arc::clone(&tcp_relay_sem).try_acquire_owned() {
-                    spawn_tun_tcp_relay(
-                        Arc::clone(&rt),
-                        tag.clone(),
-                        forced_outbound.clone(),
-                        sniff,
-                        sniff_override,
-                        *key,
-                        stream,
-                        permit,
-                    );
-                } else {
-                    sock.abort();
-                    aborted_now = true;
-                    any_tcp_activity = true;
-                }
+        let run_tcp_pass = tcp_dirty || !device.rx_queue.is_empty() || need_rx_poll;
+        if run_tcp_pass {
+            if should_poll_smoltcp(
+                need_rx_poll,
+                !device.rx_queue.is_empty(),
+                !tcp_flows.is_empty(),
+                now,
+                next_smol_poll,
+            ) {
+                poll_smoltcp_burst(&mut iface, now, &mut device, &mut sockets);
+                need_rx_poll = false;
             }
 
-            // C4 + M2: Drain all immediately available slices while channel has capacity
-            // (reserving BEFORE dequeuing so backpressure shrinks TCP receive window losslessly).
-            // Use `sock.recv` closure so bytes copy directly out of smoltcp's ring buffer without
-            // zero-filling a fresh Vec first.
-            let mut sender_closed = false;
-            while sock.can_recv() {
-                let Some(sender) = &flow.to_relay else {
-                    break;
-                };
-                match sender.try_reserve() {
-                    Ok(permit) => {
-                        match sock.recv(|data| {
-                            let take = data.len().min(TUN_CHAN_CHUNK_BYTES);
-                            (take, tun_chan_buf_take_copy(&data[..take]))
-                        }) {
-                            Ok(tmp) if !tmp.is_empty() => {
-                                tx_bytes = tx_bytes.wrapping_add(tmp.len() as u64);
-                                permit.send(tmp);
-                                any_tcp_activity = true;
+            let mut any_tcp_activity = false;
+            dead_flows.clear();
+            aborted_flows.clear();
+            let loop_now = Instant::now();
+            for (key, flow) in tcp_flows.iter_mut() {
+                let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
+                let mut aborted_now = false;
+
+                // Spawn deferred `relay_tcp` only once the client completes the 3-way TCP handshake
+                // (leaving `SynReceived`), preventing half-open SYN floods or immediately-reset
+                // `Closed` sockets (with no unread data) from dialing upstreams.
+                if sock.state() == TcpState::Closed && !sock.can_recv() {
+                    flow.pending_relay = None;
+                } else if !matches!(sock.state(), TcpState::SynReceived | TcpState::Listen)
+                    && let Some(stream) = flow.pending_relay.take()
+                {
+                    if let Ok(permit) = Arc::clone(&tcp_relay_sem).try_acquire_owned() {
+                        spawn_tun_tcp_relay(
+                            Arc::clone(&rt),
+                            tag.clone(),
+                            forced_outbound.clone(),
+                            sniff,
+                            sniff_override,
+                            *key,
+                            stream,
+                            permit,
+                        );
+                    } else {
+                        sock.abort();
+                        aborted_now = true;
+                        any_tcp_activity = true;
+                    }
+                }
+
+                // C4 + M2: Drain all immediately available slices while channel has capacity
+                // (reserving BEFORE dequeuing so backpressure shrinks TCP receive window losslessly).
+                // Use `sock.recv` closure so bytes copy directly out of smoltcp's ring buffer without
+                // zero-filling a fresh Vec first.
+                let mut sender_closed = false;
+                while sock.can_recv() {
+                    let Some(sender) = &flow.to_relay else {
+                        break;
+                    };
+                    match sender.try_reserve() {
+                        Ok(permit) => {
+                            match sock.recv(|data| {
+                                let take = data.len().min(TUN_CHAN_CHUNK_BYTES);
+                                (take, tun_chan_buf_take_copy(&data[..take]))
+                            }) {
+                                Ok(tmp) if !tmp.is_empty() => {
+                                    tx_bytes = tx_bytes.wrapping_add(tmp.len() as u64);
+                                    permit.send(tmp);
+                                    any_tcp_activity = true;
+                                }
+                                _ => break,
                             }
-                            _ => break,
+                        }
+                        Err(mpsc::error::TrySendError::Full(())) => break,
+                        Err(mpsc::error::TrySendError::Closed(())) => {
+                            sender_closed = true;
+                            break;
                         }
                     }
-                    Err(mpsc::error::TrySendError::Full(())) => break,
-                    Err(mpsc::error::TrySendError::Closed(())) => {
-                        sender_closed = true;
-                        break;
-                    }
                 }
-            }
-            if sender_closed || flow.to_relay.as_ref().is_some_and(|tx| tx.is_closed()) {
-                flow.to_relay = None;
-            } else if tcp_peer_closed_upload(sock) && flow.to_relay.is_some() {
-                // H4: Client sent FIN (half-close); drop to_relay so ChannelStream::poll_read gets EOF.
-                flow.to_relay = None;
-            }
+                if sender_closed || flow.to_relay.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    flow.to_relay = None;
+                } else if tcp_peer_closed_upload(sock) && flow.to_relay.is_some() {
+                    // H4: Client sent FIN (half-close); drop to_relay so ChannelStream::poll_read gets EOF.
+                    flow.to_relay = None;
+                }
 
-            // relay -> smoltcp (download from remote server)
-            let mut down_pushed = false;
-            while sock.can_send() {
-                if flow.pending_down_pos < flow.pending_down.len() {
-                    if let Ok(sent) = sock.send_slice(&flow.pending_down[flow.pending_down_pos..]) {
-                        if sent > 0 {
-                            rx_bytes = rx_bytes.wrapping_add(sent as u64);
-                            flow.pending_down_pos += sent;
-                            any_tcp_activity = true;
-                            down_pushed = true;
-                            if flow.pending_down_pos >= flow.pending_down.len() {
-                                let done = std::mem::take(&mut flow.pending_down);
-                                tun_chan_buf_recycle(done);
-                                flow.pending_down_pos = 0;
+                // relay -> smoltcp (download from remote server)
+                let mut down_pushed = false;
+                while sock.can_send() {
+                    if flow.pending_down_pos < flow.pending_down.len() {
+                        if let Ok(sent) =
+                            sock.send_slice(&flow.pending_down[flow.pending_down_pos..])
+                        {
+                            if sent > 0 {
+                                rx_bytes = rx_bytes.wrapping_add(sent as u64);
+                                flow.pending_down_pos += sent;
+                                any_tcp_activity = true;
+                                down_pushed = true;
+                                if flow.pending_down_pos >= flow.pending_down.len() {
+                                    let done = std::mem::take(&mut flow.pending_down);
+                                    tun_chan_buf_recycle(done);
+                                    flow.pending_down_pos = 0;
+                                } else {
+                                    break;
+                                }
                             } else {
                                 break;
                             }
                         } else {
                             break;
                         }
-                    } else {
-                        break;
                     }
-                }
-                match flow.from_relay.try_recv() {
-                    Ok(chunk) if chunk.is_empty() => {
-                        tun_chan_buf_recycle(chunk);
-                        flow.down_eof = true;
-                        sock.close();
-                        any_tcp_activity = true;
-                        break;
-                    }
-                    Ok(chunk) => {
-                        if let Ok(sent) = sock.send_slice(&chunk) {
-                            if sent > 0 {
-                                rx_bytes = rx_bytes.wrapping_add(sent as u64);
-                                any_tcp_activity = true;
-                                down_pushed = true;
-                            }
-                            if sent < chunk.len() {
-                                let old = std::mem::replace(&mut flow.pending_down, chunk);
-                                tun_chan_buf_recycle(old);
-                                flow.pending_down_pos = sent;
-                                break;
-                            }
+                    match flow.from_relay.try_recv() {
+                        Ok(chunk) if chunk.is_empty() => {
                             tun_chan_buf_recycle(chunk);
-                        } else {
-                            tun_chan_buf_recycle(chunk);
+                            flow.down_eof = true;
+                            sock.close();
+                            any_tcp_activity = true;
+                            break;
+                        }
+                        Ok(chunk) => {
+                            if let Ok(sent) = sock.send_slice(&chunk) {
+                                if sent > 0 {
+                                    rx_bytes = rx_bytes.wrapping_add(sent as u64);
+                                    any_tcp_activity = true;
+                                    down_pushed = true;
+                                }
+                                if sent < chunk.len() {
+                                    let old = std::mem::replace(&mut flow.pending_down, chunk);
+                                    tun_chan_buf_recycle(old);
+                                    flow.pending_down_pos = sent;
+                                    break;
+                                }
+                                tun_chan_buf_recycle(chunk);
+                            } else {
+                                tun_chan_buf_recycle(chunk);
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            flow.down_eof = true;
+                            sock.close();
+                            any_tcp_activity = true;
+                            break;
                         }
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        flow.down_eof = true;
-                        sock.close();
-                        any_tcp_activity = true;
-                        break;
-                    }
                 }
-            }
 
-            // Reap zombie flows whose relay has already exited while undelivered download chunks
-            // remain stuck behind a WIN=0 / full smoltcp tx_buffer for >= 30s.
-            if check_stalled_download_drain(flow, sock, down_pushed, loop_now) {
-                aborted_now = true;
-                any_tcp_activity = true;
-            }
-
-            // H2: Only close after ALL buffered download chunks in `from_relay` and
-            // `pending_down` have been drained into smoltcp (`is_closed()` alone is true
-            // while buffered chunks remain in the channel!). Check both CloseWait and
-            // Established so relay-initiated shutdowns also close cleanly once drained.
-            if !aborted_now
-                && matches!(
-                    sock.state(),
-                    TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
-                )
-                && flow.pending_relay.is_none()
-                && flow.pending_down_pos >= flow.pending_down.len()
-                && (flow.down_eof || (flow.from_relay.is_closed() && flow.from_relay.is_empty()))
-            {
-                if sock.state() == TcpState::SynReceived
-                    && flow.to_relay.as_ref().is_none_or(|tx| tx.is_closed())
-                {
-                    sock.abort();
+                // Reap zombie flows whose relay has already exited while undelivered download chunks
+                // remain stuck behind a WIN=0 / full smoltcp tx_buffer for >= 30s.
+                if check_stalled_download_drain(flow, sock, down_pushed, loop_now) {
                     aborted_now = true;
-                } else {
-                    sock.close();
+                    any_tcp_activity = true;
                 }
-                any_tcp_activity = true;
-            }
-            // Abort orphaned SynReceived (uncompleted handshake) or FIN_WAIT_2/Closing/LastAck
-            // sockets that smoltcp does not time out on its own, preventing slow fd/RAM leaks.
-            if !aborted_now {
-                match sock.state() {
-                    TcpState::SynReceived
-                        if loop_now.duration_since(flow.created_at) >= Duration::from_secs(15) =>
+
+                // H2: Only close after ALL buffered download chunks in `from_relay` and
+                // `pending_down` have been drained into smoltcp (`is_closed()` alone is true
+                // while buffered chunks remain in the channel!). Check both CloseWait and
+                // Established so relay-initiated shutdowns also close cleanly once drained.
+                if !aborted_now
+                    && matches!(
+                        sock.state(),
+                        TcpState::CloseWait | TcpState::Established | TcpState::SynReceived
+                    )
+                    && flow.pending_relay.is_none()
+                    && flow.pending_down_pos >= flow.pending_down.len()
+                    && (flow.down_eof
+                        || (flow.from_relay.is_closed() && flow.from_relay.is_empty()))
+                {
+                    if sock.state() == TcpState::SynReceived
+                        && flow.to_relay.as_ref().is_none_or(|tx| tx.is_closed())
                     {
                         sock.abort();
                         aborted_now = true;
-                        any_tcp_activity = true;
+                    } else {
+                        sock.close();
                     }
-                    TcpState::FinWait1
-                    | TcpState::FinWait2
-                    | TcpState::Closing
-                    | TcpState::LastAck => {
-                        let since = *flow.closing_since.get_or_insert(loop_now);
-                        if loop_now.duration_since(since) >= Duration::from_secs(30) {
+                    any_tcp_activity = true;
+                }
+                // Abort orphaned SynReceived (uncompleted handshake) or FIN_WAIT_2/Closing/LastAck
+                // sockets that smoltcp does not time out on its own, preventing slow fd/RAM leaks.
+                if !aborted_now {
+                    match sock.state() {
+                        TcpState::SynReceived
+                            if loop_now.duration_since(flow.created_at)
+                                >= Duration::from_secs(15) =>
+                        {
                             sock.abort();
                             aborted_now = true;
                             any_tcp_activity = true;
                         }
+                        TcpState::FinWait1
+                        | TcpState::FinWait2
+                        | TcpState::Closing
+                        | TcpState::LastAck => {
+                            let since = *flow.closing_since.get_or_insert(loop_now);
+                            if loop_now.duration_since(since) >= Duration::from_secs(30) {
+                                sock.abort();
+                                aborted_now = true;
+                                any_tcp_activity = true;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if aborted_now {
+                    // Defer removal until AFTER `poll_smoltcp_burst` so smoltcp actually emits the
+                    // queued TCP RST packet onto `/dev/net/tun` before the socket is destroyed.
+                    aborted_flows.push(*key);
+                } else if tcp_flow_is_dead(
+                    sock,
+                    flow.to_relay.as_ref().is_some_and(|tx| !tx.is_closed()),
+                ) {
+                    dead_flows.push(*key);
                 }
             }
-            if aborted_now {
-                // Defer removal until AFTER `poll_smoltcp_burst` so smoltcp actually emits the
-                // queued TCP RST packet onto `/dev/net/tun` before the socket is destroyed.
-                aborted_flows.push(*key);
-            } else if tcp_flow_is_dead(
-                sock,
-                flow.to_relay.as_ref().is_some_and(|tx| !tx.is_closed()),
-            ) {
-                dead_flows.push(*key);
+            for key in dead_flows.drain(..) {
+                if let Some(flow) = tcp_flows.remove(&key) {
+                    sockets.remove(flow.handle);
+                    any_tcp_activity = true;
+                }
             }
-        }
-        for key in dead_flows {
-            if let Some(flow) = tcp_flows.remove(&key) {
-                sockets.remove(flow.handle);
-                any_tcp_activity = true;
-            }
-        }
 
-        if any_tcp_activity || !aborted_flows.is_empty() || !device.rx_queue.is_empty() {
-            poll_smoltcp_burst(
-                &mut iface,
-                smol_now(start_instant),
-                &mut device,
-                &mut sockets,
-            );
-        }
-        for key in aborted_flows {
-            if let Some(flow) = tcp_flows.remove(&key) {
-                sockets.remove(flow.handle);
+            if any_tcp_activity || !aborted_flows.is_empty() || !device.rx_queue.is_empty() {
+                poll_smoltcp_burst(
+                    &mut iface,
+                    smol_now(start_instant),
+                    &mut device,
+                    &mut sockets,
+                );
             }
+            for key in aborted_flows.drain(..) {
+                if let Some(flow) = tcp_flows.remove(&key) {
+                    sockets.remove(flow.handle);
+                }
+            }
+            tcp_dirty = false;
         }
 
         device.flush_tx_queue();
@@ -817,38 +841,43 @@ async fn run_tun_loop(
             last_firc_report = Instant::now();
         }
 
-        let poll_now = smol_now(start_instant);
-        next_smol_poll = if tcp_flows.is_empty() {
-            None
-        } else {
-            iface.poll_at(poll_now, &sockets)
-        };
-        let wait_dur = if tcp_flows.is_empty() {
-            Duration::from_secs(2)
-        } else {
-            match next_smol_poll {
-                Some(at) if at <= poll_now => Duration::from_millis(1),
-                Some(at) => {
-                    Duration::from_micros((at - poll_now).total_micros().clamp(1_000, 1_000_000))
+        if run_tcp_pass {
+            let poll_now = smol_now(start_instant);
+            next_smol_poll = if tcp_flows.is_empty() {
+                None
+            } else {
+                iface.poll_at(poll_now, &sockets)
+            };
+            let wait_dur = if tcp_flows.is_empty() {
+                Duration::from_secs(2)
+            } else {
+                match next_smol_poll {
+                    Some(at) if at <= poll_now => Duration::from_millis(1),
+                    Some(at) => Duration::from_micros(
+                        (at - poll_now).total_micros().clamp(1_000, 1_000_000),
+                    ),
+                    None => Duration::from_secs(1),
                 }
-                None => Duration::from_secs(1),
-            }
-        };
+            };
 
-        let desired_deadline = tokio::time::Instant::now() + wait_dur;
-        if desired_deadline < next_sleep_at {
-            next_sleep_at = desired_deadline;
-            loop_sleep.as_mut().reset(next_sleep_at);
+            let desired_deadline = tokio::time::Instant::now() + wait_dur;
+            if desired_deadline < next_sleep_at {
+                next_sleep_at = desired_deadline;
+                loop_sleep.as_mut().reset(next_sleep_at);
+            }
         }
 
         let has_active_l3_rx = l3_mgr.has_active_rx();
         tokio::select! {
             _ = &mut loop_sleep => {
                 need_rx_poll = true;
+                tcp_dirty = true;
                 next_sleep_at = tokio::time::Instant::now() + Duration::from_secs(2);
                 loop_sleep.as_mut().reset(next_sleep_at);
             }
-            _ = wake_notify.notified() => {}
+            _ = wake_notify.notified() => {
+                tcp_dirty = true;
+            }
             writable = async_fd.writable(), if !device.tx_queue.is_empty() => {
                 let mut guard = writable?;
                 let was_full = device.tx_queue.len() >= MAX_TUN_TX_BACKLOG;
@@ -857,6 +886,7 @@ async fn run_tun_loop(
                 }
                 if was_full && device.tx_queue.len() < MAX_TUN_TX_BACKLOG {
                     need_rx_poll = true;
+                    tcp_dirty = true;
                 }
             }
             Some((leaf_tag, open_res)) = l3_mgr.ready_rx.recv() => {
@@ -883,6 +913,14 @@ async fn run_tun_loop(
                 let mut guard = readable?;
                 let batch_now = Instant::now();
                 let mut rx_budget: usize = 128;
+                let mut rx_batch = TunRxBatchState {
+                    tcp_dirty: &mut tcp_dirty,
+                    tcp_reap_needed: false,
+                    reaped_at_cap: false,
+                    syn_half_open_count: None,
+                    dead_scratch: &mut dead_flows,
+                    last_udp_cap_prune: &mut last_udp_cap_prune,
+                };
                 while rx_budget > 0 && device.rx_queue.len() < 64 {
                     match read_fd_nonblock(async_fd.as_raw_fd(), &mut pkt_buf) {
                         Ok(n) => {
@@ -927,6 +965,7 @@ async fn run_tun_loop(
                                         &udp_relay_sem,
                                         &udp_tx_pkt,
                                         &mut tx_bytes,
+                                        &mut rx_batch,
                                     );
                                 } else if gso_base == VIRTIO_NET_HDR_GSO_TCPV4 && vh.gso_size > 0 {
                                     let segs = split_rx_gso_tcpv4(
@@ -958,6 +997,7 @@ async fn run_tun_loop(
                                                 &udp_relay_sem,
                                                 &udp_tx_pkt,
                                                 &mut tx_bytes,
+                                                &mut rx_batch,
                                             );
                                         },
                                     );
@@ -992,6 +1032,7 @@ async fn run_tun_loop(
                                                 &udp_relay_sem,
                                                 &udp_tx_pkt,
                                                 &mut tx_bytes,
+                                                &mut rx_batch,
                                             );
                                         },
                                     );
@@ -1029,6 +1070,7 @@ async fn run_tun_loop(
                                     &udp_relay_sem,
                                     &udp_tx_pkt,
                                     &mut tx_bytes,
+                                    &mut rx_batch,
                                 );
                             }
                         }
@@ -1657,10 +1699,9 @@ impl L3BypassManager {
                 closed_tags.push(Arc::clone(tag));
                 return false;
             }
-            let has_pinned = pinned_flows.values().any(|f| f.leaf_tag == *tag);
             if att.nat.is_empty()
-                && !has_pinned
                 && now.saturating_duration_since(att.last_active) >= L3_ATTACHMENT_IDLE_TIMEOUT
+                && !pinned_flows.values().any(|f| f.leaf_tag == *tag)
             {
                 return false;
             }
@@ -2055,6 +2096,7 @@ fn handle_incoming_ip_packet(
     udp_relay_sem: &Arc<Semaphore>,
     udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
     tx_bytes: &mut u64,
+    rx_batch: &mut TunRxBatchState<'_>,
 ) {
     let Some(parsed) = parse_ip_packet(pkt) else {
         return;
@@ -2089,10 +2131,31 @@ fn handle_incoming_ip_packet(
                 if !device.rx_queue.is_empty() {
                     iface.poll(smol_now(start_instant), device, sockets);
                     device.flush_tx_coalescer();
+                    *rx_batch.tcp_dirty = true;
+                    rx_batch.tcp_reap_needed = true;
+                    rx_batch.syn_half_open_count = None;
                 }
-                reap_dead_tcp_flows(tcp_flows, sockets);
+                if rx_batch.tcp_reap_needed {
+                    reap_dead_tcp_flows_with_scratch(tcp_flows, sockets, rx_batch.dead_scratch);
+                    rx_batch.tcp_reap_needed = false;
+                    rx_batch.syn_half_open_count = None;
+                } else if let Some(existing) = tcp_flows.get(&key) {
+                    // O(1) liveness check for 4-tuple SYN reuse in case this socket expired or
+                    // its relay dropped asynchronously after the previous reap pass.
+                    let s = sockets.get::<tcp::Socket>(existing.handle);
+                    let has_upload_sink =
+                        existing.to_relay.as_ref().is_some_and(|tx| !tx.is_closed());
+                    if tcp_flow_is_dead(s, has_upload_sink)
+                        && let Some(flow) = tcp_flows.remove(&key)
+                    {
+                        sockets.remove(flow.handle);
+                        rx_batch.syn_half_open_count = None;
+                    }
+                }
             }
             if tcp_flows.contains_key(&key) {
+                *rx_batch.tcp_dirty = true;
+                rx_batch.tcp_reap_needed = true;
                 device.push_rx(ip_pkt);
                 return;
             }
@@ -2225,19 +2288,35 @@ fn handle_incoming_ip_packet(
                 if !device.rx_queue.is_empty() {
                     iface.poll(smol_now(start_instant), device, sockets);
                     device.flush_tx_coalescer();
+                    *rx_batch.tcp_dirty = true;
+                    rx_batch.tcp_reap_needed = true;
+                    rx_batch.syn_half_open_count = None;
                 }
-                reap_dead_tcp_flows(tcp_flows, sockets);
+                let at_cap = tcp_flows.len() >= MAX_TUN_TCP_FLOWS;
+                if rx_batch.tcp_reap_needed || (at_cap && !rx_batch.reaped_at_cap) {
+                    reap_dead_tcp_flows_with_scratch(tcp_flows, sockets, rx_batch.dead_scratch);
+                    rx_batch.tcp_reap_needed = false;
+                    if at_cap {
+                        rx_batch.reaped_at_cap = true;
+                    }
+                    rx_batch.syn_half_open_count = None;
+                }
                 if tcp_flows.len() >= MAX_TUN_TCP_FLOWS {
                     return;
                 }
-                let syn_half_open = tcp_flows
-                    .values()
-                    .filter(|f| {
-                        sockets.get::<tcp::Socket>(f.handle).state() == TcpState::SynReceived
-                    })
-                    .count();
-                if syn_half_open >= MAX_TUN_SYN_HALF_OPEN {
-                    return;
+                if tcp_flows.len() >= MAX_TUN_SYN_HALF_OPEN {
+                    let syn_half_open = *rx_batch.syn_half_open_count.get_or_insert_with(|| {
+                        tcp_flows
+                            .values()
+                            .filter(|f| {
+                                sockets.get::<tcp::Socket>(f.handle).state()
+                                    == TcpState::SynReceived
+                            })
+                            .count()
+                    });
+                    if syn_half_open >= MAX_TUN_SYN_HALF_OPEN {
+                        return;
+                    }
                 }
                 let rx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_RX_BUF_BYTES]);
                 let tx_buf = tcp::SocketBuffer::new(vec![0u8; TUN_TCP_TX_BUF_BYTES]);
@@ -2251,6 +2330,7 @@ fn handle_incoming_ip_packet(
                     return;
                 }
                 let handle = sockets.add(sock);
+                *rx_batch.tcp_dirty = true;
                 device.push_rx(ip_pkt);
                 iface.poll(smol_now(start_instant), device, sockets);
                 device.flush_tx_coalescer();
@@ -2303,6 +2383,11 @@ fn handle_incoming_ip_packet(
                     sockets.remove(handle);
                     return;
                 };
+                if sock_state == TcpState::SynReceived
+                    && let Some(c) = rx_batch.syn_half_open_count.as_mut()
+                {
+                    *c += 1;
+                }
                 tcp_flows.insert(
                     key,
                     TcpFlowEntry {
@@ -2320,6 +2405,8 @@ fn handle_incoming_ip_packet(
                 );
                 return;
             }
+            *rx_batch.tcp_dirty = true;
+            rx_batch.tcp_reap_needed = true;
             device.push_rx(ip_pkt);
         }
         17 => {
@@ -2444,37 +2531,36 @@ fn handle_incoming_ip_packet(
             let udp_permit = match udp_relay_sem.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
-                    // Reap finished entries first so dead tasks don't trigger live eviction.
-                    udp_flows.retain(|_, v| !v.tx.is_closed());
+                    // Throttle `retain` only when eviction is already in flight (`len < MAX`);
+                    // whenever `len >= MAX`, always reap finished entries before evicting live flows.
+                    if udp_flows.len() >= MAX_TUN_UDP_FLOWS
+                        || rx_batch.last_udp_cap_prune.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= TUN_UDP_CAP_PRUNE_MIN_INTERVAL
+                        })
+                    {
+                        udp_flows.retain(|_, v| !v.tx.is_closed());
+                        *rx_batch.last_udp_cap_prune = Some(now);
+                    }
                     if let Ok(p) = udp_relay_sem.clone().try_acquire_owned() {
                         p
                     } else {
-                        // Evict at most one oldest live flow when no eviction is already in
-                        // flight (`udp_flows.len() >= MAX_TUN_UDP_FLOWS`), preventing a 128-packet
-                        // burst from wiping half the NAT table before unwinding tasks release FDs.
-                        if udp_flows.len() >= MAX_TUN_UDP_FLOWS
-                            && let Some(oldest) = udp_flows
-                                .iter()
-                                .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                                .map(|(k, _)| *k)
-                        {
-                            udp_flows.remove(&oldest);
+                        // Batch-evict oldest live flows only when no eviction is already in
+                        // flight (`udp_flows.len() >= MAX_TUN_UDP_FLOWS`), amortizing scans and
+                        // permit unwinds while preventing a 128-packet burst from wiping the table.
+                        if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
+                            evict_oldest_tun_udp_flows(udp_flows, TUN_UDP_EVICT_BATCH);
                         }
                         return;
                     }
                 }
             };
             if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
-                // Live flows own their idle timeout (uplink OR downlink activity), so only
-                // reap finished ones here; downlink-only streams (IPTV/RTP/QUIC) stay alive.
+                // Live flows own their idle timeout (uplink OR downlink activity), so always reap
+                // finished entries first before ever falling back to live batch eviction.
                 udp_flows.retain(|_, v| !v.tx.is_closed());
-                if udp_flows.len() >= MAX_TUN_UDP_FLOWS
-                    && let Some(oldest) = udp_flows
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                        .map(|(k, _)| *k)
-                {
-                    udp_flows.remove(&oldest);
+                *rx_batch.last_udp_cap_prune = Some(now);
+                if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
+                    evict_oldest_tun_udp_flows(udp_flows, TUN_UDP_EVICT_BATCH);
                 }
             }
             *tx_bytes = tx_bytes.wrapping_add(payload.len() as u64);
@@ -4248,23 +4334,63 @@ fn tcp_flow_is_dead(sock: &tcp::Socket<'_>, has_upload_sink: bool) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn reap_dead_tcp_flows(
-    tcp_flows: &mut HashMap<FlowKey, TcpFlowEntry>,
-    sockets: &mut SocketSet<'_>,
-) {
-    let dead_keys: Vec<FlowKey> = tcp_flows
+struct TunRxBatchState<'a> {
+    tcp_dirty: &'a mut bool,
+    tcp_reap_needed: bool,
+    reaped_at_cap: bool,
+    syn_half_open_count: Option<usize>,
+    dead_scratch: &'a mut Vec<FlowKey>,
+    last_udp_cap_prune: &'a mut Option<Instant>,
+}
+
+#[cfg(target_os = "linux")]
+fn evict_oldest_tun_udp_flows(udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>, batch: usize) {
+    let mut order: Vec<(bool, u32, FlowKey)> = udp_flows
         .iter()
-        .filter_map(|(k, f)| {
-            let s = sockets.get::<tcp::Socket>(f.handle);
-            let has_upload_sink = f.to_relay.as_ref().is_some_and(|tx| !tx.is_closed());
-            tcp_flow_is_dead(s, has_upload_sink).then_some(*k)
+        .map(|(k, v)| {
+            (
+                !v.tx.is_closed(),
+                v.last_active_secs.load(Ordering::Relaxed),
+                *k,
+            )
         })
         .collect();
-    for k in dead_keys {
+    let n = batch.min(order.len());
+    if n == 0 {
+        return;
+    }
+    order.select_nth_unstable_by_key(n - 1, |(alive, ts, _)| (*alive, *ts));
+    for (_, _, k) in &order[..n] {
+        udp_flows.remove(k);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_dead_tcp_flows_with_scratch(
+    tcp_flows: &mut HashMap<FlowKey, TcpFlowEntry>,
+    sockets: &mut SocketSet<'_>,
+    dead_keys: &mut Vec<FlowKey>,
+) {
+    dead_keys.clear();
+    dead_keys.extend(tcp_flows.iter().filter_map(|(k, f)| {
+        let s = sockets.get::<tcp::Socket>(f.handle);
+        let has_upload_sink = f.to_relay.as_ref().is_some_and(|tx| !tx.is_closed());
+        tcp_flow_is_dead(s, has_upload_sink).then_some(*k)
+    }));
+    for k in dead_keys.drain(..) {
         if let Some(flow) = tcp_flows.remove(&k) {
             sockets.remove(flow.handle);
         }
     }
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn reap_dead_tcp_flows(
+    tcp_flows: &mut HashMap<FlowKey, TcpFlowEntry>,
+    sockets: &mut SocketSet<'_>,
+) {
+    let mut dead_keys = Vec::new();
+    reap_dead_tcp_flows_with_scratch(tcp_flows, sockets, &mut dead_keys);
 }
 
 #[cfg(test)]

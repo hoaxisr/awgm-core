@@ -799,11 +799,16 @@ impl Clock {
 struct AutolistInner {
     cfg: SanitizedConfig,
     active_domains: LruCache<String, ActiveEntry>,
+    /// Earliest known `expires_at_mono_ms` among `active_domains` (lower bound), allowing
+    /// full-LRU inserts to skip O(N) `purge_expired_domains` scans when nothing is expired.
+    min_domain_expiry_mono_ms: Option<u64>,
     /// Keys in `active_domains` carrying a non-default per-entry outbound override
     /// (`entry.outbound.is_some()`), enabling O(1) / O(K) `needs_sniff` checks without walking
     /// default-outbound LRU entries when `current_outbound == target_outbound`.
     custom_domain_keys: HashSet<String>,
     active_ips: LruCache<IpAddr, ActiveEntry>,
+    /// Earliest known `expires_at_mono_ms` among `active_ips` (lower bound).
+    min_ip_expiry_mono_ms: Option<u64>,
     suspects: LruCache<TargetKey, SuspectState>,
     cooldowns: LruCache<TargetKey, CooldownEntry>,
     total_failures_recorded: u64,
@@ -828,8 +833,10 @@ impl AutolistInner {
         Self {
             cfg,
             active_domains: LruCache::new(dom_cap),
+            min_domain_expiry_mono_ms: None,
             custom_domain_keys: HashSet::new(),
             active_ips: LruCache::new(ip_cap),
+            min_ip_expiry_mono_ms: None,
             suspects: LruCache::new(sus_cap),
             cooldowns: LruCache::new(cd_cap),
             total_failures_recorded: 0,
@@ -866,33 +873,74 @@ impl AutolistInner {
     fn clear_active_domains(&mut self) {
         self.active_domains.clear();
         self.custom_domain_keys.clear();
+        self.min_domain_expiry_mono_ms = None;
+    }
+
+    fn clear_active_ips(&mut self) {
+        self.active_ips.clear();
+        self.min_ip_expiry_mono_ms = None;
+    }
+
+    fn note_domain_expiry(&mut self, exp: Option<u64>) {
+        if let Some(e) = exp {
+            self.min_domain_expiry_mono_ms =
+                Some(self.min_domain_expiry_mono_ms.map_or(e, |cur| cur.min(e)));
+        }
+    }
+
+    fn note_ip_expiry(&mut self, exp: Option<u64>) {
+        if let Some(e) = exp {
+            self.min_ip_expiry_mono_ms =
+                Some(self.min_ip_expiry_mono_ms.map_or(e, |cur| cur.min(e)));
+        }
     }
 
     fn purge_expired_domains(&mut self, now_mono_ms: u64) {
-        let expired: Vec<String> = self
-            .active_domains
-            .iter()
-            .filter(|&(_, v)| v.is_expired(now_mono_ms))
-            .map(|(k, _)| k.clone())
-            .collect();
+        if self
+            .min_domain_expiry_mono_ms
+            .is_none_or(|min_exp| now_mono_ms < min_exp)
+        {
+            return;
+        }
+        let mut expired = Vec::new();
+        let mut next_min: Option<u64> = None;
+        for (k, v) in self.active_domains.iter() {
+            if v.is_expired(now_mono_ms) {
+                expired.push(k.clone());
+            } else if let Some(exp) = v.expires_at_mono_ms {
+                next_min = Some(next_min.map_or(exp, |cur| cur.min(exp)));
+            }
+        }
         for k in expired {
             if self.pop_active_domain(&k).is_some() {
                 self.total_expirations = self.total_expirations.saturating_add(1);
             }
         }
+        self.min_domain_expiry_mono_ms = next_min;
     }
 
     fn purge_expired_ips(&mut self, now_mono_ms: u64) {
-        let expired: Vec<IpAddr> = self
-            .active_ips
-            .iter()
-            .filter_map(|(&k, v)| v.is_expired(now_mono_ms).then_some(k))
-            .collect();
+        if self
+            .min_ip_expiry_mono_ms
+            .is_none_or(|min_exp| now_mono_ms < min_exp)
+        {
+            return;
+        }
+        let mut expired = Vec::new();
+        let mut next_min: Option<u64> = None;
+        for (&k, v) in self.active_ips.iter() {
+            if v.is_expired(now_mono_ms) {
+                expired.push(k);
+            } else if let Some(exp) = v.expires_at_mono_ms {
+                next_min = Some(next_min.map_or(exp, |cur| cur.min(exp)));
+            }
+        }
         for k in expired {
             if self.active_ips.pop(&k).is_some() {
                 self.total_expirations = self.total_expirations.saturating_add(1);
             }
         }
+        self.min_ip_expiry_mono_ms = next_min;
     }
 
     fn purge_expired_suspects(&mut self, now_mono_ms: u64) {
@@ -937,6 +985,7 @@ impl AutolistInner {
             self.purge_expired_domains(now_mono_ms);
         }
         let added_custom = entry.outbound.is_some();
+        let entry_exp = entry.expires_at_mono_ms;
         if let Some((old_key, old_entry)) = self.active_domains.push(domain.clone(), entry) {
             if old_entry.outbound.is_some() {
                 self.custom_domain_keys.remove(&old_key);
@@ -945,6 +994,7 @@ impl AutolistInner {
                 self.total_evictions = self.total_evictions.saturating_add(1);
             }
         }
+        self.note_domain_expiry(entry_exp);
         if added_custom {
             self.custom_domain_keys.insert(domain);
         }
@@ -954,11 +1004,13 @@ impl AutolistInner {
         if !self.active_ips.contains(&ip) && self.active_ips.len() >= self.active_ips.cap().get() {
             self.purge_expired_ips(now_mono_ms);
         }
+        let entry_exp = entry.expires_at_mono_ms;
         if let Some((evicted_key, _)) = self.active_ips.push(ip, entry)
             && evicted_key != ip
         {
             self.total_evictions = self.total_evictions.saturating_add(1);
         }
+        self.note_ip_expiry(entry_exp);
     }
 
     fn activate_cooldown(&mut self, key: TargetKey, now_mono_ms: u64) {
@@ -1645,10 +1697,14 @@ impl AutolistEngine {
                         if norm_ip.is_some() {
                             entry.last_ip = norm_ip;
                         }
-                        if entry.source == EntrySource::Auto {
+                        let updated_exp = if entry.source == EntrySource::Auto {
                             entry.reason = kind;
                             entry.expires_at_mono_ms = new_exp;
-                        }
+                            new_exp
+                        } else {
+                            None
+                        };
+                        g.note_domain_expiry(updated_exp);
                         return true;
                     }
                     false
@@ -1687,10 +1743,14 @@ impl AutolistEngine {
                         entry.failures.bump(kind);
                         entry.consecutive_direct_successes = 0;
                         entry.updated_at_unix = now_unix_secs;
-                        if entry.source == EntrySource::Auto {
+                        let updated_exp = if entry.source == EntrySource::Auto {
                             entry.reason = kind;
                             entry.expires_at_mono_ms = new_exp;
-                        }
+                            new_exp
+                        } else {
+                            None
+                        };
+                        g.note_ip_expiry(updated_exp);
                         true
                     } else {
                         false
@@ -2216,7 +2276,7 @@ impl AutolistEngine {
             cleared_cooldowns: g.active_cooldown_count(now_mono_ms),
         };
         g.clear_active_domains();
-        g.active_ips.clear();
+        g.clear_active_ips();
         g.suspects.clear();
         g.cooldowns.clear();
         g.total_removals = g
@@ -2343,7 +2403,7 @@ impl AutolistEngine {
         let (now_mono_ms, now_unix_secs) = self.clock.now();
         if replace {
             g.clear_active_domains();
-            g.active_ips.clear();
+            g.clear_active_ips();
             g.suspects.clear();
             g.cooldowns.clear();
         }
@@ -3579,5 +3639,70 @@ mod tests {
         );
         let oversized_json = " ".repeat(MAX_AUTOLIST_SNAPSHOT_BYTES + 1);
         assert!(eng_dst.import_snapshot_json(&oversized_json, true).is_err());
+    }
+
+    #[test]
+    fn autolist_full_lru_churn_skips_unexpired_purge_and_reclaims_due() {
+        let cfg = AutolistConfig {
+            max_active_domains: 16,
+            max_active_ips: 16,
+            auto_ttl_secs: 60,
+            ..test_cfg()
+        };
+        let eng = AutolistEngine::with_manual_clock(cfg, 1_000, 1_750_000_000);
+
+        // Fill both LRUs to capacity with 60s TTL, then churn 200 extra entries before expiry.
+        for i in 0..216u32 {
+            eng.add_domain(&format!("d{i}.churn.test"), Some(60), None)
+                .unwrap();
+            eng.add_ip(
+                IpAddr::V4(Ipv4Addr::new(
+                    198,
+                    51,
+                    ((i >> 8) + 1) as u8,
+                    (i & 0xff) as u8,
+                )),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        }
+        let st_before = eng.status_and_stats().1;
+        assert_eq!(st_before.active_domains, 16);
+        assert_eq!(st_before.active_ips, 16);
+        assert_eq!(st_before.total_expirations, 0);
+        assert_eq!(st_before.total_evictions, 400);
+
+        // Advance clock past TTL: the very next insert must trigger expiration purge and reclaim
+        // all 16 expired entries in each table instead of counting them as LRU evictions.
+        eng.clock.advance_ms(61_000);
+        eng.add_domain("fresh.after.ttl", Some(60), None).unwrap();
+        eng.add_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), Some(60), None)
+            .unwrap();
+        let st_after = eng.status_and_stats().1;
+        assert_eq!(st_after.active_domains, 1);
+        assert_eq!(st_after.active_ips, 1);
+        assert_eq!(st_after.total_expirations, 32);
+        assert_eq!(st_after.total_evictions, 400);
+
+        // Replacing via `import_snapshot(..., replace = true)` with permanent entries must clear
+        // both lower bounds so stale prior expiries do not linger.
+        let perm_src = AutolistEngine::with_manual_clock(
+            AutolistConfig {
+                max_active_domains: 16,
+                max_active_ips: 16,
+                ..test_cfg()
+            },
+            1_000,
+            1_750_000_000,
+        );
+        perm_src
+            .add_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), Some(0), None)
+            .unwrap();
+        let perm_snap = perm_src.snapshot();
+        eng.import_snapshot(&perm_snap, true).unwrap();
+        let g = eng.inner.lock().unwrap();
+        assert_eq!(g.min_domain_expiry_mono_ms, None);
+        assert_eq!(g.min_ip_expiry_mono_ms, None);
     }
 }

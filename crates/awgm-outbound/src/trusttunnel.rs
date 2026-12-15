@@ -160,6 +160,52 @@ struct UdpSessionEntry {
 struct UdpMuxInner {
     closed: bool,
     sessions: HashMap<u16, UdpSessionEntry>,
+    last_prune: Option<Instant>,
+    empty_prune_streak: u8,
+}
+
+#[derive(Default)]
+struct BoundedUdpDnsCache {
+    entries: HashMap<String, (IpAddr, Instant, u64)>,
+    order: std::collections::VecDeque<(String, Instant, u64)>,
+    next_seq: u64,
+}
+
+impl BoundedUdpDnsCache {
+    fn get(&self, key: &str, now: Instant) -> Option<IpAddr> {
+        let &(ip, exp, _) = self.entries.get(key)?;
+        (exp > now).then_some(ip)
+    }
+
+    fn insert(&mut self, key: String, ip: IpAddr, now: Instant) {
+        let exp = now + UDP_DNS_CACHE_TTL;
+        let already_present = self.entries.contains_key(&key);
+        while let Some((front_key, front_exp, seq)) = self.order.front() {
+            let live = self
+                .entries
+                .get(front_key)
+                .is_some_and(|&(_, _, s)| s == *seq);
+            if !live {
+                self.order.pop_front();
+                continue;
+            }
+            if *front_exp <= now || (!already_present && self.entries.len() >= UDP_DNS_CACHE_MAX) {
+                let (evict_key, _, _) = self.order.pop_front().unwrap();
+                self.entries.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.order.push_back((key.clone(), exp, seq));
+        self.entries.insert(key, (ip, exp, seq));
+        if self.order.len() > UDP_DNS_CACHE_MAX * 4 {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, _, seq)| entries.get(k).is_some_and(|&(_, _, s)| s == *seq));
+        }
+    }
 }
 
 fn try_reserve_udp_bytes(queued: &AtomicUsize, len: usize, cap: usize) -> bool {
@@ -187,7 +233,7 @@ struct UdpMuxState {
     stop_tx: watch::Sender<bool>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
     next_port: AtomicU16,
-    dns_cache: StdMutex<HashMap<String, (IpAddr, Instant)>>,
+    dns_cache: StdMutex<BoundedUdpDnsCache>,
     dns_txid: AtomicU16,
 }
 
@@ -221,7 +267,21 @@ impl UdpMuxState {
             return Ok(None);
         }
         if g.sessions.len() >= MAX_UDP_SESSIONS {
-            g.sessions.retain(|_, s| !s.tx.is_closed());
+            let now = Instant::now();
+            if g.empty_prune_streak < 4
+                || g.last_prune.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_millis(500)
+                })
+            {
+                let before = g.sessions.len();
+                g.sessions.retain(|_, s| !s.tx.is_closed());
+                g.last_prune = Some(now);
+                if g.sessions.len() < before {
+                    g.empty_prune_streak = 0;
+                } else {
+                    g.empty_prune_streak = g.empty_prune_streak.saturating_add(1);
+                }
+            }
         }
         if g.sessions.len() >= MAX_UDP_SESSIONS {
             bail!("trusttunnel _udp2 session limit ({MAX_UDP_SESSIONS}) reached");
@@ -240,6 +300,7 @@ impl UdpMuxState {
                     tx,
                     queued_bytes: Arc::clone(&queued_bytes),
                 });
+                g.empty_prune_streak = 0;
                 return Ok(Some((port, rx, queued_bytes)));
             }
         }
@@ -575,6 +636,8 @@ fn start_udp_mux_tasks(
     let inner: UdpMuxShared = Arc::new(StdMutex::new(UdpMuxInner {
         closed: false,
         sessions: HashMap::new(),
+        last_prune: None,
+        empty_prune_streak: 0,
     }));
     let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -700,7 +763,7 @@ fn start_udp_mux_tasks(
         stop_tx,
         tasks: StdMutex::new(vec![writer_handle, reader_handle]),
         next_port: AtomicU16::new(20_000),
-        dns_cache: StdMutex::new(HashMap::new()),
+        dns_cache: StdMutex::new(BoundedUdpDnsCache::default()),
         dns_txid: AtomicU16::new(1),
     })
 }
@@ -720,9 +783,7 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
     let now = Instant::now();
     {
         let cache = mux.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(ip, exp)) = cache.get(&key)
-            && exp > now
-        {
+        if let Some(ip) = cache.get(&key, now) {
             return Ok(ip);
         }
     }
@@ -800,16 +861,7 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
                     if let Some(v4) = parse_dns_a_reply(&pkt, txid) {
                         let ip = IpAddr::V4(v4);
                         let mut cache = mux.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if !cache.contains_key(&key) && cache.len() >= UDP_DNS_CACHE_MAX {
-                            let cur = Instant::now();
-                            cache.retain(|_, (_, exp)| *exp > cur);
-                            if cache.len() >= UDP_DNS_CACHE_MAX
-                                && let Some(victim) = cache.keys().next().cloned()
-                            {
-                                cache.remove(&victim);
-                            }
-                        }
-                        cache.insert(key, (ip, Instant::now() + UDP_DNS_CACHE_TTL));
+                        cache.insert(key, ip, Instant::now());
                         return Ok(ip);
                     }
                 }
@@ -1928,6 +1980,8 @@ mod tests {
         let inner: UdpMuxShared = Arc::new(StdMutex::new(UdpMuxInner {
             closed: false,
             sessions: HashMap::new(),
+            last_prune: None,
+            empty_prune_streak: 0,
         }));
         let (stop_tx, _stop_rx) = watch::channel(false);
         let mux = Arc::new(UdpMuxState {
@@ -1937,7 +1991,7 @@ mod tests {
             stop_tx,
             tasks: StdMutex::new(Vec::new()),
             next_port: AtomicU16::new(20_000),
-            dns_cache: StdMutex::new(HashMap::new()),
+            dns_cache: StdMutex::new(BoundedUdpDnsCache::default()),
             dns_txid: AtomicU16::new(1),
         });
 
@@ -1985,5 +2039,75 @@ mod tests {
         mux.shutdown();
         let err = pkt_stream.send_to(b"hello", &target).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn bounded_udp_dns_cache_evicts_fifo_at_cap_and_reclaims_expired() {
+        let mut cache = BoundedUdpDnsCache::default();
+        let t0 = Instant::now();
+        for i in 0..UDP_DNS_CACHE_MAX {
+            cache.insert(
+                format!("d{i}.example.test"),
+                IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8)),
+                t0,
+            );
+        }
+        assert_eq!(cache.entries.len(), UDP_DNS_CACHE_MAX);
+
+        // Refreshing d0 bumps its sequence so it must NOT be evicted ahead of d1.
+        cache.insert(
+            "d0.example.test".to_string(),
+            IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)),
+            t0 + Duration::from_millis(1),
+        );
+        // Inserting a brand-new key at cap evicts the oldest live entry (d1).
+        cache.insert(
+            "fresh.example.test".to_string(),
+            IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)),
+            t0 + Duration::from_millis(2),
+        );
+        assert_eq!(cache.entries.len(), UDP_DNS_CACHE_MAX);
+        assert_eq!(
+            cache.get("d0.example.test", t0 + Duration::from_millis(2)),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)))
+        );
+        assert!(
+            cache
+                .get("d1.example.test", t0 + Duration::from_millis(2))
+                .is_none(),
+            "oldest non-refreshed entry d1 must be evicted FIFO"
+        );
+        assert_eq!(
+            cache.get("fresh.example.test", t0 + Duration::from_millis(2)),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 2)))
+        );
+
+        // Once TTL passes, inserting one new key reclaims expired entries from the front.
+        let t_after = t0 + UDP_DNS_CACHE_TTL + Duration::from_secs(1);
+        cache.insert(
+            "after_ttl.example.test".to_string(),
+            IpAddr::V4(Ipv4Addr::new(10, 9, 0, 3)),
+            t_after,
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(
+            cache.get("after_ttl.example.test", t_after),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 3)))
+        );
+
+        // Repeated refreshes of existing keys must keep `order` bounded (no memory leak).
+        for i in 0..(UDP_DNS_CACHE_MAX * 6) {
+            cache.insert(
+                "after_ttl.example.test".to_string(),
+                IpAddr::V4(Ipv4Addr::new(10, 9, (i >> 8) as u8, (i & 0xff) as u8)),
+                t_after + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.entries.len(), 1);
+        assert!(
+            cache.order.len() <= UDP_DNS_CACHE_MAX * 4,
+            "order queue must stay bounded on repeated key refreshes (got {})",
+            cache.order.len()
+        );
     }
 }

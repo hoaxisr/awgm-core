@@ -35,6 +35,9 @@ const CTL_STDIN_MAX: usize = 1024 * 1024;
 const CMD_MAX_LINES: usize = 4096;
 const CTL_ACTIVE_MAX: usize = 8;
 const STANDALONE_ACTIVE_MAX: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const CTL_MAP_MAX: usize = 16_384;
+#[cfg(not(target_pointer_width = "32"))]
 const CTL_MAP_MAX: usize = 65_536;
 const CTL_ASK_MAX: usize = 256;
 const FIRC_LINE_MAX_BYTES: usize = 1023; // `fircd` `FIRC_TUN_LINE_MAX = 1024` including '\n'
@@ -703,7 +706,9 @@ struct AskEntry {
 struct CtlMapState {
     pool: Option<Ipv4Net>,
     next_ask_id: u64,
-    entries: HashMap<Ipv4Addr, IpAddr>,
+    next_entry_seq: u64,
+    entries: HashMap<Ipv4Addr, (IpAddr, u64)>,
+    entry_order: std::collections::VecDeque<(Ipv4Addr, u64)>,
     pending_by_ip: HashMap<Ipv4Addr, u64>,
     asks: HashMap<u64, AskEntry>,
 }
@@ -740,7 +745,9 @@ impl CtlMap {
             state: RwLock::new(CtlMapState {
                 pool,
                 next_ask_id: 1,
+                next_entry_seq: 0,
                 entries: HashMap::new(),
+                entry_order: std::collections::VecDeque::new(),
                 pending_by_ip: HashMap::new(),
                 asks: HashMap::new(),
             }),
@@ -752,6 +759,7 @@ impl CtlMap {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         if replace_all {
             g.entries.clear();
+            g.entry_order.clear();
         }
         let pool = g.pool;
         let mut applied = 0usize;
@@ -775,13 +783,33 @@ impl CtlMap {
                 }
                 applied += 1;
             } else if let Ok(real_ip) = rhs.parse::<IpAddr>() {
-                if !g.entries.contains_key(&fake_v4)
-                    && g.entries.len() >= CTL_MAP_MAX
-                    && let Some(&victim) = g.entries.keys().next()
-                {
-                    g.entries.remove(&victim);
+                if !g.entries.contains_key(&fake_v4) && g.entries.len() >= CTL_MAP_MAX {
+                    let mut evicted = false;
+                    while let Some((cand_ip, cand_seq)) = g.entry_order.pop_front() {
+                        if g.entries
+                            .get(&cand_ip)
+                            .is_some_and(|&(_, cur_seq)| cur_seq == cand_seq)
+                        {
+                            g.entries.remove(&cand_ip);
+                            evicted = true;
+                            break;
+                        }
+                    }
+                    if !evicted && let Some(&victim) = g.entries.keys().next() {
+                        g.entries.remove(&victim);
+                    }
                 }
-                g.entries.insert(fake_v4, real_ip);
+                g.next_entry_seq = g.next_entry_seq.wrapping_add(1).max(1);
+                let seq = g.next_entry_seq;
+                g.entries.insert(fake_v4, (real_ip, seq));
+                g.entry_order.push_back((fake_v4, seq));
+                if g.entry_order.len() > CTL_MAP_MAX.saturating_mul(2) {
+                    let state = &mut *g;
+                    let entries = &state.entries;
+                    state
+                        .entry_order
+                        .retain(|(k, s)| entries.get(k).is_some_and(|&(_, cur)| cur == *s));
+                }
                 if let Some(ask_id) = g.pending_by_ip.remove(&fake_v4)
                     && let Some(entry) = g.asks.get_mut(&ask_id)
                 {
@@ -840,7 +868,7 @@ impl CtlMap {
             if !g.pool.is_some_and(|net| net.contains(&v4)) {
                 return Some(ip);
             }
-            if let Some(&real) = g.entries.get(&v4) {
+            if let Some(&(real, _)) = g.entries.get(&v4) {
                 return Some(real);
             }
         }
@@ -849,7 +877,7 @@ impl CtlMap {
             if !g.pool.is_some_and(|net| net.contains(&v4)) {
                 return Some(ip);
             }
-            if let Some(&real) = g.entries.get(&v4) {
+            if let Some(&(real, _)) = g.entries.get(&v4) {
                 return Some(real);
             }
             if let Some(&existing_id) = g.pending_by_ip.get(&v4) {
@@ -893,7 +921,7 @@ impl CtlMap {
                     Some(AskStatus::Resolved(real)) => return Some(real),
                     Some(AskStatus::Denied) | None => return None,
                     Some(AskStatus::Pending) => {
-                        if let Some(&real) = g.entries.get(&v4) {
+                        if let Some(&(real, _)) = g.entries.get(&v4) {
                             return Some(real);
                         }
                     }
@@ -4568,5 +4596,44 @@ mod tests {
         };
         apply_worker_overrides(&mut o, &args).unwrap();
         assert!(dl_tls(&o).insecure);
+    }
+
+    #[test]
+    fn ctl_map_fifo_eviction_at_cap() {
+        let pool: Ipv4Net = "198.18.0.0/15".parse().unwrap();
+        let map = CtlMap::new(Some(pool));
+        // Fill exactly CTL_MAP_MAX distinct fake IPs.
+        let mut lines = Vec::with_capacity(CTL_MAP_MAX);
+        for i in 0..CTL_MAP_MAX {
+            let b2 = ((i >> 8) & 0xff) as u8;
+            let b3 = (i & 0xff) as u8;
+            lines.push(format!("198.18.{b2}.{b3} 93.184.{b2}.{b3}"));
+        }
+        assert_eq!(map.apply_lines(&lines, true), CTL_MAP_MAX);
+        assert_eq!(map.state.read().unwrap().entries.len(), CTL_MAP_MAX);
+
+        // Refresh the oldest key (198.18.0.0) so 198.18.0.1 becomes the oldest FIFO entry,
+        // then insert one new key beyond CTL_MAP_MAX.
+        map.apply_lines(
+            &[
+                "198.18.0.0 93.184.250.1".to_string(),
+                "198.19.255.1 93.184.250.2".to_string(),
+            ],
+            false,
+        );
+        let g = map.state.read().unwrap();
+        assert_eq!(g.entries.len(), CTL_MAP_MAX);
+        assert_eq!(
+            g.entries.get(&Ipv4Addr::new(198, 18, 0, 0)).map(|e| e.0),
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 250, 1)))
+        );
+        assert!(
+            !g.entries.contains_key(&Ipv4Addr::new(198, 18, 0, 1)),
+            "oldest non-refreshed entry 198.18.0.1 must be evicted FIFO"
+        );
+        assert_eq!(
+            g.entries.get(&Ipv4Addr::new(198, 19, 255, 1)).map(|e| e.0),
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 250, 2)))
+        );
     }
 }

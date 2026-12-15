@@ -3025,6 +3025,7 @@ async fn run_udp_session_engine(
     let mut remote_window: usize = 64;
     let mut srtt_ms: f64 = 120.0;
     let mut send_buf: BTreeMap<u32, PendingUdpSeg> = BTreeMap::new();
+    let mut to_send: Vec<u32> = Vec::new();
     let mut recv_buf: BTreeMap<u32, (u8, Vec<u8>)> = BTreeMap::new();
     let mut recv_buf_bytes: usize = 0;
     let mut ready_rx: VecDeque<Vec<u8>> = VecDeque::new();
@@ -3201,28 +3202,14 @@ async fn run_udp_session_engine(
         let mut stall_abort = false;
 
         let mut in_flight: usize = send_buf.values().filter(|p| p.tx_count > 0).count();
-        let mut ordered_seqs: Vec<u32> = send_buf.keys().copied().collect();
-        ordered_seqs.sort_by(|&a, &b| {
-            if a == b {
-                std::cmp::Ordering::Equal
-            } else if seq_lt(a, b) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        });
-
-        let mut to_send: Vec<u32> = Vec::new();
-        for seq in ordered_seqs {
-            let Some(p) = send_buf.get(&seq) else {
-                continue;
-            };
+        to_send.clear();
+        for_each_ordered_seq(&send_buf, |seq, p| {
             if !open_acked && seq != 0 {
                 // Per enfein/mieru session.go: do not transmit data segments until openSessionResponse
-                break;
+                return false;
             }
             if p.next_tx > now {
-                continue;
+                return true;
             }
             let is_control = matches!(p.meta, SegmentMeta::Session(_));
             if !is_control && p.tx_count == 0 {
@@ -3230,14 +3217,15 @@ async fn run_udp_session_engine(
                 // allow only 1 zero-window probe when nothing else is in flight.
                 let allowed = remote_window.max(if in_flight == 0 { 1 } else { 0 });
                 if in_flight >= allowed {
-                    continue;
+                    return true;
                 }
                 in_flight += 1;
             }
             to_send.push(seq);
-        }
+            true
+        });
 
-        for seq in to_send {
+        for seq in to_send.drain(..) {
             let Some(p) = send_buf.get_mut(&seq) else {
                 continue;
             };
@@ -3943,6 +3931,34 @@ impl AsyncWrite for MieruUdpSession {
                 }
                 this.tx = None;
                 Poll::Ready(res)
+            }
+        }
+    }
+}
+
+/// Visits `(seq, value)` pairs in RFC 1982 ascending sequence order without sorting or allocating.
+/// Because `send_buf` spans at most `MAX_UDP_WINDOW` (<= 256) sequence numbers, `BTreeMap` order
+/// already matches `seq_lt` order unless the window straddles `u32::MAX -> 0`.
+fn for_each_ordered_seq<V>(map: &BTreeMap<u32, V>, mut visit: impl FnMut(u32, &V) -> bool) {
+    let wrapped = map
+        .first_key_value()
+        .zip(map.last_key_value())
+        .is_some_and(|((&first, _), (&last, _))| seq_lt(last, first));
+    if wrapped {
+        for (&seq, v) in map.range(0x8000_0000..) {
+            if !visit(seq, v) {
+                return;
+            }
+        }
+        for (&seq, v) in map.range(..0x8000_0000) {
+            if !visit(seq, v) {
+                return;
+            }
+        }
+    } else {
+        for (&seq, v) in map {
+            if !visit(seq, v) {
+                return;
             }
         }
     }
@@ -5136,6 +5152,35 @@ mod tests {
         assert!(
             active_udp.is_alive() && !active_udp.is_pool_eligible(),
             "active UDP underlay must be evicted from pool without killing its live session"
+        );
+    }
+
+    #[test]
+    fn mieru_send_buf_ordered_iteration_handles_u32_wrap_and_midrange() {
+        let collect = |keys: &[u32]| -> Vec<u32> {
+            let mut m = BTreeMap::new();
+            for &k in keys {
+                m.insert(k, ());
+            }
+            let mut out = Vec::new();
+            for_each_ordered_seq(&m, |seq, _| {
+                out.push(seq);
+                true
+            });
+            out
+        };
+
+        // Normal linear window
+        assert_eq!(collect(&[10, 11, 12, 13]), vec![10, 11, 12, 13]);
+        // Window crossing 0x8000_0000 (not wrapped)
+        assert_eq!(
+            collect(&[0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0x8000_0001]),
+            vec![0x7fff_fffe, 0x7fff_ffff, 0x8000_0000, 0x8000_0001]
+        );
+        // Window wrapping around u32::MAX -> 0
+        assert_eq!(
+            collect(&[0, 1, 2, u32::MAX - 2, u32::MAX - 1, u32::MAX]),
+            vec![u32::MAX - 2, u32::MAX - 1, u32::MAX, 0, 1, 2]
         );
     }
 }

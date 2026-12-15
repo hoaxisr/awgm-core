@@ -415,7 +415,7 @@ async fn read_chunked_body(
     let mut pos = 0usize;
 
     loop {
-        if pos > 0 {
+        if pos >= raw.len() || (pos >= 4096 && pos.saturating_mul(2) >= raw.len()) {
             raw.consume_prefix(pos);
             pos = 0;
         }
@@ -513,7 +513,7 @@ async fn read_chunked_body(
             pos += take;
             remaining -= take;
         }
-        if pos > 0 {
+        if pos >= raw.len() || (pos >= 4096 && pos.saturating_mul(2) >= raw.len()) {
             raw.consume_prefix(pos);
             pos = 0;
         }
@@ -2059,15 +2059,19 @@ async fn ws_write_frame(wr: &mut OwnedWriteHalf, opcode: u8, payload: &[u8]) -> 
     Ok(())
 }
 
-/// Cancel-safe RFC 6455 client frame reader operating on an accumulated byte buffer.
+/// Cancel-safe RFC 6455 client frame reader operating on an accumulated byte buffer with a cursor
+/// (`rx_pos`) so pipelined small frames do not trigger O(N²) front-draining.
 async fn ws_read_client_event(
     rd: &mut OwnedReadHalf,
     rx_buf: &mut Vec<u8>,
+    rx_pos: &mut usize,
 ) -> Result<WsClientEvent> {
     loop {
-        if rx_buf.len() >= 2 {
-            let b0 = rx_buf[0];
-            let b1 = rx_buf[1];
+        let avail_len = rx_buf.len().saturating_sub(*rx_pos);
+        if avail_len >= 2 {
+            let avail = &rx_buf[*rx_pos..];
+            let b0 = avail[0];
+            let b1 = avail[1];
             let fin = (b0 & 0x80) != 0;
             let rsv = b0 & 0x70;
             let opcode = b0 & 0x0F;
@@ -2092,21 +2096,30 @@ async fn ws_read_client_event(
             let (payload_len, hdr_len) = if len7 < 126 {
                 (len7, 2usize)
             } else if len7 == 126 {
-                if rx_buf.len() < 4 {
-                    // Need more header bytes
+                if avail.len() < 4 {
+                    if *rx_pos > 0 && (*rx_pos >= 4096 || rx_buf.len() >= MAX_WS_CLIENT_FRAME_BYTES)
+                    {
+                        rx_buf.drain(..*rx_pos);
+                        *rx_pos = 0;
+                    }
                     let n = rd.read_buf(rx_buf).await?;
                     if n == 0 {
                         return Ok(WsClientEvent::Close);
                     }
                     continue;
                 }
-                let plen = u16::from_be_bytes([rx_buf[2], rx_buf[3]]) as usize;
+                let plen = u16::from_be_bytes([avail[2], avail[3]]) as usize;
                 if plen < 126 {
                     bail!("RFC 6455 violation: non-minimal 16-bit WebSocket payload length");
                 }
                 (plen, 4usize)
             } else {
-                if rx_buf.len() < 10 {
+                if avail.len() < 10 {
+                    if *rx_pos > 0 && (*rx_pos >= 4096 || rx_buf.len() >= MAX_WS_CLIENT_FRAME_BYTES)
+                    {
+                        rx_buf.drain(..*rx_pos);
+                        *rx_pos = 0;
+                    }
                     let n = rd.read_buf(rx_buf).await?;
                     if n == 0 {
                         return Ok(WsClientEvent::Close);
@@ -2114,8 +2127,7 @@ async fn ws_read_client_event(
                     continue;
                 }
                 let raw64 = u64::from_be_bytes([
-                    rx_buf[2], rx_buf[3], rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7], rx_buf[8],
-                    rx_buf[9],
+                    avail[2], avail[3], avail[4], avail[5], avail[6], avail[7], avail[8], avail[9],
                 ]);
                 if raw64 <= u64::from(u16::MAX) {
                     bail!("RFC 6455 violation: non-minimal 64-bit WebSocket payload length");
@@ -2130,15 +2142,15 @@ async fn ws_read_client_event(
             }
 
             let total_len = hdr_len + 4 + payload_len;
-            if rx_buf.len() >= total_len {
+            if avail.len() >= total_len {
                 let ev = if opcode == 0x09 {
                     let mask = [
-                        rx_buf[hdr_len],
-                        rx_buf[hdr_len + 1],
-                        rx_buf[hdr_len + 2],
-                        rx_buf[hdr_len + 3],
+                        avail[hdr_len],
+                        avail[hdr_len + 1],
+                        avail[hdr_len + 2],
+                        avail[hdr_len + 3],
                     ];
-                    let mut payload = rx_buf[hdr_len + 4..total_len].to_vec();
+                    let mut payload = avail[hdr_len + 4..total_len].to_vec();
                     for (i, b) in payload.iter_mut().enumerate() {
                         *b ^= mask[i & 3];
                     }
@@ -2150,12 +2162,23 @@ async fn ws_read_client_event(
                         _ => WsClientEvent::Ignore,
                     }
                 };
-                rx_buf.drain(..total_len);
-                if rx_buf.is_empty() && rx_buf.capacity() > 4096 {
-                    rx_buf.shrink_to(4096);
+                *rx_pos += total_len;
+                if *rx_pos >= rx_buf.len() {
+                    rx_buf.clear();
+                    *rx_pos = 0;
+                    if rx_buf.capacity() > 4096 {
+                        rx_buf.shrink_to(4096);
+                    }
+                } else if *rx_pos >= 4096 && rx_pos.saturating_mul(2) >= rx_buf.len() {
+                    rx_buf.drain(..*rx_pos);
+                    *rx_pos = 0;
                 }
                 return Ok(ev);
             }
+        }
+        if *rx_pos > 0 && (*rx_pos >= 4096 || rx_buf.len() >= MAX_WS_CLIENT_FRAME_BYTES) {
+            rx_buf.drain(..*rx_pos);
+            *rx_pos = 0;
         }
         let n = rd.read_buf(rx_buf).await?;
         if n == 0 {
@@ -2208,6 +2231,7 @@ async fn handle_ws_route(
     .context("Clash API WebSocket 101 handshake write timeout")??;
 
     let (mut rd, mut wr) = stream.into_split();
+    let mut rx_pos = 0usize;
 
     match path {
         "/traffic" => {
@@ -2229,7 +2253,7 @@ async fn handle_ws_route(
                             break;
                         }
                     }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
+                    ev = ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos) => {
                         match ev {
                             Ok(WsClientEvent::Ping(p)) => {
                                 if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
@@ -2258,7 +2282,7 @@ async fn handle_ws_route(
                             break;
                         }
                     }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
+                    ev = ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos) => {
                         match ev {
                             Ok(WsClientEvent::Ping(p)) => {
                                 if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
@@ -2292,7 +2316,7 @@ async fn handle_ws_route(
                             break;
                         }
                     }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
+                    ev = ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos) => {
                         match ev {
                             Ok(WsClientEvent::Ping(p)) => {
                                 if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
@@ -2343,7 +2367,7 @@ async fn handle_ws_route(
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
+                    ev = ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos) => {
                         match ev {
                             Ok(WsClientEvent::Ping(p)) => {
                                 if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
@@ -4441,5 +4465,76 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn clash_chunked_1byte_burst_and_ws_pipelined_frames() {
+        // 1. 2000 1-byte HTTP chunks coalesced in a single buffer must decode without O(N²) shifting.
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let mut raw_body = Vec::with_capacity(2000 * 6 + 5);
+        for i in 0..2000usize {
+            raw_body.extend_from_slice(b"1\r\n");
+            raw_body.push(b'a' + (i % 26) as u8);
+            raw_body.extend_from_slice(b"\r\n");
+        }
+        raw_body.extend_from_slice(b"0\r\n\r\n");
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = lis.accept().await.unwrap();
+            let mut z = ZeroizingBuf::with_capacity(raw_body.len());
+            z.push_slice(&raw_body);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            read_chunked_body(&mut s, z, 64 * 1024, deadline).await
+        });
+        let _cli = TcpStream::connect(addr).await.unwrap();
+        let decoded = match srv.await.unwrap() {
+            Ok(d) => d,
+            Err(_) => panic!("chunked burst must decode"),
+        };
+        assert_eq!(decoded.len(), 2000);
+        assert_eq!(decoded.as_slice()[0], b'a');
+        assert_eq!(decoded.as_slice()[1999], b'a' + (1999 % 26) as u8);
+
+        // 2. 256 pipelined masked WS Ping frames + Close frame parsed via advancing cursor.
+        let lis2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = lis2.local_addr().unwrap();
+        let cli2 = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr2).await.unwrap();
+            let mut wire = Vec::with_capacity(256 * 8 + 6);
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            for i in 0..256u16 {
+                wire.push(0x89); // FIN + Ping
+                wire.push(0x82); // MASK + len=2
+                wire.extend_from_slice(&mask);
+                let b = i.to_be_bytes();
+                wire.push(b[0] ^ mask[0]);
+                wire.push(b[1] ^ mask[1]);
+            }
+            wire.extend_from_slice(&[0x88, 0x80, 0, 0, 0, 0]); // FIN + Close
+            s.write_all(&wire).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (srv_s, _) = lis2.accept().await.unwrap();
+        let (mut rd, _wr) = srv_s.into_split();
+        let mut rx_buf = Vec::new();
+        let mut rx_pos = 0usize;
+        for i in 0..256u16 {
+            let ev = ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos)
+                .await
+                .unwrap();
+            assert!(
+                matches!(ev, WsClientEvent::Ping(ref p) if p == &i.to_be_bytes()),
+                "frame {i} mismatch"
+            );
+        }
+        assert!(matches!(
+            ws_read_client_event(&mut rd, &mut rx_buf, &mut rx_pos)
+                .await
+                .unwrap(),
+            WsClientEvent::Close
+        ));
+        assert_eq!(rx_pos, 0);
+        assert!(rx_buf.is_empty());
+        cli2.await.unwrap();
     }
 }

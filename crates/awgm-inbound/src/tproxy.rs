@@ -27,6 +27,12 @@ const MAX_TPROXY_TCP_CONNS: usize = 2048;
 const MAX_TPROXY_UDP_SESSIONS: usize = 256;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+const TPROXY_UDP_EVICT_BATCH: usize = 16;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "32")))]
+const TPROXY_UDP_EVICT_BATCH: usize = 32;
+#[cfg(target_os = "linux")]
+const TPROXY_UDP_CAP_PRUNE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(target_pointer_width = "32")]
 const TPROXY_UDP_CHAN_CAP: usize = 16;
 #[cfg(not(target_pointer_width = "32"))]
@@ -307,6 +313,35 @@ struct TproxyUdpSession {
 }
 
 #[cfg(target_os = "linux")]
+fn evict_oldest_tproxy_udp_sessions(
+    sessions: &mut HashMap<(SocketAddr, SocketAddr), TproxyUdpSession>,
+    batch: usize,
+) -> usize {
+    let mut order: Vec<(bool, u64, (SocketAddr, SocketAddr))> = sessions
+        .iter()
+        .map(|(k, v)| {
+            (
+                !v.tx.is_closed(),
+                v.last_active_secs.load(Ordering::Relaxed),
+                *k,
+            )
+        })
+        .collect();
+    let n = batch.min(order.len());
+    if n == 0 {
+        return 0;
+    }
+    order.select_nth_unstable_by_key(n - 1, |(alive, ts, _)| (*alive, *ts));
+    let mut removed = 0;
+    for (_, _, k) in &order[..n] {
+        if sessions.remove(k).is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(target_os = "linux")]
 async fn serve_tproxy_udp(
     bind_addr: SocketAddr,
     listener: UdpSocket,
@@ -328,6 +363,7 @@ async fn serve_tproxy_udp(
     let session_sem = Arc::new(Semaphore::new(MAX_TPROXY_UDP_SESSIONS));
     let start_instant = Instant::now();
     let mut last_sweep = Instant::now();
+    let mut last_cap_prune: Option<Instant> = None;
     let mut buf = vec![0u8; TPROXY_UDP_BUF_SIZE];
     let udp_idle_timeout = parse_inbound_udp_timeout(cfg.udp_timeout.as_deref());
     let idle_secs = udp_idle_timeout.as_secs();
@@ -421,36 +457,48 @@ async fn serve_tproxy_udp(
             let payload = buf[..n].to_vec();
 
             // Reap finished/idle sessions and acquire a hard concurrency permit.
+            // Throttle `retain` only when eviction is already in flight (`len < MAX`); whenever
+            // `len >= MAX`, always reap dead/idle entries before evicting live sessions.
             let permit = match session_sem.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
-                    let before_len = sessions.len();
-                    sessions.retain(|_, s| {
-                        !s.tx.is_closed()
-                            && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                                < idle_secs
-                    });
-                    let mut evicted_any = sessions.len() < before_len;
+                    let now_inst = Instant::now();
+                    let mut evicted_any = false;
+                    let should_prune = sessions.len() >= MAX_TPROXY_UDP_SESSIONS
+                        || last_cap_prune.is_none_or(|prev| {
+                            now_inst.saturating_duration_since(prev)
+                                >= TPROXY_UDP_CAP_PRUNE_MIN_INTERVAL
+                        });
+                    if should_prune {
+                        let before_len = sessions.len();
+                        sessions.retain(|_, s| {
+                            !s.tx.is_closed()
+                                && now_secs
+                                    .saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
+                                    < idle_secs
+                        });
+                        last_cap_prune = Some(now_inst);
+                        evicted_any = sessions.len() < before_len;
+                    }
                     if let Ok(p) = session_sem.clone().try_acquire_owned() {
                         p
                     } else {
-                        // Only evict one oldest live entry when no eviction is already in flight
-                        // (`sessions.len() >= MAX_TPROXY_UDP_SESSIONS`), preventing a queued burst
-                        // from wiping out the entire NAT table before unwinding tasks release permits.
+                        // Batch-evict oldest live sessions only when no eviction is already in
+                        // flight (`sessions.len() >= MAX_TPROXY_UDP_SESSIONS`), amortizing scans
+                        // and permit unwinds while preventing a burst from wiping the whole table.
                         if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
-                            && let Some(oldest_key) = sessions
-                                .iter()
-                                .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                                .map(|(k, _)| *k)
+                            && evict_oldest_tproxy_udp_sessions(
+                                &mut sessions,
+                                TPROXY_UDP_EVICT_BATCH,
+                            ) > 0
                         {
-                            sessions.remove(&oldest_key);
                             evicted_any = true;
                         }
                         if evicted_any {
                             tokio::task::yield_now().await;
                         }
                         let Ok(p) = session_sem.clone().try_acquire_owned() else {
-                            // An evicted task is still unwinding; drop this packet rather than
+                            // Evicted tasks are still unwinding; drop this packet rather than
                             // evicting additional live sessions or exceeding MAX_TPROXY_UDP_SESSIONS.
                             continue;
                         };
@@ -465,13 +513,9 @@ async fn serve_tproxy_udp(
                         && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
                             < idle_secs
                 });
-                if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
-                    && let Some(oldest_key) = sessions
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                        .map(|(k, _)| *k)
-                {
-                    sessions.remove(&oldest_key);
+                last_cap_prune = Some(Instant::now());
+                if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
+                    evict_oldest_tproxy_udp_sessions(&mut sessions, TPROXY_UDP_EVICT_BATCH);
                 }
             }
 

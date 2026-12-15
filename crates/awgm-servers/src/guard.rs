@@ -125,12 +125,11 @@ struct ActiveConnEntry {
 
 #[derive(Debug)]
 struct IpSlot {
-    norm_ip: String,
     generation: u64,
     first_seen_ms: u64,
     last_seen_ms: u64,
     evicted_until_ms: u64,
-    conns: Vec<ActiveConnEntry>,
+    conns: HashMap<u64, ActiveConnEntry>,
 }
 
 impl IpSlot {
@@ -150,7 +149,11 @@ struct ClientRecord {
     direct_conns: u32,
     web_conns: u32,
     last_active_unix: u64,
-    ip_slots: Vec<IpSlot>,
+    ip_slots: HashMap<String, IpSlot>,
+    active_ip_count: usize,
+    /// Lower bound on `evicted_until_ms` across inactive cooldown slots so acquire/roam can skip
+    /// O(N) cooldown expiry scans when no slot has expired yet.
+    min_cooldown_until_ms: Option<u64>,
 }
 
 impl ClientRecord {
@@ -165,7 +168,9 @@ impl ClientRecord {
             direct_conns: 0,
             web_conns: 0,
             last_active_unix: 0,
-            ip_slots: Vec::new(),
+            ip_slots: HashMap::new(),
+            active_ip_count: 0,
+            min_cooldown_until_ms: None,
         }
     }
 
@@ -173,8 +178,36 @@ impl ClientRecord {
         self.direct_conns.saturating_add(self.web_conns)
     }
 
-    fn active_ip_count(&self) -> usize {
-        self.ip_slots.iter().filter(|s| s.is_active()).count()
+    fn note_cooldown_until(&mut self, until_ms: u64) {
+        if until_ms > 0 {
+            self.min_cooldown_until_ms = Some(
+                self.min_cooldown_until_ms
+                    .map_or(until_ms, |cur| cur.min(until_ms)),
+            );
+        }
+    }
+
+    fn expire_cooldowns(&mut self, now_ms: u64) {
+        if self
+            .min_cooldown_until_ms
+            .is_none_or(|min_cd| now_ms < min_cd)
+        {
+            return;
+        }
+        let mut next_min: Option<u64> = None;
+        self.ip_slots.retain(|_, slot| {
+            if slot.is_active() {
+                return true;
+            }
+            if slot.evicted_until_ms <= now_ms {
+                slot.evicted_until_ms = 0;
+                return false;
+            }
+            next_min =
+                Some(next_min.map_or(slot.evicted_until_ms, |c| c.min(slot.evicted_until_ms)));
+            true
+        });
+        self.min_cooldown_until_ms = next_min;
     }
 
     fn dec_kind(&mut self, kind: ConnKind) {
@@ -191,7 +224,38 @@ impl ClientRecord {
         }
     }
 
-    /// Evicts oldest active IP slots until `active_ip_count() <= target_active_ips`.
+    fn evict_slot_by_ip(
+        &mut self,
+        ip: &str,
+        cd_until: u64,
+        next_gen: &AtomicU64,
+        to_cancel: &mut Vec<CancellationToken>,
+    ) {
+        let remove_entry = if let Some(slot) = self.ip_slots.get_mut(ip) {
+            if !slot.is_active() {
+                false
+            } else {
+                let drained = std::mem::take(&mut slot.conns);
+                self.active_ip_count = self.active_ip_count.saturating_sub(1);
+                slot.generation = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                slot.evicted_until_ms = cd_until;
+                for (_, entry) in drained {
+                    self.dec_kind(entry.kind);
+                    to_cancel.push(entry.cancel);
+                }
+                cd_until == 0
+            }
+        } else {
+            false
+        };
+        if remove_entry {
+            self.ip_slots.remove(ip);
+        } else if cd_until > 0 {
+            self.note_cooldown_until(cd_until);
+        }
+    }
+
+    /// Evicts oldest active IP slots until `active_ip_count <= target_active_ips` in O(N).
     /// Returns tokens to cancel strictly AFTER the guard mutex is released.
     fn evict_down_to(
         &mut self,
@@ -202,35 +266,57 @@ impl ClientRecord {
         next_gen: &AtomicU64,
         to_cancel: &mut Vec<CancellationToken>,
     ) {
-        while self.active_ip_count() > target_active_ips {
-            let Some(oldest_idx) = self
+        if self.active_ip_count <= target_active_ips {
+            return;
+        }
+        let cd_until = if set_cooldown && cooldown_ms > 0 {
+            now_ms.saturating_add(cooldown_ms)
+        } else {
+            0
+        };
+        let to_evict = self.active_ip_count - target_active_ips;
+        if target_active_ips == 0 {
+            let active_ips: Vec<String> = self
                 .ip_slots
                 .iter()
-                .enumerate()
                 .filter(|(_, s)| s.is_active())
-                .min_by_key(|(_, s)| (s.last_seen_ms, s.first_seen_ms))
-                .map(|(i, _)| i)
-            else {
-                break;
-            };
-
-            let slot = &mut self.ip_slots[oldest_idx];
-            let drained = std::mem::take(&mut slot.conns);
-            slot.generation = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            slot.evicted_until_ms = if set_cooldown && cooldown_ms > 0 {
-                now_ms.saturating_add(cooldown_ms)
-            } else {
-                0
-            };
-
-            for entry in drained {
-                self.dec_kind(entry.kind);
-                to_cancel.push(entry.cancel);
+                .map(|(ip, _)| ip.clone())
+                .collect();
+            for ip in active_ips {
+                self.evict_slot_by_ip(&ip, cd_until, next_gen, to_cancel);
             }
-
-            if !set_cooldown || cooldown_ms == 0 {
-                self.ip_slots.remove(oldest_idx);
+            return;
+        }
+        if to_evict == 1 {
+            let victim = self
+                .ip_slots
+                .iter()
+                .filter(|(_, s)| s.is_active())
+                .min_by(|(ip_a, a), (ip_b, b)| {
+                    (a.last_seen_ms, a.first_seen_ms, ip_a.as_str()).cmp(&(
+                        b.last_seen_ms,
+                        b.first_seen_ms,
+                        ip_b.as_str(),
+                    ))
+                })
+                .map(|(ip, _)| ip.clone());
+            if let Some(ip) = victim {
+                self.evict_slot_by_ip(&ip, cd_until, next_gen, to_cancel);
             }
+            return;
+        }
+        let mut cands: Vec<(u64, u64, String)> = self
+            .ip_slots
+            .iter()
+            .filter(|(_, s)| s.is_active())
+            .map(|(ip, s)| (s.last_seen_ms, s.first_seen_ms, ip.clone()))
+            .collect();
+        if cands.len() > to_evict {
+            cands.select_nth_unstable(to_evict - 1);
+            cands.truncate(to_evict);
+        }
+        for (_, _, ip) in cands {
+            self.evict_slot_by_ip(&ip, cd_until, next_gen, to_cancel);
         }
     }
 
@@ -241,33 +327,30 @@ impl ClientRecord {
         next_gen: &AtomicU64,
         to_cancel: &mut Vec<CancellationToken>,
     ) {
-        let mut idx = 0;
-        while idx < self.ip_slots.len() {
-            let mut removed_count = 0u32;
-            {
-                let slot = &mut self.ip_slots[idx];
-                let mut i = 0;
-                while i < slot.conns.len() {
-                    if slot.conns[i].kind == kind {
-                        let entry = slot.conns.swap_remove(i);
-                        to_cancel.push(entry.cancel);
-                        removed_count += 1;
-                    } else {
-                        i += 1;
-                    }
+        let mut total_removed = 0u32;
+        let mut newly_inactive = 0usize;
+        self.ip_slots.retain(|_, slot| {
+            let was_active = slot.is_active();
+            let mut slot_removed = 0u32;
+            slot.conns.retain(|_, entry| {
+                if entry.kind == kind {
+                    to_cancel.push(entry.cancel.clone());
+                    slot_removed += 1;
+                    false
+                } else {
+                    true
                 }
-                if removed_count > 0 && !slot.is_active() {
-                    slot.generation = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                }
+            });
+            total_removed += slot_removed;
+            if was_active && !slot.is_active() {
+                slot.generation = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                newly_inactive += 1;
             }
-            for _ in 0..removed_count {
-                self.dec_kind(kind);
-            }
-            if !self.ip_slots[idx].is_active() && self.ip_slots[idx].evicted_until_ms == 0 {
-                self.ip_slots.remove(idx);
-            } else {
-                idx += 1;
-            }
+            slot.is_active() || slot.evicted_until_ms > 0
+        });
+        self.active_ip_count = self.active_ip_count.saturating_sub(newly_inactive);
+        for _ in 0..total_removed {
+            self.dec_kind(kind);
         }
     }
 }
@@ -413,13 +496,25 @@ impl ServerClientGuard {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.cooldown_ms.store(new_ms, Ordering::Relaxed);
         for rec in st.clients.values_mut() {
-            for slot in &mut rec.ip_slots {
-                if !slot.is_active() && slot.evicted_until_ms > max_until {
-                    slot.evicted_until_ms = if new_ms == 0 { 0 } else { max_until };
+            let mut next_min: Option<u64> = None;
+            for slot in rec.ip_slots.values_mut() {
+                if !slot.is_active() {
+                    if slot.evicted_until_ms > max_until {
+                        slot.evicted_until_ms = if new_ms == 0 { 0 } else { max_until };
+                    }
+                    if slot.evicted_until_ms > 0 {
+                        next_min = Some(
+                            next_min
+                                .map_or(slot.evicted_until_ms, |c| c.min(slot.evicted_until_ms)),
+                        );
+                    }
                 }
             }
             if new_ms == 0 {
-                rec.ip_slots.retain(|s| s.is_active());
+                rec.ip_slots.retain(|_, s| s.is_active());
+                rec.min_cooldown_until_ms = None;
+            } else {
+                rec.min_cooldown_until_ms = next_min;
             }
         }
     }
@@ -456,10 +551,11 @@ impl ServerClientGuard {
                 rec.blocked = is_blocked;
                 rec.max_ips = spec.max_ips;
                 if rec.max_ips == 0 {
-                    for slot in &mut rec.ip_slots {
+                    for slot in rec.ip_slots.values_mut() {
                         slot.evicted_until_ms = 0;
                     }
-                    rec.ip_slots.retain(|s| s.is_active());
+                    rec.ip_slots.retain(|_, s| s.is_active());
+                    rec.min_cooldown_until_ms = None;
                 }
             }
 
@@ -624,23 +720,28 @@ impl ServerClientGuard {
         if rec.blocked {
             return Err(AcquireError::Blocked);
         }
-        if let Some(existing) = rec.ip_slots.iter().find(|s| s.norm_ip == norm_ip) {
+        if let Some(existing) = rec.ip_slots.get(norm_ip) {
             if !existing.is_active() && rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
                 return Err(AcquireError::CooldownActive);
             }
             return Ok(());
         }
-        let live_slots_after_expire = rec
-            .ip_slots
-            .iter()
-            .filter(|s| s.is_active() || s.evicted_until_ms > now_ms)
-            .count();
-        if live_slots_after_expire >= MAX_IP_SLOTS_PER_CLIENT && rec.max_ips > 0 {
-            let active_count = rec.active_ip_count();
-            let has_inactive_cd = live_slots_after_expire > active_count;
-            let will_evict_any = active_count > (rec.max_ips as usize).saturating_sub(1);
-            if !has_inactive_cd && !will_evict_any {
-                return Err(AcquireError::CapacityExceeded);
+        if rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT && rec.max_ips > 0 {
+            let live_slots_after_expire = if rec.min_cooldown_until_ms.is_none_or(|m| now_ms < m) {
+                rec.ip_slots.len()
+            } else {
+                rec.ip_slots
+                    .values()
+                    .filter(|s| s.is_active() || s.evicted_until_ms > now_ms)
+                    .count()
+            };
+            if live_slots_after_expire >= MAX_IP_SLOTS_PER_CLIENT {
+                let active_count = rec.active_ip_count;
+                let has_inactive_cd = live_slots_after_expire > active_count;
+                let will_evict_any = active_count > (rec.max_ips as usize).saturating_sub(1);
+                if !has_inactive_cd && !will_evict_any {
+                    return Err(AcquireError::CapacityExceeded);
+                }
             }
         }
         Ok(())
@@ -660,43 +761,43 @@ impl ServerClientGuard {
     ) -> Result<u64, AcquireError> {
         Self::check_record_admissible(rec, norm_ip, now_ms)?;
 
-        // Expire finished cooldown entries first.
-        for slot in &mut rec.ip_slots {
-            if !slot.is_active() && slot.evicted_until_ms > 0 && slot.evicted_until_ms <= now_ms {
-                slot.evicted_until_ms = 0;
-            }
-        }
-        rec.ip_slots
-            .retain(|s| s.is_active() || s.evicted_until_ms > now_ms);
+        // Expire finished cooldown entries first (O(1) skip when nothing is due).
+        rec.expire_cooldowns(now_ms);
 
-        // Check if this normalized IP is currently active or under cooldown.
-        if let Some(existing_idx) = rec.ip_slots.iter().position(|s| s.norm_ip == norm_ip) {
-            let slot_gen = {
-                let existing = &mut rec.ip_slots[existing_idx];
-                if existing.is_active() {
-                    existing.last_seen_ms = now_ms;
-                    existing.conns.push(ActiveConnEntry {
+        // Check if this normalized IP is currently active or under cooldown in O(1).
+        if let Some(existing) = rec.ip_slots.get_mut(norm_ip) {
+            let (slot_gen, became_active) = if existing.is_active() {
+                existing.last_seen_ms = now_ms;
+                existing.conns.insert(
+                    conn_id,
+                    ActiveConnEntry {
                         conn_id,
                         kind,
                         cancel: cancel.clone(),
-                    });
-                    existing.generation
-                } else if rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
-                    return Err(AcquireError::CooldownActive);
-                } else {
-                    let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    existing.generation = slot_gen;
-                    existing.first_seen_ms = now_ms;
-                    existing.last_seen_ms = now_ms;
-                    existing.evicted_until_ms = 0;
-                    existing.conns.push(ActiveConnEntry {
+                    },
+                );
+                (existing.generation, false)
+            } else if rec.max_ips > 0 && existing.evicted_until_ms > now_ms {
+                return Err(AcquireError::CooldownActive);
+            } else {
+                let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                existing.generation = slot_gen;
+                existing.first_seen_ms = now_ms;
+                existing.last_seen_ms = now_ms;
+                existing.evicted_until_ms = 0;
+                existing.conns.insert(
+                    conn_id,
+                    ActiveConnEntry {
                         conn_id,
                         kind,
                         cancel: cancel.clone(),
-                    });
-                    slot_gen
-                }
+                    },
+                );
+                (slot_gen, true)
             };
+            if became_active {
+                rec.active_ip_count += 1;
+            }
             rec.inc_kind(kind);
             rec.last_active_unix = now_unix;
             return Ok(slot_gen);
@@ -713,17 +814,16 @@ impl ServerClientGuard {
             );
         }
 
-        // Bound total slot vector size to MAX_IP_SLOTS_PER_CLIENT.
+        // Bound total slot table size to MAX_IP_SLOTS_PER_CLIENT.
         if rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT {
-            if let Some(oldest_cd_idx) = rec
+            if let Some(oldest_cd_ip) = rec
                 .ip_slots
                 .iter()
-                .enumerate()
                 .filter(|(_, s)| !s.is_active())
                 .min_by_key(|(_, s)| s.evicted_until_ms)
-                .map(|(i, _)| i)
+                .map(|(ip, _)| ip.clone())
             {
-                rec.ip_slots.remove(oldest_cd_idx);
+                rec.ip_slots.remove(&oldest_cd_ip);
             } else if rec.max_ips == 0 {
                 rec.evict_down_to(
                     MAX_IP_SLOTS_PER_CLIENT - 1,
@@ -739,18 +839,26 @@ impl ServerClientGuard {
         }
 
         let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        rec.ip_slots.push(IpSlot {
-            norm_ip: norm_ip.to_string(),
-            generation: slot_gen,
-            first_seen_ms: now_ms,
-            last_seen_ms: now_ms,
-            evicted_until_ms: 0,
-            conns: vec![ActiveConnEntry {
+        let mut conns = HashMap::with_capacity(1);
+        conns.insert(
+            conn_id,
+            ActiveConnEntry {
                 conn_id,
                 kind,
                 cancel: cancel.clone(),
-            }],
-        });
+            },
+        );
+        rec.ip_slots.insert(
+            norm_ip.to_string(),
+            IpSlot {
+                generation: slot_gen,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+                evicted_until_ms: 0,
+                conns,
+            },
+        );
+        rec.active_ip_count += 1;
         rec.inc_kind(kind);
         rec.last_active_unix = now_unix;
         Ok(slot_gen)
@@ -913,8 +1021,8 @@ impl ServerClientGuard {
         if rec.max_ips > 0
             && rec
                 .ip_slots
-                .iter()
-                .any(|s| s.norm_ip == norm_ip && !s.is_active() && s.evicted_until_ms > now_ms)
+                .get(&norm_ip)
+                .is_some_and(|s| !s.is_active() && s.evicted_until_ms > now_ms)
         {
             return Err(AcquireError::CooldownActive);
         }
@@ -957,72 +1065,73 @@ impl ServerClientGuard {
                 return Err(AcquireError::Blocked);
             }
 
-            for slot in &mut rec.ip_slots {
-                if !slot.is_active() && slot.evicted_until_ms > 0 && slot.evicted_until_ms <= now_ms
-                {
-                    slot.evicted_until_ms = 0;
-                }
-            }
-            rec.ip_slots
-                .retain(|s| s.is_active() || s.evicted_until_ms > now_ms);
+            rec.expire_cooldowns(now_ms);
 
-            // Check cooldown on destination IP before mutating slots.
+            // Check cooldown on destination IP before mutating slots (O(1)).
             if rec.max_ips > 0
                 && rec
                     .ip_slots
-                    .iter()
-                    .any(|s| s.norm_ip == norm_ip && !s.is_active() && s.evicted_until_ms > now_ms)
+                    .get(&norm_ip)
+                    .is_some_and(|s| !s.is_active() && s.evicted_until_ms > now_ms)
             {
                 return Err(AcquireError::CooldownActive);
             }
 
-            // Locate existing lease entry before mutating anything.
-            let old_idx = rec
+            // Locate existing lease entry before mutating anything (O(1)).
+            let old_slot_ref = rec
                 .ip_slots
-                .iter()
-                .position(|s| s.norm_ip == lease.norm_ip && s.generation == lease.slot_gen)
+                .get(&lease.norm_ip)
+                .filter(|s| s.generation == lease.slot_gen)
                 .ok_or(AcquireError::Blocked)?;
-            let conn_pos = rec.ip_slots[old_idx]
-                .conns
-                .iter()
-                .position(|c| c.conn_id == lease.conn_id)
-                .ok_or(AcquireError::Blocked)?;
+            if !old_slot_ref.conns.contains_key(&lease.conn_id) {
+                return Err(AcquireError::Blocked);
+            }
 
             // Pre-check capacity if destination IP requires a new slot and old slot will stay occupied.
-            let dest_exists = rec.ip_slots.iter().any(|s| s.norm_ip == norm_ip);
-            let old_will_remain =
-                rec.ip_slots[old_idx].conns.len() > 1 || rec.ip_slots[old_idx].evicted_until_ms > 0;
+            let dest_exists = rec.ip_slots.contains_key(&norm_ip);
+            let old_will_remain = old_slot_ref.conns.len() > 1 || old_slot_ref.evicted_until_ms > 0;
             if !dest_exists
                 && old_will_remain
                 && rec.max_ips > 0
                 && rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT
-                && rec.ip_slots.iter().all(|s| s.is_active())
+                && rec.active_ip_count == rec.ip_slots.len()
                 && (rec.max_ips as usize) > MAX_IP_SLOTS_PER_CLIENT
             {
                 return Err(AcquireError::CapacityExceeded);
             }
 
             // Detach this connection entry from its old IP slot.
-            let moved_entry = rec.ip_slots[old_idx].conns.swap_remove(conn_pos);
-            if !rec.ip_slots[old_idx].is_active() && rec.ip_slots[old_idx].evicted_until_ms == 0 {
-                rec.ip_slots.remove(old_idx);
+            let (moved_entry, old_became_inactive, remove_old_slot) = {
+                let old_slot = rec.ip_slots.get_mut(&lease.norm_ip).unwrap();
+                let entry = old_slot.conns.remove(&lease.conn_id).unwrap();
+                let became_inactive = !old_slot.is_active();
+                let remove_slot = became_inactive && old_slot.evicted_until_ms == 0;
+                (entry, became_inactive, remove_slot)
+            };
+            if old_became_inactive {
+                rec.active_ip_count = rec.active_ip_count.saturating_sub(1);
+            }
+            if remove_old_slot {
+                rec.ip_slots.remove(&lease.norm_ip);
             }
 
-            if let Some(existing_idx) = rec.ip_slots.iter().position(|s| s.norm_ip == norm_ip) {
-                let existing = &mut rec.ip_slots[existing_idx];
-                let slot_gen = if existing.is_active() {
+            if let Some(existing) = rec.ip_slots.get_mut(&norm_ip) {
+                let (slot_gen, became_active) = if existing.is_active() {
                     existing.last_seen_ms = now_ms;
-                    existing.conns.push(moved_entry);
-                    existing.generation
+                    existing.conns.insert(moved_entry.conn_id, moved_entry);
+                    (existing.generation, false)
                 } else {
                     let g = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     existing.generation = g;
                     existing.first_seen_ms = now_ms;
                     existing.last_seen_ms = now_ms;
                     existing.evicted_until_ms = 0;
-                    existing.conns.push(moved_entry);
-                    g
+                    existing.conns.insert(moved_entry.conn_id, moved_entry);
+                    (g, true)
                 };
+                if became_active {
+                    rec.active_ip_count += 1;
+                }
                 rec.last_active_unix = now_unix;
                 slot_gen
             } else {
@@ -1037,15 +1146,14 @@ impl ServerClientGuard {
                     );
                 }
                 if rec.ip_slots.len() >= MAX_IP_SLOTS_PER_CLIENT {
-                    if let Some(oldest_cd_idx) = rec
+                    if let Some(oldest_cd_ip) = rec
                         .ip_slots
                         .iter()
-                        .enumerate()
                         .filter(|(_, s)| !s.is_active())
                         .min_by_key(|(_, s)| s.evicted_until_ms)
-                        .map(|(i, _)| i)
+                        .map(|(ip, _)| ip.clone())
                     {
-                        rec.ip_slots.remove(oldest_cd_idx);
+                        rec.ip_slots.remove(&oldest_cd_ip);
                     } else if rec.max_ips == 0 {
                         rec.evict_down_to(
                             MAX_IP_SLOTS_PER_CLIENT - 1,
@@ -1062,14 +1170,19 @@ impl ServerClientGuard {
                     }
                 }
                 let slot_gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                rec.ip_slots.push(IpSlot {
-                    norm_ip: norm_ip.clone(),
-                    generation: slot_gen,
-                    first_seen_ms: now_ms,
-                    last_seen_ms: now_ms,
-                    evicted_until_ms: 0,
-                    conns: vec![moved_entry],
-                });
+                let mut conns = HashMap::with_capacity(1);
+                conns.insert(moved_entry.conn_id, moved_entry);
+                rec.ip_slots.insert(
+                    norm_ip.clone(),
+                    IpSlot {
+                        generation: slot_gen,
+                        first_seen_ms: now_ms,
+                        last_seen_ms: now_ms,
+                        evicted_until_ms: 0,
+                        conns,
+                    },
+                );
+                rec.active_ip_count += 1;
                 rec.last_active_unix = now_unix;
                 slot_gen
             }
@@ -1117,10 +1230,9 @@ impl ServerClientGuard {
             rec.up_bytes = rec.up_bytes.saturating_add(up_bytes);
             rec.down_bytes = rec.down_bytes.saturating_add(down_bytes);
             rec.last_active_unix = now_unix;
-            if let Some(slot) = rec
-                .ip_slots
-                .iter_mut()
-                .find(|s| s.norm_ip == norm_ip && s.generation == slot_gen && s.is_active())
+            if let Some(slot) = rec.ip_slots.get_mut(norm_ip)
+                && slot.generation == slot_gen
+                && slot.is_active()
             {
                 slot.last_seen_ms = now_ms;
             }
@@ -1148,12 +1260,12 @@ impl ServerClientGuard {
         }
         let Some(slot) = rec
             .ip_slots
-            .iter_mut()
-            .find(|s| s.norm_ip == norm_ip && s.generation == slot_gen)
+            .get_mut(norm_ip)
+            .filter(|s| s.generation == slot_gen)
         else {
             return Err(AcquireError::Blocked);
         };
-        if !slot.conns.iter().any(|c| c.conn_id == conn_id) {
+        if !slot.conns.contains_key(&conn_id) {
             return Err(AcquireError::Blocked);
         }
         slot.last_seen_ms = now_ms;
@@ -1166,10 +1278,9 @@ impl ServerClientGuard {
         let now_unix = (self.wall_unix_clock)();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = st.clients.get_mut(client_id)
-            && let Some(slot) = rec
-                .ip_slots
-                .iter_mut()
-                .find(|s| s.norm_ip == norm_ip && s.generation == slot_gen && s.is_active())
+            && let Some(slot) = rec.ip_slots.get_mut(norm_ip)
+            && slot.generation == slot_gen
+            && slot.is_active()
         {
             slot.last_seen_ms = now_ms;
             rec.last_active_unix = now_unix;
@@ -1181,26 +1292,29 @@ impl ServerClientGuard {
         let Some(rec) = st.clients.get_mut(client_id) else {
             return;
         };
-        if let Some(slot_idx) = rec
-            .ip_slots
-            .iter()
-            .position(|s| s.norm_ip == norm_ip && s.generation == slot_gen)
+        let (removed_kind, became_inactive, remove_slot) = if let Some(slot) =
+            rec.ip_slots.get_mut(norm_ip)
+            && slot.generation == slot_gen
         {
-            let (removed_kind, remove_slot) = {
-                let slot = &mut rec.ip_slots[slot_idx];
-                let removed = slot
-                    .conns
-                    .iter()
-                    .position(|c| c.conn_id == conn_id)
-                    .map(|pos| slot.conns.swap_remove(pos).kind);
-                (removed, !slot.is_active() && slot.evicted_until_ms == 0)
-            };
-            if let Some(kind) = removed_kind {
-                rec.dec_kind(kind);
-            }
-            if remove_slot {
-                rec.ip_slots.remove(slot_idx);
-            }
+            let was_active = slot.is_active();
+            let removed = slot.conns.remove(&conn_id).map(|e| e.kind);
+            let now_inactive = was_active && !slot.is_active();
+            (
+                removed,
+                now_inactive,
+                !slot.is_active() && slot.evicted_until_ms == 0,
+            )
+        } else {
+            (None, false, false)
+        };
+        if let Some(kind) = removed_kind {
+            rec.dec_kind(kind);
+        }
+        if became_inactive {
+            rec.active_ip_count = rec.active_ip_count.saturating_sub(1);
+        }
+        if remove_slot {
+            rec.ip_slots.remove(norm_ip);
         }
         if !rec.in_config && rec.active_conns() == 0 {
             st.clients.remove(client_id);
@@ -1218,8 +1332,8 @@ impl ServerClientGuard {
                 let mut active_ips: Vec<String> = rec
                     .ip_slots
                     .iter()
-                    .filter(|s| s.is_active())
-                    .map(|s| s.norm_ip.clone())
+                    .filter(|(_, s)| s.is_active())
+                    .map(|(ip, _)| ip.clone())
                     .collect();
                 active_ips.sort();
                 ClientStatsSnapshot {
@@ -1474,5 +1588,67 @@ mod tests {
         );
         drop(lease_a);
         drop(lease_c);
+    }
+
+    #[test]
+    fn guard_hashmap_evict_down_to_cap_and_cooldown_expiry() {
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let clk_ref = Arc::clone(&clock);
+        let guard = ServerClientGuard::with_clock(
+            Duration::from_secs(30),
+            Arc::new(move || clk_ref.load(Ordering::Relaxed)),
+        );
+        guard.sync_clients(&[ClientSpec {
+            id: "mass".to_string(),
+            max_ips: 64,
+        }]);
+
+        // Acquire 64 distinct IPs at monotonically increasing timestamps.
+        let mut leases = Vec::new();
+        for i in 0..64u8 {
+            clock.fetch_add(10, Ordering::Relaxed);
+            let ip = format!("198.51.100.{}", i + 1);
+            leases.push(guard.acquire("mass", &ip, ConnKind::Direct).expect("admit"));
+        }
+        assert_eq!(guard.snapshot_stats()[0].active_ips.len(), 64);
+
+        // Shrink max_ips from 64 down to 8: oldest 56 IPs (1..=56) must be evicted in one O(N) pass,
+        // newest 8 IPs (57..=64) must remain active.
+        guard.sync_clients(&[ClientSpec {
+            id: "mass".to_string(),
+            max_ips: 8,
+        }]);
+        for (idx, l) in leases.iter().enumerate() {
+            if idx < 56 {
+                assert!(
+                    l.cancel_token().is_cancelled(),
+                    "oldest IP index {idx} must be cancelled"
+                );
+            } else {
+                assert!(
+                    !l.cancel_token().is_cancelled(),
+                    "newest IP index {idx} must stay active"
+                );
+            }
+        }
+        assert_eq!(guard.snapshot_stats()[0].active_ips.len(), 8);
+
+        // Evicted IP 1 must be under cooldown before 30s and admissible once cooldown elapses.
+        assert_eq!(
+            guard
+                .acquire("mass", "198.51.100.1", ConnKind::Direct)
+                .unwrap_err(),
+            AcquireError::CooldownActive
+        );
+        clock.fetch_add(31_000, Ordering::Relaxed);
+        let reclaimed = guard
+            .acquire("mass", "198.51.100.1", ConnKind::Direct)
+            .expect("admissible after cooldown");
+        assert_eq!(guard.snapshot_stats()[0].active_ips.len(), 8);
+        assert!(leases[56].cancel_token().is_cancelled());
+        drop(reclaimed);
+        drop(leases);
+        assert_eq!(guard.snapshot_stats()[0].active_conns, 0);
+        assert!(guard.snapshot_stats()[0].active_ips.is_empty());
     }
 }

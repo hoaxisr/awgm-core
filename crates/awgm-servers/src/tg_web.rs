@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use hmac::{Hmac, Mac};
+use lru::LruCache;
 use portable_atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -3070,6 +3072,9 @@ fn restore_receive_window(session: &Session, stream_id: u32, n: u32) {
 struct ManagerState {
     profiles: Arc<Vec<CompiledProfile>>,
     bootstraps: HashMap<[u8; 32], BootstrapEntry>,
+    /// Lower bound on `expires_at` across `bootstraps` so `serve_bridge` skips O(N) `retain`
+    /// scans under global write lock when no bootstrap token has expired yet.
+    min_bootstrap_expiry: Option<Instant>,
     sessions: HashMap<[u8; 32], Arc<Session>>,
     closed_tokens: HashMap<[u8; 32], Instant>,
 }
@@ -3364,6 +3369,7 @@ impl TgWebProxyServer {
             state: RwLock::new(ManagerState {
                 profiles: Arc::new(compiled),
                 bootstraps: HashMap::new(),
+                min_bootstrap_expiry: None,
                 sessions: HashMap::new(),
                 closed_tokens: HashMap::new(),
             }),
@@ -3381,6 +3387,7 @@ impl TgWebProxyServer {
         let sessions: Vec<Arc<Session>> = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.bootstraps.clear();
+            st.min_bootstrap_expiry = None;
             st.sessions.drain().map(|(_, s)| s).collect()
         };
         for s in sessions {
@@ -3417,6 +3424,7 @@ impl TgWebProxyServer {
                     .iter()
                     .any(|p| p.matches_config(&b.profile))
             });
+            st.min_bootstrap_expiry = st.bootstraps.values().map(|b| b.expires_at).min();
             let mut revoked = Vec::new();
             st.sessions.retain(|_, s| {
                 let keep = current_profiles
@@ -3598,7 +3606,10 @@ impl TgWebProxyServer {
         let now = Instant::now();
         let to_close: Vec<Arc<Session>> = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.bootstraps.retain(|_, b| b.expires_at > now);
+            if st.min_bootstrap_expiry.is_some_and(|m| now >= m) {
+                st.bootstraps.retain(|_, b| b.expires_at > now);
+                st.min_bootstrap_expiry = st.bootstraps.values().map(|b| b.expires_at).min();
+            }
             st.closed_tokens.retain(|_, exp| *exp > now);
             let mut expired = Vec::new();
             let grace = self.timeouts.reconnect_grace;
@@ -4146,7 +4157,10 @@ impl TgWebProxyServer {
         let now = Instant::now();
         let insert_res = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.bootstraps.retain(|_, b| b.expires_at > now);
+            if st.min_bootstrap_expiry.is_some_and(|m| now >= m) {
+                st.bootstraps.retain(|_, b| b.expires_at > now);
+                st.min_bootstrap_expiry = st.bootstraps.values().map(|b| b.expires_at).min();
+            }
             if !st.profiles.iter().any(|p| p.matches_config(&profile)) {
                 BridgeInsert::Revoked
             } else if st.bootstraps.len() >= self.limits.max_bootstraps_global {
@@ -4155,16 +4169,21 @@ impl TgWebProxyServer {
                     .fetch_add(1, Ordering::Relaxed);
                 BridgeInsert::LimitHit
             } else {
+                let expires_at = now + self.timeouts.bootstrap_lifetime;
                 st.bootstraps.insert(
                     boot_hash,
                     BootstrapEntry {
                         profile: profile.clone(),
-                        expires_at: now + self.timeouts.bootstrap_lifetime,
+                        expires_at,
                         used: false,
                         body_digest: [0u8; 32],
                         session_token: None,
                         session_hash: None,
                     },
+                );
+                st.min_bootstrap_expiry = Some(
+                    st.min_bootstrap_expiry
+                        .map_or(expires_at, |cur| cur.min(expires_at)),
                 );
                 BridgeInsert::Ok
             }
@@ -5238,20 +5257,26 @@ struct MuxEndpointCompiled {
     capabilities: HashSet<String>,
 }
 
+#[cfg(target_pointer_width = "32")]
+const TG_WEB_MUX_CACHE_CAP: usize = 2048;
+#[cfg(not(target_pointer_width = "32"))]
+const TG_WEB_MUX_CACHE_CAP: usize = 16_384;
+
 pub struct TgWebMuxRouter {
     endpoints: RwLock<Vec<MuxEndpointCompiled>>,
-    session_cache: Mutex<HashMap<String, (String, Instant)>>,
-    ip_affinity: Mutex<HashMap<String, (String, Instant)>>,
+    session_cache: Mutex<LruCache<String, (String, Instant)>>,
+    ip_affinity: Mutex<LruCache<String, (String, Instant)>>,
     self_hop_label: String,
 }
 
 impl TgWebMuxRouter {
     pub fn new(endpoints: &[TgWebMuxEndpoint], self_hop_label: String) -> Result<Arc<Self>> {
         let compiled = compile_mux_endpoints(endpoints)?;
+        let cap = NonZeroUsize::new(TG_WEB_MUX_CACHE_CAP).expect("non-zero mux cache cap");
         Ok(Arc::new(Self {
             endpoints: RwLock::new(compiled),
-            session_cache: Mutex::new(HashMap::new()),
-            ip_affinity: Mutex::new(HashMap::new()),
+            session_cache: Mutex::new(LruCache::new(cap)),
+            ip_affinity: Mutex::new(LruCache::new(cap)),
             self_hop_label,
         }))
     }
@@ -5269,10 +5294,7 @@ impl TgWebMuxRouter {
         }
         let mut cache = self.session_cache.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        bounded_cache_insert(
-            &mut cache,
-            16_384,
-            now,
+        cache.put(
             token.to_string(),
             (
                 endpoint_id.to_string(),
@@ -5331,10 +5353,7 @@ impl TgWebMuxRouter {
                 && let Some(ep) = eps.iter().find(|e| e.capabilities.contains(v))
             {
                 let mut aff = self.ip_affinity.lock().unwrap_or_else(|e| e.into_inner());
-                bounded_cache_insert(
-                    &mut aff,
-                    16_384,
-                    now,
+                aff.put(
                     client_ip.to_string(),
                     (ep.id.clone(), now + Duration::from_secs(30 * 60)),
                 );
@@ -5379,29 +5398,38 @@ impl TgWebMuxRouter {
             }
         }
         if let Some(tok) = sess_tok {
-            let cache = self.session_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ep_id, exp)) = cache.get(tok)
-                && *exp > now
-                && let Some(ep) = eps.iter().find(|e| e.id == *ep_id)
-            {
-                return Some((ep.id.clone(), ep.hostname.clone(), ep.upstream));
+            let mut cache = self.session_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ep_id, exp)) = cache.get(tok) {
+                if *exp > now {
+                    if let Some(ep) = eps.iter().find(|e| e.id == *ep_id) {
+                        return Some((ep.id.clone(), ep.hostname.clone(), ep.upstream));
+                    }
+                } else {
+                    cache.pop(tok);
+                }
             }
         }
 
         // 3. CDN request + `<base_prefix>api/v1/` or `<base_prefix>bridge/v1/` (or root `/api/v1/`,
         //    `/bridge/v1/`) -> client IP affinity cache
         if is_cdn_req {
-            let aff = self.ip_affinity.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ep_id, exp)) = aff.get(client_ip)
-                && *exp > now
-                && let Some(ep) = eps.iter().find(|e| e.id == *ep_id)
-            {
-                let matches_ep_api = path.strip_prefix(&ep.base_prefix).is_some_and(|rest| {
-                    rest.starts_with("api/v1/") || rest.starts_with("bridge/v1/")
-                });
-                if matches_ep_api || path.starts_with("/api/v1/") || path.starts_with("/bridge/v1/")
-                {
-                    return Some((ep.id.clone(), ep.hostname.clone(), ep.upstream));
+            let mut aff = self.ip_affinity.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ep_id, exp)) = aff.get(client_ip) {
+                if *exp > now {
+                    if let Some(ep) = eps.iter().find(|e| e.id == *ep_id) {
+                        let matches_ep_api =
+                            path.strip_prefix(&ep.base_prefix).is_some_and(|rest| {
+                                rest.starts_with("api/v1/") || rest.starts_with("bridge/v1/")
+                            });
+                        if matches_ep_api
+                            || path.starts_with("/api/v1/")
+                            || path.starts_with("/bridge/v1/")
+                        {
+                            return Some((ep.id.clone(), ep.hostname.clone(), ep.upstream));
+                        }
+                    }
+                } else {
+                    aff.pop(client_ip);
                 }
             }
         }
@@ -5706,27 +5734,6 @@ async fn read_req_body<R: AsyncBufRead + Unpin>(
     }
 }
 
-fn bounded_cache_insert(
-    map: &mut HashMap<String, (String, Instant)>,
-    cap: usize,
-    now: Instant,
-    key: String,
-    val: (String, Instant),
-) {
-    if !map.contains_key(&key) && map.len() >= cap {
-        map.retain(|_, (_, exp)| *exp > now);
-        if map.len() >= cap
-            && let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, (_, exp))| *exp)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
-    }
-    map.insert(key, val);
-}
-
 fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6
@@ -5837,6 +5844,7 @@ enum WsFrame {
 struct WsStreamReader {
     rd: tokio::net::tcp::OwnedReadHalf,
     buf: Vec<u8>,
+    buf_pos: usize,
     max_bytes: usize,
     budget: Arc<InflightByteBudget>,
     session_budget: Arc<InflightByteBudget>,
@@ -5860,6 +5868,7 @@ impl WsStreamReader {
         Self {
             rd,
             buf: initial,
+            buf_pos: 0,
             max_bytes,
             budget,
             session_budget,
@@ -5895,8 +5904,9 @@ impl WsStreamReader {
         // header claiming `max_bytes` followed by stall/EOF cannot preallocate `max_bytes`,
         // reserving budget via backpressure wait BEFORE draining bytes from `self.rd`.
         let mut out = Vec::with_capacity(n.min(4096));
-        if !self.buf.is_empty() {
-            let take = self.buf.len().min(n);
+        let avail = self.buf.len().saturating_sub(self.buf_pos);
+        if avail > 0 {
+            let take = avail.min(n);
             if let Some(g) = guard.as_deref_mut()
                 && !g.reserve_wait(take, wait_deadline, stop).await
             {
@@ -5905,10 +5915,14 @@ impl WsStreamReader {
                     "uplink byte budget wait timed out",
                 ));
             }
-            out.extend_from_slice(&self.buf[..take]);
-            self.buf.drain(..take);
-            if self.buf.is_empty() && self.buf.capacity() > 16_384 {
-                self.buf = Vec::new();
+            out.extend_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            if self.buf_pos >= self.buf.len() {
+                self.buf.clear();
+                self.buf_pos = 0;
+                if self.buf.capacity() > 16_384 {
+                    self.buf = Vec::new();
+                }
             }
         }
         if out.len() < n {
@@ -8332,5 +8346,69 @@ mod tests {
         for s in sessions {
             s.close();
         }
+    }
+
+    #[test]
+    fn tg_web_mux_router_lru_saturation_churn() {
+        let ep1 = TgWebMuxEndpoint {
+            id: "ep1".to_string(),
+            hostname: "cdn1.example.com".to_string(),
+            base_path: "tg".to_string(),
+            is_cdn: true,
+            upstream: "127.0.0.1:4441".parse().unwrap(),
+            secrets: vec![vec![0x11u8; 16]],
+        };
+        let ep2 = TgWebMuxEndpoint {
+            id: "ep2".to_string(),
+            hostname: "cdn2.example.com".to_string(),
+            base_path: "tg".to_string(),
+            is_cdn: true,
+            upstream: "127.0.0.1:4442".parse().unwrap(),
+            secrets: vec![vec![0x22u8; 16]],
+        };
+        let router = TgWebMuxRouter::new(&[ep1, ep2], "self-hop".to_string()).unwrap();
+
+        // Fill cache to capacity with ep2 tokens, keep tok_hot warm via match_endpoint,
+        // then churn beyond capacity with ep1 tokens.
+        router.record_session_token("tok_cold", "ep2");
+        router.record_session_token("tok_hot", "ep2");
+        for i in 0..TG_WEB_MUX_CACHE_CAP {
+            router.record_session_token(&format!("fill_{i}"), "ep1");
+            if i == TG_WEB_MUX_CACHE_CAP / 2 {
+                let hit = router.match_endpoint(&MuxMatchRequest {
+                    path: "/tg/api/v1/up",
+                    raw_query: "s=tok_hot",
+                    host_header: "cdn1.example.com",
+                    x_forwarded_host: None,
+                    auth_header: None,
+                    ws_proto_header: None,
+                    is_cdn_req: true,
+                    client_ip: "198.51.100.1",
+                });
+                assert_eq!(hit.as_ref().map(|h| h.0.as_str()), Some("ep2"));
+            }
+        }
+        assert_eq!(
+            router.session_cache.lock().unwrap().len(),
+            TG_WEB_MUX_CACHE_CAP
+        );
+        assert!(
+            router
+                .session_cache
+                .lock()
+                .unwrap()
+                .peek("tok_cold")
+                .is_none(),
+            "oldest untouched token must be evicted at LRU cap"
+        );
+        assert!(
+            router
+                .session_cache
+                .lock()
+                .unwrap()
+                .peek("tok_hot")
+                .is_some(),
+            "recently accessed token must stay resident in O(1) LRU"
+        );
     }
 }

@@ -85,6 +85,8 @@ struct TuicUdpSlot {
 struct TuicUdpDemux {
     closed: bool,
     sessions: HashMap<u16, TuicUdpSlot>,
+    last_prune: Option<Instant>,
+    empty_prune_streak: u8,
 }
 
 type TuicDemuxMap = Arc<RwLock<TuicUdpDemux>>;
@@ -349,6 +351,8 @@ impl TuicOutbound {
         let udp_demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            last_prune: None,
+            empty_prune_streak: 0,
         }));
         let mut demux_tasks = vec![spawn_tuic_datagram_demux(
             conn.clone(),
@@ -368,6 +372,7 @@ impl TuicOutbound {
 
 struct TuicRasmEntry {
     created: Instant,
+    seq: u64,
     total: u8,
     received: u8,
     total_len: usize,
@@ -375,11 +380,14 @@ struct TuicRasmEntry {
     parts: Vec<Option<Vec<u8>>>,
 }
 
-fn dispatch_tuic_packet(
-    raw: Bytes,
-    rasm: &mut HashMap<(u16, u16), TuicRasmEntry>,
-    demux: &TuicDemuxMap,
-) {
+#[derive(Default)]
+struct TuicRasmTable {
+    entries: HashMap<(u16, u16), TuicRasmEntry>,
+    order: std::collections::VecDeque<((u16, u16), Instant, u64)>,
+    next_seq: u64,
+}
+
+fn dispatch_tuic_packet(raw: Bytes, rasm: &mut TuicRasmTable, demux: &TuicDemuxMap) {
     if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != TUIC_CMD_PACKET {
         return;
     }
@@ -402,67 +410,84 @@ fn dispatch_tuic_packet(
     }
 
     // L3: Reject invalid frag_total == 0 or frag_id >= frag_total
-    let complete: Option<(Bytes, TargetAddr)> = if frag_total == 0
-        || frag_id >= frag_total
-        || frag_total > 64
-    {
-        None
-    } else if frag_total == 1 {
-        addr_opt.map(|a| (raw.slice(pstart..pend), a))
-    } else {
-        let payload = &raw[pstart..pend];
-        let now = Instant::now();
-        let replace_stale = rasm.get(&(assoc, pkt_id)).is_some_and(|e| {
-            now.saturating_duration_since(e.created) >= Duration::from_secs(5)
-                || e.total != frag_total
-        });
-        if replace_stale {
-            rasm.remove(&(assoc, pkt_id));
-        }
-        if !rasm.contains_key(&(assoc, pkt_id)) && rasm.len() >= MAX_TUIC_RASM_ENTRIES {
-            rasm.retain(|_, e| now.saturating_duration_since(e.created) < Duration::from_secs(5));
-            if rasm.len() >= MAX_TUIC_RASM_ENTRIES
-                && let Some(oldest_key) =
-                    rasm.iter().min_by_key(|(_, e)| e.created).map(|(k, _)| *k)
-            {
-                rasm.remove(&oldest_key);
-            }
-        }
-        let entry = rasm
-            .entry((assoc, pkt_id))
-            .or_insert_with(|| TuicRasmEntry {
-                created: now,
-                total: frag_total,
-                received: 0,
-                total_len: 0,
-                addr: None,
-                parts: vec![None; frag_total as usize],
-            });
-        if entry.addr.is_none() && addr_opt.is_some() {
-            entry.addr = addr_opt;
-        }
-        if entry.total == frag_total
-            && (frag_id as usize) < entry.parts.len()
-            && entry.parts[frag_id as usize].is_none()
-            && entry.total_len.saturating_add(payload.len()) <= MAX_TUIC_UDP_LEN
-        {
-            entry.total_len += payload.len();
-            entry.parts[frag_id as usize] = Some(payload.to_vec());
-            entry.received += 1;
-        }
-        if entry.received == entry.total {
-            let done = rasm.remove(&(assoc, pkt_id)).unwrap();
-            done.addr.map(|a| {
-                let mut assembled = Vec::with_capacity(done.total_len);
-                for p in done.parts.into_iter().flatten() {
-                    assembled.extend_from_slice(&p);
-                }
-                (Bytes::from(assembled), a)
-            })
-        } else {
+    let complete: Option<(Bytes, TargetAddr)> =
+        if frag_total == 0 || frag_id >= frag_total || frag_total > 64 {
             None
-        }
-    };
+        } else if frag_total == 1 {
+            addr_opt.map(|a| (raw.slice(pstart..pend), a))
+        } else {
+            let payload = &raw[pstart..pend];
+            let now = Instant::now();
+            let replace_stale = rasm.entries.get(&(assoc, pkt_id)).is_some_and(|e| {
+                now.saturating_duration_since(e.created) >= Duration::from_secs(5)
+                    || e.total != frag_total
+            });
+            if replace_stale {
+                rasm.entries.remove(&(assoc, pkt_id));
+            }
+            if !rasm.entries.contains_key(&(assoc, pkt_id)) {
+                while let Some(&(front_key, created, seq)) = rasm.order.front() {
+                    let live = rasm.entries.get(&front_key).is_some_and(|e| e.seq == seq);
+                    if !live {
+                        rasm.order.pop_front();
+                        continue;
+                    }
+                    if now.saturating_duration_since(created) >= Duration::from_secs(5)
+                        || rasm.entries.len() >= MAX_TUIC_RASM_ENTRIES
+                    {
+                        rasm.order.pop_front();
+                        rasm.entries.remove(&front_key);
+                    } else {
+                        break;
+                    }
+                }
+                if rasm.order.len() > MAX_TUIC_RASM_ENTRIES * 4 {
+                    let entries = &rasm.entries;
+                    rasm.order
+                        .retain(|(k, _, seq)| entries.get(k).is_some_and(|e| e.seq == *seq));
+                }
+            }
+            let next_seq = &mut rasm.next_seq;
+            let order = &mut rasm.order;
+            let entry = rasm.entries.entry((assoc, pkt_id)).or_insert_with(|| {
+                *next_seq = next_seq.wrapping_add(1);
+                let seq = *next_seq;
+                order.push_back(((assoc, pkt_id), now, seq));
+                TuicRasmEntry {
+                    created: now,
+                    seq,
+                    total: frag_total,
+                    received: 0,
+                    total_len: 0,
+                    addr: None,
+                    parts: vec![None; frag_total as usize],
+                }
+            });
+            if entry.addr.is_none() && addr_opt.is_some() {
+                entry.addr = addr_opt;
+            }
+            if entry.total == frag_total
+                && (frag_id as usize) < entry.parts.len()
+                && entry.parts[frag_id as usize].is_none()
+                && entry.total_len.saturating_add(payload.len()) <= MAX_TUIC_UDP_LEN
+            {
+                entry.total_len += payload.len();
+                entry.parts[frag_id as usize] = Some(payload.to_vec());
+                entry.received += 1;
+            }
+            if entry.received == entry.total {
+                let done = rasm.entries.remove(&(assoc, pkt_id)).unwrap();
+                done.addr.map(|a| {
+                    let mut assembled = Vec::with_capacity(done.total_len);
+                    for p in done.parts.into_iter().flatten() {
+                        assembled.extend_from_slice(&p);
+                    }
+                    (Bytes::from(assembled), a)
+                })
+            } else {
+                None
+            }
+        };
 
     if let Some(pkt) = complete {
         let slot_opt = demux
@@ -490,7 +515,7 @@ fn close_tuic_demux(demux: &TuicDemuxMap) {
 
 fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut rasm = HashMap::new();
+        let mut rasm = TuicRasmTable::default();
         while let Ok(dg) = conn.read_datagram().await {
             dispatch_tuic_packet(dg, &mut rasm, &demux);
         }
@@ -502,7 +527,7 @@ fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::ta
 
 fn spawn_tuic_uni_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let rasm = Arc::new(Mutex::new(HashMap::new()));
+        let rasm = Arc::new(Mutex::new(TuicRasmTable::default()));
         let mut children: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         while let Ok(mut recv) = conn.accept_uni().await {
             while children.try_join_next().is_some() {}
@@ -645,11 +670,28 @@ impl Outbound for TuicOutbound {
                         RegOutcome::SessionClosed
                     } else {
                         if guard.sessions.len() >= MAX_TUIC_UDP_ASSOCS {
-                            guard.sessions.retain(|_, s| !s.tx.is_closed());
+                            let now = Instant::now();
+                            if guard.empty_prune_streak < 4
+                                || guard.last_prune.is_none_or(|prev| {
+                                    now.saturating_duration_since(prev)
+                                        >= Duration::from_millis(500)
+                                })
+                            {
+                                let before = guard.sessions.len();
+                                guard.sessions.retain(|_, s| !s.tx.is_closed());
+                                guard.last_prune = Some(now);
+                                if guard.sessions.len() < before {
+                                    guard.empty_prune_streak = 0;
+                                } else {
+                                    guard.empty_prune_streak =
+                                        guard.empty_prune_streak.saturating_add(1);
+                                }
+                            }
                         }
                         if guard.sessions.len() >= MAX_TUIC_UDP_ASSOCS {
                             RegOutcome::LimitReached
                         } else {
+                            guard.empty_prune_streak = 0;
                             let mut chosen = None;
                             for _ in 0..=u16::MAX {
                                 let cand = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
@@ -1043,6 +1085,8 @@ mod tests {
         let demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            last_prune: None,
+            empty_prune_streak: 0,
         }));
         let (tx, mut rx) = mpsc::channel(4);
         let q = Arc::new(AtomicUsize::new(0));

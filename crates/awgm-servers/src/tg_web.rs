@@ -3211,11 +3211,13 @@ impl TgWebProxyServer {
         let limit_hit = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.bootstraps.retain(|_, b| b.expires_at > now);
-            if st.bootstraps.len() >= self.limits.max_bootstraps_global {
+            if !st.profiles.iter().any(|p| p.matches_config(&profile)) {
+                None
+            } else if st.bootstraps.len() >= self.limits.max_bootstraps_global {
                 self.metrics
                     .limit_hits_total
                     .fetch_add(1, Ordering::Relaxed);
-                true
+                Some(true)
             } else {
                 st.bootstraps.insert(
                     boot_hash,
@@ -3228,8 +3230,12 @@ impl TgWebProxyServer {
                         session_hash: None,
                     },
                 );
-                false
+                Some(false)
             }
+        };
+        let Some(limit_hit) = limit_hit else {
+            let _ = write_internal_404(&mut s, shutdown).await;
+            return Ok(());
         };
         if limit_hit {
             let _ = write_http_response(
@@ -6590,6 +6596,35 @@ mod scan_cost {
             payload: payload.to_vec(),
         }
         .encode()
+    }
+
+    #[tokio::test]
+    async fn a_profile_revoked_after_matching_gets_no_bootstrap() {
+        let srv = server(2);
+        let profile = srv.state.read().unwrap().profiles[0].clone();
+        let keep = TgWebProfile {
+            name: "p1".to_string(),
+            user_id: Some("u1".to_string()),
+            secret: decode_profile_secret("dd01112233445566778899aabbccddeeff").unwrap(),
+            carrier_mode: CarrierMode::Https,
+            backend: TgWebBackend::Tcp("127.0.0.1:1".parse().unwrap()),
+            carrier_batch_bytes: MAX_CARRIER_BATCH_BYTES,
+        };
+        srv.update_profiles(&[keep]).unwrap();
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (conn, _) = lis.accept().await.unwrap();
+        srv.serve_bridge_page(conn, profile, "198.51.100.1", &CancellationToken::new())
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        client.read_to_end(&mut head).await.unwrap();
+        assert!(srv.state.read().unwrap().bootstraps.is_empty());
+        assert!(
+            head.starts_with(b"HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
     }
 
     #[tokio::test]

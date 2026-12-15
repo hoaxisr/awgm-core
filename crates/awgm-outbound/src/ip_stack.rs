@@ -672,12 +672,11 @@ async fn run_ip_stack_loop(
                         };
                         match sender.try_reserve() {
                             Ok(permit) => {
-                                let mut tmp = vec![0u8; 16_384];
-                                match sock.recv_slice(&mut tmp) {
-                                    Ok(n) if n > 0 => {
-                                        tmp.truncate(n);
-                                        permit.send(tmp);
-                                    }
+                                match sock.recv(|d| {
+                                    let n = d.len().min(16_384);
+                                    (n, d[..n].to_vec())
+                                }) {
+                                    Ok(chunk) if !chunk.is_empty() => permit.send(chunk),
                                     _ => break,
                                 }
                             }
@@ -1570,6 +1569,78 @@ mod tests {
         let (n, from6) = udp.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"world-v6");
         assert_eq!(from6, target_v6);
+    }
+
+    #[tokio::test]
+    async fn small_download_segments_are_queued_without_spare_capacity() {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(64);
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 20, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+        )
+        .unwrap();
+        let srv_task = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0x1234_5678;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 20, 0, 1), 32));
+            });
+            let mut sockets = SocketSet::new(vec![]);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 65_536]),
+                tcp::SocketBuffer::new(vec![0u8; 65_536]),
+            );
+            sock.listen(8080).unwrap();
+            let h = sockets.add(sock);
+            let mut sent = 0;
+            for _ in 0..2000 {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                if sent < 40 && s.may_send() && s.send_queue() == 0 {
+                    s.send_slice(&[7u8; 100]).unwrap();
+                    sent += 1;
+                }
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                if sent == 40 && sockets.get::<tcp::Socket>(h).send_queue() == 0 {
+                    break;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => { dev.rx_queue.push_back(pkt); }
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+            }
+            sent
+        });
+        let mut stream = stack
+            .dial_tcp_ip(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)), 8080),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(srv_task.await.unwrap(), 40);
+        let mut total = 0;
+        while total < 4000 {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), stream.rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(chunk.capacity(), chunk.len());
+            total += chunk.len();
+        }
+        assert_eq!(total, 4000);
     }
 
     #[tokio::test]

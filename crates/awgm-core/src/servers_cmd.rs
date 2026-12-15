@@ -2153,7 +2153,7 @@ fn run_iptables_capture(
         if let Some(out) = child.stdout.take() {
             match std::thread::Builder::new()
                 .name("firc-dnat-io".into())
-                .stack_size(64 * 1024)
+                .stack_size(128 * 1024)
                 .spawn(move || {
                     let mut reader = std::io::BufReader::new(out);
                     let mut kept = String::new();
@@ -3619,9 +3619,7 @@ pub fn cmd_servers_sync(args: &[String], version: &str) -> Result<()> {
     }
 
     crate::init_logger(&validated.log_level, false);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let rt = crate::build_tokio_runtime(crate::RuntimeRole::Servers)?;
     let res = rt.block_on(run_servers_daemon(
         config_path,
         env_token,

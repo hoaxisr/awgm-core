@@ -423,7 +423,7 @@ pub(crate) async fn read_first_server_reply(
 ) -> std::result::Result<Vec<u8>, FailureKind> {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::with_capacity(512);
-    let mut tmp = [0u8; 2048];
+    let mut tmp = vec![0u8; 2048];
 
     loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -963,7 +963,7 @@ async fn read_initial_client_flight(
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::with_capacity(max_buf.min(2048));
-    let mut tmp = [0u8; 2048];
+    let mut tmp = vec![0u8; 2048];
 
     loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -1403,6 +1403,12 @@ impl DesyncUdpSession {
 
     pub fn selected_profile_id(&self) -> Option<&str> {
         self.selected_profile_id.as_deref()
+    }
+
+    /// Returns the already-decided route once the initial QUIC/UDP dispatch has completed,
+    /// enabling zero-allocation steady-state forwarding without cloning each UDP datagram.
+    pub fn steady_state_via(&self) -> Option<FlowVia> {
+        self.dispatched.then_some(self.selected_via)
     }
 
     /// Feeds one client UDP datagram into the session state machine.

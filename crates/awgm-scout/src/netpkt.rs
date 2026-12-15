@@ -231,8 +231,8 @@ pub fn parse_ipv4_packet(pkt: &[u8]) -> Option<PktInfo<'_>> {
 /// (allocated lazily ONLY when a candidate enters `CS_PROBE`, saving RAM on handshake/ping slots).
 pub struct TcpReassembler {
     base_seq: u32,
-    buf: [u8; RBUF_SIZE],
-    mark: [u8; RBUF_SIZE / 8],
+    buf: Box<[u8]>,
+    mark: Box<[u8]>,
     contig: usize,
     fin_seen: bool,
     fin_off: usize,
@@ -242,8 +242,8 @@ impl TcpReassembler {
     pub fn new(base_seq: u32) -> Self {
         Self {
             base_seq,
-            buf: [0u8; RBUF_SIZE],
-            mark: [0u8; RBUF_SIZE / 8],
+            buf: vec![0u8; RBUF_SIZE].into_boxed_slice(),
+            mark: vec![0u8; RBUF_SIZE / 8].into_boxed_slice(),
             contig: 0,
             fin_seen: false,
             fin_off: 0,

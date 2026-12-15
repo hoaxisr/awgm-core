@@ -203,11 +203,7 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
         }
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    let rt = match crate::build_tokio_runtime(crate::RuntimeRole::Scout) {
         Ok(rt) => rt,
         Err(e) => {
             let writer = ScoutEventWriter::stdout();
@@ -236,7 +232,10 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
             StdinReadOutcome::TooLarge => {
                 sig_task.abort();
                 if writer
-                    .emit_error("failed to read config from stdin (exceeds 8 MiB limit)")
+                    .emit_error(&format!(
+                        "failed to read config from stdin (exceeds {} MiB limit)",
+                        MAX_STDIN_BYTES / (1024 * 1024)
+                    ))
                     .is_err()
                 {
                     return ScoutExitCode::StdoutErr;

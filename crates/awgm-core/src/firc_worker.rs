@@ -1358,7 +1358,7 @@ fn handle_desync_stats_cmd(pool: &FircPoolOutbound, path: &str, clear: bool) -> 
 
 const MAX_CTL_LINE_BYTES: usize = 64 * 1024;
 #[cfg(target_pointer_width = "32")]
-const MAX_FIRC_TCP_CONNS: usize = 512;
+const MAX_FIRC_TCP_CONNS: usize = 256;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_FIRC_TCP_CONNS: usize = 1024;
 
@@ -1419,71 +1419,92 @@ fn read_line_bounded<R: BufRead>(
     Ok(n)
 }
 
-fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::Receiver<CtlCmd> {
-    let (tx, rx) = mpsc::channel::<CtlCmd>(64);
-    std::thread::spawn(move || {
-        // Wait until initial startup links have been read from stdin before entering command loop.
-        if initial_done_rx.recv().is_err() {
-            return;
-        }
-        let stdin = std::io::stdin();
-        let mut reader = stdin.lock();
-        let mut line = String::new();
-        loop {
-            match read_line_bounded(&mut reader, &mut line, MAX_CTL_LINE_BYTES) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.blocking_send(CtlCmd::Eof);
-                    break;
+fn run_stdin_reader_loop(initial_done_rx: std::sync::mpsc::Receiver<()>, tx: mpsc::Sender<CtlCmd>) {
+    // Wait until initial startup links have been read from stdin before entering command loop.
+    if initial_done_rx.recv().is_err() {
+        return;
+    }
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+    loop {
+        match read_line_bounded(&mut reader, &mut line, MAX_CTL_LINE_BYTES) {
+            Ok(0) | Err(_) => {
+                let _ = tx.blocking_send(CtlCmd::Eof);
+                break;
+            }
+            Ok(_) => {
+                let cmd = line.trim_end_matches(['\r', '\n']);
+                if cmd.is_empty() {
+                    continue;
                 }
-                Ok(_) => {
-                    let cmd = line.trim_end_matches(['\r', '\n']);
-                    if cmd.is_empty() {
-                        continue;
+                let block_res = match cmd {
+                    "nodes" => {
+                        read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Nodes)
                     }
-                    let block_res =
-                        match cmd {
-                            "nodes" => read_block(&mut reader, CTL_STDIN_MAX, usize::MAX)
-                                .map(CtlCmd::Nodes),
-                            "map" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
-                                .map(|lines| CtlCmd::Map { lines, all: false }),
-                            "mapall" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
-                                .map(|lines| CtlCmd::Map { lines, all: true }),
-                            "close" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
-                                .map(CtlCmd::Close),
-                            "inbounds" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
-                                .map(CtlCmd::Inbounds),
-                            "wake" => {
-                                read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Wake)
-                            }
-                            other => {
-                                if let Some((seq, path, clear)) = parse_desync_ctl_line(other) {
-                                    ReadBlock::Ok(CtlCmd::DesyncStats { seq, path, clear })
-                                } else {
-                                    log::warn!(
-                                        "firc-worker stdin: unknown command '{other}' — ignored"
-                                    );
-                                    continue;
-                                }
-                            }
-                        };
-                    match block_res {
-                        ReadBlock::Ok(c) => {
-                            if tx.blocking_send(c).is_err() {
-                                break;
-                            }
+                    "map" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                        .map(|lines| CtlCmd::Map { lines, all: false }),
+                    "mapall" => read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES)
+                        .map(|lines| CtlCmd::Map { lines, all: true }),
+                    "close" => {
+                        read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES).map(CtlCmd::Close)
+                    }
+                    "inbounds" => {
+                        read_block(&mut reader, CTL_STDIN_MAX, CMD_MAX_LINES).map(CtlCmd::Inbounds)
+                    }
+                    "wake" => read_block(&mut reader, CTL_STDIN_MAX, usize::MAX).map(CtlCmd::Wake),
+                    other => {
+                        if let Some((seq, path, clear)) = parse_desync_ctl_line(other) {
+                            ReadBlock::Ok(CtlCmd::DesyncStats { seq, path, clear })
+                        } else {
+                            log::warn!("firc-worker stdin: unknown command '{other}' — ignored");
+                            continue;
                         }
-                        ReadBlock::Eof => {
-                            log::warn!(
-                                "firc-worker stdin closed mid-command '{cmd}' — shutting down"
-                            );
-                            let _ = tx.blocking_send(CtlCmd::Eof);
+                    }
+                };
+                match block_res {
+                    ReadBlock::Ok(c) => {
+                        if tx.blocking_send(c).is_err() {
                             break;
                         }
+                    }
+                    ReadBlock::Eof => {
+                        log::warn!("firc-worker stdin closed mid-command '{cmd}' — shutting down");
+                        let _ = tx.blocking_send(CtlCmd::Eof);
+                        break;
                     }
                 }
             }
         }
-    });
+    }
+}
+
+fn spawn_stdin_reader(initial_done_rx: std::sync::mpsc::Receiver<()>) -> mpsc::Receiver<CtlCmd> {
+    let (tx, rx) = mpsc::channel::<CtlCmd>(64);
+    let state = std::sync::Arc::new(std::sync::Mutex::new(Some((initial_done_rx, tx))));
+    let state_1 = std::sync::Arc::clone(&state);
+    if let Err(e) = std::thread::Builder::new()
+        .name("firc-stdin".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            if let Some((done_rx, tx)) = state_1.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                run_stdin_reader_loop(done_rx, tx);
+            }
+        })
+    {
+        log::warn!("firc-stdin 128 KiB stack spawn failed ({e}); retrying with default stack");
+        if let Err(e2) = std::thread::Builder::new()
+            .name("firc-stdin".into())
+            .spawn(move || {
+                if let Some((done_rx, tx)) = state.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    run_stdin_reader_loop(done_rx, tx);
+                }
+            })
+        {
+            log::error!("failed to spawn firc-stdin reader thread: {e2}");
+        }
+    }
     rx
 }
 

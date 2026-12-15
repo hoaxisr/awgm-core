@@ -14,9 +14,18 @@ use crate::crypto::{
 };
 
 pub const SCOUT_VERSION: &str = "1.0.0";
+#[cfg(target_pointer_width = "32")]
+pub const MAX_STDIN_BYTES: usize = 2 << 20;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_STDIN_BYTES: usize = 8 << 20;
 pub const MAX_LIST: usize = 256;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_CONCURRENCY: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_CONCURRENCY: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_MASQUE_CONCURRENCY: usize = 6;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_MASQUE_CONCURRENCY: usize = 32;
 pub const DEFAULT_PEER_PUBKEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 pub const DEFAULT_TG_IP: Ipv4Addr = Ipv4Addr::new(149, 154, 167, 50);

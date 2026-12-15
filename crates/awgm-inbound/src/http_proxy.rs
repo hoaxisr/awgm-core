@@ -153,6 +153,7 @@ async fn handle_http_stream(
     }
 
     let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut tmp = vec![0u8; 2048];
         loop {
             if let Some(pos) = find_crlf_crlf(&header_buf) {
                 return Ok::<usize, anyhow::Error>(pos);
@@ -160,7 +161,6 @@ async fn handle_http_stream(
             if header_buf.len() > 16_384 {
                 bail!("HTTP request header too large");
             }
-            let mut tmp = [0u8; 2048];
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 bail!("EOF before HTTP headers complete");

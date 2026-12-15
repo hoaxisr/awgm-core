@@ -82,11 +82,20 @@ pub const FP_RESP_FLAG_TARGET_EOF: u8 = 0x01;
 pub const FP_RESP_FLAG_TARGET_RESET: u8 = 0x02;
 pub const FP_RESP_FLAG_SESSION_CLOSED: u8 = 0x04;
 
+#[cfg(target_pointer_width = "32")]
+pub const FP_MAX_SESSIONS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
 pub const FP_MAX_SESSIONS: usize = 512;
 pub const FP_MAX_PENDING_UP: usize = 16;
 pub const FP_MAX_REQ_PAYLOAD: usize = 256 * 1024;
+#[cfg(target_pointer_width = "32")]
+pub const FP_MAX_RESP_PAYLOAD: usize = 256 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 pub const FP_MAX_RESP_PAYLOAD: usize = 512 * 1024;
 pub const FP_HEAD_MAX_DOWN_BYTES: usize = 2048;
+#[cfg(target_pointer_width = "32")]
+pub const FP_MAX_SESS_BUF: usize = 512 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 pub const FP_MAX_SESS_BUF: usize = 2 * 1024 * 1024;
 #[cfg(target_pointer_width = "32")]
 pub const FP_MAX_GLOBAL_BUF: usize = 8 * 1024 * 1024;
@@ -1069,11 +1078,11 @@ impl FpSessionState {
         self.dialing = false;
         self.active = false;
         self.closed = true;
-        self.pending_up.clear();
+        let _ = std::mem::take(&mut self.pending_up);
         self.pending_up_bytes = 0;
-        self.unacked_down.clear();
+        let _ = std::mem::take(&mut self.unacked_down);
         self.base_acked_down = self.generated_down;
-        self.udp_up_buf.clear();
+        let _ = std::mem::take(&mut self.udp_up_buf);
         let freed = std::mem::take(&mut self.reserved_bytes);
         let leases = self.leases.take();
         (freed, leases)
@@ -4292,7 +4301,11 @@ impl FpServer {
         stop: CancellationToken,
     ) {
         let lease_cancel = sess.lease_cancel_watch();
-        let mut buf = vec![0u8; 65_536];
+        #[cfg(target_pointer_width = "64")]
+        const FP_UDP_RECV_BUF: usize = 65_536;
+        #[cfg(not(target_pointer_width = "64"))]
+        const FP_UDP_RECV_BUF: usize = 16_384;
+        let mut buf = vec![0u8; FP_UDP_RECV_BUF];
 
         loop {
             let recv_res = tokio::select! {
@@ -4500,6 +4513,11 @@ fn apply_ack_down_locked(st: &mut FpSessionState, ack_down_offset: u64) -> Resul
     let delta = (ack_down_offset - st.base_acked_down) as usize;
     let drop_n = delta.min(st.unacked_down.len());
     st.unacked_down.drain(..drop_n);
+    if st.unacked_down.is_empty() && st.unacked_down.capacity() > 16 * 1024 {
+        st.unacked_down.shrink_to(0);
+    } else if st.unacked_down.len() <= 8 * 1024 && st.unacked_down.capacity() > 32 * 1024 {
+        st.unacked_down.shrink_to(8 * 1024);
+    }
     st.base_acked_down += drop_n as u64;
     st.reserved_bytes = st.reserved_bytes.saturating_sub(drop_n);
     Ok(drop_n)
@@ -7406,5 +7424,41 @@ mod tests {
         stop.cancel();
         up_task.abort();
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn test_fp_ack_down_shrinks_high_water_mark_capacity() {
+        let mut st = FpSessionState::new(None);
+        let burst = vec![0xABu8; 128 * 1024];
+        st.unacked_down.extend(burst);
+        st.generated_down = 128 * 1024;
+        st.max_sent_down = 128 * 1024;
+        st.reserved_bytes = 128 * 1024;
+        assert!(st.unacked_down.capacity() >= 128 * 1024);
+
+        // Partial ACK leaving <= 8 KiB shrinks capacity down from 128 KiB.
+        let freed1 = apply_ack_down_locked(&mut st, 124 * 1024).unwrap();
+        assert_eq!(freed1, 124 * 1024);
+        assert_eq!(st.unacked_down.len(), 4 * 1024);
+        assert!(
+            st.unacked_down.capacity() <= 16 * 1024,
+            "partial ACK must shrink oversized unacked_down (got cap {})",
+            st.unacked_down.capacity()
+        );
+
+        // Full ACK empties and shrinks to 0 when oversized, or stays small.
+        st.unacked_down.extend(vec![0xCDu8; 64 * 1024]);
+        st.generated_down += 64 * 1024;
+        st.max_sent_down += 64 * 1024;
+        st.reserved_bytes += 64 * 1024;
+        let target_ack = st.max_sent_down;
+        let freed2 = apply_ack_down_locked(&mut st, target_ack).unwrap();
+        assert_eq!(freed2, 68 * 1024);
+        assert!(st.unacked_down.is_empty());
+        assert_eq!(
+            st.unacked_down.capacity(),
+            0,
+            "full ACK after large burst must release unacked_down capacity"
+        );
     }
 }

@@ -760,7 +760,7 @@ async fn monitor_h3_control_stream<R: AsyncRead + Unpin>(
     draining: Arc<AtomicBool>,
     drain_notify: Arc<Notify>,
 ) {
-    let mut skip_buf = [0u8; MAX_SKIP_FRAME_STEP];
+    let mut skip_buf = vec![0u8; MAX_SKIP_FRAME_STEP];
     loop {
         let Ok(ftype) = read_quic_varint_async(&mut uni).await else {
             draining.store(true, Ordering::Release);
@@ -932,7 +932,7 @@ impl<S, R> H3DataStream<S, R> {
         Self {
             send,
             recv,
-            tx_buf: Vec::with_capacity(L4_DATA_CHUNK_MAX + 16),
+            tx_buf: Vec::new(),
             tx_pos: 0,
             rx_state: H3L4RxState::ReadType {
                 buf: [0u8; 8],
@@ -1163,6 +1163,7 @@ impl<S: AsyncWrite + Unpin, R: Unpin> AsyncWrite for H3DataStream<S, R> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        this.tx_buf = Vec::new();
         Pin::new(&mut this.send).poll_flush(cx)
     }
 

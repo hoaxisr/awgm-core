@@ -1379,11 +1379,7 @@ impl AsyncWrite for VmessTcpStream {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        if this.security == VmessSecurity::Zero {
-            this.write_buf = Vec::new();
-        } else {
-            this.write_buf.clear();
-        }
+        this.write_buf = Vec::new();
         this.write_pos = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
     }

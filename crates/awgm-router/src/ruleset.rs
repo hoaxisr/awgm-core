@@ -406,6 +406,17 @@ pub struct DefaultRuleSet {
 }
 
 impl DefaultRuleSet {
+    pub fn shrink_to_fit(&mut self) {
+        self.domains.shrink_to_fit();
+        self.domain_suffixes.shrink_to_fit();
+        self.domain_subdomains.shrink_to_fit();
+        self.domain_keywords.shrink_to_fit();
+        self.domain_regexes.shrink_to_fit();
+        self.compiled_regexes.shrink_to_fit();
+        self.ports.shrink_to_fit();
+        self.port_ranges.shrink_to_fit();
+    }
+
     pub fn matches_domain(&self, domain: &str) -> bool {
         if domain.is_empty() {
             return false;
@@ -515,6 +526,18 @@ pub enum RuleSetRule {
 }
 
 impl RuleSetRule {
+    pub fn shrink_to_fit(&mut self) {
+        match self {
+            RuleSetRule::Default(d) => d.shrink_to_fit(),
+            RuleSetRule::Logical { rules, .. } => {
+                rules.shrink_to_fit();
+                for r in rules {
+                    r.shrink_to_fit();
+                }
+            }
+        }
+    }
+
     pub fn has_domain_rules(&self) -> bool {
         match self {
             RuleSetRule::Default(d) => d.has_domain_rules(),
@@ -1330,6 +1353,10 @@ impl RuleSetData {
             }
             other => bail!("unsupported rule_set type '{}' for '{}'", other, cfg.tag),
         }
+        data.rules.shrink_to_fit();
+        for r in &mut data.rules {
+            r.shrink_to_fit();
+        }
         Ok(data)
     }
 
@@ -1361,6 +1388,10 @@ impl RuleSetData {
                 let (r, _) = entry.to_rule(0, &mut budget)?;
                 data.rules.push(r);
             }
+        }
+        data.rules.shrink_to_fit();
+        for r in &mut data.rules {
+            r.shrink_to_fit();
         }
         Ok(data)
     }
@@ -1545,6 +1576,13 @@ impl RuleSetData {
             .any(|r| r.matches_inner(Some(qname), source_ip, None, allow_ip_cidr))
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        self.rules.shrink_to_fit();
+        for r in &mut self.rules {
+            r.shrink_to_fit();
+        }
+    }
+
     pub fn matches_domain(&self, domain: &str) -> bool {
         self.rules
             .iter()
@@ -1587,6 +1625,10 @@ impl RuleSetData {
                 let (r, _) = entry.to_rule(0, &mut budget)?;
                 data.rules.push(r);
             }
+        }
+        data.rules.shrink_to_fit();
+        for r in &mut data.rules {
+            r.shrink_to_fit();
         }
         Ok(data)
     }

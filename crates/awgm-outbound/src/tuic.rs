@@ -54,7 +54,12 @@ const TUIC_UDP_CHANNEL_CAP: usize = 16;
 #[cfg(target_pointer_width = "64")]
 const TUIC_UDP_ASSOC_MAX_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUIC_UDP_ASSOC_MAX_BYTES: usize = 256 * 1024;
+const TUIC_UDP_ASSOC_MAX_BYTES: usize = 64 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUIC_UDP_GLOBAL_MAX_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const TUIC_UDP_GLOBAL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(target_pointer_width = "64")]
 const TUIC_DGRAM_BUF_BYTES: usize = 1024 * 1024;
@@ -76,15 +81,34 @@ const TUIC_SEND_WINDOW: u64 = 4 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const TUIC_SEND_WINDOW: u64 = 1024 * 1024;
 
+struct TuicUdpRxPkt {
+    data: Bytes,
+    addr: TargetAddr,
+    reserved: usize,
+    queued: Arc<AtomicUsize>,
+    global_queued: Arc<AtomicUsize>,
+}
+
+impl Drop for TuicUdpRxPkt {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.queued.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.global_queued
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
 struct TuicUdpSlot {
     gen_id: u64,
-    tx: mpsc::Sender<(Bytes, TargetAddr)>,
+    tx: mpsc::Sender<TuicUdpRxPkt>,
     queued_bytes: Arc<AtomicUsize>,
 }
 
 struct TuicUdpDemux {
     closed: bool,
     sessions: HashMap<u16, TuicUdpSlot>,
+    total_queued_bytes: Arc<AtomicUsize>,
     last_prune: Option<Instant>,
     empty_prune_streak: u8,
 }
@@ -351,6 +375,7 @@ impl TuicOutbound {
         let udp_demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            total_queued_bytes: Arc::new(AtomicUsize::new(0)),
             last_prune: None,
             empty_prune_streak: 0,
         }));
@@ -490,18 +515,40 @@ fn dispatch_tuic_packet(raw: Bytes, rasm: &mut TuicRasmTable, demux: &TuicDemuxM
         };
 
     if let Some(pkt) = complete {
-        let slot_opt = demux
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .get(&assoc)
-            .map(|s| (s.tx.clone(), Arc::clone(&s.queued_bytes)));
-        if let Some((tx, queued_bytes)) = slot_opt {
-            let plen = pkt.0.len();
-            if try_reserve_queued_bytes(&queued_bytes, plen, TUIC_UDP_ASSOC_MAX_BYTES)
-                && tx.try_send(pkt).is_err()
-            {
-                queued_bytes.fetch_sub(plen, Ordering::AcqRel);
+        let slot_opt = {
+            let guard = demux.read().unwrap_or_else(|e| e.into_inner());
+            guard.sessions.get(&assoc).map(|s| {
+                (
+                    s.tx.clone(),
+                    Arc::clone(&s.queued_bytes),
+                    Arc::clone(&guard.total_queued_bytes),
+                )
+            })
+        };
+        if let Some((tx, queued_bytes, global_queued)) = slot_opt {
+            let (data, addr) = pkt;
+            let plen = data.len();
+            let reserved = if plen == 0 {
+                true
+            } else if try_reserve_queued_bytes(&queued_bytes, plen, TUIC_UDP_ASSOC_MAX_BYTES) {
+                if try_reserve_queued_bytes(&global_queued, plen, TUIC_UDP_GLOBAL_MAX_BYTES) {
+                    true
+                } else {
+                    queued_bytes.fetch_sub(plen, Ordering::AcqRel);
+                    false
+                }
+            } else {
+                false
+            };
+            if reserved {
+                let rx_pkt = TuicUdpRxPkt {
+                    data,
+                    addr,
+                    reserved: plen,
+                    queued: queued_bytes,
+                    global_queued,
+                };
+                let _ = tx.try_send(rx_pkt);
             }
         }
     }
@@ -732,7 +779,6 @@ impl Outbound for TuicOutbound {
                             assoc_gen,
                             next_pkt_id: AtomicU16::new(1),
                             udp_over_stream: self.udp_over_stream,
-                            queued_bytes,
                             rx: Mutex::new(rx),
                         }) as Box<dyn PacketStream>);
                     }
@@ -769,8 +815,7 @@ struct TuicUdpStream {
     assoc_gen: u64,
     next_pkt_id: AtomicU16,
     udp_over_stream: bool,
-    queued_bytes: Arc<AtomicUsize>,
-    rx: Mutex<mpsc::Receiver<(Bytes, TargetAddr)>>,
+    rx: Mutex<mpsc::Receiver<TuicUdpRxPkt>>,
 }
 
 impl Drop for TuicUdpStream {
@@ -903,11 +948,10 @@ impl PacketStream for TuicUdpStream {
             return Ok(None);
         };
         match rx.try_recv() {
-            Ok((data, addr)) => {
-                self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
-                let n = data.len().min(buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-                Ok(Some((n, addr)))
+            Ok(pkt) => {
+                let n = pkt.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt.data[..n]);
+                Ok(Some((n, pkt.addr.clone())))
             }
             Err(mpsc::error::TryRecvError::Empty) => Ok(None),
             Err(mpsc::error::TryRecvError::Disconnected) => Err(io::Error::new(
@@ -980,14 +1024,13 @@ impl PacketStream for TuicUdpStream {
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut rx = self.rx.lock().await;
-            let (data, addr) = rx
+            let pkt = rx
                 .recv()
                 .await
                 .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionReset, "TUIC UDP closed"))?;
-            self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
-            let n = data.len().min(buf.len());
-            buf[..n].copy_from_slice(&data[..n]);
-            Ok((n, addr))
+            let n = pkt.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt.data[..n]);
+            Ok((n, pkt.addr.clone()))
         })
     }
 }
@@ -1085,6 +1128,7 @@ mod tests {
         let demux: TuicDemuxMap = Arc::new(RwLock::new(TuicUdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            total_queued_bytes: Arc::new(AtomicUsize::new(0)),
             last_prune: None,
             empty_prune_streak: 0,
         }));
@@ -1106,5 +1150,24 @@ mod tests {
         assert!(demux.read().unwrap().closed);
         assert!(demux.read().unwrap().sessions.is_empty());
         assert!(rx.try_recv().is_err());
+
+        // Verify RAII drop of unread TuicUdpRxPkt restores both per-session and global counters.
+        let sess_q = Arc::new(AtomicUsize::new(0));
+        let glob_q = Arc::new(AtomicUsize::new(0));
+        assert!(try_reserve_queued_bytes(&sess_q, 1024, 2048));
+        assert!(try_reserve_queued_bytes(&glob_q, 1024, 2048));
+        {
+            let _pkt = TuicUdpRxPkt {
+                data: Bytes::from(vec![0u8; 1024]),
+                addr: TargetAddr::Ip("8.8.8.8:53".parse().unwrap()),
+                reserved: 1024,
+                queued: Arc::clone(&sess_q),
+                global_queued: Arc::clone(&glob_q),
+            };
+            assert_eq!(sess_q.load(Ordering::Acquire), 1024);
+            assert_eq!(glob_q.load(Ordering::Acquire), 1024);
+        }
+        assert_eq!(sess_q.load(Ordering::Acquire), 0);
+        assert_eq!(glob_q.load(Ordering::Acquire), 0);
     }
 }

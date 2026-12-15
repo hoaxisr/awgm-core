@@ -18,7 +18,13 @@ use zeroize::Zeroizing;
 use awgm_proto::{OutboundRef, TargetAddr};
 
 const MAX_RESPONSE_HEADERS: usize = 32 * 1024;
-const DEFAULT_MAX_RESPONSE_BODY: usize = 16 * 1024 * 1024; // /vpn/v2/logicals can be several MiB
+#[cfg(target_pointer_width = "32")]
+const DEFAULT_MAX_RESPONSE_BODY: usize = 8 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const DEFAULT_MAX_RESPONSE_BODY: usize = 16 * 1024 * 1024;
+/// Streaming decompression cap for `RawHttpResponse` (e.g., `/vpn/v2/logicals` decoded through an
+/// 8 KiB `BufReader` without buffering uncompressed JSON in RAM; kept at 16 MiB even on 32-bit).
+const DEFAULT_MAX_STREAM_DECOMPRESSED_BODY: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -43,6 +49,7 @@ pub struct RawHttpResponse {
 pub struct HttpsClientConfig {
     pub timeout: Duration,
     pub max_body_bytes: usize,
+    pub max_decompressed_bytes: usize,
     pub tls_config: Arc<rustls::ClientConfig>,
     pub allow_plaintext_http: bool,
 }
@@ -55,6 +62,7 @@ impl HttpsClientConfig {
         Ok(Self {
             timeout,
             max_body_bytes: DEFAULT_MAX_RESPONSE_BODY,
+            max_decompressed_bytes: DEFAULT_MAX_STREAM_DECOMPRESSED_BODY,
             tls_config,
             allow_plaintext_http: false,
         })
@@ -91,14 +99,14 @@ impl OutboundHttpsClient {
         let raw = self
             .request_raw(method, base_url, path_and_query, headers, body)
             .await?;
-        let max_body = raw.max_decompressed_bytes;
+        let max_body = self.cfg.max_body_bytes.min(raw.max_decompressed_bytes);
         let body = if raw.is_gzip && !raw.raw_body.is_empty() {
             let mut decoder = GzDecoder::new(raw.raw_body.as_slice());
             let mut out = Zeroizing::new(Vec::with_capacity(raw.raw_body.len().min(max_body)));
-            let mut chunk = Zeroizing::new([0u8; 8192]);
+            let mut chunk = Zeroizing::new(vec![0u8; 4096]);
             loop {
                 let n = decoder
-                    .read(&mut *chunk)
+                    .read(&mut chunk)
                     .context("gzip decode HTTP response body")?;
                 if n == 0 {
                     break;
@@ -179,6 +187,7 @@ impl OutboundHttpsClient {
         }
 
         let max_body = self.cfg.max_body_bytes;
+        let max_decompressed = self.cfg.max_decompressed_bytes;
         let fut = async {
             let mut tcp = self
                 .outbound
@@ -199,11 +208,11 @@ impl OutboundHttpsClient {
                     .with_context(|| format!("TLS handshake to {host}:{port} failed"))?;
                 tls.write_all(&req_bytes).await?;
                 tls.flush().await?;
-                read_raw_http_response(&mut tls, max_body).await
+                read_raw_http_response(&mut tls, max_body, max_decompressed).await
             } else {
                 tcp.write_all(&req_bytes).await?;
                 tcp.flush().await?;
-                read_raw_http_response(&mut tcp, max_body).await
+                read_raw_http_response(&mut tcp, max_body, max_decompressed).await
             }
         };
 
@@ -286,9 +295,10 @@ fn join_url_path(prefix: &str, path: &str) -> String {
 async fn read_raw_http_response<R: AsyncRead + Unpin>(
     stream: &mut R,
     max_body: usize,
+    max_decompressed: usize,
 ) -> Result<RawHttpResponse> {
     let mut raw = Zeroizing::new(Vec::with_capacity(4096));
-    let mut tmp = Zeroizing::new([0u8; 4096]);
+    let mut tmp = Zeroizing::new(vec![0u8; 4096]);
     let mut scan_off = 0usize;
     let header_end = loop {
         if let Some(rel) = raw[scan_off..].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -298,7 +308,7 @@ async fn read_raw_http_response<R: AsyncRead + Unpin>(
             bail!("HTTP response headers exceed {MAX_RESPONSE_HEADERS} bytes");
         }
         scan_off = raw.len().saturating_sub(3);
-        let n = stream.read(&mut *tmp).await.context("read HTTP headers")?;
+        let n = stream.read(&mut tmp).await.context("read HTTP headers")?;
         if n == 0 {
             bail!("unexpected EOF reading HTTP response headers");
         }
@@ -338,7 +348,7 @@ async fn read_raw_http_response<R: AsyncRead + Unpin>(
             headers,
             raw_body: Zeroizing::new(Vec::new()),
             is_gzip: false,
-            max_decompressed_bytes: max_body,
+            max_decompressed_bytes: max_decompressed,
         });
     }
 
@@ -352,7 +362,7 @@ async fn read_raw_http_response<R: AsyncRead + Unpin>(
         .and_then(|v| v.parse::<usize>().ok());
 
     let raw_body = if is_chunked {
-        read_chunked_response_body(stream, body_buf, max_body).await?
+        read_chunked_response_body(stream, body_buf, &mut tmp, max_body).await?
     } else if let Some(expected) = content_len {
         if expected > max_body {
             bail!("HTTP response body ({expected} bytes) exceeds limit ({max_body})");
@@ -375,7 +385,7 @@ async fn read_raw_http_response<R: AsyncRead + Unpin>(
             bail!("HTTP response body exceeds limit ({max_body} bytes)");
         }
         loop {
-            let n = stream.read(&mut *tmp).await?;
+            let n = stream.read(&mut tmp).await?;
             if n == 0 {
                 break;
             }
@@ -395,18 +405,18 @@ async fn read_raw_http_response<R: AsyncRead + Unpin>(
         headers,
         raw_body,
         is_gzip,
-        max_decompressed_bytes: max_body,
+        max_decompressed_bytes: max_decompressed,
     })
 }
 
 async fn read_chunked_response_body<R: AsyncRead + Unpin>(
     stream: &mut R,
     mut raw: Zeroizing<Vec<u8>>,
+    tmp: &mut [u8],
     max_body: usize,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::new());
     let mut pos = 0usize;
-    let mut tmp = Zeroizing::new([0u8; 4096]);
 
     loop {
         let line_end = loop {
@@ -419,7 +429,7 @@ async fn read_chunked_response_body<R: AsyncRead + Unpin>(
             if raw.len() - pos > 1024 {
                 bail!("chunked size line too long");
             }
-            let n = stream.read(&mut *tmp).await?;
+            let n = stream.read(tmp).await?;
             if n == 0 {
                 bail!("unexpected EOF reading chunked size line");
             }
@@ -461,7 +471,7 @@ async fn read_chunked_response_body<R: AsyncRead + Unpin>(
             }
         }
         while raw.len() - pos < 2 {
-            let n = stream.read(&mut *tmp).await?;
+            let n = stream.read(tmp).await?;
             if n == 0 {
                 bail!("unexpected EOF reading CRLF after chunked payload");
             }

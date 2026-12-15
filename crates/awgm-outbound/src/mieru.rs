@@ -59,7 +59,7 @@ const TCP_SESSION_RX_BYTE_BUDGET: usize = 128 * 1024;
 #[cfg(target_pointer_width = "64")]
 const UDP_NET_RX_CAP: usize = 256;
 #[cfg(not(target_pointer_width = "64"))]
-const UDP_NET_RX_CAP: usize = 64;
+const UDP_NET_RX_CAP: usize = 32;
 
 #[cfg(target_pointer_width = "64")]
 const UDP_APP_TX_CAP: usize = 64;
@@ -69,7 +69,7 @@ const UDP_APP_TX_CAP: usize = 16;
 #[cfg(target_pointer_width = "64")]
 const UDP_APP_RX_CAP: usize = 128;
 #[cfg(not(target_pointer_width = "64"))]
-const UDP_APP_RX_CAP: usize = 32;
+const UDP_APP_RX_CAP: usize = 16;
 
 #[cfg(target_pointer_width = "64")]
 const MAX_UDP_WINDOW: u16 = 256;
@@ -79,12 +79,12 @@ const MAX_UDP_WINDOW: u16 = 64;
 #[cfg(target_pointer_width = "64")]
 const MAX_UDP_RECV_BUF: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_UDP_RECV_BUF: usize = 128;
+const MAX_UDP_RECV_BUF: usize = 64;
 
 #[cfg(target_pointer_width = "64")]
 const MAX_UDP_SESSION_RX_BYTES: usize = 512 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_UDP_SESSION_RX_BYTES: usize = 128 * 1024;
+const MAX_UDP_SESSION_RX_BYTES: usize = 64 * 1024;
 
 #[cfg(target_pointer_width = "64")]
 const UDP_SOCK_BUF_BYTES: usize = 2 * 1024 * 1024;
@@ -2718,16 +2718,20 @@ impl UdpUnderlay {
                         let payload = if das.payload_len > 0 {
                             let wire_p = &rem[p1..p1 + need];
                             if is_low_entropy_proto(das.protocol) {
-                                let Ok(decoded) = decode_low_entropy_encrypted_payload(wire_p, das)
+                                let Ok(mut decoded) =
+                                    decode_low_entropy_encrypted_payload(wire_p, das)
                                 else {
                                     continue;
                                 };
-                                let Ok(p) =
-                                    rx_ciphers.decrypt_with_nonce(win_idx, &nonce, &decoded)
-                                else {
+                                let Ok(pt_len) = rx_ciphers.decrypt_with_nonce_in_place(
+                                    win_idx,
+                                    &nonce,
+                                    &mut decoded,
+                                ) else {
                                     continue;
                                 };
-                                p
+                                decoded.truncate(pt_len);
+                                decoded
                             } else {
                                 let Ok(p) = rx_ciphers.decrypt_with_nonce(win_idx, &nonce, wire_p)
                                 else {

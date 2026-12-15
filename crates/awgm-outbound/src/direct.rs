@@ -537,7 +537,7 @@ async fn query_single_udp_dns(
     let sock = bind_udp_with_opts(ns.is_ipv6(), &sock_opts)?;
     sock.connect(ns).await?;
     sock.send(&query).await?;
-    let mut buf = [0u8; 1500];
+    let mut buf = vec![0u8; 1500];
     let deadline = deadline_after(timeout);
     loop {
         let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
@@ -937,7 +937,7 @@ pub(crate) fn tune_udp_sockbuf(sock: &std::net::UdpSocket) {
     #[cfg(target_pointer_width = "64")]
     const UDP_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
     #[cfg(not(target_pointer_width = "64"))]
-    const UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
+    const UDP_SOCKBUF_BYTES: usize = 512 * 1024;
     let sr = socket2::SockRef::from(sock);
     let _ = sr.set_recv_buffer_size(UDP_SOCKBUF_BYTES);
     let _ = sr.set_send_buffer_size(UDP_SOCKBUF_BYTES);

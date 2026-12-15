@@ -364,7 +364,7 @@ async fn send_handshake_burst(
         std::mem::swap(&mut jmin, &mut jmax);
     }
     if awg.jc > 0 && jmax > 0 {
-        let mut junk = [0u8; 1280];
+        let mut junk = vec![0u8; usize::from(jmax)];
         let span = u64::from(jmax - jmin) + 1;
         for _ in 0..awg.jc {
             let len = usize::from(jmin) + (rng.next_u64() % span) as usize;
@@ -405,12 +405,19 @@ async fn tcp_send(
     data: &[u8],
     tx_buf: &mut Vec<u8>,
 ) {
-    let mut pkt = [0u8; 1500];
-    *ip_id = ip_id.wrapping_add(1);
-    let n = build_tcp(
-        &mut pkt, tunnel_ip, t.dst, *ip_id, t.sport, t.dport, seq, ack, flags, mss, data,
-    );
-    send_inner(sock, hs, reserved, &pkt[..n], tx_buf).await;
+    // Build & encrypt into `tx_buf` inside a tight sync scope so the 1500B stack buffer is
+    // never captured across `.await` in the task future state machine.
+    let encrypted = {
+        let mut pkt = [0u8; 1500];
+        *ip_id = ip_id.wrapping_add(1);
+        let n = build_tcp(
+            &mut pkt, tunnel_ip, t.dst, *ip_id, t.sport, t.dport, seq, ack, flags, mss, data,
+        );
+        hs.encrypt_transport(reserved, &pkt[..n], tx_buf).is_ok()
+    };
+    if encrypted {
+        let _ = sock.send(tx_buf).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -984,10 +991,7 @@ async fn probe_single_wg(
 
     // ---- Stage 4: CS_DURABILITY ----
     if ctx.durability_pings > 0 {
-        let mut dur_payload = [0u8; 512];
-        for (i, b) in dur_payload.iter_mut().enumerate() {
-            *b = b'a' + (i % 26) as u8;
-        }
+        let dur_payload: Vec<u8> = (0..512).map(|i| b'a' + (i % 26) as u8).collect();
         let dur_interval = Duration::from_millis(ctx.durability_interval_ms);
         let drain_dur = Duration::from_millis(ctx.timeout_ms.min(650));
         let mut round: u16 = 0;
@@ -1008,17 +1012,23 @@ async fn probe_single_wg(
                 dur_sent += 1;
                 dur_sent_at[idx] = Instant::now();
                 ip_id = ip_id.wrapping_add(1);
-                let mut pkt = [0u8; 600];
-                let n = build_icmp_echo(
-                    &mut pkt,
-                    cand.tunnel_ip,
-                    ctx.ping_ip,
-                    ip_id,
-                    icmp_id,
-                    base_seq + idx as u16,
-                    &dur_payload,
-                );
-                send_inner(&sock, &mut hs, cand.reserved, &pkt[..n], &mut tx_buf).await;
+                let encrypted = {
+                    let mut pkt = [0u8; 600];
+                    let n = build_icmp_echo(
+                        &mut pkt,
+                        cand.tunnel_ip,
+                        ctx.ping_ip,
+                        ip_id,
+                        icmp_id,
+                        base_seq + idx as u16,
+                        &dur_payload,
+                    );
+                    hs.encrypt_transport(cand.reserved, &pkt[..n], &mut tx_buf)
+                        .is_ok()
+                };
+                if encrypted {
+                    let _ = sock.send(&tx_buf).await;
+                }
             }
 
             let now_t = TokioInstant::now();
@@ -1051,17 +1061,23 @@ async fn probe_single_wg(
                                 dur_sent += 1;
                                 dur_sent_at[idx] = Instant::now();
                                 ip_id = ip_id.wrapping_add(1);
-                                let mut pkt = [0u8; 600];
-                                let n = build_icmp_echo(
-                                    &mut pkt,
-                                    cand.tunnel_ip,
-                                    ctx.ping_ip,
-                                    ip_id,
-                                    icmp_id,
-                                    base_seq + idx as u16,
-                                    &dur_payload,
-                                );
-                                send_inner(&sock, &mut hs, cand.reserved, &pkt[..n], &mut tx_buf).await;
+                                let encrypted = {
+                                    let mut pkt = [0u8; 600];
+                                    let n = build_icmp_echo(
+                                        &mut pkt,
+                                        cand.tunnel_ip,
+                                        ctx.ping_ip,
+                                        ip_id,
+                                        icmp_id,
+                                        base_seq + idx as u16,
+                                        &dur_payload,
+                                    );
+                                    hs.encrypt_transport(cand.reserved, &pkt[..n], &mut tx_buf)
+                                        .is_ok()
+                                };
+                                if encrypted {
+                                    let _ = sock.send(&tx_buf).await;
+                                }
                             }
                             if dur_sent >= dur_target {
                                 dur_draining = true;

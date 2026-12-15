@@ -33,6 +33,9 @@ const MAX_API_BODY_BYTES: usize = 65_536;
 #[cfg(feature = "scout")]
 const MAX_SCOUT_API_BODY_BYTES: usize = 512 * 1024;
 const MAX_WS_CLIENT_FRAME_BYTES: usize = 65_536;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_API_CONNS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_API_CONNS: usize = 64;
 #[cfg(target_pointer_width = "32")]
 const MAX_CONCURRENT_DELAY_PROBES: usize = 8;
@@ -715,7 +718,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     };
     let mut buf = ZeroizingBuf::with_capacity(4096);
     let header_deadline = tokio::time::Instant::now() + API_READ_TIMEOUT;
-    let mut hdr_tmp = Zeroizing::new([0u8; 2048]);
+    let mut hdr_tmp = Zeroizing::new(vec![0u8; 2048]);
     let mut hdr_scan_off = 0usize;
     let header_end = loop {
         if let Some(rel) = buf.as_slice()[hdr_scan_off..]
@@ -736,7 +739,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             return Ok(());
         }
         hdr_scan_off = buf.len().saturating_sub(3);
-        let n = match tokio::time::timeout_at(header_deadline, stream.read(&mut *hdr_tmp)).await {
+        let n = match tokio::time::timeout_at(header_deadline, stream.read(&mut hdr_tmp)).await {
             Ok(Ok(n)) => n,
             _ => return Ok(()),
         };
@@ -745,7 +748,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         buf.push_slice(&hdr_tmp[..n]);
     };
-    hdr_tmp.zeroize();
+    drop(hdr_tmp);
 
     if header_end > MAX_API_HEADER_BYTES {
         drop(buf);
@@ -1155,7 +1158,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         let leftover = buf.as_slice()[header_end + 4..].to_vec();
         drop(buf);
         let key = ws_key.unwrap_or_default();
-        return handle_ws_route(
+        return Box::pin(handle_ws_route(
             stream,
             &key,
             leftover,
@@ -1163,7 +1166,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             &query,
             state,
             cors_origin,
-        )
+        ))
         .await;
     }
 
@@ -1772,7 +1775,14 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 .get("follow")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             drop(body);
-            stream_http_scout_sse(stream, state, since_id, follow, cors_origin).await?;
+            Box::pin(stream_http_scout_sse(
+                stream,
+                state,
+                since_id,
+                follow,
+                cors_origin,
+            ))
+            .await?;
             return Ok(());
         }
         _ => {}
@@ -1784,7 +1794,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     match (method, path) {
         ("GET", "/v1/proton/status") => {
             drop(body);
-            let reply = state.proton.handle_status().await;
+            let reply = Box::pin(state.proton.handle_status()).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1797,7 +1807,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/logout") => {
             body.zeroize_all();
-            let reply = state.proton.handle_logout().await;
+            let reply = Box::pin(state.proton.handle_logout()).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1810,7 +1820,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/guest") => {
             let payload = body.take_zeroizing();
-            let reply = state.proton.handle_guest(payload, &state.outbounds).await;
+            let reply = Box::pin(state.proton.handle_guest(payload, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1823,7 +1833,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/login") => {
             let payload = body.take_zeroizing();
-            let reply = state.proton.handle_login(payload, &state.outbounds).await;
+            let reply = Box::pin(state.proton.handle_login(payload, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1836,7 +1846,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/2fa") => {
             let payload = body.take_zeroizing();
-            let reply = state.proton.handle_2fa(payload, &state.outbounds).await;
+            let reply = Box::pin(state.proton.handle_2fa(payload, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1849,7 +1859,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("GET", "/v1/proton/servers") => {
             drop(body);
-            let reply = state.proton.handle_servers(&query, &state.outbounds).await;
+            let reply = Box::pin(state.proton.handle_servers(&query, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1862,10 +1872,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/certificate") => {
             let payload = body.take_zeroizing();
-            let reply = state
-                .proton
-                .handle_certificate(payload, &state.outbounds)
-                .await;
+            let reply = Box::pin(state.proton.handle_certificate(payload, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -1878,10 +1885,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("POST", "/v1/proton/local-agent/status") => {
             let payload = body.take_zeroizing();
-            let reply = state
-                .proton
-                .handle_local_agent(payload, &state.outbounds)
-                .await;
+            let reply = Box::pin(state.proton.handle_local_agent(payload, &state.outbounds)).await;
             write_json(
                 &mut stream,
                 reply.status,
@@ -2035,20 +2039,23 @@ enum WsClientEvent {
 }
 
 async fn ws_write_frame(wr: &mut OwnedWriteHalf, opcode: u8, payload: &[u8]) -> Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0F));
+    let mut header = [0u8; 10];
+    header[0] = 0x80 | (opcode & 0x0F);
     let len = payload.len();
-    if len < 126 {
-        header.push(len as u8);
+    let hdr_len = if len < 126 {
+        header[1] = len as u8;
+        2
     } else if len <= usize::from(u16::MAX) {
-        header.push(126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        header[1] = 126;
+        header[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        4
     } else {
-        header.push(127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
-    }
+        header[1] = 127;
+        header[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+        10
+    };
     tokio::time::timeout(API_WRITE_TIMEOUT, async {
-        wr.write_all(&header).await?;
+        wr.write_all(&header[..hdr_len]).await?;
         if !payload.is_empty() {
             wr.write_all(payload).await?;
         }

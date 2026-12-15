@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use portable_atomic::AtomicU64;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -39,12 +41,20 @@ const SOCKS_UDP_CHAN_CAP: usize = 32;
 const SOCKS_UDP_BUF_SIZE: usize = 4096;
 #[cfg(not(target_pointer_width = "32"))]
 const SOCKS_UDP_BUF_SIZE: usize = 8192;
+#[cfg(target_pointer_width = "32")]
+const MAX_SOCKS_UDP_GLOBAL_UPSTREAMS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_SOCKS_UDP_GLOBAL_UPSTREAMS: usize = 512;
+#[cfg(target_pointer_width = "32")]
+const MAX_SOCKS_DNS_TASKS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_SOCKS_DNS_TASKS: usize = 64;
 const SOCKS_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKS_UDP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const SOCKS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 static SOCKS_UDP_ASSOC_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SOCKS_UDP_UPSTREAM_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static SOCKS_DNS_TASK_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 fn has_dynamic_selector_in_udp_path(
@@ -157,6 +167,10 @@ fn resolve_socks_udp_mux_policy(
 
 fn socks_udp_assoc_sem() -> &'static Arc<Semaphore> {
     SOCKS_UDP_ASSOC_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SOCKS_UDP_ASSOCS)))
+}
+
+fn socks_udp_upstream_sem() -> &'static Arc<Semaphore> {
+    SOCKS_UDP_UPSTREAM_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SOCKS_UDP_GLOBAL_UPSTREAMS)))
 }
 
 fn socks_dns_task_sem() -> &'static Arc<Semaphore> {
@@ -337,6 +351,15 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
     }
 }
 
+type SharedUpstreamPermit = Arc<StdMutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
+struct UpstreamPermitDropGuard(SharedUpstreamPermit);
+impl Drop for UpstreamPermitDropGuard {
+    fn drop(&mut self) {
+        let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -347,7 +370,16 @@ impl Drop for AbortOnDrop {
 struct UdpUpstreamEntry {
     tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
     task: AbortOnDrop,
+    permit: SharedUpstreamPermit,
     last_used: Instant,
+}
+
+impl Drop for UdpUpstreamEntry {
+    fn drop(&mut self) {
+        // Synchronously release any unclaimed global semaphore permit on drop so eviction or
+        // association teardown does not wait for asynchronous `JoinHandle::abort()` unwinding.
+        let _ = self.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
 /// Attempts to enqueue a datagram on an existing SOCKS5 UDP upstream session.
@@ -397,6 +429,54 @@ fn make_room_for_socks_udp_upstream(upstreams: &mut HashMap<String, UdpUpstreamE
             upstreams.remove(&k);
         }
     }
+}
+
+/// Acquires a global SOCKS5 UDP upstream semaphore permit while keeping this association within
+/// `local_cap`. When the global semaphore is saturated, reaps finished local tasks and, if still
+/// saturated, evicts the oldest live local upstream(s) (even when `0 < upstreams.len() < local_cap`)
+/// and synchronously hands off the reclaimed permit to the replacement flow without racing
+/// asynchronous `JoinHandle::abort()` unwinding.
+fn acquire_or_evict_socks_udp_permit(
+    upstreams: &mut HashMap<String, UdpUpstreamEntry>,
+    sem: &Arc<Semaphore>,
+    local_cap: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+        make_room_for_socks_udp_upstream(upstreams, local_cap);
+        return Some(permit);
+    }
+
+    upstreams.retain(|_, v| !v.task.0.is_finished());
+    if let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
+        make_room_for_socks_udp_upstream(upstreams, local_cap);
+        return Some(permit);
+    }
+
+    let mut reclaimed: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    if !upstreams.is_empty() {
+        let evict_count = if local_cap > 0 && upstreams.len() >= local_cap {
+            (local_cap / 8).max(1).min(upstreams.len())
+        } else {
+            1
+        };
+        let mut order: Vec<(Instant, String)> = upstreams
+            .iter()
+            .map(|(k, v)| (v.last_used, k.clone()))
+            .collect();
+        order.select_nth_unstable_by_key(evict_count - 1, |(ts, _)| *ts);
+        for (_, k) in order.into_iter().take(evict_count) {
+            if let Some(entry) = upstreams.remove(&k)
+                && reclaimed.is_none()
+            {
+                reclaimed = entry
+                    .permit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+        }
+    }
+    reclaimed.or_else(|| Arc::clone(sem).try_acquire_owned().ok())
 }
 
 async fn handle_socks5_udp_associate(
@@ -553,7 +633,7 @@ async fn handle_socks5_udp_associate(
                                 if reply_target.encode_socks5(&mut frame).is_ok() {
                                     let max_payload = 65_507usize.saturating_sub(frame.len());
                                     let wire =
-                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit(
+                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit_cow(
                                             &query,
                                             &reply,
                                             max_payload,
@@ -634,7 +714,16 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
 
-                make_room_for_socks_udp_upstream(&mut upstreams, MAX_UDP_ASSOC_UPSTREAMS);
+                let Some(upstream_permit) = acquire_or_evict_socks_udp_permit(
+                    &mut upstreams,
+                    socks_udp_upstream_sem(),
+                    MAX_UDP_ASSOC_UPSTREAMS,
+                ) else {
+                    continue;
+                };
+                let permit_slot: SharedUpstreamPermit =
+                    Arc::new(StdMutex::new(Some(upstream_permit)));
+                let task_permit_guard = UpstreamPermitDropGuard(Arc::clone(&permit_slot));
 
                 let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(SOCKS_UDP_CHAN_CAP);
                 let _ = tx.try_send((payload.to_vec(), dial_target.clone()));
@@ -644,6 +733,7 @@ async fn handle_socks5_udp_associate(
                 let client_ip = peer.ip();
                 let first_target = dial_target;
                 let task = AbortOnDrop(tokio::spawn(async move {
+                    let _permit_guard = task_permit_guard;
                     let Ok(Ok(pkt_stream)) = tokio::time::timeout(
                         SOCKS_UDP_DIAL_TIMEOUT,
                         awgm_proto::scope_client_ip(client_ip, dial_ob.dial_udp(&first_target)),
@@ -656,6 +746,9 @@ async fn handle_socks5_udp_associate(
                     let rx_stream = Arc::clone(&pkt_stream);
                     let expected_target = first_target.clone();
                     let validate_sender = reply_override.is_some() || !can_mux;
+                    let upstream_start = Instant::now();
+                    let upstream_last_active_ms = Arc::new(AtomicU64::new(0));
+                    let rx_last_active = Arc::clone(&upstream_last_active_ms);
                     let mut rx_task = AbortOnDrop(tokio::spawn(async move {
                         let mut rbuf = vec![0u8; SOCKS_UDP_BUF_SIZE];
                         let mut frame = Vec::with_capacity(SOCKS_UDP_BUF_SIZE + 64);
@@ -670,6 +763,10 @@ async fn handle_socks5_udp_associate(
                                         &from_addr,
                                     )
                                 {
+                                    rx_last_active.store(
+                                        upstream_start.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
                                     let _ = act_tx.try_send(());
                                     frame.clear();
                                     frame.extend_from_slice(&[0x00, 0x00, 0x00]);
@@ -695,13 +792,33 @@ async fn handle_socks5_udp_associate(
                             }
                         }
                     }));
+                    let idle_sleep = tokio::time::sleep(SOCKS_UDP_IDLE_TIMEOUT);
+                    tokio::pin!(idle_sleep);
                     loop {
                         tokio::select! {
                             _ = &mut rx_task.0 => break,
+                            _ = &mut idle_sleep => {
+                                let elapsed_ms = upstream_start.elapsed().as_millis() as u64;
+                                let last_ms = upstream_last_active_ms.load(Ordering::Relaxed);
+                                let idle_for = Duration::from_millis(elapsed_ms.saturating_sub(last_ms));
+                                if idle_for >= SOCKS_UDP_IDLE_TIMEOUT {
+                                    break;
+                                }
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + (SOCKS_UDP_IDLE_TIMEOUT - idle_for));
+                            }
                             send_item = rx.recv() => {
                                 let Some((data, tgt)) = send_item else {
                                     break;
                                 };
+                                upstream_last_active_ms.store(
+                                    upstream_start.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
                                 let send_res = match pkt_stream.try_send_to(&data, &tgt) {
                                     Some(Ok(n)) => Ok(Ok(n)),
                                     Some(Err(e)) if !crate::is_retryable_try_io_err(&e) => {
@@ -735,6 +852,7 @@ async fn handle_socks5_udp_associate(
                     UdpUpstreamEntry {
                         tx,
                         task,
+                        permit: permit_slot,
                         last_used: Instant::now(),
                     },
                 );
@@ -859,6 +977,7 @@ mod tests {
             UdpUpstreamEntry {
                 tx,
                 task: AbortOnDrop(pending_task),
+                permit: Arc::new(StdMutex::new(None)),
                 last_used: now,
             },
         );
@@ -904,6 +1023,7 @@ mod tests {
             UdpUpstreamEntry {
                 tx: tx2,
                 task: AbortOnDrop(done_task),
+                permit: Arc::new(StdMutex::new(None)),
                 last_used: now,
             },
         );
@@ -924,6 +1044,7 @@ mod tests {
             UdpUpstreamEntry {
                 tx: tx_live,
                 task: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+                permit: Arc::new(StdMutex::new(None)),
                 last_used: t0,
             },
         );
@@ -937,6 +1058,7 @@ mod tests {
             UdpUpstreamEntry {
                 tx: tx_dead,
                 task: AbortOnDrop(done_task2),
+                permit: Arc::new(StdMutex::new(None)),
                 last_used: t0 + Duration::from_millis(500),
             },
         );
@@ -954,6 +1076,7 @@ mod tests {
             UdpUpstreamEntry {
                 tx: tx_live2,
                 task: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+                permit: Arc::new(StdMutex::new(None)),
                 last_used: t0 + Duration::from_secs(1),
             },
         );
@@ -965,5 +1088,55 @@ mod tests {
         let mut empty_upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
         make_room_for_socks_udp_upstream(&mut empty_upstreams, 0);
         assert!(empty_upstreams.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn socks_udp_global_sem_exhausted_rotates_below_local_cap_and_transfers_permit_sync() {
+        // Global cap = 3, local cap = 16: simulate another association holding 1 permit and this
+        // association holding 2 live upstreams (2 < 16), exhausting the global semaphore completely.
+        let sem = Arc::new(Semaphore::new(3));
+        let _other_assoc_permit = Arc::clone(&sem).try_acquire_owned().unwrap();
+        let mut upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+        let t0 = Instant::now();
+
+        for (i, key) in ["old-a", "new-b"].iter().enumerate() {
+            let p = acquire_or_evict_socks_udp_permit(&mut upstreams, &sem, 16)
+                .expect("permit available before saturation");
+            let slot: SharedUpstreamPermit = Arc::new(StdMutex::new(Some(p)));
+            let guard = UpstreamPermitDropGuard(Arc::clone(&slot));
+            let (tx, _rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(1);
+            let task = AbortOnDrop(tokio::spawn(async move {
+                let _g = guard;
+                std::future::pending::<()>().await;
+            }));
+            upstreams.insert(
+                (*key).to_string(),
+                UdpUpstreamEntry {
+                    tx,
+                    task,
+                    permit: slot,
+                    last_used: t0 + Duration::from_millis((i as u64) * 100),
+                },
+            );
+        }
+        assert_eq!(sem.available_permits(), 0);
+        assert_eq!(upstreams.len(), 2);
+
+        // Even with 0 global permits and `upstreams.len() < local_cap (16)`, rotating must
+        // synchronously evict `old-a` and transfer its permit without yielding or dropping the flow.
+        let handed_off = acquire_or_evict_socks_udp_permit(&mut upstreams, &sem, 16).expect(
+            "must synchronously transfer permit from oldest local upstream under global cap",
+        );
+        assert!(!upstreams.contains_key("old-a"));
+        assert!(upstreams.contains_key("new-b"));
+        assert_eq!(sem.available_permits(), 0);
+
+        // Dropping the replacement permit + remaining association map returns all permits cleanly.
+        drop(handed_off);
+        assert_eq!(sem.available_permits(), 1);
+        drop(upstreams);
+        assert_eq!(sem.available_permits(), 2);
+        drop(_other_assoc_permit);
+        assert_eq!(sem.available_permits(), 3);
     }
 }

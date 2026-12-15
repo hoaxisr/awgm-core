@@ -27,23 +27,23 @@ use crate::direct::{DialOptions, resolve_target_with_opts};
 #[cfg(target_pointer_width = "64")]
 const MAX_STACK_TCP_FLOWS: usize = 192;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_STACK_TCP_FLOWS: usize = 128;
+const MAX_STACK_TCP_FLOWS: usize = 64;
 #[cfg(target_pointer_width = "64")]
 const MAX_STACK_UDP_PORTS: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_STACK_UDP_PORTS: usize = 128;
+const MAX_STACK_UDP_PORTS: usize = 64;
 #[cfg(target_pointer_width = "64")]
 const UDP_PORT_CHANNEL_CAP: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
-const UDP_PORT_CHANNEL_CAP: usize = 128;
+const UDP_PORT_CHANNEL_CAP: usize = 32;
 #[cfg(target_pointer_width = "64")]
 const TCP_SOCKET_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TCP_SOCKET_BUF_BYTES: usize = 64 * 1024;
+const TCP_SOCKET_BUF_BYTES: usize = 32 * 1024;
 #[cfg(target_pointer_width = "64")]
 const TCP_FLOW_CHANNEL_CAP: usize = 16;
 #[cfg(not(target_pointer_width = "64"))]
-const TCP_FLOW_CHANNEL_CAP: usize = 8;
+const TCP_FLOW_CHANNEL_CAP: usize = 4;
 const TCP_SYN_TIMEOUT_SECS: u64 = 10;
 const TCP_ESTABLISHED_TIMEOUT_SECS: u64 = 60;
 const EPHEMERAL_PORT_MIN: u16 = 10_000;
@@ -1707,10 +1707,12 @@ impl<'a> TxToken for VirtualTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = awgm_proto::take_l3_pkt_buf_zeroed(len);
         let r = f(&mut buf);
         if self.0.len() < 1024 {
             self.0.push_back(buf);
+        } else {
+            awgm_proto::recycle_l3_pkt_buf(buf);
         }
         r
     }
@@ -1845,7 +1847,7 @@ impl AsyncRead for VirtualTcpStream {
             buf.put_slice(&avail[..n]);
             this.read_pos += n;
             if this.read_pos >= this.read_buf.len() {
-                this.read_buf.clear();
+                this.read_buf = Vec::new();
                 this.read_pos = 0;
             }
             return Poll::Ready(Ok(()));

@@ -28,19 +28,21 @@ use awgm_proto::config::{InboundConfig, TunChannelConfig, TunMuxConfig};
 use awgm_proto::{FircEvent, L3Channel, L3RxPacket, Network, OutboundRef, TargetAddr};
 use awgm_router::{MatchContext, RouteAction};
 
+#[cfg(target_os = "linux")]
+use crate::l3_nat::{FastBuildHasher, FastHashMap};
 use crate::l3_nat::{InboundNatMeta, L3NatTable, OutboundNatAction};
 use crate::relay::{InboundRuntime, relay_tcp, relay_tcp_forced};
 
 #[cfg(target_pointer_width = "64")]
 const MAX_TUN_TCP_FLOWS: usize = 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_TUN_TCP_FLOWS: usize = 256;
+const MAX_TUN_TCP_FLOWS: usize = 128;
 #[cfg(target_os = "linux")]
 const MAX_TUN_SYN_HALF_OPEN: usize = 64;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const MAX_TUN_UDP_FLOWS: usize = 1024;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
-const MAX_TUN_UDP_FLOWS: usize = 256;
+const MAX_TUN_UDP_FLOWS: usize = 128;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const TUN_UDP_EVICT_BATCH: usize = 32;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
@@ -50,26 +52,39 @@ const TUN_UDP_CAP_PRUNE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const TUN_UDP_CHAN_CAP: usize = 32;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
-const TUN_UDP_CHAN_CAP: usize = 16;
+const TUN_UDP_CHAN_CAP: usize = 8;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const TUN_UDP_REPLY_CHAN_CAP: usize = 512;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const TUN_UDP_REPLY_CHAN_CAP: usize = 128;
+#[cfg(target_pointer_width = "64")]
 const MAX_L3_PINNED_FLOWS: usize = 4096;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_L3_PINNED_FLOWS: usize = 1024;
 const MAX_L3_STAGED_PACKETS: usize = 32;
+#[cfg(target_pointer_width = "64")]
 const MAX_RX_POOL: usize = 128;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_RX_POOL: usize = 64;
 #[cfg(any(target_os = "linux", test))]
 const MAX_SMOLTCP_EGRESS_ROUNDS: usize = 64;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const MAX_TUN_TX_BACKLOG: usize = 256;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const MAX_TUN_TX_BACKLOG: usize = 128;
 #[cfg(target_pointer_width = "64")]
 const TUN_CHAN_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_CHAN_CHUNK_BYTES: usize = 32 * 1024;
+const TUN_CHAN_CHUNK_BYTES: usize = 16 * 1024;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const TUN_CHAN_SLOTS: usize = 16;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
-const TUN_CHAN_SLOTS: usize = 4;
+const TUN_CHAN_SLOTS: usize = 2;
 // Per-flow smoltcp buffers are allocated per active flow (worst case `MAX_TUN_TCP_FLOWS * (RX + TX)`:
-// ~192 MiB on 64-bit, ~20 MiB on 32-bit MIPS; adding `2 * 32 KiB` DirCopy buffers, `pending_down`
-// up to `32 KiB`, and `TUN_CHAN_SLOTS = 4` `from_relay` (`4 * 32 KiB`) / `to_relay` (`4 * 16 KiB`)
-// channels bounds 32-bit download backpressure to ~76 MiB and bidirectional peak to ~92 MiB at 256 flows).
+// ~192 MiB on 64-bit, ~6 MiB on 32-bit MIPS; adding `pending_down` up to `16 KiB` and
+// `TUN_CHAN_SLOTS = 2` `from_relay` / `to_relay` channels (`2 * 16 KiB` each) bounds 32-bit
+// worst-case bidirectional TUN TCP peak to ~16 MiB at 128 active flows, while idle DirCopy flows
+// release pooled buffers immediately).
 // RX (client upload) is smaller than TX (download to client) since LAN RTT is tiny.
 #[cfg(target_pointer_width = "64")]
 const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
@@ -78,7 +93,7 @@ const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const TUN_TCP_RX_BUF_BYTES: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_TCP_TX_BUF_BYTES: usize = 64 * 1024;
+const TUN_TCP_TX_BUF_BYTES: usize = 32 * 1024;
 /// Upper bound on establishing an upstream UDP session (blackholed servers must not pin flows).
 const TUN_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on sending a single UDP datagram over a potentially stalled TCP-tunneled outbound.
@@ -536,7 +551,7 @@ async fn run_tun_loop(
     let wake_notify = Arc::new(Notify::new());
     let tcp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_TCP_FLOWS));
     let udp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_UDP_FLOWS));
-    let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
+    let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(TUN_UDP_REPLY_CHAN_CAP);
 
     let mut tx_bytes: u64 = 0;
     let mut rx_bytes: u64 = 0;
@@ -561,6 +576,8 @@ async fn run_tun_loop(
     let mut next_sleep_at = tokio::time::Instant::now() + Duration::from_secs(2);
     let loop_sleep = tokio::time::sleep_until(next_sleep_at);
     tokio::pin!(loop_sleep);
+    let mut cached_now = Instant::now();
+    let mut clock_tick: u32 = 0;
 
     loop {
         let was_tx_full = device.tx_queue.len() >= MAX_TUN_TX_BACKLOG;
@@ -568,7 +585,17 @@ async fn run_tun_loop(
         if was_tx_full && device.tx_queue.len() < MAX_TUN_TX_BACKLOG {
             need_rx_poll = true;
         }
-        let now = smol_now(start_instant);
+        let need_precise_clock =
+            !tcp_flows.is_empty() || !device.rx_queue.is_empty() || tcp_dirty || need_rx_poll;
+        if need_precise_clock || (clock_tick & 31) == 0 {
+            cached_now = Instant::now();
+        }
+        clock_tick = clock_tick.wrapping_add(1);
+        let now = if need_precise_clock {
+            smol_now_at(start_instant, cached_now)
+        } else {
+            SmolInstant::ZERO
+        };
         if !tcp_dirty && !tcp_flows.is_empty() && next_smol_poll.is_some_and(|at| at <= now) {
             tcp_dirty = true;
         }
@@ -588,7 +615,7 @@ async fn run_tun_loop(
             let mut any_tcp_activity = false;
             dead_flows.clear();
             aborted_flows.clear();
-            let loop_now = Instant::now();
+            let loop_now = cached_now;
             for (key, flow) in tcp_flows.iter_mut() {
                 let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
                 let mut aborted_now = false;
@@ -818,9 +845,11 @@ async fn run_tun_loop(
             let _ = tun_sink.write_plain(&udp_reply);
         }
         l3_mgr.drain_ready(tun_sink, &mut tx_bytes);
-        l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128);
+        l3_mgr.flush_outbound(&mut tx_bytes);
+        l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128, cached_now);
 
-        if last_firc_report.elapsed() >= Duration::from_secs(2) {
+        if cached_now.saturating_duration_since(last_firc_report) >= Duration::from_secs(2) {
+            cached_now = Instant::now();
             if let Some(emit) = &emit_firc {
                 let tx_delta = std::mem::take(&mut tx_bytes).min(u32::MAX as u64) as u32;
                 let rx_delta = std::mem::take(&mut rx_bytes).min(u32::MAX as u64) as u32;
@@ -837,8 +866,8 @@ async fn run_tun_loop(
             // H1: Use `.elapsed()` instead of `Instant::now() - Duration` to prevent boot-time
             // underflow panics on Linux routers when `CLOCK_MONOTONIC` uptime < 60s.
             udp_flows.retain(|_, v| !v.tx.is_closed());
-            l3_mgr.prune_expired(Instant::now());
-            last_firc_report = Instant::now();
+            l3_mgr.prune_expired(cached_now);
+            last_firc_report = cached_now;
         }
 
         if run_tcp_pass {
@@ -870,9 +899,10 @@ async fn run_tun_loop(
         let has_active_l3_rx = l3_mgr.has_active_rx();
         tokio::select! {
             _ = &mut loop_sleep => {
+                cached_now = Instant::now();
                 need_rx_poll = true;
                 tcp_dirty = true;
-                next_sleep_at = tokio::time::Instant::now() + Duration::from_secs(2);
+                next_sleep_at = tokio::time::Instant::from_std(cached_now) + Duration::from_secs(2);
                 loop_sleep.as_mut().reset(next_sleep_at);
             }
             _ = wake_notify.notified() => {
@@ -895,9 +925,9 @@ async fn run_tun_loop(
             }
             (leaf_tag, pkts) = poll_l3_inbound(&mut l3_mgr.attached, &mut l3_mgr.rx_poll_cursor), if has_active_l3_rx => {
                 let first_n = pkts.len();
-                l3_mgr.handle_inbound_batch(&leaf_tag, pkts, tun_sink, &mut rx_bytes);
+                l3_mgr.handle_inbound_batch(&leaf_tag, pkts, tun_sink, &mut rx_bytes, cached_now);
                 if first_n < 128 {
-                    l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128 - first_n);
+                    l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128 - first_n, cached_now);
                 }
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
@@ -911,7 +941,7 @@ async fn run_tun_loop(
             }
             readable = async_fd.readable() => {
                 let mut guard = readable?;
-                let batch_now = Instant::now();
+                let batch_now = cached_now;
                 let mut rx_budget: usize = 128;
                 let mut rx_batch = TunRxBatchState {
                     tcp_dirty: &mut tcp_dirty,
@@ -1081,6 +1111,7 @@ async fn run_tun_loop(
                         Err(e) => return Err(e.into()),
                     }
                 }
+                l3_mgr.flush_outbound(&mut tx_bytes);
             }
         }
     }
@@ -1223,9 +1254,13 @@ impl Drop for PumpAbortGuard {
 }
 
 #[cfg(target_os = "linux")]
+const L3_TX_FLUSH_BATCH: usize = 32;
+
+#[cfg(target_os = "linux")]
 struct L3Attachment {
     nat: L3NatTable,
     tx: mpsc::Sender<Vec<u8>>,
+    tx_pending: Vec<Vec<u8>>,
     rx: mpsc::Receiver<Vec<L3RxPacket>>,
     rx_closed: bool,
     last_active: Instant,
@@ -1255,7 +1290,7 @@ struct L3BypassManager {
     attached: HashMap<Arc<str>, L3Attachment>,
     pending: HashMap<Arc<str>, VecDeque<Vec<u8>>>,
     failed_until: HashMap<Arc<str>, Instant>,
-    pinned_flows: HashMap<(u8, FlowKey), L3PinnedFlow>,
+    pinned_flows: FastHashMap<(u8, FlowKey), L3PinnedFlow>,
     ready_tx: mpsc::Sender<(Arc<str>, Result<L3Channel>)>,
     ready_rx: mpsc::Receiver<(Arc<str>, Result<L3Channel>)>,
     open_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -1282,7 +1317,7 @@ impl L3BypassManager {
             attached: HashMap::new(),
             pending: HashMap::new(),
             failed_until: HashMap::new(),
-            pinned_flows: HashMap::new(),
+            pinned_flows: FastHashMap::with_hasher(FastBuildHasher::new()),
             ready_tx,
             ready_rx,
             open_tasks: Vec::new(),
@@ -1463,6 +1498,7 @@ impl L3BypassManager {
                 let mut att = L3Attachment {
                     nat: L3NatTable::new(info),
                     tx: ch.tx,
+                    tx_pending: Vec::with_capacity(L3_TX_FLUSH_BATCH),
                     rx: ch.rx,
                     rx_closed: false,
                     last_active: now,
@@ -1481,6 +1517,7 @@ impl L3BypassManager {
                     }
                     forward_l3_outbound(&mut att, &mut pkt, now, tun_sink, tx_bytes);
                 }
+                flush_attachment_tx(&mut att, tx_bytes);
                 self.attached.insert(leaf_tag, att);
             }
             Err(e) => {
@@ -1495,7 +1532,21 @@ impl L3BypassManager {
         }
     }
 
-    fn drain_inbound(&mut self, tun_sink: TunSink, rx_bytes: &mut u64, limit: usize) {
+    fn flush_outbound(&mut self, tx_bytes: &mut u64) {
+        for att in self.attached.values_mut() {
+            if !att.tx_pending.is_empty() {
+                flush_attachment_tx(att, tx_bytes);
+            }
+        }
+    }
+
+    fn drain_inbound(
+        &mut self,
+        tun_sink: TunSink,
+        rx_bytes: &mut u64,
+        limit: usize,
+        now: Instant,
+    ) {
         let mut processed = 0usize;
         while processed < limit {
             let mut found: Option<(Arc<str>, Vec<L3RxPacket>)> = None;
@@ -1518,7 +1569,7 @@ impl L3BypassManager {
                 break;
             };
             processed += pkts.len();
-            self.handle_inbound_batch(&leaf_tag, pkts, tun_sink, rx_bytes);
+            self.handle_inbound_batch(&leaf_tag, pkts, tun_sink, rx_bytes, now);
         }
     }
 
@@ -1528,12 +1579,12 @@ impl L3BypassManager {
         pkts: Vec<L3RxPacket>,
         tun_sink: TunSink,
         rx_bytes: &mut u64,
+        now: Instant,
     ) {
         let Some(att) = self.attached.get_mut(leaf_tag) else {
             awgm_proto::recycle_l3_rx_bufs(pkts.into_iter().map(|p| p.buf));
             return;
         };
-        let now = Instant::now();
         let mut batch_bytes = 0u64;
         let mut last_synced: Option<(u8, FlowKey)> = None;
         self.recycle_bufs.clear();
@@ -1576,7 +1627,7 @@ impl L3BypassManager {
 
     #[inline]
     fn sync_inbound_pin_from_meta(
-        pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
+        pinned_flows: &mut FastHashMap<(u8, FlowKey), L3PinnedFlow>,
         leaf_tag: &str,
         meta: InboundNatMeta,
         now: Instant,
@@ -1609,7 +1660,7 @@ impl L3BypassManager {
 
     #[cfg(test)]
     fn sync_inbound_pin_map_cached(
-        pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
+        pinned_flows: &mut FastHashMap<(u8, FlowKey), L3PinnedFlow>,
         leaf_tag: &str,
         pkt: &[u8],
         now: Instant,
@@ -1714,6 +1765,11 @@ impl L3BypassManager {
         }
         self.failed_until.retain(|_, &mut until| now < until);
         self.open_tasks.retain(|h| !h.is_finished());
+        if self.pinned_flows.capacity() > 512
+            && self.pinned_flows.len() * 4 < self.pinned_flows.capacity()
+        {
+            self.pinned_flows.shrink_to(256);
+        }
     }
 }
 
@@ -1781,6 +1837,21 @@ fn extract_l3_flow_tuple(pkt: &[u8]) -> Option<(u8, FlowKey)> {
 }
 
 #[cfg(target_os = "linux")]
+fn flush_attachment_tx(att: &mut L3Attachment, tx_bytes: &mut u64) {
+    for pkt in att.tx_pending.drain(..) {
+        let len = pkt.len() as u64;
+        match att.tx.try_send(pkt) {
+            Ok(()) => {
+                *tx_bytes = tx_bytes.wrapping_add(len);
+            }
+            Err(mpsc::error::TrySendError::Full(p) | mpsc::error::TrySendError::Closed(p)) => {
+                awgm_proto::recycle_l3_pkt_buf(p);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn forward_l3_outbound(
     att: &mut L3Attachment,
     pkt: &mut Vec<u8>,
@@ -1790,9 +1861,9 @@ fn forward_l3_outbound(
 ) {
     match att.nat.translate_outbound(pkt, now) {
         OutboundNatAction::Forward => {
-            let len = pkt.len() as u64;
-            if att.tx.try_send(std::mem::take(pkt)).is_ok() {
-                *tx_bytes = tx_bytes.wrapping_add(len);
+            att.tx_pending.push(std::mem::take(pkt));
+            if att.tx_pending.len() >= L3_TX_FLUSH_BATCH {
+                flush_attachment_tx(att, tx_bytes);
             }
         }
         OutboundNatAction::SendIcmpBack(icmp) => {
@@ -2610,7 +2681,7 @@ fn handle_incoming_ip_packet(
                                     dns.handle_query_with_client(&data, Some(src_ip)).await
                                 {
                                     let wire =
-                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit(
+                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit_cow(
                                             &data,
                                             &reply,
                                             max_udp_payload,
@@ -3270,6 +3341,12 @@ impl Device for VirtualTunDevice {
 
 fn smol_now(start: Instant) -> SmolInstant {
     SmolInstant::from_micros(start.elapsed().as_micros() as i64)
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn smol_now_at(start: Instant, now: Instant) -> SmolInstant {
+    SmolInstant::from_micros(now.saturating_duration_since(start).as_micros() as i64)
 }
 
 /// Returns `true` when `run_tun_loop` must run the top-of-loop `iface.poll`:

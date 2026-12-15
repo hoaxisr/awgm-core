@@ -23,7 +23,7 @@ use awgm_proto::{Network, ProxyStream, TargetAddr};
 use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
 
 #[cfg(target_pointer_width = "32")]
-const RELAY_BUF_SIZE: usize = 32 * 1024;
+const RELAY_BUF_SIZE: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const RELAY_BUF_SIZE: usize = 64 * 1024;
 #[cfg(target_pointer_width = "32")]
@@ -1210,8 +1210,14 @@ impl DirCopy {
                     self.cap = n;
                     made_progress = true;
                 }
-                Poll::Ready(Err(e)) => return (Poll::Ready(Err(e)), made_progress, false),
+                Poll::Ready(Err(e)) => {
+                    self.buf = None;
+                    return (Poll::Ready(Err(e)), made_progress, false);
+                }
                 Poll::Pending => {
+                    // Return the empty buffer to `RELAY_BUF_POOL` immediately while `src` is idle
+                    // so hundreds of long-lived/keep-alive TCP flows pin 0 B instead of 2 × RELAY_BUF_SIZE.
+                    self.buf = None;
                     // Smart flush: only flush `dst` when `src` burst pauses (`Pending`), avoiding
                     // per-chunk `flush()` syscalls while preserving H2's no-stuck-tail guarantee.
                     if self.need_flush {
@@ -2685,5 +2691,25 @@ mod tests {
         cli_task.await.unwrap();
         let got = srv_task.await.unwrap();
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn dir_copy_releases_pooled_buf_while_idle_on_pending() {
+        let (_src_tx, mut src_rx) = tokio::io::duplex(64);
+        let (mut dst_tx, _dst_rx) = tokio::io::duplex(64);
+        let mut dir = DirCopy::new();
+        let mut half_closed = false;
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+
+        let (poll, progressed, burst_hit) =
+            dir.poll_step(&mut cx, &mut src_rx, &mut dst_tx, &mut half_closed, |_| {});
+        assert!(matches!(poll, Poll::Pending));
+        assert!(!progressed);
+        assert!(!burst_hit);
+        assert!(
+            dir.buf.is_none(),
+            "idle DirCopy must return its PooledBuf to RELAY_BUF_POOL on Poll::Pending"
+        );
     }
 }

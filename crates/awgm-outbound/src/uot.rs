@@ -163,11 +163,21 @@ where
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
-            let mut pkt = vec![0u8; len];
-            r.read_exact(&mut pkt).await?;
+            let n = if len <= buf.len() {
+                r.read_exact(&mut buf[..len]).await?;
+                len
+            } else {
+                r.read_exact(buf).await?;
+                let mut rem = len - buf.len();
+                let mut discard = vec![0u8; rem.min(4096)];
+                while rem > 0 {
+                    let want = rem.min(discard.len());
+                    r.read_exact(&mut discard[..want]).await?;
+                    rem -= want;
+                }
+                buf.len()
+            };
             r.commit();
-            let n = len.min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, addr))
         })
     }

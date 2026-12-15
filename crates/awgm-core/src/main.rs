@@ -1141,6 +1141,14 @@ fn spawn_remote_ruleset_updaters(
         return Vec::new();
     };
     let mut handles = Vec::new();
+    // Serialize background remote ruleset downloads/parses so 2-4 remote `.srs` files never
+    // spike RAM simultaneously on 64 MiB MIPS32 routers at t=1s/15s.
+    let download_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    #[cfg(target_pointer_width = "32")]
+    const MAX_REMOTE_RULESET_BYTES: usize = 8 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "32"))]
+    const MAX_REMOTE_RULESET_BYTES: usize = 16 * 1024 * 1024;
+    let mut remote_idx: u64 = 0;
     for rs in &route.rule_set {
         if !rs.source_type.eq_ignore_ascii_case("remote") {
             continue;
@@ -1174,11 +1182,14 @@ fn spawn_remote_ruleset_updaters(
             .is_some_and(|p| std::path::Path::new(p).exists());
         let outbounds_c = Arc::clone(&outbounds);
         let router_c = Arc::clone(&router);
+        let download_sem_c = Arc::clone(&download_sem);
+        let stagger_secs = remote_idx.saturating_mul(5);
+        remote_idx = remote_idx.saturating_add(1);
         handles.push(tokio::spawn(async move {
             let initial_delay = if had_cache {
-                Duration::from_secs(15)
+                Duration::from_secs(15 + stagger_secs)
             } else {
-                Duration::from_secs(1)
+                Duration::from_secs(1 + stagger_secs)
             };
             tokio::time::sleep(initial_delay).await;
             loop {
@@ -1194,10 +1205,13 @@ fn spawn_remote_ruleset_updaters(
                     tokio::time::sleep(Duration::from_secs(300)).await;
                     continue;
                 };
+                let Ok(_dl_permit) = download_sem_c.acquire().await else {
+                    break;
+                };
                 match awgm_outbound::fetch_http_bytes_via_outbound(
                     ob,
                     &url,
-                    16 * 1024 * 1024,
+                    MAX_REMOTE_RULESET_BYTES,
                     Duration::from_secs(20),
                 )
                 .await
@@ -1237,6 +1251,7 @@ fn spawn_remote_ruleset_updaters(
                             Ok::<awgm_router::ruleset::RuleSetData, anyhow::Error>(parsed)
                         })
                         .await;
+                        drop(_dl_permit);
                         match parse_res {
                             Ok(Ok(parsed)) => {
                                 router_c.update_rule_set(tag.clone(), parsed);
@@ -1256,6 +1271,7 @@ fn spawn_remote_ruleset_updaters(
                         }
                     }
                     Err(e) => {
+                        drop(_dl_permit);
                         log::warn!("remote rule_set '{tag}' download from {url} failed: {e:#}");
                         tokio::time::sleep(Duration::from_secs(300)).await;
                     }
@@ -1301,15 +1317,19 @@ fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum RuntimeRole {
+pub(crate) enum RuntimeRole {
     Daemon,
     FircWorker,
     Autolist,
+    #[cfg(feature = "servers")]
+    Servers,
+    #[cfg(feature = "scout")]
+    Scout,
 }
 
 /// Builds a router-tuned Tokio runtime avoiding 2 MiB stacks and 512-thread blocking pools on
 /// RAM-constrained MIPS/MIPSEL routers while scaling cleanly on multi-core AArch64.
-fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
+pub(crate) fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
     let env_workers = std::env::var("AWGM_WORKER_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1322,6 +1342,10 @@ fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
         {
             match role {
                 RuntimeRole::Daemon | RuntimeRole::FircWorker => cpus.min(2),
+                #[cfg(feature = "servers")]
+                RuntimeRole::Servers => cpus.min(2),
+                #[cfg(feature = "scout")]
+                RuntimeRole::Scout => cpus.min(2),
                 RuntimeRole::Autolist => 1,
             }
         }
@@ -1329,7 +1353,11 @@ fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
         {
             match role {
                 RuntimeRole::Daemon => cpus.min(4),
+                #[cfg(feature = "servers")]
+                RuntimeRole::Servers => cpus.min(4),
                 RuntimeRole::FircWorker | RuntimeRole::Autolist => cpus.min(2),
+                #[cfg(feature = "scout")]
+                RuntimeRole::Scout => cpus.min(2),
             }
         }
     });

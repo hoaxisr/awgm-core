@@ -170,7 +170,7 @@ async fn read_bounded_http<R: AsyncRead + Unpin>(
     out: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<()> {
-    let mut chunk = [0u8; 1024];
+    let mut chunk = vec![0u8; 1024];
     while out.len() < limit {
         let max_read = (limit - out.len()).min(chunk.len());
         let n = stream.read(&mut chunk[..max_read]).await?;

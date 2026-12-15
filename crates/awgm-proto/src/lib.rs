@@ -76,6 +76,29 @@ pub fn take_l3_pkt_buf(src: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Acquires a recycled zero-initialized L3 packet buffer of length `len` from `L3_PKT_POOL`,
+/// avoiding per-packet heap allocation in smoltcp `TxToken::consume`.
+#[inline]
+pub fn take_l3_pkt_buf_zeroed(len: usize) -> Vec<u8> {
+    let pooled = if len <= L3_PKT_POOL_MAX_CAP {
+        L3_PKT_POOL.lock().ok().and_then(|mut pool| pool.pop())
+    } else {
+        None
+    };
+    let mut v = match pooled {
+        Some(mut v) => {
+            v.clear();
+            if v.capacity() < len {
+                v.reserve_exact(len);
+            }
+            v
+        }
+        None => Vec::with_capacity(len.max(L3_PKT_POOL_MIN_CAP)),
+    };
+    v.resize(len, 0);
+    v
+}
+
 /// Returns an L3 packet buffer to the bounded pool if its capacity is within the standard MTU range.
 #[inline]
 pub fn recycle_l3_pkt_buf(mut buf: Vec<u8>) {

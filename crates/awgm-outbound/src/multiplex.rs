@@ -50,11 +50,15 @@ const SMUX_MAX_STREAM_BUF: usize = 256 * 1024;
 #[cfg(target_pointer_width = "64")]
 const FRAMED_MUX_SESSION_RX_BUDGET: usize = 4 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const FRAMED_MUX_SESSION_RX_BUDGET: usize = 2 * 1024 * 1024;
+const FRAMED_MUX_SESSION_RX_BUDGET: usize = 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
 const FRAMED_MUX_TX_DATA_CAP: usize = 64;
 #[cfg(not(target_pointer_width = "64"))]
-const FRAMED_MUX_TX_DATA_CAP: usize = 32;
+const FRAMED_MUX_TX_DATA_CAP: usize = 16;
+#[cfg(target_pointer_width = "64")]
+const FRAMED_MUX_TX_CTRL_CAP: usize = 256;
+#[cfg(not(target_pointer_width = "64"))]
+const FRAMED_MUX_TX_CTRL_CAP: usize = 64;
 const SMUX_MAX_PAYLOAD: usize = 32 * 1024;
 
 const YAMUX_VER: u8 = 0;
@@ -84,7 +88,7 @@ const H2_MAX_SEND_BUF: usize = 64 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MAX_MUX_CONNECTIONS_CAP: usize = 64;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_MUX_CONNECTIONS_CAP: usize = 16;
+const MAX_MUX_CONNECTIONS_CAP: usize = 4;
 const MUX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAMED_MUX_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAMED_MUX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1100,9 +1104,10 @@ fn close_all_framed_streams(streams: &std::sync::Mutex<HashMap<u32, FramedStream
 impl FramedMuxSession {
     fn start(proto: MuxProtocol, underlay: ProxyStream) -> Self {
         let (mut rd, mut wr) = tokio::io::split(underlay);
-        let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<Vec<u8>>(256);
+        let (tx_ctrl, mut rx_ctrl) = mpsc::channel::<Vec<u8>>(FRAMED_MUX_TX_CTRL_CAP);
         let (tx_data, mut rx_data) = mpsc::channel::<DataTxFrame>(FRAMED_MUX_TX_DATA_CAP);
-        let (tx_defer_close, mut rx_defer_close) = mpsc::channel::<DeferCloseFrame>(256);
+        let (tx_defer_close, mut rx_defer_close) =
+            mpsc::channel::<DeferCloseFrame>(FRAMED_MUX_TX_CTRL_CAP);
         let (shutdown_tx, mut shutdown_rx_w) = watch::channel(false);
         let mut shutdown_rx_r = shutdown_tx.subscribe();
         let ping_ack_slot: Arc<std::sync::Mutex<Option<u32>>> =

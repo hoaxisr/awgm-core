@@ -39,9 +39,15 @@ use crate::xhttp::{XhttpConfig, XhttpDialer, connect_xhttp};
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_UPGRADE_HDR: usize = 16_384;
 const MAX_WS_WRITE_CHUNK: usize = 32_768;
+#[cfg(target_pointer_width = "64")]
 const MAX_WS_FRAME_LEN: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_WS_FRAME_LEN: usize = 1024 * 1024;
 const MAX_GRPC_WRITE_CHUNK: usize = 32_768;
+#[cfg(target_pointer_width = "64")]
 const MAX_GRPC_FRAME_LEN: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_GRPC_FRAME_LEN: usize = 1024 * 1024;
 
 /// Wraps an inner stream with already-read prefix bytes (e.g., leftover bytes after HTTP 101 / CONNECT).
 pub struct PrefixedStream<S> {
@@ -1940,7 +1946,14 @@ pub async fn connect_ws(
     ))
 }
 
+#[cfg(target_pointer_width = "64")]
 const WS_RETAIN_RAW_BUF_CAP: usize = 64 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const WS_RETAIN_RAW_BUF_CAP: usize = 16 * 1024;
+#[cfg(target_pointer_width = "64")]
+const WS_SHRINK_TARGET_CAP: usize = 32 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const WS_SHRINK_TARGET_CAP: usize = 16 * 1024;
 const MAX_WS_BATCH_FRAMES: usize = 64;
 
 struct WsStream<S> {
@@ -2052,8 +2065,10 @@ impl<S> WsStream<S> {
             }
             self.raw_pos = 0;
         }
-        if self.raw_in.capacity() > WS_RETAIN_RAW_BUF_CAP && self.raw_in.len() <= 32 * 1024 {
-            self.raw_in.shrink_to(32 * 1024);
+        if self.raw_in.capacity() > WS_RETAIN_RAW_BUF_CAP
+            && self.raw_in.len() <= WS_SHRINK_TARGET_CAP
+        {
+            self.raw_in.shrink_to(WS_SHRINK_TARGET_CAP);
         }
     }
 
@@ -2063,7 +2078,7 @@ impl<S> WsStream<S> {
             self.raw_in.clear();
             self.raw_pos = 0;
             if self.raw_in.capacity() > WS_RETAIN_RAW_BUF_CAP {
-                self.raw_in.shrink_to(32 * 1024);
+                self.raw_in.shrink_to(WS_SHRINK_TARGET_CAP);
             }
         }
     }
@@ -2087,7 +2102,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         self.tx_buf.clear();
         self.tx_pos = 0;
         if self.tx_buf.capacity() > WS_RETAIN_RAW_BUF_CAP {
-            self.tx_buf.shrink_to(32 * 1024);
+            self.tx_buf.shrink_to(WS_SHRINK_TARGET_CAP);
         }
         self.pong_pending = false;
         Poll::Ready(Ok(()))
@@ -2139,11 +2154,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             buf.put_slice(&avail[..n]);
             this.plain_pos += n;
             if this.plain_pos == this.plain_in.len() {
-                this.plain_in.clear();
+                this.plain_in = Vec::new();
                 this.plain_pos = 0;
-                if this.plain_in.capacity() > WS_RETAIN_RAW_BUF_CAP {
-                    this.plain_in.shrink_to(0);
-                }
             }
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
@@ -2502,7 +2514,14 @@ const GRPC_H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
 const GRPC_H2_STREAM_WINDOW: u32 = 512 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const GRPC_H2_CONN_WINDOW: u32 = 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
 const GRPC_RETAIN_RAW_BUF_CAP: usize = 64 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const GRPC_RETAIN_RAW_BUF_CAP: usize = 16 * 1024;
+#[cfg(target_pointer_width = "64")]
+const GRPC_SHRINK_TARGET_CAP: usize = 32 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const GRPC_SHRINK_TARGET_CAP: usize = 16 * 1024;
 const MAX_GRPC_BATCH_FRAMES: usize = 64;
 const MAX_GRPC_BATCH_H2_POLLS: usize = 16;
 
@@ -2735,8 +2754,10 @@ impl GrpcStream {
             }
             self.raw_pos = 0;
         }
-        if self.raw_in.capacity() > GRPC_RETAIN_RAW_BUF_CAP && self.raw_in.len() <= 32 * 1024 {
-            self.raw_in.shrink_to(32 * 1024);
+        if self.raw_in.capacity() > GRPC_RETAIN_RAW_BUF_CAP
+            && self.raw_in.len() <= GRPC_SHRINK_TARGET_CAP
+        {
+            self.raw_in.shrink_to(GRPC_SHRINK_TARGET_CAP);
         }
     }
 
@@ -2746,7 +2767,7 @@ impl GrpcStream {
             self.raw_in.clear();
             self.raw_pos = 0;
             if self.raw_in.capacity() > GRPC_RETAIN_RAW_BUF_CAP {
-                self.raw_in.shrink_to(32 * 1024);
+                self.raw_in.shrink_to(GRPC_SHRINK_TARGET_CAP);
             }
         }
     }
@@ -2770,11 +2791,8 @@ impl AsyncRead for GrpcStream {
             buf.put_slice(&avail[..n]);
             this.plain_pos += n;
             if this.plain_pos == this.plain_in.len() {
-                this.plain_in.clear();
+                this.plain_in = Vec::new();
                 this.plain_pos = 0;
-                if this.plain_in.capacity() > GRPC_RETAIN_RAW_BUF_CAP {
-                    this.plain_in.shrink_to(0);
-                }
             }
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));

@@ -38,6 +38,9 @@ const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_NOTIMP: u8 = 4;
 const RCODE_REFUSED: u8 = 5;
 
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_DNS_FORWARDS: usize = 48;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_DNS_FORWARDS: usize = 128;
 #[cfg(target_pointer_width = "64")]
 const DNS_CACHE_CAPACITY: usize = 2048;
@@ -1396,7 +1399,7 @@ impl DnsServer {
                     .handle_query_with_client(&packet, Some(peer.ip()))
                     .await
                 {
-                    let wire = truncate_dns_reply_for_udp(&packet, &reply);
+                    let wire = truncate_dns_reply_for_udp_cow(&packet, &reply);
                     let _ = s.send_to(&wire, peer).await;
                 }
             });
@@ -3207,25 +3210,24 @@ where
                 bail!("DoH Content-Length {cl} exceeds limit");
             }
             while body.len() < cl {
-                let mut tmp = vec![0u8; (cl - body.len()).min(4096)];
-                let n = stream.read(&mut tmp).await?;
+                let want = (cl - body.len()).min(hdr_tmp.len());
+                let n = stream.read(&mut hdr_tmp[..want]).await?;
                 if n == 0 {
                     bail!("truncated DoH response body");
                 }
-                body.extend_from_slice(&tmp[..n]);
+                body.extend_from_slice(&hdr_tmp[..n]);
             }
             body.truncate(cl);
         } else {
-            let mut tmp = vec![0u8; 4096];
             loop {
-                let n = stream.read(&mut tmp).await?;
+                let n = stream.read(&mut hdr_tmp).await?;
                 if n == 0 {
                     break;
                 }
                 if body.len().saturating_add(n) > MAX_DOH_BODY_BYTES {
                     bail!("DoH response body exceeded {MAX_DOH_BODY_BYTES} bytes");
                 }
-                body.extend_from_slice(&tmp[..n]);
+                body.extend_from_slice(&hdr_tmp[..n]);
             }
         }
 
@@ -4720,17 +4722,18 @@ fn build_header_only_rcode_response(query: &[u8], rcode: u8) -> Vec<u8> {
 /// Truncates an oversized DNS reply to fit both the client's advertised UDP payload limit
 /// (512 bytes without EDNS0, or `max(opt_udp_size, 512)`) and `max_transport_udp`, setting `TC=1`
 /// and preserving a minimal EDNS0 OPT RR per RFC 6891 §6.1.1 / §7 when the client sent EDNS0.
-pub fn truncate_dns_reply_for_udp_with_limit(
+/// Returns `Cow::Borrowed(reply)` without allocating on the common non-truncated hot path.
+pub fn truncate_dns_reply_for_udp_with_limit_cow<'a>(
     query: &[u8],
-    reply: &[u8],
+    reply: &'a [u8],
     max_transport_udp: usize,
-) -> Vec<u8> {
+) -> std::borrow::Cow<'a, [u8]> {
     let edns = inspect_query_edns0(query);
     let max_udp = usize::from(edns.udp_payload_size)
         .min(max_transport_udp)
         .min(65_507);
     if reply.len() <= max_udp || reply.len() < 12 {
-        return reply.to_vec();
+        return std::borrow::Cow::Borrowed(reply);
     }
     let qend = parse_dns_question_any_class(query)
         .map(|(_, _, _, end)| end)
@@ -4759,7 +4762,22 @@ pub fn truncate_dns_reply_for_udp_with_limit(
     } else {
         out[10..12].copy_from_slice(&0u16.to_be_bytes());
     }
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+pub fn truncate_dns_reply_for_udp_cow<'a>(
+    query: &[u8],
+    reply: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    truncate_dns_reply_for_udp_with_limit_cow(query, reply, 65_507)
+}
+
+pub fn truncate_dns_reply_for_udp_with_limit(
+    query: &[u8],
+    reply: &[u8],
+    max_transport_udp: usize,
+) -> Vec<u8> {
+    truncate_dns_reply_for_udp_with_limit_cow(query, reply, max_transport_udp).into_owned()
 }
 
 /// Truncates an oversized DNS reply to fit the client's advertised UDP payload limit

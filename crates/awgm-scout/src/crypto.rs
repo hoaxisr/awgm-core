@@ -591,24 +591,27 @@ impl WgHandshake {
         if padded_len > WG_MAX_DATA_PLAIN {
             bail!("WG transport payload exceeds {WG_MAX_DATA_PLAIN} bytes");
         }
-        let mut padded = [0u8; WG_MAX_DATA_PLAIN];
-        padded[..plain.len()].copy_from_slice(plain);
 
         let ctr = self.send_ctr;
         self.send_ctr = self.send_ctr.wrapping_add(1);
 
+        out.clear();
         out.resize(16 + padded_len + 16, 0);
         out[0] = 4;
         out[1..4].copy_from_slice(&reserved);
         out[4..8].copy_from_slice(&self.remote_idx.to_le_bytes());
         out[8..16].copy_from_slice(&ctr.to_le_bytes());
-        aead_seal_nonce(
-            &self.send_key,
-            &wg_nonce(ctr),
-            &padded[..padded_len],
-            &[],
-            &mut out[16..],
-        )?;
+        out[16..16 + plain.len()].copy_from_slice(plain);
+        let nonce = wg_nonce(ctr);
+        let cipher = ChaCha20Poly1305::new((&self.send_key).into());
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &[],
+                &mut out[16..16 + padded_len],
+            )
+            .map_err(|_| anyhow::anyhow!("AEAD seal failed"))?;
+        out[16 + padded_len..16 + padded_len + 16].copy_from_slice(tag.as_slice());
         Ok(())
     }
 

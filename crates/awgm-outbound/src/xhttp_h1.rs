@@ -239,18 +239,41 @@ impl<R: AsyncRead + Unpin> H1Reader<R> {
         self.received_bytes
     }
 
+    fn maybe_reset_empty_buf(&mut self) {
+        if self.buf.is_empty() && self.buf.try_reclaim(16_385) {
+            self.buf = BytesMut::new();
+        }
+    }
+
     fn fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let mut tmp = [0u8; 8192];
-        let mut rb = ReadBuf::new(&mut tmp);
+        self.maybe_reset_empty_buf();
+        const READ_CHUNK: usize = 8192;
+        if self.buf.capacity() - self.buf.len() < READ_CHUNK {
+            self.buf.reserve(READ_CHUNK);
+        }
+        let old_len = self.buf.len();
+        let spare = self.buf.spare_capacity_mut();
+        let read_cap = spare.len().min(READ_CHUNK);
+        let expected_ptr = spare.as_ptr() as *const u8;
+        let mut rb = ReadBuf::uninit(&mut spare[..read_cap]);
         match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
             Poll::Ready(Ok(())) => {
-                let n = rb.filled().len();
+                let filled = rb.filled();
+                let n = filled.len();
                 if n == 0 {
                     self.eof = true;
                 } else {
                     self.received_bytes = true;
+                    if filled.as_ptr() == expected_ptr && n <= read_cap {
+                        // SAFETY: `poll_read` initialized `n` bytes at `spare[..n]` via `ReadBuf::uninit`.
+                        unsafe {
+                            self.buf.set_len(old_len + n);
+                        }
+                    } else {
+                        let copy = filled.to_vec();
+                        self.buf.extend_from_slice(&copy);
+                    }
                 }
-                self.buf.extend_from_slice(rb.filled());
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -263,6 +286,8 @@ impl<R: AsyncRead + Unpin> H1Reader<R> {
             if let Some(end) = find(&self.buf, b"\r\n\r\n") {
                 let head = self.buf.split_to(end + 4);
                 let h = parse_head(&head[..end])?;
+                drop(head);
+                self.maybe_reset_empty_buf();
                 self.state = h.framing;
                 self.close = h.close;
                 return Poll::Ready(Ok(h.status));
@@ -288,6 +313,7 @@ impl<R: AsyncRead + Unpin> H1Reader<R> {
             .min(self.buf.len() as u64) as usize;
         out.put_slice(&self.buf[..n]);
         self.buf.advance(n);
+        self.maybe_reset_empty_buf();
         n
     }
 
@@ -354,6 +380,8 @@ impl<R: AsyncRead + Unpin> H1Reader<R> {
                         .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
                         .and_then(|h| u64::from_str_radix(h, 16).ok())
                         .ok_or_else(|| bad("bad chunk size"))?;
+                    drop(line);
+                    self.maybe_reset_empty_buf();
                     self.state = if hex == 0 {
                         Body::Trailer
                     } else {
@@ -391,6 +419,7 @@ impl<R: AsyncRead + Unpin> H1Reader<R> {
                         return Poll::Ready(Err(bad("trailer too large")));
                     }
                     self.buf.advance(end + 2);
+                    self.maybe_reset_empty_buf();
                     if end == 0 {
                         self.state = Body::Done;
                     }
@@ -643,8 +672,16 @@ mod tests {
         assert!(h.close);
 
         // Connection: close and HTTP/1.0 without keep-alive set close=true.
-        assert!(parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close").unwrap().close);
-        assert!(parse_head(b"HTTP/1.0 200 OK\r\nContent-Length: 0").unwrap().close);
+        assert!(
+            parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close")
+                .unwrap()
+                .close
+        );
+        assert!(
+            parse_head(b"HTTP/1.0 200 OK\r\nContent-Length: 0")
+                .unwrap()
+                .close
+        );
         assert!(
             !parse_head(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive")
                 .unwrap()
@@ -665,5 +702,52 @@ mod tests {
         let mut out = Vec::new();
         let err = rd.read_to_end(&mut out).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn h1_reader_direct_fill_parses_large_body_and_resets_oversized_buf() {
+        // Real >16 KiB response head forces `rd.buf` to grow past 16 KiB during live reads, then
+        // draining head + body via `split_to()`/`advance()` must release the oversized backing allocation.
+        let payload = vec![0x5au8; 32_768];
+        let pad_header = "X-Pad: ".to_string() + &"a".repeat(20_000) + "\r\n";
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\n{pad_header}Content-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&payload);
+        let (mut w, r) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let _ = w.write_all(&raw).await;
+            let _ = w.shutdown().await;
+        });
+        let mut rd = H1Reader::new(Box::new(r));
+        let mut out = Vec::new();
+        rd.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, payload);
+        assert!(rd.buf.is_empty());
+        assert!(
+            !rd.buf.try_reclaim(16_385),
+            "oversized empty H1Reader BytesMut must release its backing allocation after draining"
+        );
+
+        // Chunked response with >16 KiB header + trailing `0\r\n\r\n` must also release on Body::Trailer -> Body::Done.
+        let chunked_raw =
+            format!("HTTP/1.1 200 OK\r\n{pad_header}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .into_bytes();
+        let (mut w2, r2) = tokio::io::duplex(65_536);
+        tokio::spawn(async move {
+            let _ = w2.write_all(&chunked_raw).await;
+            let _ = w2.shutdown().await;
+        });
+        let mut rd2 = H1Reader::new(Box::new(r2));
+        let mut out2 = Vec::new();
+        rd2.read_to_end(&mut out2).await.unwrap();
+        assert!(out2.is_empty());
+        assert!(rd2.buf.is_empty());
+        assert!(
+            !rd2.buf.try_reclaim(16_385),
+            "Body::Trailer -> Body::Done must release oversized H1Reader BytesMut"
+        );
     }
 }

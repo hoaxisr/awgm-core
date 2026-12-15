@@ -24,7 +24,7 @@ const MAX_TPROXY_TCP_CONNS: usize = 256;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_TPROXY_TCP_CONNS: usize = 2048;
 #[cfg(target_pointer_width = "32")]
-const MAX_TPROXY_UDP_SESSIONS: usize = 256;
+const MAX_TPROXY_UDP_SESSIONS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_TPROXY_UDP_SESSIONS: usize = 512;
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -34,7 +34,7 @@ const TPROXY_UDP_EVICT_BATCH: usize = 32;
 #[cfg(target_os = "linux")]
 const TPROXY_UDP_CAP_PRUNE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(target_pointer_width = "32")]
-const TPROXY_UDP_CHAN_CAP: usize = 16;
+const TPROXY_UDP_CHAN_CAP: usize = 8;
 #[cfg(not(target_pointer_width = "32"))]
 const TPROXY_UDP_CHAN_CAP: usize = 32;
 #[cfg(target_pointer_width = "32")]
@@ -591,7 +591,8 @@ async fn serve_tproxy_udp(
                             r = dns.handle_query_with_client(&pkt, Some(peer.ip())) => r,
                         };
                         if let Some(reply) = reply_opt {
-                            let wire = awgm_router::dns::truncate_dns_reply_for_udp(&pkt, &reply);
+                            let wire =
+                                awgm_router::dns::truncate_dns_reply_for_udp_cow(&pkt, &reply);
                             match reply_sock.send(&wire).await {
                                 Ok(_) => {}
                                 Err(e) if crate::is_oversize_udp_err(&e) => {

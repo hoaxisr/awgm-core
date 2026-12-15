@@ -1321,7 +1321,7 @@ async fn read_http_request(
 ) -> std::result::Result<Option<(String, String, Vec<u8>)>, HttpReadError> {
     let deadline = tokio::time::Instant::now() + HTTP_READ_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
+    let mut chunk = vec![0u8; 2048];
     let header_end = loop {
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(HttpReadError::BadRequest(format!(

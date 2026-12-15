@@ -38,7 +38,11 @@ const QUIC_INITIAL_HOLD_TIMEOUT: Duration = Duration::from_millis(75);
 const MAX_FOREIGN_INTERFACES: usize = 4;
 const MAX_DIAG_ENTRIES: usize = 64;
 const MAX_PERSIST_FILE_BYTES: u64 = 512 * 1024;
+const MAX_ADAPTIVE_ENTRIES_SCHEMA: usize = 16384;
+#[cfg(target_pointer_width = "64")]
 const MAX_ADAPTIVE_ENTRIES: usize = 16384;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_ADAPTIVE_ENTRIES: usize = 2048;
 const PERSIST_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_PERSIST_DIR: &str = "/opt/var/lib/awgm-core";
 const PERSIST_ENVELOPE_VERSION: u32 = 1;
@@ -1495,10 +1499,10 @@ fn apply_adaptive_config(
         learner_cfg.workers = mc.clamp(1, 8);
     }
     if let Some(me) = ad.max_entries {
-        if !(1..=MAX_ADAPTIVE_ENTRIES).contains(&me) {
-            bail!("adaptive.max_entries must be 1..={MAX_ADAPTIVE_ENTRIES} (got {me})");
+        if !(1..=MAX_ADAPTIVE_ENTRIES_SCHEMA).contains(&me) {
+            bail!("adaptive.max_entries must be 1..={MAX_ADAPTIVE_ENTRIES_SCHEMA} (got {me})");
         }
-        cache_cfg.max_entries = me;
+        cache_cfg.max_entries = me.min(MAX_ADAPTIVE_ENTRIES);
     }
     if let Some(ttl_str) = ad.ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let d = parse_go_duration_strict(ttl_str, "adaptive.ttl")?;
@@ -3222,17 +3226,17 @@ impl DesyncUdpInner {
         )
     }
 
-    async fn send_datagrams_over_stream(
+    async fn send_datagrams_over_stream<D: AsRef<[u8]>>(
         &self,
         ps: &Arc<dyn PacketStream>,
-        datagrams: &[Vec<u8>],
+        datagrams: &[D],
         created_epoch: Option<u64>,
     ) -> io::Result<()> {
         if datagrams.is_empty() {
             return Ok(());
         }
         for dg in datagrams {
-            if let Err(e) = ps.send_to(dg, &self.target).await {
+            if let Err(e) = ps.send_to(dg.as_ref(), &self.target).await {
                 let other_ready = self
                     .foreign_pool
                     .as_ref()
@@ -3254,17 +3258,17 @@ impl DesyncUdpInner {
         Ok(())
     }
 
-    async fn send_datagrams_over_sock(
+    async fn send_datagrams_over_sock<D: AsRef<[u8]>>(
         &self,
         sock: &Arc<tokio::net::UdpSocket>,
-        datagrams: &[Vec<u8>],
+        datagrams: &[D],
         created_epoch: Option<u64>,
     ) -> io::Result<()> {
         if datagrams.is_empty() {
             return Ok(());
         }
         for dg in datagrams {
-            if let Err(e) = sock.send_to(dg, self.dst).await {
+            if let Err(e) = sock.send_to(dg.as_ref(), self.dst).await {
                 let mut other_ready = false;
                 if let Some(ref pool) = self.foreign_pool {
                     if let Some(idx) = *self
@@ -3295,6 +3299,10 @@ impl DesyncUdpInner {
     }
 
     async fn send_via_fallback(&self, datagrams: &[Vec<u8>]) -> io::Result<()> {
+        self.send_via_fallback_slices(datagrams).await
+    }
+
+    async fn send_via_fallback_slices<D: AsRef<[u8]>>(&self, datagrams: &[D]) -> io::Result<()> {
         if datagrams.is_empty() {
             return Ok(());
         }
@@ -3371,7 +3379,7 @@ impl DesyncUdpInner {
                                 // never drops replies to already-transmitted datagrams.
                                 let mut first_send_failed = false;
                                 for (idx, dg) in datagrams.iter().enumerate() {
-                                    match ps.send_to(dg, &self.target).await {
+                                    match ps.send_to(dg.as_ref(), &self.target).await {
                                         Ok(_) => {
                                             if idx == 0 {
                                                 if !self
@@ -3473,7 +3481,7 @@ impl DesyncUdpInner {
                                     let sock = Arc::new(sock);
                                     let mut first_send_failed = false;
                                     for (idx, dg) in datagrams.iter().enumerate() {
-                                        match sock.send_to(dg, self.dst).await {
+                                        match sock.send_to(dg.as_ref(), self.dst).await {
                                             Ok(_) => {
                                                 if idx == 0 {
                                                     pool.record_ok(dev_idx);
@@ -3577,7 +3585,7 @@ impl DesyncUdpInner {
         }
         let sock = self.primary_send.lock().await;
         for dg in datagrams {
-            sock.send_to(dg, self.dst).await?;
+            sock.send_to(dg.as_ref(), self.dst).await?;
         }
         Ok(())
     }
@@ -3630,6 +3638,22 @@ impl PacketStream for DesyncUdpStream {
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
             let _tx_guard = self.inner.tx_order_lock.lock().await;
+            let steady_via = {
+                let sess = self.inner.session.lock().await;
+                sess.steady_state_via()
+            };
+            if let Some(via) = steady_via {
+                match via {
+                    awgm_desync::learner::FlowVia::Desync => {
+                        let sock = self.inner.primary_send.lock().await;
+                        sock.send_to(data, self.inner.dst).await?;
+                    }
+                    awgm_desync::learner::FlowVia::Fallback => {
+                        self.inner.send_via_fallback_slices(&[data]).await?;
+                    }
+                }
+                return Ok(data.len());
+            }
             let action = {
                 let mut sess = self.inner.session.lock().await;
                 let act = sess
@@ -5758,5 +5782,32 @@ mod tests {
         );
         pool.record_ok(1);
         assert!(pool.has_ready_slot());
+    }
+
+    #[test]
+    fn adaptive_max_entries_accepts_full_schema_range_and_clamps_to_arch_cap() {
+        let ob: OutboundConfig = serde_json::from_str(
+            r#"{
+                "type": "desync",
+                "tag": "d-cap",
+                "preset": "auto",
+                "adaptive": { "max_entries": 16384 }
+            }"#,
+        )
+        .unwrap();
+        let resolved = resolve_desync_options(&ob).unwrap();
+        assert!(resolved.adaptive);
+        assert_eq!(resolved.cache_cfg.max_entries, MAX_ADAPTIVE_ENTRIES);
+
+        let too_big: OutboundConfig = serde_json::from_str(
+            r#"{
+                "type": "desync",
+                "tag": "d-cap-bad",
+                "preset": "auto",
+                "adaptive": { "max_entries": 16385 }
+            }"#,
+        )
+        .unwrap();
+        assert!(resolve_desync_options(&too_big).is_err());
     }
 }

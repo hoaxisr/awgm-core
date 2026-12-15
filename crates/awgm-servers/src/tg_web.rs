@@ -68,11 +68,11 @@ const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_HTTP_CONNS: usize = 512;
 #[cfg(target_pointer_width = "32")]
-const MAX_INFLIGHT_UPLINK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INFLIGHT_UPLINK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_INFLIGHT_UPLINK_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(target_pointer_width = "32")]
-const MAX_QUEUED_UPLINK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUEUED_UPLINK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_QUEUED_UPLINK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROXY_HOPS: usize = 6;
@@ -1075,14 +1075,14 @@ impl Default for TgWebLimits {
         #[cfg(target_pointer_width = "32")]
         {
             Self {
-                max_body_bytes: 512 * 1024,
+                max_body_bytes: 256 * 1024,
                 max_frame_payload: MAX_FRAME_PAYLOAD,
-                carrier_batch_bytes: 512 * 1024,
+                carrier_batch_bytes: 128 * 1024,
                 max_streams_per_session: 32,
                 max_sessions_global: 32,
-                max_streams_global: 128,
-                max_pending_per_session: 4 * 1024 * 1024,
-                max_pending_global: 16 * 1024 * 1024,
+                max_streams_global: 64,
+                max_pending_per_session: 1024 * 1024,
+                max_pending_global: 4 * 1024 * 1024,
                 max_bootstraps_global: 256,
             }
         }
@@ -1289,7 +1289,7 @@ struct LaneState {
     last_up_digest: [u8; 32],
     down_cursor: u64,
     unacked_base: u64,
-    unacked: Vec<u8>,
+    unacked: Option<Arc<[u8]>>,
     unacked_bytes: usize,
     pending_frames: VecDeque<Frame>,
     /// Per-stream coalesced `FrameType::Window` credit updates (at most one entry per open stream,
@@ -1308,7 +1308,7 @@ impl LaneState {
             last_up_digest: [0u8; 32],
             down_cursor: 0,
             unacked_base: 0,
-            unacked: Vec::new(),
+            unacked: None,
             unacked_bytes: 0,
             pending_frames: VecDeque::new(),
             pending_windows: BTreeMap::new(),
@@ -1478,9 +1478,9 @@ impl Session {
                 .values_mut()
                 .map(|l| {
                     l.closed = true;
-                    l.pending_frames.clear();
+                    let _ = std::mem::take(&mut l.pending_frames);
                     l.pending_windows.clear();
-                    l.unacked.clear();
+                    l.unacked = None;
                     l.unacked_bytes = 0;
                     Arc::clone(&l.notify)
                 })
@@ -1785,7 +1785,7 @@ impl Session {
                 || !l.closed
                 || !l.pending_frames.is_empty()
                 || !l.pending_windows.is_empty()
-                || !l.unacked.is_empty()
+                || l.unacked.is_some()
                 || l.ws_active
         });
     }
@@ -2523,19 +2523,21 @@ impl Session {
                 }
                 return Err(ProcessUpError::Protocol);
             };
-            // Replay unacked batch if client re-requests unacked_base.
-            if !lane.unacked.is_empty() && cursor == lane.unacked_base {
+            // Replay unacked batch if client re-requests unacked_base (zero-copy Arc share).
+            if let Some(ref unacked) = lane.unacked
+                && cursor == lane.unacked_base
+            {
                 return Ok(PollResult::Data {
                     next_cursor: lane.down_cursor,
-                    body: lane.unacked.clone(),
+                    body: Arc::clone(unacked),
                 });
             }
             if cursor != lane.down_cursor {
                 return Err(ProcessUpError::Protocol);
             }
-            // Acknowledge and free previous unacked buffer.
+            // Acknowledge and immediately release previous unacked buffer to avoid high-water-mark RSS retention.
             let acked_bytes = lane.unacked_bytes;
-            lane.unacked.clear();
+            lane.unacked = None;
             lane.unacked_bytes = 0;
             if acked_bytes > 0 {
                 g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(acked_bytes);
@@ -2615,19 +2617,30 @@ impl Session {
                         removed_cost += wlen + QUEUE_ITEM_COST;
                         count += 1;
                     }
+                    let body: Arc<[u8]> = Arc::from(body);
+                    let body_len = body.len();
                     let next_cursor = lane.down_cursor.saturating_add(1);
                     lane.unacked_base = lane.down_cursor;
                     lane.down_cursor = next_cursor;
-                    lane.unacked = body.clone();
-                    lane.unacked_bytes = body.len();
+                    // In WebSocket mode (including lane 0 where `g_ref.ws_attached` is set instead of
+                    // `lane.ws_active`) there is no HTTP cursor replay, so do not pin `unacked`.
+                    let retained_bytes = if self.profile.carrier_mode.is_ws() {
+                        lane.unacked = None;
+                        lane.unacked_bytes = 0;
+                        0
+                    } else {
+                        lane.unacked = Some(Arc::clone(&body));
+                        lane.unacked_bytes = body_len;
+                        body_len
+                    };
                     if count > 0 {
                         g_ref.pending_items = g_ref.pending_items.saturating_sub(count);
                         self.metrics
                             .pending_items
                             .fetch_sub(count as u64, Ordering::Relaxed);
                     }
-                    // Replace queued frame cost with unacked byte cost.
-                    let net_drop = removed_cost.saturating_sub(body.len());
+                    // Replace queued frame cost with retained unacked byte cost.
+                    let net_drop = removed_cost.saturating_sub(retained_bytes);
                     if net_drop > 0 {
                         g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(net_drop);
                         self.metrics
@@ -2640,7 +2653,7 @@ impl Session {
                 }
                 if lane.closed && lane_id != 0 {
                     // Lane is closed and drained (both pending_frames & unacked are empty) -> prune!
-                    if lane.unacked.is_empty() && !lane.ws_active {
+                    if lane.unacked.is_none() && !lane.ws_active {
                         g_ref.lanes.remove(&lane_id);
                     }
                     return Ok(PollResult::LaneClosed(cursor));
@@ -2675,7 +2688,7 @@ enum ProcessUpError {
 }
 
 enum PollResult {
-    Data { next_cursor: u64, body: Vec<u8> },
+    Data { next_cursor: u64, body: Arc<[u8]> },
     Empty(u64),
     LaneClosed(u64),
 }
@@ -5845,6 +5858,7 @@ struct WsStreamReader {
     rd: tokio::net::tcp::OwnedReadHalf,
     buf: Vec<u8>,
     buf_pos: usize,
+    io_tmp: Vec<u8>,
     max_bytes: usize,
     budget: Arc<InflightByteBudget>,
     session_budget: Arc<InflightByteBudget>,
@@ -5869,6 +5883,7 @@ impl WsStreamReader {
             rd,
             buf: initial,
             buf_pos: 0,
+            io_tmp: Vec::new(),
             max_bytes,
             budget,
             session_budget,
@@ -5878,6 +5893,56 @@ impl WsStreamReader {
             frag_count: 0,
             in_binary: false,
         }
+    }
+
+    async fn read_exact_array<const N: usize>(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<[u8; N]> {
+        if let Some(dl) = deadline
+            && tokio::time::Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WS fragment reassembly deadline exceeded",
+            ));
+        }
+        let mut out = [0u8; N];
+        let mut filled = 0usize;
+        let avail = self.buf.len().saturating_sub(self.buf_pos);
+        if avail > 0 {
+            let take = avail.min(N);
+            out[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            filled += take;
+            if self.buf_pos >= self.buf.len() {
+                self.buf.clear();
+                self.buf_pos = 0;
+                if self.buf.capacity() > 16_384 {
+                    self.buf = Vec::new();
+                }
+            }
+        }
+        while filled < N {
+            let got = if let Some(dl) = deadline {
+                match tokio::time::timeout_at(dl, self.rd.read(&mut out[filled..])).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "WS fragment reassembly deadline exceeded",
+                        ));
+                    }
+                }
+            } else {
+                self.rd.read(&mut out[filled..]).await?
+            };
+            if got == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS EOF"));
+            }
+            filled += got;
+        }
+        Ok(out)
     }
 
     async fn read_exact_bytes(
@@ -5926,7 +5991,10 @@ impl WsStreamReader {
             }
         }
         if out.len() < n {
-            let mut tmp = vec![0u8; (n - out.len()).min(8192)];
+            let want_buf = (n - out.len()).min(8192);
+            if self.io_tmp.len() < want_buf {
+                self.io_tmp.resize(want_buf, 0);
+            }
             while out.len() < n {
                 if let Some(dl) = deadline
                     && tokio::time::Instant::now() >= dl
@@ -5936,7 +6004,7 @@ impl WsStreamReader {
                         "WS fragment reassembly deadline exceeded",
                     ));
                 }
-                let want = (n - out.len()).min(tmp.len());
+                let want = (n - out.len()).min(self.io_tmp.len());
                 if let Some(g) = guard.as_deref_mut()
                     && !g.reserve_wait(want, wait_deadline, stop).await
                 {
@@ -5946,7 +6014,8 @@ impl WsStreamReader {
                     ));
                 }
                 let got = if let Some(dl) = deadline {
-                    match tokio::time::timeout_at(dl, self.rd.read(&mut tmp[..want])).await {
+                    match tokio::time::timeout_at(dl, self.rd.read(&mut self.io_tmp[..want])).await
+                    {
                         Ok(res) => res?,
                         Err(_) => {
                             if let Some(g) = guard.as_deref_mut() {
@@ -5959,7 +6028,7 @@ impl WsStreamReader {
                         }
                     }
                 } else {
-                    self.rd.read(&mut tmp[..want]).await?
+                    self.rd.read(&mut self.io_tmp[..want]).await?
                 };
                 if got == 0 {
                     if let Some(g) = guard.as_deref_mut() {
@@ -5972,7 +6041,7 @@ impl WsStreamReader {
                 {
                     g.shrink(want - got);
                 }
-                out.extend_from_slice(&tmp[..got]);
+                out.extend_from_slice(&self.io_tmp[..got]);
             }
         }
         Ok(out)
@@ -5992,7 +6061,7 @@ impl WsStreamReader {
                     "WS fragment reassembly deadline exceeded",
                 ));
             }
-            let h = self.read_exact_bytes(2, None, dl, stop).await?;
+            let h = self.read_exact_array::<2>(dl).await?;
             let fin = (h[0] & 0x80) != 0;
             let rsv = h[0] & 0x70;
             let opcode = h[0] & 0x0f;
@@ -6020,11 +6089,11 @@ impl WsStreamReader {
             let plen = if len7 < 126 {
                 len7
             } else if len7 == 126 {
-                let b = self.read_exact_bytes(2, None, dl, stop).await?;
-                u16::from_be_bytes([b[0], b[1]]) as usize
+                let b = self.read_exact_array::<2>(dl).await?;
+                u16::from_be_bytes(b) as usize
             } else {
-                let b = self.read_exact_bytes(8, None, dl, stop).await?;
-                let raw = u64::from_be_bytes(b.try_into().unwrap());
+                let b = self.read_exact_array::<8>(dl).await?;
+                let raw = u64::from_be_bytes(b);
                 if (raw & (1u64 << 63)) != 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -6040,7 +6109,7 @@ impl WsStreamReader {
                     "WS frame exceeds limit",
                 ));
             }
-            let mask = self.read_exact_bytes(4, None, dl, stop).await?;
+            let mask = self.read_exact_array::<4>(dl).await?;
             let mut frame_guard = InflightByteGuard::new(
                 Arc::clone(&self.budget),
                 Some(Arc::clone(&self.session_budget)),
@@ -6143,19 +6212,22 @@ async fn ws_write_frame(
     opcode: u8,
     payload: &[u8],
 ) -> io::Result<()> {
-    let mut hdr = Vec::with_capacity(10);
-    hdr.push(0x80 | (opcode & 0x0f));
+    let mut hdr = [0u8; 10];
+    hdr[0] = 0x80 | (opcode & 0x0f);
     let len = payload.len();
-    if len < 126 {
-        hdr.push(len as u8);
+    let hdr_len = if len < 126 {
+        hdr[1] = len as u8;
+        2
     } else if len <= u16::MAX as usize {
-        hdr.push(126);
-        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+        hdr[1] = 126;
+        hdr[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        4
     } else {
-        hdr.push(127);
-        hdr.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    wr.write_all(&hdr).await?;
+        hdr[1] = 127;
+        hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
+        10
+    };
+    wr.write_all(&hdr[..hdr_len]).await?;
     if !payload.is_empty() {
         wr.write_all(payload).await?;
     }
@@ -8410,5 +8482,135 @@ mod tests {
                 .is_some(),
             "recently accessed token must stay resident in O(1) LRU"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ws_lane0_poll_down_skips_unacked_and_https_releases_on_ack() {
+        let make_sess = |mode: CarrierMode| {
+            let metrics = Arc::new(TgWebMetrics::default());
+            let global_space_notify = Arc::new(Notify::new());
+            let profile = CompiledProfile::from_spec(
+                &TgWebProfile {
+                    name: "p".to_string(),
+                    user_id: Some("c".to_string()),
+                    secret: vec![0x5au8; 16],
+                    carrier_mode: mode,
+                    backend: TgWebBackend::Tcp("127.0.0.1:1".parse().unwrap()),
+                    carrier_batch_bytes: 0,
+                },
+                "ws.example.com",
+                "",
+                65_536,
+            )
+            .unwrap();
+            let sess = Session::new(
+                profile,
+                "127.0.0.1".to_string(),
+                None,
+                None,
+                Arc::clone(&metrics),
+                TgWebLimits::default(),
+                TgWebTimeouts::default(),
+                Arc::clone(&global_space_notify),
+                MAX_INFLIGHT_UPLINK_BYTES,
+                Arc::new(InflightByteBudget::new(MAX_QUEUED_UPLINK_BYTES)),
+            );
+            (sess, metrics)
+        };
+
+        // 1. CarrierMode::Websocket (lane 0 where `lane.ws_active == false` and `ws_attached == true`):
+        //    poll_down_lane must NOT retain `unacked` and must drop `pending_bytes` back to 0 immediately.
+        let (ws_sess, ws_metrics) = make_sess(CarrierMode::Websocket);
+        {
+            let mut g = ws_sess.inner.lock().unwrap();
+            g.ws_attached = true;
+            let frame = Frame::data(1, vec![0xABu8; 4096]);
+            let cost = frame.wire_len() + QUEUE_ITEM_COST;
+            g.pending_bytes += cost;
+            g.pending_items += 1;
+            ws_metrics
+                .pending_bytes
+                .fetch_add(cost as u64, Ordering::Relaxed);
+            ws_metrics.pending_items.fetch_add(1, Ordering::Relaxed);
+            g.lanes.get_mut(&0).unwrap().pending_frames.push_back(frame);
+        }
+        let res = ws_sess
+            .poll_down_lane(0, 0, None, "127.0.0.1", Duration::from_millis(50))
+            .await
+            .ok()
+            .expect("poll_down_lane ws ok");
+        let PollResult::Data { next_cursor, body } = res else {
+            panic!("expected Data on ws lane 0");
+        };
+        assert_eq!(next_cursor, 1);
+        assert!(body.len() >= 4096);
+        {
+            let g = ws_sess.inner.lock().unwrap();
+            let lane0 = g.lanes.get(&0).unwrap();
+            assert!(
+                lane0.unacked.is_none(),
+                "WebSocket lane 0 must not pin unacked batch"
+            );
+            assert_eq!(lane0.unacked_bytes, 0);
+            assert_eq!(g.pending_bytes, 0);
+        }
+        assert_eq!(ws_metrics.pending_bytes.load(Ordering::Acquire), 0);
+
+        // 2. CarrierMode::Https must retain Arc unacked for replay at cursor=0, then release on cursor=1.
+        let (http_sess, http_metrics) = make_sess(CarrierMode::Https);
+        {
+            let mut g = http_sess.inner.lock().unwrap();
+            let frame = Frame::data(1, vec![0xCDu8; 4096]);
+            let cost = frame.wire_len() + QUEUE_ITEM_COST;
+            g.pending_bytes += cost;
+            g.pending_items += 1;
+            http_metrics
+                .pending_bytes
+                .fetch_add(cost as u64, Ordering::Relaxed);
+            http_metrics.pending_items.fetch_add(1, Ordering::Relaxed);
+            g.lanes.get_mut(&0).unwrap().pending_frames.push_back(frame);
+        }
+        let PollResult::Data { next_cursor, body } = http_sess
+            .poll_down_lane(0, 0, None, "127.0.0.1", Duration::from_millis(50))
+            .await
+            .ok()
+            .expect("poll_down_lane https ok")
+        else {
+            panic!("expected Data on https lane 0");
+        };
+        assert_eq!(next_cursor, 1);
+        assert_eq!(
+            http_metrics.pending_bytes.load(Ordering::Acquire),
+            body.len() as u64
+        );
+        // Replay at cursor=0 returns identical bytes.
+        let PollResult::Data {
+            next_cursor: replay_cursor,
+            body: replay_body,
+        } = http_sess
+            .poll_down_lane(0, 0, None, "127.0.0.1", Duration::from_millis(50))
+            .await
+            .ok()
+            .expect("poll_down_lane https replay ok")
+        else {
+            panic!("expected replay Data on https lane 0");
+        };
+        assert_eq!(replay_cursor, 1);
+        assert_eq!(&*replay_body, &*body);
+        // Polling cursor=1 acknowledges and frees unacked + pending_bytes -> 0.
+        let ack_res = http_sess
+            .poll_down_lane(0, 1, None, "127.0.0.1", Duration::from_millis(20))
+            .await
+            .ok()
+            .expect("poll_down_lane https ack ok");
+        assert!(matches!(ack_res, PollResult::Empty(1)));
+        {
+            let g = http_sess.inner.lock().unwrap();
+            let lane0 = g.lanes.get(&0).unwrap();
+            assert!(lane0.unacked.is_none());
+            assert_eq!(lane0.unacked_bytes, 0);
+            assert_eq!(g.pending_bytes, 0);
+        }
+        assert_eq!(http_metrics.pending_bytes.load(Ordering::Acquire), 0);
     }
 }

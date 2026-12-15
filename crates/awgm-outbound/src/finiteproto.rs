@@ -60,7 +60,7 @@ const FP_MAX_RESP_PAYLOAD: usize = 128 * 1024;
 #[cfg(target_pointer_width = "64")]
 const FP_DOWN_CHUNK_BODY: u32 = 262_144;
 #[cfg(not(target_pointer_width = "64"))]
-const FP_DOWN_CHUNK_BODY: u32 = 65_536;
+const FP_DOWN_CHUNK_BODY: u32 = 32_768;
 const FP_DOWN_CHUNK_HEAD: u32 = 2048;
 #[cfg(target_pointer_width = "64")]
 const FP_UP_CHUNK_BODY: usize = 65_536;
@@ -70,11 +70,11 @@ const FP_UP_CHUNK_HEADER: usize = 2048;
 #[cfg(target_pointer_width = "64")]
 const DOWN_CHAN_CAP: usize = 8;
 #[cfg(not(target_pointer_width = "64"))]
-const DOWN_CHAN_CAP: usize = 3;
+const DOWN_CHAN_CAP: usize = 2;
 #[cfg(target_pointer_width = "64")]
 const UP_CHAN_CAP: usize = 8;
 #[cfg(not(target_pointer_width = "64"))]
-const UP_CHAN_CAP: usize = 4;
+const UP_CHAN_CAP: usize = 2;
 #[cfg(target_pointer_width = "64")]
 const MAX_POOL_CONNS: usize = 24;
 #[cfg(not(target_pointer_width = "64"))]
@@ -329,6 +329,7 @@ impl BufferedConn {
 
     async fn read_line(&mut self, max_len: usize) -> Result<String> {
         let mut line = Vec::with_capacity(128);
+        let mut tmp = vec![0u8; 2048];
         loop {
             if let Some(rel_nl) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
                 let end = self.pos + rel_nl;
@@ -355,7 +356,6 @@ impl BufferedConn {
                 self.buf.clear();
                 self.pos = 0;
             }
-            let mut tmp = [0u8; 2048];
             let n = self.stream.read(&mut tmp).await?;
             if n == 0 {
                 bail!("unexpected EOF reading HTTP line");

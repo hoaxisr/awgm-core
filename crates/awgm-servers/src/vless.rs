@@ -53,12 +53,33 @@ const MAX_TOTAL_SESSION_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// half of `MAX_TOTAL_SESSION_BUFFER_BYTES` exclusively for in-order delivery (`seq == next_seq` / `seq == 0`).
 const MAX_TOTAL_OOO_BUFFER_BYTES: usize = MAX_TOTAL_SESSION_BUFFER_BYTES / 2;
 const MAX_SID_BYTES: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_CONNS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const MAX_PREAUTH_HANDLERS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_PREAUTH_HANDLERS: usize = 128;
 const MAX_AUTH_UPLINK_BODIES: usize = 32;
 const MAX_PREAUTH_SESSIONS: usize = 64;
 const MAX_PREAUTH_POST_ONLY_SESSIONS: usize = 32;
+#[cfg(target_pointer_width = "32")]
+const MAX_AUTH_SESSIONS: usize = 64;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_AUTH_SESSIONS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+const MAX_UDP_CONNS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_UDP_CONNS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+const UDP_RECV_BUF_SIZE: usize = 16 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const UDP_RECV_BUF_SIZE: usize = 65_535;
+#[cfg(target_pointer_width = "32")]
+const HTTP_BUF_READER_CAP: usize = 4 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const HTTP_BUF_READER_CAP: usize = 8 * 1024;
 const MAX_PENDING_SEQS: usize = 64;
 const MAX_PREAUTH_PENDING_SEQS: usize = 4;
 const MAX_SEQ_WINDOW: u64 = 128;
@@ -87,6 +108,9 @@ const XHTTP_MUX_TIMEOUTS: MuxTimeouts = MuxTimeouts {
     udp_half_close_grace: UDP_HALF_CLOSE_GRACE,
 };
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+#[cfg(target_pointer_width = "32")]
+const RELAY_CHUNK_SIZE: usize = 8 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 const RELAY_CHUNK_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1111,6 +1135,7 @@ pub struct VlessXhttpServer {
     conn_sem: Arc<Semaphore>,
     preauth_sem: Arc<Semaphore>,
     uplink_body_sem: Arc<Semaphore>,
+    udp_sem: Arc<Semaphore>,
 }
 
 impl VlessXhttpServer {
@@ -1156,6 +1181,7 @@ impl VlessXhttpServer {
             conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
             preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_HANDLERS)),
             uplink_body_sem: Arc::new(Semaphore::new(MAX_AUTH_UPLINK_BODIES)),
+            udp_sem: Arc::new(Semaphore::new(MAX_UDP_CONNS)),
         })
     }
 
@@ -1644,7 +1670,10 @@ impl VlessXhttpServer {
             let buffered_tail = reader.buffer().to_vec();
             let raw_stream = reader.into_inner();
             let (raw_rd, mut raw_wr) = tokio::io::split(raw_stream);
-            let chained_rd = BufReader::new(DrainPrefixReader::new(buffered_tail, raw_rd));
+            let chained_rd = BufReader::with_capacity(
+                HTTP_BUF_READER_CAP,
+                DrainPrefixReader::new(buffered_tail, raw_rd),
+            );
             let uplink = StreamOneMuxUplink {
                 reader: chained_rd,
                 body_reader,
@@ -1701,6 +1730,28 @@ impl VlessXhttpServer {
                 }
             }
         }
+
+        // Acquire UDP concurrency permit BEFORE DNS resolution, UDP upstream dial, or writing HTTP 200.
+        let _udp_permit = if command == VLESS_CMD_UDP {
+            let Ok(p) = self.udp_sem.clone().try_acquire_owned() else {
+                let mut s = reader.into_inner();
+                let _ = cancel_or_timeout(
+                    IO_HEADER_TIMEOUT,
+                    &stop,
+                    write_http_status(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        "udp relay limit reached",
+                    ),
+                )
+                .await;
+                return Ok(());
+            };
+            Some(p)
+        } else {
+            None
+        };
 
         // Post-DNS ACL validation + pinned multi-IP failover (prevents DNS rebinding & supports IPv4-only routers).
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
@@ -1793,7 +1844,10 @@ impl VlessXhttpServer {
             let buffered_tail = reader.buffer().to_vec();
             let raw_stream = reader.into_inner();
             let (raw_rd, mut raw_wr) = tokio::io::split(raw_stream);
-            let chained_rd = BufReader::new(DrainPrefixReader::new(buffered_tail, raw_rd));
+            let chained_rd = BufReader::with_capacity(
+                HTTP_BUF_READER_CAP,
+                DrainPrefixReader::new(buffered_tail, raw_rd),
+            );
             let (mut up_rd, mut up_wr) = tokio::io::split(upstream);
 
             relay_stream_one_tcp(
@@ -1839,7 +1893,10 @@ impl VlessXhttpServer {
             let buffered_tail = reader.buffer().to_vec();
             let raw_stream = reader.into_inner();
             let (raw_rd, mut raw_wr) = tokio::io::split(raw_stream);
-            let chained_rd = BufReader::new(DrainPrefixReader::new(buffered_tail, raw_rd));
+            let chained_rd = BufReader::with_capacity(
+                HTTP_BUF_READER_CAP,
+                DrainPrefixReader::new(buffered_tail, raw_rd),
+            );
 
             relay_stream_one_udp(
                 chained_rd,
@@ -2512,6 +2569,15 @@ impl VlessXhttpServer {
             }
         }
 
+        let _udp_permit = if command == VLESS_CMD_UDP {
+            let Ok(p) = self.udp_sem.clone().try_acquire_owned() else {
+                return Ok(());
+            };
+            Some(p)
+        } else {
+            None
+        };
+
         let dial_deadline = TokioInstant::now() + UPSTREAM_DIAL_TIMEOUT;
         let sniff_payload = (command == VLESS_CMD_TCP).then_some(initial_payload.as_slice());
         let dial_targets = match tokio::select! {
@@ -2786,16 +2852,17 @@ where
     };
 
     let c2u = async {
+        let mut up_buf = Vec::new();
         loop {
             let chunk_res = tokio::select! {
                 biased;
                 _ = stop_c2u.cancelled() => break,
-                res = body_reader.read_chunk(&mut client_rd) => res,
+                res = body_reader.read_chunk_into(&mut client_rd, &mut up_buf) => res,
             };
             match chunk_res {
-                Ok(Some(chunk)) if !chunk.is_empty() => {
+                Ok(true) if !up_buf.is_empty() => {
                     let wres = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop_c2u, async {
-                        up_wr.write_all(&chunk).await?;
+                        up_wr.write_all(&up_buf).await?;
                         up_wr.flush().await
                     })
                     .await;
@@ -2804,10 +2871,10 @@ where
                         break;
                     }
                     idle.touch();
-                    lease.record_activity(chunk.len() as u64, 0);
+                    lease.record_activity(up_buf.len() as u64, 0);
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => {
+                Ok(true) => {}
+                Ok(false) => {
                     client_eof.cancel();
                     let _ =
                         cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop_c2u, up_wr.shutdown()).await;
@@ -2948,6 +3015,9 @@ async fn feed_vless_udp_bytes(
         if *udp_pos == udp_acc.len() {
             udp_acc.clear();
             *udp_pos = 0;
+            if udp_acc.capacity() > 16 * 1024 {
+                udp_acc.shrink_to(4 * 1024);
+            }
         } else if *udp_pos > 0 && (*udp_pos >= 4096 || *udp_pos * 2 >= udp_acc.len()) {
             let rem = udp_acc.len() - *udp_pos;
             udp_acc.copy_within(*udp_pos.., 0);
@@ -3047,7 +3117,7 @@ where
     };
 
     let u2c = async {
-        let mut recv_buf = vec![0u8; 65535];
+        let mut recv_buf = vec![0u8; UDP_RECV_BUF_SIZE];
         loop {
             let n = tokio::select! {
                 biased;
@@ -3139,20 +3209,21 @@ where
         }
         drop(initial_payload);
 
+        let mut up_buf = Vec::new();
         let mut body_eof = false;
         while !body_eof {
             let chunk_res = tokio::select! {
                 biased;
                 _ = stop_c2u.cancelled() => return,
-                res = body_reader.read_chunk(&mut client_rd) => res,
+                res = body_reader.read_chunk_into(&mut client_rd, &mut up_buf) => res,
             };
             match chunk_res {
-                Ok(Some(chunk)) => {
+                Ok(true) => {
                     if !feed_vless_udp_bytes(
                         &mut udp_acc,
                         &mut udp_pos,
                         &mut zero_frames,
-                        &chunk,
+                        &up_buf,
                         pkt_stream,
                         dial_target,
                         lease,
@@ -3164,7 +3235,7 @@ where
                         return;
                     }
                 }
-                Ok(None) => {
+                Ok(false) => {
                     body_eof = true;
                 }
                 Err(_) => {
@@ -3174,6 +3245,7 @@ where
             }
         }
 
+        drop(up_buf);
         drop(udp_acc);
 
         // Keep monitoring `client_rd` after finite HTTP body EOF to detect client disconnect immediately:
@@ -3196,7 +3268,7 @@ where
     };
 
     let u2c = async {
-        let mut recv_buf = vec![0u8; 65535];
+        let mut recv_buf = vec![0u8; UDP_RECV_BUF_SIZE];
         loop {
             // Single `select!` keeps `pkt_stream.recv_from` alive across `client_tcp_eof` transitions
             // so stream-framed UDP outbounds (VLESS/Trojan) are never cancelled mid-frame (R5-3).
@@ -3484,12 +3556,14 @@ impl HttpBodyReader {
         }
     }
 
-    async fn read_chunk<R: AsyncBufRead + Unpin>(
+    async fn read_chunk_into<R: AsyncBufRead + Unpin>(
         &mut self,
         reader: &mut R,
-    ) -> Result<Option<Vec<u8>>> {
+        dst: &mut Vec<u8>,
+    ) -> Result<bool> {
+        dst.clear();
         if self.eof {
-            return Ok(None);
+            return Ok(false);
         }
         match &mut self.framing {
             BodyFraming::Chunked {
@@ -3524,7 +3598,7 @@ impl HttpBodyReader {
                     }
                     *in_trailers = false;
                     self.eof = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if *need_crlf {
                     while (*crlf_len as usize) < 2 {
@@ -3581,7 +3655,7 @@ impl HttpBodyReader {
                         }
                         *in_trailers = false;
                         self.eof = true;
-                        return Ok(None);
+                        return Ok(false);
                     }
                     if size > MAX_SINGLE_CHUNK_BYTES {
                         bail!("chunk size exceeds safety cap");
@@ -3590,43 +3664,56 @@ impl HttpBodyReader {
                 }
 
                 let want = (*remaining).min(RELAY_CHUNK_SIZE);
-                let mut data = vec![0u8; want];
-                let n = reader.read(&mut data).await?;
+                dst.resize(want, 0);
+                let n = reader.read(dst).await?;
                 if n == 0 {
                     bail!("unexpected EOF inside chunk payload");
                 }
-                data.truncate(n);
+                dst.truncate(n);
                 *remaining -= n;
                 if *remaining == 0 {
                     *need_crlf = true;
                 }
-                Ok(Some(data))
+                Ok(true)
             }
             BodyFraming::Fixed(rem) => {
                 if *rem == 0 {
                     self.eof = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let want = (*rem).min(RELAY_CHUNK_SIZE as u64) as usize;
-                let mut buf = vec![0u8; want];
-                let n = reader.read(&mut buf).await?;
+                dst.resize(want, 0);
+                let n = reader.read(dst).await?;
                 if n == 0 {
                     bail!("unexpected EOF inside Content-Length body");
                 }
-                buf.truncate(n);
+                dst.truncate(n);
                 *rem -= n as u64;
-                Ok(Some(buf))
+                Ok(true)
             }
             BodyFraming::RawUntilEof => {
-                let mut buf = vec![0u8; RELAY_CHUNK_SIZE];
-                let n = reader.read(&mut buf).await?;
+                dst.resize(RELAY_CHUNK_SIZE, 0);
+                let n = reader.read(dst).await?;
                 if n == 0 {
+                    dst.clear();
                     self.eof = true;
-                    return Ok(None);
+                    return Ok(false);
                 }
-                buf.truncate(n);
-                Ok(Some(buf))
+                dst.truncate(n);
+                Ok(true)
             }
+        }
+    }
+
+    async fn read_chunk<R: AsyncBufRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut buf = Vec::new();
+        if self.read_chunk_into(reader, &mut buf).await? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
         }
     }
 }

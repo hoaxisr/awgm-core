@@ -160,7 +160,7 @@ impl NaiveOutbound {
         #[cfg(target_pointer_width = "64")]
         const MAX_NAIVE_CONCURRENCY: u32 = 16;
         #[cfg(not(target_pointer_width = "64"))]
-        const MAX_NAIVE_CONCURRENCY: u32 = 4;
+        const MAX_NAIVE_CONCURRENCY: u32 = 2;
 
         let concurrency = cfg
             .insecure_concurrency
@@ -432,12 +432,12 @@ impl NaiveOutbound {
         #[cfg(target_pointer_width = "64")]
         const NAIVE_H3_CONN_RECV_WINDOW: u32 = 4 * 1024 * 1024;
         #[cfg(not(target_pointer_width = "64"))]
-        const NAIVE_H3_CONN_RECV_WINDOW: u32 = 2 * 1024 * 1024;
+        const NAIVE_H3_CONN_RECV_WINDOW: u32 = 1024 * 1024;
 
         #[cfg(target_pointer_width = "64")]
         const NAIVE_H3_SEND_WINDOW: u64 = 4 * 1024 * 1024;
         #[cfg(not(target_pointer_width = "64"))]
-        const NAIVE_H3_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+        const NAIVE_H3_SEND_WINDOW: u64 = 1024 * 1024;
 
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
@@ -784,7 +784,7 @@ impl NaiveOutbound {
                 _session: sess,
                 send,
                 recv,
-                tx_buf: Vec::with_capacity(16_384 + 16),
+                tx_buf: Vec::new(),
                 tx_pos: 0,
                 rx_state: H3RxState::ReadType {
                     buf: [0u8; 8],
@@ -1310,6 +1310,7 @@ impl AsyncWrite for NaiveH3Stream {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
+        this.tx_buf = Vec::new();
         Pin::new(&mut this.send).poll_flush(cx)
     }
 
@@ -1703,11 +1704,21 @@ where
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
-            let mut pkt = vec![0u8; len];
-            r.read_exact(&mut pkt).await?;
+            let n = if len <= buf.len() {
+                r.read_exact(&mut buf[..len]).await?;
+                len
+            } else {
+                r.read_exact(buf).await?;
+                let mut rem = len - buf.len();
+                let mut discard = vec![0u8; rem.min(4096)];
+                while rem > 0 {
+                    let want = rem.min(discard.len());
+                    r.read_exact(&mut discard[..want]).await?;
+                    rem -= want;
+                }
+                buf.len()
+            };
             r.commit();
-            let n = len.min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, addr))
         })
     }

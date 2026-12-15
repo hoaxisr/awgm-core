@@ -40,7 +40,11 @@ const HY2_UDP_CHAN_CAP: usize = 32;
 #[cfg(target_pointer_width = "64")]
 const HY2_UDP_MAX_QUEUED_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const HY2_UDP_MAX_QUEUED_BYTES: usize = 256 * 1024;
+const HY2_UDP_MAX_QUEUED_BYTES: usize = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
+const HY2_UDP_GLOBAL_MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const HY2_UDP_GLOBAL_MAX_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MAX_HY2_UDP_SESSIONS: usize = 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -51,23 +55,26 @@ struct Hy2UdpRxPkt {
     addr: TargetAddr,
     reserved: usize,
     queued: Arc<AtomicUsize>,
+    global_queued: Arc<AtomicUsize>,
 }
 
 impl Drop for Hy2UdpRxPkt {
     fn drop(&mut self) {
         if self.reserved > 0 {
             self.queued.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.global_queued
+                .fetch_sub(self.reserved, Ordering::AcqRel);
         }
     }
 }
 
-fn try_reserve_udp_bytes(queued: &AtomicUsize, len: usize) -> bool {
+fn try_reserve_udp_bytes_capped(queued: &AtomicUsize, len: usize, cap: usize) -> bool {
     let mut cur = queued.load(Ordering::Relaxed);
     loop {
         let Some(next) = cur.checked_add(len) else {
             return false;
         };
-        if next > HY2_UDP_MAX_QUEUED_BYTES {
+        if next > cap {
             return false;
         }
         match queued.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
@@ -86,6 +93,7 @@ struct Hy2UdpSessionTx {
 struct Hy2UdpDemux {
     closed: bool,
     sessions: HashMap<u32, Hy2UdpSessionTx>,
+    total_queued_bytes: Arc<AtomicUsize>,
     last_prune: Option<Instant>,
     empty_prune_streak: u8,
 }
@@ -250,8 +258,18 @@ impl Hy2Quic {
         let mut t = TransportConfig::default();
         t.max_idle_timeout(Some(self.idle.try_into()?));
         t.keep_alive_interval(Some(self.keep_alive));
-        t.stream_receive_window(quinn::VarInt::from_u64(self.stream_window)?);
-        t.receive_window(quinn::VarInt::from_u64(self.conn_window)?);
+        #[cfg(target_pointer_width = "64")]
+        let (stream_window, conn_window) = (self.stream_window, self.conn_window);
+        #[cfg(not(target_pointer_width = "64"))]
+        let (stream_window, conn_window) = {
+            t.send_window(2 * 1024 * 1024);
+            (
+                self.stream_window.min(512 * 1024),
+                self.conn_window.min(2 * 1024 * 1024),
+            )
+        };
+        t.stream_receive_window(quinn::VarInt::from_u64(stream_window)?);
+        t.receive_window(quinn::VarInt::from_u64(conn_window)?);
         if let Some(n) = self.max_streams {
             t.max_concurrent_bidi_streams(n.into());
         }
@@ -583,6 +601,7 @@ impl Hysteria2Outbound {
         let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(Hy2UdpDemux {
             closed: false,
             sessions: HashMap::new(),
+            total_queued_bytes: Arc::new(AtomicUsize::new(0)),
             last_prune: None,
             empty_prune_streak: 0,
         }));
@@ -623,14 +642,14 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
             }
             let sid = u32::from_be_bytes([dg[0], dg[1], dg[2], dg[3]]);
             let session_tx = {
-                demux
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                let guard = demux.read().unwrap_or_else(|e| e.into_inner());
+                guard
                     .sessions
                     .get(&sid)
                     .cloned()
+                    .map(|s| (s, Arc::clone(&guard.total_queued_bytes)))
             };
-            let Some(session_tx) = session_tx else {
+            let Some((session_tx, global_queued)) = session_tx else {
                 continue;
             };
             let pkt_id = u16::from_be_bytes([dg[4], dg[5]]);
@@ -737,12 +756,33 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
 
             if let Some((data, addr)) = complete {
                 let dlen = data.len();
-                if dlen == 0 || try_reserve_udp_bytes(&session_tx.queued_bytes, dlen) {
+                let reserved = if dlen == 0 {
+                    true
+                } else if try_reserve_udp_bytes_capped(
+                    &session_tx.queued_bytes,
+                    dlen,
+                    HY2_UDP_MAX_QUEUED_BYTES,
+                ) {
+                    if try_reserve_udp_bytes_capped(
+                        &global_queued,
+                        dlen,
+                        HY2_UDP_GLOBAL_MAX_QUEUED_BYTES,
+                    ) {
+                        true
+                    } else {
+                        session_tx.queued_bytes.fetch_sub(dlen, Ordering::AcqRel);
+                        false
+                    }
+                } else {
+                    false
+                };
+                if reserved {
                     let pkt = Hy2UdpRxPkt {
                         data,
                         addr,
                         reserved: dlen,
                         queued: Arc::clone(&session_tx.queued_bytes),
+                        global_queued,
                     };
                     let _ = session_tx.tx.try_send(pkt);
                 }
@@ -1023,7 +1063,7 @@ impl AsyncRead for QuinnBiStream {
             buf.put_slice(&avail[..n]);
             this.leftover_pos += n;
             if this.leftover_pos == this.leftover.len() {
-                this.leftover.clear();
+                this.leftover = Vec::new();
                 this.leftover_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -1107,18 +1147,31 @@ impl Drop for Hy2UdpStream {
 
 impl Hy2UdpStream {
     fn send_sync(&self, data: &[u8], target: &TargetAddr) -> io::Result<usize> {
-        let addr_str = target.to_host_port();
+        use std::io::Write as _;
+        let mut ip_addr_buf = [0u8; 64];
+        let owned_domain: String;
+        let addr_bytes: &[u8] = match target {
+            TargetAddr::Ip(sa) => {
+                let mut cur = io::Cursor::new(&mut ip_addr_buf[..]);
+                match sa {
+                    SocketAddr::V4(v4) => write!(cur, "{}:{}", v4.ip(), v4.port()),
+                    SocketAddr::V6(v6) => write!(cur, "[{}]:{}", v6.ip(), v6.port()),
+                }?;
+                let n = cur.position() as usize;
+                &ip_addr_buf[..n]
+            }
+            TargetAddr::Domain(_, _) => {
+                owned_domain = target.to_host_port();
+                owned_domain.as_bytes()
+            }
+        };
         let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
-        let mut hdr_prefix = Vec::with_capacity(16 + addr_str.len());
-        hdr_prefix.extend_from_slice(&self.session_id.to_be_bytes());
-        hdr_prefix.extend_from_slice(&pkt_id.to_be_bytes());
-        hdr_prefix.push(0);
-        hdr_prefix.push(1);
-        put_varint(&mut hdr_prefix, addr_str.len() as u64);
-        hdr_prefix.extend_from_slice(addr_str.as_bytes());
+        let mut varint_buf = [0u8; 8];
+        let varint_len = encode_varint_arr(addr_bytes.len() as u64, &mut varint_buf);
+        let hdr_len = 8 + varint_len + addr_bytes.len();
 
-        let max_payload = max_dgram.saturating_sub(hdr_prefix.len());
+        let max_payload = max_dgram.saturating_sub(hdr_len);
         if max_payload == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1127,27 +1180,35 @@ impl Hy2UdpStream {
         }
 
         if data.len() <= max_payload {
-            let mut pkt = Vec::with_capacity(hdr_prefix.len() + data.len());
-            pkt.extend_from_slice(&hdr_prefix);
+            let mut pkt = Vec::with_capacity(hdr_len + data.len());
+            pkt.extend_from_slice(&self.session_id.to_be_bytes());
+            pkt.extend_from_slice(&pkt_id.to_be_bytes());
+            pkt.push(0);
+            pkt.push(1);
+            pkt.extend_from_slice(&varint_buf[..varint_len]);
+            pkt.extend_from_slice(addr_bytes);
             pkt.extend_from_slice(data);
             self.sess
                 .conn
                 .send_datagram(Bytes::from(pkt))
                 .map_err(|e| io::Error::other(e.to_string()))?;
         } else {
-            let chunks: Vec<&[u8]> = data.chunks(max_payload).collect();
-            if chunks.len() > 255 {
+            let count = data.len().div_ceil(max_payload);
+            if count > 255 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "UDP datagram too large to fragment",
                 ));
             }
-            let count = chunks.len() as u8;
-            for (i, ch) in chunks.iter().enumerate() {
-                let mut pkt = Vec::with_capacity(hdr_prefix.len() + ch.len());
-                pkt.extend_from_slice(&hdr_prefix);
-                pkt[6] = i as u8;
-                pkt[7] = count;
+            let count_u8 = count as u8;
+            for (i, ch) in data.chunks(max_payload).enumerate() {
+                let mut pkt = Vec::with_capacity(hdr_len + ch.len());
+                pkt.extend_from_slice(&self.session_id.to_be_bytes());
+                pkt.extend_from_slice(&pkt_id.to_be_bytes());
+                pkt.push(i as u8);
+                pkt.push(count_u8);
+                pkt.extend_from_slice(&varint_buf[..varint_len]);
+                pkt.extend_from_slice(addr_bytes);
                 pkt.extend_from_slice(ch);
                 self.sess
                     .conn
@@ -1208,6 +1269,28 @@ impl PacketStream for Hy2UdpStream {
 }
 
 // ---- Wire helpers: QUIC Varint, checked H3 QPACK auth, Salamander UDP obfs ----
+
+fn encode_varint_arr(v: u64, out: &mut [u8; 8]) -> usize {
+    if v < 64 {
+        out[0] = v as u8;
+        1
+    } else if v < 16_384 {
+        let b = (v as u16).to_be_bytes();
+        out[0] = b[0] | 0x40;
+        out[1] = b[1];
+        2
+    } else if v < (1u64 << 30) {
+        let mut b = (v as u32).to_be_bytes();
+        b[0] |= 0x80;
+        out[..4].copy_from_slice(&b);
+        4
+    } else {
+        let mut b = v.to_be_bytes();
+        b[0] |= 0xc0;
+        out[..8].copy_from_slice(&b);
+        8
+    }
+}
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, v: u64) {
     if v < 64 {
@@ -1930,5 +2013,28 @@ mod tests {
         let ob = Hysteria2Outbound::from_config(&cfg, DialOptions::default()).unwrap();
         assert!(ob.quic.parrot);
         assert!(ob.quic_crypto.has_utls());
+    }
+
+    #[test]
+    fn hy2_udp_rx_pkt_drop_releases_both_session_and_global_budgets() {
+        let sess_q = Arc::new(AtomicUsize::new(0));
+        let glob_q = Arc::new(AtomicUsize::new(0));
+        let sz = 1200usize;
+        assert!(try_reserve_udp_bytes_capped(&sess_q, sz, 2000));
+        assert!(try_reserve_udp_bytes_capped(&glob_q, sz, 2000));
+        assert!(!try_reserve_udp_bytes_capped(&glob_q, sz, 2000));
+        {
+            let _pkt = Hy2UdpRxPkt {
+                data: Bytes::from(vec![0u8; sz]),
+                addr: TargetAddr::Ip("1.1.1.1:53".parse().unwrap()),
+                reserved: sz,
+                queued: Arc::clone(&sess_q),
+                global_queued: Arc::clone(&glob_q),
+            };
+            assert_eq!(sess_q.load(Ordering::Acquire), sz);
+            assert_eq!(glob_q.load(Ordering::Acquire), sz);
+        }
+        assert_eq!(sess_q.load(Ordering::Acquire), 0);
+        assert_eq!(glob_q.load(Ordering::Acquire), 0);
     }
 }

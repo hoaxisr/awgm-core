@@ -76,9 +76,12 @@ const COOKIE_LIFETIME: Duration = Duration::from_secs(120);
 const DEFAULT_UDP_WINDOW: usize = 500;
 const MAX_STAGED_PACKETS: usize = 128;
 const PADDING_MULTIPLE: usize = 16;
-const WG_BATCH_SIZE: usize = 64;
 #[cfg(target_pointer_width = "64")]
-const WG_PARALLEL_MIN_BATCH: usize = 4;
+const WG_BATCH_SIZE: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_BATCH_SIZE: usize = 32;
+#[cfg(target_pointer_width = "64")]
+const WG_PARALLEL_MIN_BATCH: usize = 6;
 #[cfg(not(target_pointer_width = "64"))]
 const WG_PARALLEL_MIN_BATCH: usize = 6;
 #[cfg(target_pointer_width = "64")]
@@ -90,9 +93,13 @@ const WG_CRYPTO_MAX_WORKERS: usize = 4;
 #[cfg(not(target_pointer_width = "64"))]
 const WG_CRYPTO_MAX_WORKERS: usize = 3;
 #[cfg(target_pointer_width = "64")]
-const WG_CRYPTO_HELPER_SPINS: usize = 64;
+const WG_CRYPTO_HELPER_SPINS: usize = 2048;
 #[cfg(not(target_pointer_width = "64"))]
-const WG_CRYPTO_HELPER_SPINS: usize = 32;
+const WG_CRYPTO_HELPER_SPINS: usize = 512;
+#[cfg(target_pointer_width = "64")]
+const WG_CRYPTO_LEADER_SPINS: u32 = 256;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_CRYPTO_LEADER_SPINS: u32 = 128;
 const WG_CRYPTO_WORKER_STACK: usize = 128 * 1024;
 const DEFAULT_DIRECT_WG_MTU: u32 = 1408;
 const DEFAULT_DETOUR_WG_MTU: u32 = 1220;
@@ -102,7 +109,7 @@ const DETOUR_HEALTHY_RESET_SECS: u64 = 5;
 #[cfg(target_pointer_width = "64")]
 const WG_UDP_SOCKBUF_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const WG_UDP_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
+const WG_UDP_SOCKBUF_BYTES: usize = 512 * 1024;
 const CSPRNG_BUF_LEN: usize = 4096;
 /// Rekey ChaCha20 from its own keystream every 64 MiB (16,384 × 4 KiB refills),
 /// keeping the 32-bit block counter orders of magnitude below wrap while doing
@@ -2004,7 +2011,11 @@ fn decrypt_transport_with_entry_at(
     }
 
     peer.activity.note_recv(true);
-    Some((Some(awgm_proto::take_l3_pkt_buf(trimmed)), need_rekey, receiver_index))
+    Some((
+        Some(awgm_proto::take_l3_pkt_buf(trimmed)),
+        need_rekey,
+        receiver_index,
+    ))
 }
 
 // ---- WireGuard / AmneziaWG Outbound ----
@@ -2262,6 +2273,7 @@ impl WireGuardOutbound {
             .with_udp_bypass(stack.udp_bypass_table());
 
         let start_instant = Instant::now();
+        let coarse_clock = Arc::new(CoarseClock::new(start_instant));
         let initial_snap = build_snapshot(&transport, &peer_states, &self.obf);
         let (snap_tx, snap_rx_tx) = watch::channel(initial_snap);
         let snap_rx_rx = snap_rx_tx.clone();
@@ -2272,6 +2284,7 @@ impl WireGuardOutbound {
             let obf = self.obf.clone();
             let mtu = self.ip_cfg.mtu;
             let ctrl_tx_c = ctrl_tx.clone();
+            let clock_c = Arc::clone(&coarse_clock);
             tokio::spawn(async move {
                 run_tx_worker(
                     rx_from_stack,
@@ -2280,7 +2293,7 @@ impl WireGuardOutbound {
                     ctrl_tx_c,
                     obf,
                     mtu,
-                    start_instant,
+                    clock_c,
                 )
                 .await;
             })
@@ -2290,8 +2303,10 @@ impl WireGuardOutbound {
             let obf = self.obf.clone();
             let mtu = self.ip_cfg.mtu;
             let ctrl_tx_c = ctrl_tx.clone();
+            let clock_c = Arc::clone(&coarse_clock);
             tokio::spawn(async move {
-                run_rx_worker(snap_rx_rx, ctrl_tx_c, inbound_disp, obf, mtu).await;
+                run_rx_worker_with_clock(snap_rx_rx, ctrl_tx_c, inbound_disp, obf, mtu, Some(clock_c))
+                    .await;
             })
         };
 
@@ -2325,6 +2340,7 @@ impl WireGuardOutbound {
                 initial_epoch,
                 initial_swap_epoch,
                 start_instant,
+                coarse_clock,
             )
             .await;
         });
@@ -2641,16 +2657,91 @@ unsafe fn alloc_zeroed_batch<T>() -> Box<[T; WG_BATCH_SIZE]> {
         .unwrap_or_else(|_| unreachable!())
 }
 
+/// Lock-free coarse monotonic clock (100ms resolution, ~13.6-year span in `AtomicU32`)
+/// shared between `run_wg_control` (writer on 500ms tick) and TX/RX hot paths (zero-syscall readers).
+struct CoarseClock {
+    start: Instant,
+    elapsed_100ms: AtomicU32,
+}
+
+impl CoarseClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            elapsed_100ms: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn refresh(&self) -> Instant {
+        let now = Instant::now();
+        let ticks = (now.saturating_duration_since(self.start).as_millis() / 100)
+            .min(u128::from(u32::MAX)) as u32;
+        self.elapsed_100ms.fetch_max(ticks, Ordering::Relaxed);
+        now
+    }
+
+    #[inline]
+    fn now(&self) -> Instant {
+        let ticks = u64::from(self.elapsed_100ms.load(Ordering::Relaxed));
+        self.start + Duration::from_millis(ticks.saturating_mul(100))
+    }
+
+    #[inline]
+    fn now_sec_nonzero(&self) -> u32 {
+        (self.elapsed_100ms.load(Ordering::Relaxed) / 10).max(1)
+    }
+}
+
+/// Linux kernel ABI `struct user_msghdr` (matching `<linux/socket.h>` directly so we can invoke
+/// `SYS_sendmmsg` without musl's 64-bit fallback loop that downgrades `sendmmsg` to per-packet `sendmsg`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct KernelMsghdr {
+    msg_name: *mut libc::c_void,
+    msg_namelen: libc::c_int,
+    #[cfg(target_pointer_width = "64")]
+    _pad0: u32,
+    msg_iov: *mut libc::iovec,
+    msg_iovlen: usize,
+    msg_control: *mut libc::c_void,
+    msg_controllen: usize,
+    msg_flags: libc::c_uint,
+    #[cfg(target_pointer_width = "64")]
+    _pad1: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct KernelMmsghdr {
+    msg_hdr: KernelMsghdr,
+    msg_len: libc::c_uint,
+    #[cfg(target_pointer_width = "64")]
+    _pad: u32,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = {
+    assert!(std::mem::size_of::<KernelMsghdr>() == 56);
+    assert!(std::mem::size_of::<KernelMmsghdr>() == 64);
+};
+
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+const _: () = {
+    assert!(std::mem::size_of::<KernelMsghdr>() == 28);
+    assert!(std::mem::size_of::<KernelMmsghdr>() == 32);
+};
+
 #[cfg(target_os = "linux")]
 struct TxMmsgScratch {
     addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>,
     iovs: Box<[libc::iovec; WG_BATCH_SIZE]>,
-    hdrs: Box<[libc::mmsghdr; WG_BATCH_SIZE]>,
+    hdrs: Box<[KernelMmsghdr; WG_BATCH_SIZE]>,
     slens: Box<[libc::socklen_t; WG_BATCH_SIZE]>,
 }
 
 // SAFETY: `TxMmsgScratch` is exclusively owned by a single TX task; raw pointers stored inside
-// `iovs`/`hdrs` are rewritten synchronously inside `sendmmsg_raw` before each `libc::sendmmsg`
+// `iovs`/`hdrs` are rewritten synchronously inside `sendmmsg_raw` before each `SYS_sendmmsg`
 // call and are never dereferenced across `.await` points.
 #[cfg(target_os = "linux")]
 unsafe impl Send for TxMmsgScratch {}
@@ -2659,7 +2750,7 @@ unsafe impl Send for TxMmsgScratch {}
 impl TxMmsgScratch {
     fn new() -> Self {
         Self {
-            // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `libc::mmsghdr` are C POD
+            // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `KernelMmsghdr` are C POD
             // structs whose all-zero bit pattern is valid.
             addrs: unsafe { alloc_zeroed_batch() },
             iovs: unsafe { alloc_zeroed_batch() },
@@ -2680,6 +2771,29 @@ fn sendmmsg_raw(
     if count == 0 {
         return Ok(0);
     }
+    if count == 1 {
+        let (st, slen) = socket_addr_to_storage(addrs[0]);
+        loop {
+            let n = unsafe {
+                libc::sendto(
+                    fd,
+                    bufs[0].as_ptr().cast::<libc::c_void>(),
+                    bufs[0].len(),
+                    libc::MSG_DONTWAIT,
+                    (&st as *const libc::sockaddr_storage).cast::<libc::sockaddr>(),
+                    slen,
+                )
+            };
+            if n >= 0 {
+                return Ok(1);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
     for i in 0..count {
         let (st, slen) = socket_addr_to_storage(addrs[i]);
         scratch.addrs[i] = st;
@@ -2693,21 +2807,22 @@ fn sendmmsg_raw(
     let iovs_ptr = scratch.iovs.as_mut_ptr();
     for (i, hdr) in scratch.hdrs.iter_mut().enumerate().take(count) {
         hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast();
-        hdr.msg_hdr.msg_namelen = scratch.slens[i];
+        hdr.msg_hdr.msg_namelen = scratch.slens[i] as libc::c_int;
         hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
-        hdr.msg_hdr.msg_iovlen = 1 as _;
+        hdr.msg_hdr.msg_iovlen = 1;
         hdr.msg_hdr.msg_control = std::ptr::null_mut();
-        hdr.msg_hdr.msg_controllen = 0 as _;
+        hdr.msg_hdr.msg_controllen = 0;
         hdr.msg_hdr.msg_flags = 0;
         hdr.msg_len = 0;
     }
     loop {
         let n = unsafe {
-            libc::sendmmsg(
+            libc::syscall(
+                libc::SYS_sendmmsg,
                 fd,
                 scratch.hdrs.as_mut_ptr(),
                 count as libc::c_uint,
-                libc::MSG_DONTWAIT as _,
+                libc::MSG_DONTWAIT as libc::c_uint,
             )
         };
         if n >= 0 {
@@ -3397,6 +3512,9 @@ impl WgCryptoPool {
     }
 
     fn helper_loop(shared: Arc<PoolShared>) {
+        #[cfg(target_os = "linux")]
+        pin_crypto_helper_off_cpu0();
+
         struct HelperDoneGuard<'a>(&'a PoolShared);
         impl Drop for HelperDoneGuard<'_> {
             fn drop(&mut self) {
@@ -3459,7 +3577,12 @@ impl WgCryptoPool {
     /// caller and helper threads with zero heap allocations. If another task currently owns the
     /// helper pool (e.g. concurrent TX+RX on separate cores), falls back immediately to inline
     /// execution without blocking.
-    fn execute_in_place<F: Fn(usize, usize) + Sync>(&self, total_items: usize, stride: usize, f: &F) {
+    fn execute_in_place<F: Fn(usize, usize) + Sync>(
+        &self,
+        total_items: usize,
+        stride: usize,
+        f: &F,
+    ) {
         let stride = stride.max(1);
         if total_items == 0 {
             return;
@@ -3507,7 +3630,7 @@ impl WgCryptoPool {
             fn drop(&mut self) {
                 let mut spins = 0u32;
                 while self.shared.pending_helpers.load(Ordering::Relaxed) != 0 {
-                    if spins < 64 {
+                    if spins < WG_CRYPTO_LEADER_SPINS {
                         std::hint::spin_loop();
                         spins += 1;
                     } else {
@@ -3545,6 +3668,35 @@ impl WgCryptoPool {
         drop(_wait_guard);
         if self.shared.worker_panicked.swap(false, Ordering::AcqRel) {
             panic!("WgCryptoPool helper thread panicked");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_crypto_helper_off_cpu0() {
+    // On router SoCs (MT7621 / EN7528 / MT798x) NIC softirqs heavily load cpu0.
+    // When at least 3 CPUs are allowed by our inherited affinity mask, exclude cpu0
+    // from crypto helper threads so softirq preemption does not stall batch barriers.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        if !libc::CPU_ISSET(0, &set) {
+            return;
+        }
+        let mut allowed = 0usize;
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                allowed += 1;
+                if allowed >= 3 {
+                    break;
+                }
+            }
+        }
+        if allowed >= 3 {
+            libc::CPU_CLR(0, &mut set);
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         }
     }
 }
@@ -3919,16 +4071,8 @@ unsafe fn decrypt_rx_range(
                     let pkt = unsafe { pkts.get_mut(idx) };
                     // SAFETY: Exclusive access to `idx`.
                     let res = unsafe { results.get_mut(idx) };
-                    *res = decrypt_rx_slot(
-                        pkt,
-                        head_pad,
-                        lens[idx],
-                        snap,
-                        obf,
-                        batch_now,
-                        true,
-                        mask,
-                    );
+                    *res =
+                        decrypt_rx_slot(pkt, head_pad, lens[idx], snap, obf, batch_now, true, mask);
                 }
                 i += 4;
                 continue;
@@ -3950,9 +4094,7 @@ unsafe fn decrypt_rx_range(
             } else {
                 [0u8; MSG_TRANSPORT_HEADER_SIZE]
             };
-            *res = decrypt_rx_slot(
-                pkt, head_pad, len, snap, obf, batch_now, has_hpk, hdr_mask,
-            );
+            *res = decrypt_rx_slot(pkt, head_pad, len, snap, obf, batch_now, has_hpk, hdr_mask);
         } else {
             res.handshake_copy = None;
             res.decrypted = None;
@@ -4096,16 +4238,16 @@ fn finalize_rx_slots(
 }
 
 #[cfg(target_os = "linux")]
-fn process_rx_batch(
+fn process_rx_batch_at(
     rx_bufs: &mut RxBatchBuffers,
     n: usize,
     snap: &Arc<DataPlaneSnapshot>,
     obf: &Arc<AwgObfConfig>,
     inbound_disp: &L3Dispatcher,
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
+    batch_now: Instant,
 ) {
     let pool = WgCryptoPool::global();
-    let batch_now = Instant::now();
 
     let mut valid_count = 0usize;
     for i in 0..n {
@@ -4187,7 +4329,7 @@ async fn run_tx_worker(
     ctrl_tx: mpsc::Sender<CtrlEvent>,
     mut obf: AwgObfConfig,
     mtu: usize,
-    start_instant: Instant,
+    coarse_clock: Arc<CoarseClock>,
 ) {
     obf.ensure_header_cipher();
     let obf = Arc::new(obf);
@@ -4212,6 +4354,7 @@ async fn run_tx_worker(
                     break;
                 }
                 snap = snap_rx.borrow_and_update().clone();
+                coarse_clock.refresh();
                 continue;
             }
             maybe_pkt = rx_from_stack.recv() => match maybe_pkt {
@@ -4230,13 +4373,11 @@ async fn run_tx_worker(
 
         if snap_rx.has_changed().unwrap_or(false) {
             snap = snap_rx.borrow_and_update().clone();
+            coarse_clock.refresh();
         }
 
-        let batch_now = Instant::now();
-        let now_sec = batch_now
-            .saturating_duration_since(start_instant)
-            .as_secs()
-            .max(1) as u32;
+        let batch_now = coarse_clock.now();
+        let now_sec = coarse_clock.now_sec_nonzero();
         wire_addrs.clear();
         let mut job_count = 0usize;
 
@@ -4258,12 +4399,8 @@ async fn run_tx_worker(
                 let udp_window = peer.activity.observe_udp_window(obs_window);
                 let pad_len =
                     obf.transport_padding_len_with_rng(pkt.len(), mtu, udp_window, &mut rng);
-                let msg_type = obf.pick_msg_type_with_rng(
-                    MSG_TRANSPORT_TYPE,
-                    obf.h4,
-                    peer.reserved,
-                    &mut rng,
-                );
+                let msg_type =
+                    obf.pick_msg_type_with_rng(MSG_TRANSPORT_TYPE, obf.h4, peer.reserved, &mut rng);
                 peer.activity.note_sent(now_sec);
                 if kp.should_rekey_at(batch_now) {
                     kp.rekey_needed.store(true, Ordering::Relaxed);
@@ -4446,15 +4583,27 @@ fn handle_rx_datagram_at(
     }
 }
 
+#[cfg(test)]
+async fn run_rx_worker(
+    snap_rx: watch::Receiver<Arc<DataPlaneSnapshot>>,
+    ctrl_tx: mpsc::Sender<CtrlEvent>,
+    inbound_disp: L3Dispatcher,
+    obf: AwgObfConfig,
+    mtu: usize,
+) {
+    run_rx_worker_with_clock(snap_rx, ctrl_tx, inbound_disp, obf, mtu, None).await;
+}
+
 /// Dedicated RX worker task: drains incoming UDP packets in batches of up to 64 via Linux
 /// `recvmmsg` and runs Transport AEAD decryption (parallelized across `WgCryptoPool` on
 /// multi-core hosts) + ordered replay/L3 dispatch in parallel with `run_tx_worker`.
-async fn run_rx_worker(
+async fn run_rx_worker_with_clock(
     mut snap_rx: watch::Receiver<Arc<DataPlaneSnapshot>>,
     ctrl_tx: mpsc::Sender<CtrlEvent>,
     inbound_disp: L3Dispatcher,
     mut obf: AwgObfConfig,
     mtu: usize,
+    coarse_clock: Option<Arc<CoarseClock>>,
 ) {
     obf.ensure_header_cipher();
     let obf = Arc::new(obf);
@@ -4469,7 +4618,7 @@ async fn run_rx_worker(
     let mut detour_buf: Option<Vec<u8>> = None;
     let mut closed_stream_id: Option<u64> = None;
     #[cfg(target_os = "linux")]
-    let mut rx_bufs: Option<RxBatchBuffers> = None;
+    let mut rx_bufs: Option<Box<RxBatchBuffers>> = None;
     #[cfg(not(target_os = "linux"))]
     let mut udp_buf_v4: Option<Vec<u8>> = None;
     #[cfg(not(target_os = "linux"))]
@@ -4487,8 +4636,9 @@ async fn run_rx_worker(
                     let sid = det.stream_id;
                     #[cfg(target_os = "linux")]
                     let rx_res = {
-                        let bufs = rx_bufs
-                            .get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap, obf.s4));
+                        let bufs = rx_bufs.get_or_insert_with(|| {
+                            Box::new(RxBatchBuffers::new(rx_pkt_cap, obf.s4))
+                        });
                         let hp = bufs.head_pad;
                         tokio::select! {
                             changed = snap_rx.changed() => {
@@ -4524,7 +4674,7 @@ async fn run_rx_worker(
                             #[cfg(target_os = "linux")]
                             {
                                 let bufs = rx_bufs.get_or_insert_with(|| {
-                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                    Box::new(RxBatchBuffers::new(rx_pkt_cap, obf.s4))
                                 });
                                 let hp = bufs.head_pad;
                                 bufs.lens[0] = n;
@@ -4545,13 +4695,17 @@ async fn run_rx_worker(
                                         }
                                     }
                                 }
-                                process_rx_batch(
+                                let batch_now = coarse_clock
+                                    .as_deref()
+                                    .map_or_else(Instant::now, CoarseClock::now);
+                                process_rx_batch_at(
                                     bufs,
                                     batch_n,
                                     &snap,
                                     &obf,
                                     &inbound_disp,
                                     &ctrl_tx,
+                                    batch_now,
                                 );
                             }
                             #[cfg(not(target_os = "linux"))]
@@ -4647,7 +4801,7 @@ async fn run_rx_worker(
                                 && let Some(sock) = cur_udp.v4.clone()
                             {
                                 let bufs = rx_bufs.get_or_insert_with(|| {
-                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                    Box::new(RxBatchBuffers::new(rx_pkt_cap, obf.s4))
                                 });
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
@@ -4655,14 +4809,21 @@ async fn run_rx_worker(
                                         Ok(n) => {
                                             if snap_rx.has_changed().unwrap_or(false) {
                                                 snap = snap_rx.borrow_and_update().clone();
+                                                if let Some(ref c) = coarse_clock {
+                                                    c.refresh();
+                                                }
                                             }
-                                            process_rx_batch(
+                                            let batch_now = coarse_clock
+                                                .as_deref()
+                                                .map_or_else(Instant::now, CoarseClock::now);
+                                            process_rx_batch_at(
                                                 bufs,
                                                 n,
                                                 &snap,
                                                 &obf,
                                                 &inbound_disp,
                                                 &ctrl_tx,
+                                                batch_now,
                                             );
                                             let still_same = matches!(
                                                 &snap.transport,
@@ -4693,7 +4854,7 @@ async fn run_rx_worker(
                                 && let Some(sock) = cur_udp.v6.clone()
                             {
                                 let bufs = rx_bufs.get_or_insert_with(|| {
-                                    RxBatchBuffers::new(rx_pkt_cap, obf.s4)
+                                    Box::new(RxBatchBuffers::new(rx_pkt_cap, obf.s4))
                                 });
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
@@ -4701,14 +4862,21 @@ async fn run_rx_worker(
                                         Ok(n) => {
                                             if snap_rx.has_changed().unwrap_or(false) {
                                                 snap = snap_rx.borrow_and_update().clone();
+                                                if let Some(ref c) = coarse_clock {
+                                                    c.refresh();
+                                                }
                                             }
-                                            process_rx_batch(
+                                            let batch_now = coarse_clock
+                                                .as_deref()
+                                                .map_or_else(Instant::now, CoarseClock::now);
+                                            process_rx_batch_at(
                                                 bufs,
                                                 n,
                                                 &snap,
                                                 &obf,
                                                 &inbound_disp,
                                                 &ctrl_tx,
+                                                batch_now,
                                             );
                                             let still_same = matches!(
                                                 &snap.transport,
@@ -5297,6 +5465,7 @@ async fn run_wg_control(
     mut seen_epoch: u32,
     mut seen_swap_epoch: u32,
     start_instant: Instant,
+    coarse_clock: Arc<CoarseClock>,
 ) {
     let local_mac1_key = blake2s256_pair(WG_LABEL_MAC1, &local_pub);
     let mut has_reserved = obf.reserved.is_some() || peers.iter().any(|p| p.cfg.reserved.is_some());
@@ -6178,8 +6347,8 @@ async fn run_wg_control(
                 }
             }
             _ = tick.tick() => {
-                let now = Instant::now();
-                let now_sec = elapsed_sec_nonzero(start_instant);
+                let now = coarse_clock.refresh();
+                let now_sec = coarse_clock.now_sec_nonzero();
                 let mut snap_dirty = false;
 
                 if transport.is_detour() && !detour_ctrl.in_flight {
@@ -8603,16 +8772,8 @@ mod tests {
                 // SAFETY: `execute_in_place` grants disjoint `start..end` ranges.
                 unsafe {
                     decrypt_rx_range(
-                        start,
-                        end,
-                        &pkts_sync,
-                        &res_sync,
-                        &rx_lens,
-                        &rx_addrs,
-                        head_pad,
-                        &snap,
-                        &obf,
-                        batch_now,
+                        start, end, &pkts_sync, &res_sync, &rx_lens, &rx_addrs, head_pad, &snap,
+                        &obf, batch_now,
                     );
                 }
             });
@@ -11483,6 +11644,7 @@ mod tests {
             0,
             0,
             Instant::now(),
+            Arc::new(CoarseClock::new(Instant::now())),
         ));
 
         // Give the control loop time to process the swap while IPv6 is disabled.
@@ -12048,6 +12210,7 @@ mod tests {
             0,
             0,
             Instant::now(),
+            Arc::new(CoarseClock::new(Instant::now())),
         ));
         stage_tx1.send((1, vec![0x60; 48])).await.unwrap();
         let (_, pkt_mux, dst_mux) = tokio::time::timeout(Duration::from_secs(3), v6_srv_rx.recv())
@@ -12141,6 +12304,7 @@ mod tests {
             0,
             0,
             Instant::now(),
+            Arc::new(CoarseClock::new(Instant::now())),
         ));
         stage_tx2.send((1, vec![0x60; 48])).await.unwrap();
         let (_, pkt_dual, dst_dual) =
@@ -12476,5 +12640,66 @@ mod tests {
         );
         drop(snap_tx);
         let _ = tokio::time::timeout(Duration::from_secs(1), worker).await;
+    }
+
+    #[test]
+    fn coarse_clock_monotonic_and_nonzero_sec() {
+        let start = Instant::now();
+        let clock = CoarseClock::new(start);
+        assert_eq!(clock.now(), start);
+        assert_eq!(clock.now_sec_nonzero(), 1);
+        let t1 = clock.refresh();
+        assert!(t1 >= start);
+        assert!(clock.now() >= start);
+        assert!(clock.now_sec_nonzero() >= 1);
+        // Refreshing never moves elapsed_100ms backwards.
+        let prev = clock.elapsed_100ms.load(Ordering::Relaxed);
+        let _ = clock.refresh();
+        assert!(clock.elapsed_100ms.load(Ordering::Relaxed) >= prev);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendmmsg_raw_direct_syscall_delivers_single_and_batch_datagrams() {
+        let recv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let dst = recv_sock.local_addr().unwrap();
+
+        let send_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut scratch = TxMmsgScratch::new();
+
+        // 1. Single-packet path (libc::sendto)
+        let single = vec![b"one-pkt".to_vec()];
+        let single_addrs = vec![dst];
+        let sent = sendmmsg_raw(send_sock.as_raw_fd(), &single, &single_addrs, &mut scratch)
+            .expect("single sendmmsg_raw must succeed");
+        assert_eq!(sent, 1);
+        let mut rbuf = [0u8; 64];
+        let (n, _) = recv_sock.recv_from(&mut rbuf).unwrap();
+        assert_eq!(&rbuf[..n], b"one-pkt");
+
+        // 2. Multi-packet batch path (direct SYS_sendmmsg with KernelMmsghdr)
+        let batch: Vec<Vec<u8>> = (0..5)
+            .map(|i| format!("batch-pkt-{i}-payload").into_bytes())
+            .collect();
+        let addrs = vec![dst; batch.len()];
+        let mut offset = 0usize;
+        while offset < batch.len() {
+            let n = sendmmsg_raw(
+                send_sock.as_raw_fd(),
+                &batch[offset..],
+                &addrs[offset..],
+                &mut scratch,
+            )
+            .expect("batch SYS_sendmmsg must succeed");
+            assert!(n >= 1);
+            offset += n;
+        }
+        for expected in &batch {
+            let (n, _) = recv_sock.recv_from(&mut rbuf).unwrap();
+            assert_eq!(&rbuf[..n], expected.as_slice());
+        }
     }
 }

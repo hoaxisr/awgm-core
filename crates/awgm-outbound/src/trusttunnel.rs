@@ -53,7 +53,11 @@ const MAX_UDP_SESSIONS: usize = 256;
 #[cfg(target_pointer_width = "64")]
 const MAX_UDP_SESSION_QUEUED_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_UDP_SESSION_QUEUED_BYTES: usize = 256 * 1024;
+const MAX_UDP_SESSION_QUEUED_BYTES: usize = 64 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_UDP_GLOBAL_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_UDP_GLOBAL_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 const UDP_WRITE_CAPACITY_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_SEND_QUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const UDP_DNS_CACHE_MAX: usize = 256;
@@ -149,8 +153,25 @@ where
     (dead, ping_tx, handle)
 }
 
-type UdpDatagram = (Vec<u8>, TargetAddr);
-type AllocatedUdpPort = (u16, mpsc::Receiver<UdpDatagram>, Arc<AtomicUsize>);
+struct UdpDatagram {
+    payload: Vec<u8>,
+    peer: TargetAddr,
+    reserved: usize,
+    queued: Arc<AtomicUsize>,
+    global_queued: Arc<AtomicUsize>,
+}
+
+impl Drop for UdpDatagram {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.queued.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.global_queued
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+type AllocatedUdpPort = (u16, mpsc::Receiver<UdpDatagram>);
 
 struct UdpSessionEntry {
     tx: mpsc::Sender<UdpDatagram>,
@@ -160,6 +181,7 @@ struct UdpSessionEntry {
 struct UdpMuxInner {
     closed: bool,
     sessions: HashMap<u16, UdpSessionEntry>,
+    total_queued_bytes: Arc<AtomicUsize>,
     last_prune: Option<Instant>,
     empty_prune_streak: u8,
 }
@@ -296,12 +318,9 @@ impl UdpMuxState {
             if let std::collections::hash_map::Entry::Vacant(e) = g.sessions.entry(port) {
                 let (tx, rx) = mpsc::channel(UDP_CHANNEL_CAP);
                 let queued_bytes = Arc::new(AtomicUsize::new(0));
-                e.insert(UdpSessionEntry {
-                    tx,
-                    queued_bytes: Arc::clone(&queued_bytes),
-                });
+                e.insert(UdpSessionEntry { tx, queued_bytes });
                 g.empty_prune_streak = 0;
-                return Ok(Some((port, rx, queued_bytes)));
+                return Ok(Some((port, rx)));
             }
         }
         bail!("trusttunnel _udp2 virtual port pool exhausted")
@@ -636,6 +655,7 @@ fn start_udp_mux_tasks(
     let inner: UdpMuxShared = Arc::new(StdMutex::new(UdpMuxInner {
         closed: false,
         sessions: HashMap::new(),
+        total_queued_bytes: Arc::new(AtomicUsize::new(0)),
         last_prune: None,
         empty_prune_streak: 0,
     }));
@@ -734,23 +754,56 @@ fn start_udp_mux_tasks(
                 consumed += 4 + frame_len;
 
                 let peer = TargetAddr::Ip(SocketAddr::new(src_ip, src_port));
-                let target_entry = inner_r
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sessions
-                    .get(&dst_port)
-                    .map(|s| (s.tx.clone(), Arc::clone(&s.queued_bytes)));
-                if let Some((ch, queued_bytes)) = target_entry {
+                let target_entry = {
+                    let guard = inner_r.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.sessions.get(&dst_port).map(|s| {
+                        (
+                            s.tx.clone(),
+                            Arc::clone(&s.queued_bytes),
+                            Arc::clone(&guard.total_queued_bytes),
+                        )
+                    })
+                };
+                if let Some((ch, queued_bytes, global_queued)) = target_entry {
                     let plen = payload.len();
-                    if try_reserve_udp_bytes(&queued_bytes, plen, MAX_UDP_SESSION_QUEUED_BYTES)
-                        && ch.try_send((payload, peer)).is_err()
-                    {
-                        queued_bytes.fetch_sub(plen, Ordering::AcqRel);
+                    let reserved = if plen == 0 {
+                        true
+                    } else if try_reserve_udp_bytes(
+                        &queued_bytes,
+                        plen,
+                        MAX_UDP_SESSION_QUEUED_BYTES,
+                    ) {
+                        if try_reserve_udp_bytes(&global_queued, plen, MAX_UDP_GLOBAL_QUEUED_BYTES)
+                        {
+                            true
+                        } else {
+                            queued_bytes.fetch_sub(plen, Ordering::AcqRel);
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if reserved {
+                        let pkt = UdpDatagram {
+                            payload,
+                            peer,
+                            reserved: plen,
+                            queued: queued_bytes,
+                            global_queued,
+                        };
+                        let _ = ch.try_send(pkt);
                     }
                 }
             }
             if consumed > 0 {
-                buf.drain(..consumed);
+                if consumed >= buf.len() {
+                    buf.clear();
+                    if buf.capacity() > 16_384 {
+                        buf.shrink_to(8192);
+                    }
+                } else {
+                    buf.drain(..consumed);
+                }
             }
         }
         close_udp_mux(&inner_r, &stop_tx_r);
@@ -803,7 +856,7 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
         }
     }
 
-    let Some((tmp_port, mut rx, tmp_queued)) = mux
+    let Some((tmp_port, mut rx)) = mux
         .alloc_port()
         .map_err(|e| io::Error::other(e.to_string()))?
     else {
@@ -853,12 +906,11 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
 
         while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
             match tokio::time::timeout(rem, rx.recv()).await {
-                Ok(Some((pkt, from))) => {
-                    tmp_queued.fetch_sub(pkt.len(), Ordering::AcqRel);
-                    if from != TargetAddr::Ip(dns_sa) {
+                Ok(Some(pkt)) => {
+                    if pkt.peer != TargetAddr::Ip(dns_sa) {
                         continue;
                     }
-                    if let Some(v4) = parse_dns_a_reply(&pkt, txid) {
+                    if let Some(v4) = parse_dns_a_reply(&pkt.payload, txid) {
                         let ip = IpAddr::V4(v4);
                         let mut cache = mux.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
                         cache.insert(key, ip, Instant::now());
@@ -1011,11 +1063,10 @@ impl Outbound for TrustTunnelOutbound {
         Box::pin(async move {
             for _ in 0..2 {
                 let mux = self.get_or_open_udp_mux().await?;
-                if let Some((local_port, rx, queued_bytes)) = mux.alloc_port()? {
+                if let Some((local_port, rx)) = mux.alloc_port()? {
                     return Ok(Box::new(TrustTunnelPacketStream {
                         mux,
                         local_port,
-                        queued_bytes,
                         rx: Mutex::new(rx),
                     }) as Box<dyn PacketStream>);
                 }
@@ -1031,7 +1082,6 @@ impl Outbound for TrustTunnelOutbound {
 struct TrustTunnelPacketStream {
     mux: Arc<UdpMuxState>,
     local_port: u16,
-    queued_bytes: Arc<AtomicUsize>,
     rx: Mutex<mpsc::Receiver<UdpDatagram>>,
 }
 
@@ -1115,16 +1165,15 @@ impl PacketStream for TrustTunnelPacketStream {
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut rx = self.rx.lock().await;
-            let Some((pkt, from)) = rx.recv().await else {
+            let Some(pkt) = rx.recv().await else {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "trusttunnel _udp2 stream closed",
                 ));
             };
-            self.queued_bytes.fetch_sub(pkt.len(), Ordering::AcqRel);
-            let n = pkt.len().min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
-            Ok((n, from))
+            let n = pkt.payload.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt.payload[..n]);
+            Ok((n, pkt.peer.clone()))
         })
     }
 }
@@ -1980,6 +2029,7 @@ mod tests {
         let inner: UdpMuxShared = Arc::new(StdMutex::new(UdpMuxInner {
             closed: false,
             sessions: HashMap::new(),
+            total_queued_bytes: Arc::new(AtomicUsize::new(0)),
             last_prune: None,
             empty_prune_streak: 0,
         }));
@@ -2001,11 +2051,10 @@ mod tests {
         assert!(!try_reserve_udp_bytes(&q, 100, 200));
 
         // Verify send_to finishes within bounded time even when mux.tx is saturated.
-        let (port, rx, qb) = mux.alloc_port().unwrap().unwrap();
+        let (port, rx) = mux.alloc_port().unwrap().unwrap();
         let pkt_stream = TrustTunnelPacketStream {
             mux: Arc::clone(&mux),
             local_port: port,
-            queued_bytes: qb,
             rx: Mutex::new(rx),
         };
         let target = TargetAddr::Ip("1.1.1.1:53".parse().unwrap());
@@ -2020,7 +2069,7 @@ mod tests {
         // Verify alloc_port() enforces MAX_UDP_SESSIONS and prunes closed sessions.
         let mut held_rxs = Vec::with_capacity(MAX_UDP_SESSIONS);
         for _ in 1..MAX_UDP_SESSIONS {
-            let (_p, r, _q) = mux.alloc_port().unwrap().unwrap();
+            let (_p, r) = mux.alloc_port().unwrap().unwrap();
             held_rxs.push(r);
         }
         assert!(
@@ -2029,7 +2078,7 @@ mod tests {
         );
         // Dropping one receiver must allow alloc_port to prune it and succeed.
         held_rxs.pop();
-        let (_reclaimed_p, _reclaimed_rx, _reclaimed_q) = mux
+        let (_reclaimed_p, _reclaimed_rx) = mux
             .alloc_port()
             .expect("alloc_port must reclaim closed receiver slots")
             .unwrap();
@@ -2109,5 +2158,27 @@ mod tests {
             "order queue must stay bounded on repeated key refreshes (got {})",
             cache.order.len()
         );
+    }
+
+    #[test]
+    fn udp_datagram_drop_releases_session_and_global_budgets() {
+        let sess_q = Arc::new(AtomicUsize::new(0));
+        let glob_q = Arc::new(AtomicUsize::new(0));
+        assert!(try_reserve_udp_bytes(&sess_q, 1400, 2000));
+        assert!(try_reserve_udp_bytes(&glob_q, 1400, 2000));
+        assert!(!try_reserve_udp_bytes(&glob_q, 1400, 2000));
+        {
+            let _dg = UdpDatagram {
+                payload: vec![0u8; 1400],
+                peer: TargetAddr::Ip("1.1.1.1:53".parse().unwrap()),
+                reserved: 1400,
+                queued: Arc::clone(&sess_q),
+                global_queued: Arc::clone(&glob_q),
+            };
+            assert_eq!(sess_q.load(Ordering::Acquire), 1400);
+            assert_eq!(glob_q.load(Ordering::Acquire), 1400);
+        }
+        assert_eq!(sess_q.load(Ordering::Acquire), 0);
+        assert_eq!(glob_q.load(Ordering::Acquire), 0);
     }
 }

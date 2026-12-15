@@ -5,11 +5,123 @@
 //! outbounds (`wireguard`, `awg`, `masque`) without terminating TCP in `smoltcp`.
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use awgm_proto::L3TunnelInfo;
 
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fast per-table seeded hasher for hot-path L3 flow maps (`L3NatTable`, `L3BypassManager`),
+/// avoiding SipHash-1-3 overhead on every packet while keeping a random per-table seed.
+#[derive(Debug, Clone)]
+pub(crate) struct FastBuildHasher {
+    seed: u64,
+}
+
+impl FastBuildHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self { seed: h.finish() }
+    }
+}
+
+impl Default for FastBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct FastHasher {
+    state: u64,
+}
+
+impl FastHasher {
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.state;
+        z ^= z >> 33;
+        z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        z ^= z >> 33;
+        z
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.mix_word(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.mix_word(u64::from(w));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.mix_word(u64::from(w));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix_word(i as u64);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher { state: self.seed }
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+
+#[cfg(target_pointer_width = "32")]
+const MAX_L3_NAT_ENTRIES: usize = 1024;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_L3_NAT_ENTRIES: usize = 4096;
 const L3_NAT_EVICT_BATCH: usize = 64;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -67,24 +179,28 @@ pub struct InboundNatMeta {
 
 pub struct L3NatTable {
     info: L3TunnelInfo,
-    fwd: HashMap<NatFlowKey, u16>,
-    rev: HashMap<(u8, u16), NatEntry>,
+    fwd: FastHashMap<NatFlowKey, u16>,
+    rev: FastHashMap<(u8, u16), NatEntry>,
     next_port: u16,
     last_prune: Option<Instant>,
     /// 1-entry MRU cache for reverse TCP lookups within the same batch (`ts == now`).
     /// Invalidated on `prune_expired`, `remove_flow`, eviction, and closing flags (FIN/RST).
     last_rev_tcp: Option<(u16, NatFlowKey, Instant)>,
+    /// 1-entry MRU cache for forward TCP lookups within the same batch (`ts == now`).
+    /// Invalidated on `prune_expired`, `remove_flow`, eviction, and closing/SYN flags.
+    last_fwd_tcp: Option<(NatFlowKey, u16, Instant)>,
 }
 
 impl L3NatTable {
     pub fn new(info: L3TunnelInfo) -> Self {
         Self {
             info,
-            fwd: HashMap::new(),
-            rev: HashMap::new(),
+            fwd: FastHashMap::with_hasher(FastBuildHasher::new()),
+            rev: FastHashMap::with_hasher(FastBuildHasher::new()),
             next_port: info.nat_port_min,
             last_prune: None,
             last_rev_tcp: None,
+            last_fwd_tcp: None,
         }
     }
 
@@ -118,13 +234,26 @@ impl L3NatTable {
         for (rev_key, fwd_key) in stale {
             self.rev.remove(&rev_key);
             self.fwd.remove(&fwd_key);
-            if rev_key.0 == IPPROTO_TCP
-                && self
+            if rev_key.0 == IPPROTO_TCP {
+                if self
                     .last_rev_tcp
                     .is_some_and(|(port, _, _)| port == rev_key.1)
-            {
-                self.last_rev_tcp = None;
+                {
+                    self.last_rev_tcp = None;
+                }
+                if self
+                    .last_fwd_tcp
+                    .is_some_and(|(_, port, _)| port == rev_key.1)
+                {
+                    self.last_fwd_tcp = None;
+                }
             }
+        }
+        if self.rev.capacity() > 512 && self.rev.len() * 4 < self.rev.capacity() {
+            self.rev.shrink_to(256);
+        }
+        if self.fwd.capacity() > 512 && self.fwd.len() * 4 < self.fwd.capacity() {
+            self.fwd.shrink_to(256);
         }
     }
 
@@ -147,12 +276,19 @@ impl L3NatTable {
         };
         if let Some(nat_port) = self.fwd.remove(&key) {
             self.rev.remove(&(proto, nat_port));
-            if proto == IPPROTO_TCP
-                && self
+            if proto == IPPROTO_TCP {
+                if self
                     .last_rev_tcp
                     .is_some_and(|(port, _, _)| port == nat_port)
-            {
-                self.last_rev_tcp = None;
+                {
+                    self.last_rev_tcp = None;
+                }
+                if self
+                    .last_fwd_tcp
+                    .is_some_and(|(_, port, _)| port == nat_port)
+                {
+                    self.last_fwd_tcp = None;
+                }
             }
             true
         } else {
@@ -174,8 +310,13 @@ impl L3NatTable {
         for (_, k) in &order[..n] {
             if let Some(e) = self.rev.remove(k) {
                 self.fwd.remove(&e.key);
-                if k.0 == IPPROTO_TCP && self.last_rev_tcp.is_some_and(|(port, _, _)| port == k.1) {
-                    self.last_rev_tcp = None;
+                if k.0 == IPPROTO_TCP {
+                    if self.last_rev_tcp.is_some_and(|(port, _, _)| port == k.1) {
+                        self.last_rev_tcp = None;
+                    }
+                    if self.last_fwd_tcp.is_some_and(|(_, port, _)| port == k.1) {
+                        self.last_fwd_tcp = None;
+                    }
                 }
             }
         }
@@ -188,6 +329,15 @@ impl L3NatTable {
         is_tcp_fin_rst: bool,
         is_tcp_syn_only: bool,
     ) -> Option<u16> {
+        if key.proto == IPPROTO_TCP
+            && !is_tcp_fin_rst
+            && !is_tcp_syn_only
+            && let Some((c_key, c_port, c_ts)) = self.last_fwd_tcp
+            && c_key == key
+            && c_ts == now
+        {
+            return Some(c_port);
+        }
         if let Some(&nat_port) = self.fwd.get(&key) {
             if let Some(entry) = self.rev.get_mut(&(key.proto, nat_port)) {
                 entry.last_active = now;
@@ -196,9 +346,26 @@ impl L3NatTable {
                 } else if is_tcp_fin_rst {
                     entry.tcp_closing = true;
                 }
+                if key.proto == IPPROTO_TCP {
+                    if is_tcp_fin_rst {
+                        if self
+                            .last_fwd_tcp
+                            .is_some_and(|(_, p, _)| p == nat_port)
+                        {
+                            self.last_fwd_tcp = None;
+                        }
+                    } else {
+                        self.last_fwd_tcp = Some((key, nat_port, now));
+                    }
+                }
                 return Some(nat_port);
             }
             self.fwd.remove(&key);
+            if key.proto == IPPROTO_TCP
+                && self.last_fwd_tcp.is_some_and(|(k, _, _)| k == key)
+            {
+                self.last_fwd_tcp = None;
+            }
         }
 
         if self.rev.len() >= MAX_L3_NAT_ENTRIES {
@@ -239,6 +406,9 @@ impl L3NatTable {
                         tcp_closing: is_tcp_fin_rst && !is_tcp_syn_only,
                     },
                 );
+                if key.proto == IPPROTO_TCP && !is_tcp_fin_rst {
+                    self.last_fwd_tcp = Some((key, candidate, now));
+                }
                 return Some(candidate);
             }
         }
@@ -1927,8 +2097,9 @@ mod tests {
                 first_closing_port = p;
             }
         }
-        // Populate MRU cache pointing to the oldest closing TCP port; batch eviction must clear it.
+        // Populate MRU caches pointing to the oldest closing TCP port; batch eviction must clear them.
         nat.last_rev_tcp = Some((first_closing_port, key(0), now));
+        nat.last_fwd_tcp = Some((key(0), first_closing_port, now));
 
         let later = now + Duration::from_secs(10);
         for i in 0..200 {
@@ -1942,6 +2113,12 @@ mod tests {
             nat.last_rev_tcp.is_none(),
             "batch eviction of MRU-cached TCP port must invalidate last_rev_tcp"
         );
+        assert!(
+            !nat
+                .last_fwd_tcp
+                .is_some_and(|(k, p, _)| k == key(0) || p == first_closing_port),
+            "batch eviction of MRU-cached TCP port must invalidate evicted last_fwd_tcp"
+        );
         let live_kept = (0..MAX_L3_NAT_ENTRIES as u32)
             .filter(|i| i % 2 == 1 && nat.fwd.contains_key(&key(*i)))
             .count();
@@ -1950,6 +2127,45 @@ mod tests {
             .filter(|i| i % 2 == 0 && !nat.fwd.contains_key(&key(*i)))
             .collect();
         assert_eq!(closing_gone, (0..256).map(|i| i * 2).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn last_fwd_tcp_mru_cache_hit_and_invalidation() {
+        let info = L3TunnelInfo {
+            local_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
+            local_v6: None,
+            mtu: 1420,
+            nat_port_min: 30_000,
+            nat_port_max: 30_100,
+        };
+        let mut nat = L3NatTable::new(info);
+        let now = Instant::now();
+        let k = NatFlowKey {
+            proto: IPPROTO_TCP,
+            client_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 90, 50)),
+            client_port: 54321,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 69, 0, 1)),
+            dst_port: 18888,
+        };
+
+        let port = nat.get_or_alloc(k, now, false, true).unwrap();
+        assert_eq!(nat.last_fwd_tcp, Some((k, port, now)));
+
+        // Same batch non-FIN/non-SYN hits MRU cache and returns the exact same port.
+        let port2 = nat.get_or_alloc(k, now, false, false).unwrap();
+        assert_eq!(port2, port);
+
+        // FIN clears last_fwd_tcp and marks entry closing.
+        let port3 = nat.get_or_alloc(k, now, true, false).unwrap();
+        assert_eq!(port3, port);
+        assert!(nat.last_fwd_tcp.is_none());
+        assert!(nat.rev.get(&(IPPROTO_TCP, port)).unwrap().tcp_closing);
+
+        // Re-populate MRU via non-FIN packet and verify remove_flow clears it.
+        let _ = nat.get_or_alloc(k, now, false, false).unwrap();
+        assert_eq!(nat.last_fwd_tcp, Some((k, port, now)));
+        assert!(nat.remove_flow(IPPROTO_TCP, k.client_ip, k.client_port, k.dst_ip, k.dst_port));
+        assert!(nat.last_fwd_tcp.is_none());
     }
 
     #[test]

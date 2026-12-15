@@ -22,7 +22,16 @@ use crate::xhttp_req::{
     stream_request,
 };
 
+#[cfg(target_pointer_width = "64")]
 const MAX_INFLIGHT_XHTTP_POSTS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_INFLIGHT_XHTTP_POSTS: usize = 4;
+#[cfg(target_pointer_width = "64")]
+const XHTTP_PACKET_UP_CHAN_CAP: usize = 32;
+#[cfg(not(target_pointer_width = "64"))]
+const XHTTP_PACKET_UP_CHAN_CAP: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const XHTTP_32BIT_MAX_POST_BYTES: usize = 128 * 1024;
 const MAX_H2_BATCH_FRAMES: usize = 32;
 const XHTTP_IDLE_CONN_SECS: u32 = 300;
 const XHTTP_PING_TIMEOUT_SECS: u64 = 15;
@@ -323,7 +332,7 @@ impl XmuxClient {
             // to the shared pool so errors never contaminate unrelated flows or go
             // undetected on single/final POSTs.
             let mut reader = H1Reader::new(&mut conn);
-            let mut discard = [0u8; 4096];
+            let mut discard = vec![0u8; 4096];
             let mut drained = 0usize;
             let mut retry_stale = false;
             loop {
@@ -690,7 +699,7 @@ async fn connect_packet_up(
 ) -> Result<ProxyStream> {
     let h1 = cfg.version == HttpVersion::H1;
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(XHTTP_PACKET_UP_CHAN_CAP);
     let opts = Arc::clone(&cfg.opts);
     let url = cfg.url.clone();
     let xmux = Arc::clone(&cfg.xmux);
@@ -704,7 +713,17 @@ async fn connect_packet_up(
         let mut tasks: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
         let mut errored = false;
         let mut pending: Option<Bytes> = None;
-        let max_upload = rand_between(max_each_post(&opts)).max(1) as usize;
+        let max_upload = {
+            let raw = rand_between(max_each_post(&opts)).max(1) as usize;
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                raw.min(XHTTP_32BIT_MAX_POST_BYTES)
+            }
+            #[cfg(target_pointer_width = "64")]
+            {
+                raw
+            }
+        };
         let interval = post_interval(&opts);
         let mut last_write: Option<tokio::time::Instant> = None;
         loop {
@@ -1887,8 +1906,7 @@ mod tests {
     #[test]
     fn download_takes_host_from_its_options_then_sni_then_server() {
         let d = |dl: serde_json::Value| {
-            let c =
-                xcfg(serde_json::json!({"type": "xhttp", "mode": "packet-up", "download": dl}));
+            let c = xcfg(serde_json::json!({"type": "xhttp", "mode": "packet-up", "download": dl}));
             let d = c.download.clone().unwrap();
             (d.cfg.url.clone(), d.server.clone())
         };
@@ -2426,13 +2444,25 @@ mod tests {
         });
 
         let client = Xmux::new(XhttpXmux::default()).get();
-        client.post_h1(&dial, b"POST /0 HTTP/1.1\r\n\r\n".to_vec()).await.unwrap();
-        client.post_h1(&dial, b"POST /1 HTTP/1.1\r\n\r\n".to_vec()).await.unwrap();
+        client
+            .post_h1(&dial, b"POST /0 HTTP/1.1\r\n\r\n".to_vec())
+            .await
+            .unwrap();
+        client
+            .post_h1(&dial, b"POST /1 HTTP/1.1\r\n\r\n".to_vec())
+            .await
+            .unwrap();
         // Give the second mock server a moment to send FIN after its 200 OK.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        client.post_h1(&dial, b"POST /2 HTTP/1.1\r\n\r\n".to_vec()).await.unwrap();
+        client
+            .post_h1(&dial, b"POST /2 HTTP/1.1\r\n\r\n".to_vec())
+            .await
+            .unwrap();
         // Fourth POST should reuse the healthy keep-alive third socket.
-        client.post_h1(&dial, b"POST /3 HTTP/1.1\r\n\r\n".to_vec()).await.unwrap();
+        client
+            .post_h1(&dial, b"POST /3 HTTP/1.1\r\n\r\n".to_vec())
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
         assert_eq!(dials.load(Ordering::Acquire), 3);

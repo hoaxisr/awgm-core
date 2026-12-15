@@ -207,7 +207,7 @@ impl RealityServerJsonConfig {
             acl: std::mem::take(&mut self.acl).into(),
             skip_dns_acl: self.skip_dns_acl,
             resolve_opts: TargetResolveOptions::default(),
-            max_concurrent_conns: self.max_concurrent_conns.unwrap_or(512),
+            max_concurrent_conns: self.max_concurrent_conns.unwrap_or(0),
         }
         .normalized()
     }

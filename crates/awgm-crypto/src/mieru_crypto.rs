@@ -1,3 +1,9 @@
+#[cfg(all(
+    target_arch = "mips",
+    target_endian = "little",
+    not(feature = "aws-lc")
+))]
+use crate::mips32r2_chacha::MipsXChaCha20Poly1305 as XChaCha20Poly1305;
 use anyhow::{Result, bail};
 #[cfg(not(any(
     feature = "aws-lc",
@@ -14,8 +20,6 @@ use chacha20poly1305::{Key, Tag, XChaCha20Poly1305, XNonce};
     all(target_arch = "mips", target_endian = "little")
 ))]
 use chacha20poly1305::{Key, Tag, XNonce};
-#[cfg(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")))]
-use crate::mips32r2_chacha::MipsXChaCha20Poly1305 as XChaCha20Poly1305;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -538,6 +542,35 @@ impl MieruWindowCiphers {
         Ok(pt)
     }
 
+    /// Decrypts `ciphertext_and_tag` in place inside `buf`, returning the decrypted plaintext length
+    /// (`buf.len() - MIERU_TAG_LEN`) with zero heap allocation.
+    pub fn decrypt_with_nonce_in_place(
+        &self,
+        idx: usize,
+        nonce: &[u8; MIERU_NONCE_LEN],
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let cipher = self
+            .ciphers
+            .get(idx)
+            .ok_or_else(|| anyhow::anyhow!("Mieru key window index out of range: {idx}"))?;
+        if buf.len() < MIERU_TAG_LEN {
+            bail!("Mieru ciphertext too short");
+        }
+        let ct_len = buf.len() - MIERU_TAG_LEN;
+        let mut tag_bytes = [0u8; MIERU_TAG_LEN];
+        tag_bytes.copy_from_slice(&buf[ct_len..]);
+        cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(nonce),
+                &[],
+                &mut buf[..ct_len],
+                Tag::from_slice(&tag_bytes),
+            )
+            .map_err(|_| anyhow::anyhow!("Mieru XChaCha20-Poly1305 decrypt_with_nonce failed"))?;
+        Ok(ct_len)
+    }
+
     pub fn encrypt_stateless(
         &self,
         idx: usize,
@@ -828,17 +861,15 @@ mod tests {
         use chacha20poly1305::aead::{AeadInPlace as _, KeyInit as _};
 
         // draft-irtf-cfrg-xchacha §A.3.1 official test vector
-        let key_bytes: [u8; 32] = hex::decode(
-            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        let nonce_bytes: [u8; 24] =
-            hex::decode("404142434445464748494a4b4c4d4e4f5051525354555657")
+        let key_bytes: [u8; 32] =
+            hex::decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
                 .unwrap()
                 .try_into()
                 .unwrap();
+        let nonce_bytes: [u8; 24] = hex::decode("404142434445464748494a4b4c4d4e4f5051525354555657")
+            .unwrap()
+            .try_into()
+            .unwrap();
         let aad = hex::decode("50515253c0c1c2c3c4c5c6c7").unwrap();
         let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
         let expected_ct = hex::decode(
@@ -855,7 +886,9 @@ mod tests {
         let nonce = XNonce::from_slice(&nonce_bytes);
 
         let mut buf = pt.to_vec();
-        let tag = active.encrypt_in_place_detached(nonce, &aad, &mut buf).unwrap();
+        let tag = active
+            .encrypt_in_place_detached(nonce, &aad, &mut buf)
+            .unwrap();
         assert_eq!(buf, expected_ct);
         assert_eq!(tag.as_slice(), expected_tag.as_slice());
 

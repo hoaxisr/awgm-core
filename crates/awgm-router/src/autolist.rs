@@ -37,16 +37,31 @@ const MIN_SYNCED_UNIX_SECS: u64 = 1_577_836_800;
 
 /// Hard upper bounds on LRU capacities (all `<= u16::MAX` and sized so even a 100%-full
 /// worst-case snapshot fits well within `MAX_AUTOLIST_SNAPSHOT_BYTES` on 64 MiB MIPS32 routers).
+#[cfg(target_pointer_width = "32")]
+pub const MAX_AUTOLIST_ACTIVE_DOMAINS: usize = 2_048;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_AUTOLIST_ACTIVE_DOMAINS: usize = 4_096;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_AUTOLIST_ACTIVE_IPS: usize = 1_024;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_AUTOLIST_ACTIVE_IPS: usize = 2_048;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_AUTOLIST_SUSPECTS: usize = 2_048;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_AUTOLIST_SUSPECTS: usize = 4_096;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_AUTOLIST_COOLDOWNS: usize = 2_048;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_AUTOLIST_COOLDOWNS: usize = 4_096;
 
 /// Maximum length of an outbound tag string stored in autolist config or active entries.
 pub const MAX_AUTOLIST_OUTBOUND_TAG_LEN: usize = 128;
 
-/// Maximum JSON snapshot byte length accepted by `import_snapshot_json` (8 MiB; strictly above
-/// worst-case serialized size at `MAX_AUTOLIST_*` caps with 253-byte domains and 128-byte tags).
+/// Maximum JSON snapshot byte length accepted by `import_snapshot_json` (4 MiB on 32-bit, 8 MiB
+/// on 64-bit; strictly above worst-case serialized size at `MAX_AUTOLIST_*` caps).
+#[cfg(target_pointer_width = "32")]
+pub const MAX_AUTOLIST_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 pub const MAX_AUTOLIST_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 fn validate_outbound_tag(raw: &str) -> Result<&str> {
@@ -95,19 +110,47 @@ fn default_success_demote_threshold() -> u32 {
 }
 
 fn default_max_active_domains() -> usize {
-    2048
+    #[cfg(target_pointer_width = "32")]
+    {
+        1024
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        2048
+    }
 }
 
 fn default_max_active_ips() -> usize {
-    512
+    #[cfg(target_pointer_width = "32")]
+    {
+        256
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        512
+    }
 }
 
 fn default_max_suspects() -> usize {
-    4096
+    #[cfg(target_pointer_width = "32")]
+    {
+        1024
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        4096
+    }
 }
 
 fn default_max_cooldowns() -> usize {
-    2048
+    #[cfg(target_pointer_width = "32")]
+    {
+        1024
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        2048
+    }
 }
 
 fn default_match_subdomains() -> bool {

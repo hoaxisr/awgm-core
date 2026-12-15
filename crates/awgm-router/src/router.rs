@@ -842,7 +842,8 @@ impl Router {
             .or_else(|| cfg.endpoints.first().map(|e| e.tag.clone()))
             .unwrap_or_else(|| "direct".to_string());
 
-        let route_cfg: RouteConfig = cfg.route.clone().unwrap_or_default();
+        let default_route_cfg = RouteConfig::default();
+        let route_cfg: &RouteConfig = cfg.route.as_ref().unwrap_or(&default_route_cfg);
         let mut rule_sets = HashMap::new();
         for rs_cfg in &route_cfg.rule_set {
             let data = RuleSetData::from_config(rs_cfg)?;

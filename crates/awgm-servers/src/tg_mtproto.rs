@@ -41,10 +41,26 @@ const TLS_MAX_RECORD_PAYLOAD: usize = 16 * 1024;
 const TLS_MIN_CLIENT_HELLO_PAYLOAD: usize = 39;
 const MAX_CONSECUTIVE_NON_DATA_TLS_RECORDS: usize = 16;
 const FAKE_TLS_TIMESTAMP_TOLERANCE_SECS: u64 = 300;
+#[cfg(target_pointer_width = "32")]
+const REPLAY_CACHE_CAPACITY: usize = 1024;
+#[cfg(not(target_pointer_width = "32"))]
 const REPLAY_CACHE_CAPACITY: usize = 4096;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_CONNS: usize = 256;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const MAX_PREAUTH_HANDSHAKES: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_PREAUTH_HANDSHAKES: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_FALLBACKS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_FALLBACKS: usize = 32;
+#[cfg(target_pointer_width = "32")]
+const RELAY_BUF_SIZE: usize = 8 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const RELAY_BUF_SIZE: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DC_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -620,7 +636,7 @@ async fn read_initial_client_hello_or_probe<S: AsyncRead + Unpin>(
     let target_len = TLS_RECORD_HEADER_LEN + payload_len;
     let mut out = Vec::with_capacity(TLS_RECORD_HEADER_LEN + payload_len.min(512));
     out.extend_from_slice(&hdr);
-    let mut tmp = [0u8; 1024];
+    let mut tmp = vec![0u8; 1024];
     while out.len() < target_len {
         let want = (target_len - out.len()).min(tmp.len());
         let n = stream.read(&mut tmp[..want]).await?;
@@ -1521,7 +1537,7 @@ where
     };
 
     let c2d = async {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
             let n = tokio::select! {
                 biased;
@@ -1556,7 +1572,7 @@ where
     };
 
     let d2c = async {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
             let n = if client_eof.is_cancelled() {
                 tokio::select! {
@@ -1649,7 +1665,7 @@ where
     };
 
     let c2d = async {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
             let n = tokio::select! {
                 biased;
@@ -1684,7 +1700,7 @@ where
     };
 
     let d2c = async {
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
             let n = if client_eof.is_cancelled() {
                 tokio::select! {

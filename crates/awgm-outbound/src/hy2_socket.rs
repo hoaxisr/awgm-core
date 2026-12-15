@@ -175,7 +175,16 @@ struct Hy2RxScratch {
 #[cfg(target_os = "linux")]
 impl Hy2RxScratch {
     fn new_boxed() -> Box<Self> {
-        Box::new(unsafe { std::mem::zeroed() })
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `Hy2RxScratch` is non-zero-sized and consists exclusively of byte arrays
+        // and C FFI POD structs (`iovec`, `mmsghdr`) for which all-zero bit patterns are valid.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
     }
 }
 
@@ -336,24 +345,26 @@ impl Hy2Socket {
                     hdr.msg_len = 0;
                 }
 
-                let recv_res = sock.try_io(Interest::READABLE, || loop {
-                    let n = unsafe {
-                        libc::recvmmsg(
-                            fd,
-                            s.hdrs.as_mut_ptr(),
-                            max_batch as libc::c_uint,
-                            libc::MSG_DONTWAIT as _,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if n >= 0 {
-                        return Ok((n as usize).min(max_batch));
+                let recv_res = sock.try_io(Interest::READABLE, || {
+                    loop {
+                        let n = unsafe {
+                            libc::recvmmsg(
+                                fd,
+                                s.hdrs.as_mut_ptr(),
+                                max_batch as libc::c_uint,
+                                libc::MSG_DONTWAIT as _,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if n >= 0 {
+                            return Ok((n as usize).min(max_batch));
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
                 });
 
                 match recv_res {

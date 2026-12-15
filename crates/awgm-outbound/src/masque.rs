@@ -1645,8 +1645,19 @@ async fn connect_masque_h3_once(
     let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &cfg.dial_opts)?;
     let std_udp = tokio_udp.into_std()?;
     let sock_ref = socket2::SockRef::from(&std_udp);
-    let _ = sock_ref.set_recv_buffer_size(MASQUE_UDP_SOCKBUF_BYTES);
-    let _ = sock_ref.set_send_buffer_size(MASQUE_UDP_SOCKBUF_BYTES);
+    let per_conn_sockbuf = (MASQUE_UDP_SOCKBUF_BYTES / usize::from(cfg.masque_connections.max(1)))
+        .max({
+            #[cfg(target_pointer_width = "64")]
+            {
+                512 * 1024
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                256 * 1024
+            }
+        });
+    let _ = sock_ref.set_recv_buffer_size(per_conn_sockbuf);
+    let _ = sock_ref.set_send_buffer_size(per_conn_sockbuf);
     let ep_cfg = new_pure_endpoint_config_with_cid_len(CF_QUIC_CID_LEN)?;
     let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
 
@@ -1828,7 +1839,7 @@ async fn run_masque_h3_session(
     // Hoist network-change waiter outside the hot per-packet loop (zero Notify mutex churn per packet).
     let net_wait = wait_for_network_change(cfg, seen_epoch);
     tokio::pin!(net_wait);
-    let mut ctrl_buf = [0u8; 2048];
+    let mut ctrl_buf = vec![0u8; 2048];
     let mut req_parser = H3ReqStreamCapsuleParser::default();
     loop {
         tokio::select! {
@@ -1901,13 +1912,13 @@ impl H3ReqStreamCapsuleParser {
                 let take = (*rem).min(chunk.len() as u64) as usize;
                 if *is_data {
                     self.capsule_buf.extend_from_slice(&chunk[..take]);
-                    while let Some((ctype, payload)) = try_pop_capsule(&mut self.capsule_buf)? {
+                    while try_pop_capsule_in_place(&mut self.capsule_buf, |ctype, payload| {
                         if ctype == CAPSULE_DATAGRAM
-                            && let Some(ip_pkt) = decode_h2_datagram_capsule_payload(&payload, true)
+                            && let Some(ip_pkt) = decode_h2_datagram_capsule_payload(payload, true)
                         {
                             on_ip(ip_pkt);
                         }
-                    }
+                    })? {}
                     if self.capsule_buf.len() > MAX_CAPSULE_PAYLOAD + 32 {
                         bail!("masque H3 capsule buffer overflow");
                     }
@@ -2144,7 +2155,7 @@ fn decode_h3_ip_datagram(dg: &[u8], expected_qsid: u64) -> Option<Vec<u8>> {
     }
     let ip = &dg[n1 + n2..];
     if ip.len() <= MAX_INBOUND_IP_PACKET_BYTES && is_plausible_ip_packet(ip) {
-        Some(ip.to_vec())
+        Some(awgm_proto::take_l3_pkt_buf(ip))
     } else {
         None
     }
@@ -2340,14 +2351,14 @@ async fn run_masque_h2_session(
             if len > 0 {
                 let _ = h2_recv.flow_control().release_capacity(len);
                 recv_buf.extend_from_slice(&chunk);
-                while let Some((ctype, payload)) = try_pop_capsule(&mut recv_buf)? {
+                while try_pop_capsule_in_place(&mut recv_buf, |ctype, payload| {
                     if ctype == CAPSULE_DATAGRAM
                         && let Some(ip_pkt) =
-                            decode_h2_datagram_capsule_payload(&payload, with_context_id)
+                            decode_h2_datagram_capsule_payload(payload, with_context_id)
                     {
                         inbound_disp.dispatch(ip_pkt);
                     }
-                }
+                })? {}
             }
         }
         bail!("masque H2 response stream closed")
@@ -2433,17 +2444,22 @@ fn decode_h2_datagram_capsule_payload(payload: &[u8], with_context_id: bool) -> 
     } else {
         payload
     };
-    (ip.len() <= MAX_INBOUND_IP_PACKET_BYTES && is_plausible_ip_packet(ip)).then(|| ip.to_vec())
+    (ip.len() <= MAX_INBOUND_IP_PACKET_BYTES && is_plausible_ip_packet(ip))
+        .then(|| awgm_proto::take_l3_pkt_buf(ip))
 }
 
-/// Pops one complete RFC 9297 Capsule `(type, payload)` from `buf`, returning `Ok(None)` if
-/// more bytes are needed. Enforces `MAX_CAPSULE_PAYLOAD` to bound router RAM.
-fn try_pop_capsule(buf: &mut BytesMut) -> Result<Option<(u64, Vec<u8>)>> {
+/// Pops one complete RFC 9297 Capsule `(type, payload)` from `buf` in place without allocating an
+/// intermediate payload `Vec`, returning `Ok(false)` if more bytes are needed. Resets oversized
+/// `BytesMut` capacity once drained.
+fn try_pop_capsule_in_place<F>(buf: &mut BytesMut, mut on_capsule: F) -> Result<bool>
+where
+    F: FnMut(u64, &[u8]),
+{
     let Some((ctype, n1)) = decode_quic_varint(buf) else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some((plen_u64, n2)) = decode_quic_varint(&buf[n1..]) else {
-        return Ok(None);
+        return Ok(false);
     };
     if plen_u64 > MAX_CAPSULE_PAYLOAD as u64 {
         bail!("MASQUE capsule payload too large ({plen_u64} > {MAX_CAPSULE_PAYLOAD})");
@@ -2451,11 +2467,26 @@ fn try_pop_capsule(buf: &mut BytesMut) -> Result<Option<(u64, Vec<u8>)>> {
     let plen = plen_u64 as usize;
     let total = n1 + n2 + plen;
     if buf.len() < total {
-        return Ok(None);
+        return Ok(false);
     }
-    let payload = buf[n1 + n2..total].to_vec();
+    on_capsule(ctype, &buf[n1 + n2..total]);
     buf.advance(total);
-    Ok(Some((ctype, payload)))
+    if buf.is_empty() && buf.try_reclaim(16_385) {
+        *buf = BytesMut::new();
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+fn try_pop_capsule(buf: &mut BytesMut) -> Result<Option<(u64, Vec<u8>)>> {
+    let mut out = None;
+    if try_pop_capsule_in_place(buf, |ctype, payload| {
+        out = Some((ctype, payload.to_vec()));
+    })? {
+        Ok(out)
+    } else {
+        Ok(None)
+    }
 }
 
 fn is_plausible_ip_packet(pkt: &[u8]) -> bool {
@@ -4495,6 +4526,32 @@ mod tests {
         let after = encode_h3_ip_datagram_slab(&prefix, &pkt, &mut slab);
         assert_eq!(after.len(), prefix.len() + pkt.len());
         assert!(slab.capacity() <= MASQUE_H3_SEND_SLAB_BYTES);
+    }
+
+    #[test]
+    fn try_pop_capsule_in_place_resets_oversized_empty_buffer() {
+        let mut buf = BytesMut::new();
+        let payload = vec![0x45u8; 32_768];
+        let mut hdr = Vec::new();
+        push_quic_varint(&mut hdr, CAPSULE_DATAGRAM);
+        push_quic_varint(&mut hdr, payload.len() as u64);
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(&payload);
+
+        let mut got = Vec::new();
+        assert!(
+            try_pop_capsule_in_place(&mut buf, |ctype, p| {
+                assert_eq!(ctype, CAPSULE_DATAGRAM);
+                got.extend_from_slice(p);
+            })
+            .unwrap()
+        );
+        assert_eq!(got, payload);
+        assert!(buf.is_empty());
+        assert!(
+            !buf.try_reclaim(16_385),
+            "drained oversized BytesMut must release its backing allocation (not hide it behind advance())"
+        );
     }
 
     trait SendDataHelper {

@@ -3147,6 +3147,22 @@ impl<S> UtlsStream<S> {
         }
     }
 
+    fn reset_raw_read_if_empty(&mut self) {
+        #[cfg(target_pointer_width = "32")]
+        const RAW_TARGET_CAP: usize = MAX_TLS_RECORD_LEN + 5;
+        #[cfg(not(target_pointer_width = "32"))]
+        const RAW_TARGET_CAP: usize = MAX_TLS_RECORD_LEN + 5 + 16_384;
+        #[cfg(target_pointer_width = "32")]
+        const MAX_RAW_RETAIN_CAP: usize = 20 * 1024;
+        #[cfg(not(target_pointer_width = "32"))]
+        const MAX_RAW_RETAIN_CAP: usize = 36 * 1024;
+        self.raw_read_buf.clear();
+        self.raw_read_pos = 0;
+        if self.raw_read_buf.capacity() > MAX_RAW_RETAIN_CAP {
+            self.raw_read_buf.shrink_to(RAW_TARGET_CAP);
+        }
+    }
+
     fn release_read_buffers(&mut self) {
         self.raw_read_buf = Vec::new();
         self.raw_read_pos = 0;
@@ -3369,7 +3385,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
             buf.put_slice(&avail[..n]);
             this.plain_read_pos += n;
             if this.plain_read_pos == this.plain_read_buf.len() {
-                this.plain_read_buf.clear();
+                this.plain_read_buf = Vec::new();
                 this.plain_read_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -3461,8 +3477,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                         }
                                         this.consecutive_empty_records += 1;
                                         if reset_raw {
-                                            this.raw_read_buf.clear();
-                                            this.raw_read_pos = 0;
+                                            this.reset_raw_read_if_empty();
                                         }
                                         continue;
                                     }
@@ -3477,8 +3492,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                         this.plain_read_pos = 0;
                                     }
                                     if reset_raw {
-                                        this.raw_read_buf.clear();
-                                        this.raw_read_pos = 0;
+                                        this.reset_raw_read_if_empty();
                                     }
                                     // Batch-drain additional complete records already buffered
                                     // without blocking on another socket read.
@@ -3515,8 +3529,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                     this.consecutive_post_hs_records += 1;
                                     let hs_copy = plain.to_vec();
                                     if reset_raw {
-                                        this.raw_read_buf.clear();
-                                        this.raw_read_pos = 0;
+                                        this.reset_raw_read_if_empty();
                                     }
                                     if let Err(e) = this.handle_post_handshake_msg(&hs_copy) {
                                         fail_or_defer!(e);
@@ -3584,16 +3597,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            // Read directly into `raw_read_buf` spare capacity (>= 16 KiB) so full 16 KiB TLS 1.3
-            // records arrive in a single `recv()` without stack zeroing, extra copies, or 64 KiB doubling.
-            if this.raw_read_pos > 16_384
-                || (this.raw_read_pos > 0 && this.raw_read_pos == this.raw_read_buf.len())
+            // Read directly into `raw_read_buf` spare capacity without stack zeroing, extra memcpy,
+            // or quadratic `reserve_exact` reallocations on fragmented records. All complete records
+            // at `raw_read_pos` have already been drained above, so post-compaction `len < MAX_TLS_RECORD_LEN + 5`.
+            #[cfg(target_pointer_width = "32")]
+            const RAW_TARGET_CAP: usize = MAX_TLS_RECORD_LEN + 5;
+            #[cfg(not(target_pointer_width = "32"))]
+            const RAW_TARGET_CAP: usize = MAX_TLS_RECORD_LEN + 5 + 16_384;
+            #[cfg(target_pointer_width = "32")]
+            const RAW_COMPACT_SPARE_MIN: usize = 4096;
+            #[cfg(not(target_pointer_width = "32"))]
+            const RAW_COMPACT_SPARE_MIN: usize = 16_384;
+            if this.raw_read_pos > 0
+                && (this.raw_read_pos >= this.raw_read_buf.len()
+                    || this.raw_read_pos > 16_384
+                    || this.raw_read_buf.capacity() - this.raw_read_buf.len()
+                        < RAW_COMPACT_SPARE_MIN)
             {
                 this.compact_raw_read();
             }
-            if this.raw_read_buf.capacity() - this.raw_read_buf.len() < 16_384 {
-                this.compact_raw_read();
-                this.raw_read_buf.reserve(16_384);
+            if this.raw_read_buf.capacity() < RAW_TARGET_CAP {
+                let need = RAW_TARGET_CAP.saturating_sub(this.raw_read_buf.len());
+                this.raw_read_buf.reserve_exact(need);
             }
             let old_len = this.raw_read_buf.len();
             let spare = this.raw_read_buf.spare_capacity_mut();
@@ -3774,7 +3799,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        this.write_buf.clear();
+        this.write_buf = Vec::new();
         this.write_pos = 0;
         this.pending_key_updates = 0;
         match Pin::new(&mut this.inner).poll_flush(cx) {
@@ -4853,5 +4878,92 @@ mod tests {
         let mut plain_hs = UtlsTls13Engine::new(mk_cfg(false), true, Some(b"TP".to_vec())).unwrap();
         let _ = plain_hs.take_handshake_out();
         assert!(plain_hs.handle_encrypted_extensions(&body).is_err());
+    }
+
+    #[tokio::test]
+    async fn utls_stream_fragmented_records_do_not_grow_or_thrash_raw_read_buf() {
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let s_secret = vec![0x11u8; 32];
+        let c_secret = vec![0x22u8; 32];
+        let (r_cip, r_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+        let (srv_cip, srv_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+
+        let (cli_io, mut srv_io) = tokio::io::duplex(65_536);
+        let mut stream = UtlsStream {
+            inner: cli_io,
+            suite,
+            info: UtlsConnectionInfo {
+                cipher_suite: suite,
+                key_exchange_group: GROUP_X25519,
+                alpn: Some(b"h2".to_vec()),
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
+            read_cipher: r_cip,
+            read_iv: r_iv,
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(s_secret),
+            write_cipher: w_cip,
+            write_iv: w_iv,
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(c_secret),
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            read_fatal: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
+            writer_parked: false,
+        };
+
+        let mut records = Vec::new();
+        let mut seq = 0u64;
+        let plain_rec = vec![0x66u8; 16_000];
+        for _ in 0..3 {
+            encrypt_tls13_record_into(&srv_cip, &srv_iv, &mut seq, 0x17, &plain_rec, &mut records)
+                .unwrap();
+        }
+        let writer = tokio::spawn(async move {
+            for chunk in records.chunks(512) {
+                srv_io.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut out = vec![0u8; 16_000];
+        let mut stable_cap = 0usize;
+        for i in 0..3 {
+            stream.read_exact(&mut out).await.unwrap();
+            assert!(out.iter().all(|&b| b == 0x66));
+            let cap = stream.raw_read_buf.capacity();
+            if i == 0 {
+                stable_cap = cap;
+                assert!(
+                    cap <= 36 * 1024,
+                    "raw_read_buf capacity exceeded target cap on fragmented reads: {cap}"
+                );
+            } else {
+                assert_eq!(
+                    cap, stable_cap,
+                    "raw_read_buf must not grow or thrash across fragmented 16 KiB records"
+                );
+            }
+        }
+        writer.await.unwrap();
     }
 }

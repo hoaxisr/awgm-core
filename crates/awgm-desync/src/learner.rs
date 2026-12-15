@@ -1918,7 +1918,7 @@ impl TokioStrategyProber {
             Err(_) => return Err(FailureKind::Stall),
         }
 
-        let mut buf = [0u8; 2048];
+        let mut buf = vec![0u8; 2048];
         loop {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(FailureKind::Timeout);

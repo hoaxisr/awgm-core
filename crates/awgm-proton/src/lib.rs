@@ -180,9 +180,9 @@ impl ProtonManager {
             .is_none_or(|prev| prev.uid != session.uid);
         st.generation = st.generation.wrapping_add(1);
         if uid_changed {
-            st.cached_servers.clear();
+            let _ = std::mem::take(&mut st.cached_servers);
             st.cached_servers_fetched_at = None;
-            st.tunnels.clear();
+            let _ = std::mem::take(&mut st.tunnels);
         }
         st.session = Some(session);
     }
@@ -201,9 +201,9 @@ impl ProtonManager {
         let mut st = self.state.write().await;
         st.generation = st.generation.wrapping_add(1);
         st.session = None;
-        st.cached_servers.clear();
+        let _ = std::mem::take(&mut st.cached_servers);
         st.cached_servers_fetched_at = None;
-        st.tunnels.clear();
+        let _ = std::mem::take(&mut st.tunnels);
     }
 
     pub async fn set_cached_servers(&self, servers: Vec<ProtonServerNode>) {

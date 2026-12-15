@@ -71,13 +71,37 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
+#[cfg(target_pointer_width = "32")]
+const DEFAULT_MAX_CONCURRENT_CONNS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
 const DEFAULT_MAX_CONCURRENT_CONNS: usize = 512;
+#[cfg(target_pointer_width = "32")]
+const MAX_PREAUTH_HANDSHAKES: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_PREAUTH_HANDSHAKES: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const MAX_CONCURRENT_FALLBACKS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_FALLBACKS: usize = 64;
+#[cfg(target_pointer_width = "32")]
+const MAX_UDP_CONNS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_UDP_CONNS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+const REALITY_TCP_BUF_SIZE: usize = 8 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const REALITY_TCP_BUF_SIZE: usize = 16 * 1024;
+#[cfg(target_pointer_width = "32")]
+const REALITY_UDP_RECV_BUF: usize = 16 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const REALITY_UDP_RECV_BUF: usize = 65_535;
 const DEST_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 const DEST_FLIGHT_QUIESCENCE: Duration = Duration::from_millis(150);
 const DEST_FLIGHT_SINGLE_SMALL_QUIESCENCE: Duration = Duration::from_millis(250);
 const MAX_NST_MIMIC_LEN: usize = 512;
+#[cfg(target_pointer_width = "32")]
+const REALITY_REPLAY_CACHE_CAP: usize = 1024;
+#[cfg(not(target_pointer_width = "32"))]
 const REALITY_REPLAY_CACHE_CAP: usize = 4096;
 const REALITY_REPLAY_MIN_TTL_SECS: u64 = 300;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1052,16 +1076,15 @@ fn wrap_tls_handshake_msg(hs_type: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Seal one TLS 1.3 encrypted record, optionally padding inner plaintext with trailing `0x00`
-/// bytes so total wire record length matches `target_wire_len` (when `target_wire_len > 0`).
-fn seal_tls13_record(
+fn seal_tls13_record_into(
+    out: &mut Vec<u8>,
     cipher: &AeadCipher,
     iv: &[u8; AEAD_NONCE_LEN],
     seq: &mut u64,
     inner_type: u8,
     payload: &[u8],
     target_wire_len: usize,
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     // Wire record = 5B header + payload + 1B inner_type + pad + 16B tag
     let min_wire = 5 + payload.len() + 1 + AEAD_TAG_LEN;
     let pad = if target_wire_len > 0 {
@@ -1085,7 +1108,8 @@ fn seal_tls13_record(
         ((ct_len >> 8) & 0xff) as u8,
         (ct_len & 0xff) as u8,
     ];
-    let mut out = Vec::with_capacity(5 + ct_len);
+    out.clear();
+    out.reserve(5 + ct_len);
     out.extend_from_slice(&aad);
     out.extend_from_slice(payload);
     out.push(inner_type);
@@ -1099,6 +1123,29 @@ fn seal_tls13_record(
         .seal_in_place_detached(&nonce, &aad, &mut out[5..])
         .map_err(|_| anyhow!("TLS 1.3 AEAD seal failed"))?;
     out.extend_from_slice(&tag);
+    Ok(())
+}
+
+/// Seal one TLS 1.3 encrypted record, optionally padding inner plaintext with trailing `0x00`
+/// bytes so total wire record length matches `target_wire_len` (when `target_wire_len > 0`).
+fn seal_tls13_record(
+    cipher: &AeadCipher,
+    iv: &[u8; AEAD_NONCE_LEN],
+    seq: &mut u64,
+    inner_type: u8,
+    payload: &[u8],
+    target_wire_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    seal_tls13_record_into(
+        &mut out,
+        cipher,
+        iv,
+        seq,
+        inner_type,
+        payload,
+        target_wire_len,
+    )?;
     Ok(out)
 }
 
@@ -1189,6 +1236,7 @@ struct Tls13ServerReadHalf {
     useless_records: usize,
     raw_in: Vec<u8>,
     raw_in_pos: usize,
+    read_tmp: Vec<u8>,
     read_direct: bool,
     write_direct_flag: Arc<AtomicBool>,
     eof: bool,
@@ -1209,6 +1257,7 @@ struct Tls13ServerWriteHalf {
     write_iv: [u8; AEAD_NONCE_LEN],
     write_seq: u64,
     write_direct_flag: Arc<AtomicBool>,
+    seal_buf: Vec<u8>,
 }
 
 impl Drop for Tls13ServerWriteHalf {
@@ -1256,13 +1305,24 @@ impl Tls13ServerReadHalf {
             return Ok(TlsReadEvent::Eof);
         }
         if self.read_direct {
+            if !self.read_tmp.is_empty() {
+                self.read_tmp = Vec::new();
+            }
             if self.raw_in_pos < self.raw_in.len() {
-                let data = self.raw_in[self.raw_in_pos..].to_vec();
-                self.raw_in.clear();
+                let data = if self.raw_in_pos == 0 {
+                    std::mem::take(&mut self.raw_in)
+                } else {
+                    let tail = self.raw_in[self.raw_in_pos..].to_vec();
+                    self.raw_in = Vec::new();
+                    tail
+                };
                 self.raw_in_pos = 0;
                 return Ok(TlsReadEvent::Data(data));
             }
-            let mut buf = vec![0u8; 16_384];
+            if self.raw_in.capacity() > 0 {
+                self.raw_in = Vec::new();
+            }
+            let mut buf = vec![0u8; REALITY_TCP_BUF_SIZE];
             let n = self.tcp.read(&mut buf).await?;
             buf.truncate(n);
             if n == 0 {
@@ -1292,6 +1352,9 @@ impl Tls13ServerReadHalf {
                     if self.raw_in_pos == self.raw_in.len() {
                         self.raw_in.clear();
                         self.raw_in_pos = 0;
+                        if self.raw_in.capacity() > 32 * 1024 {
+                            self.raw_in.shrink_to(REALITY_TCP_BUF_SIZE);
+                        }
                     } else if self.raw_in_pos >= 8192 {
                         self.raw_in.drain(..self.raw_in_pos);
                         self.raw_in_pos = 0;
@@ -1419,9 +1482,11 @@ impl Tls13ServerReadHalf {
                 }
             }
 
-            // Cancel-safe raw TCP read into `self.raw_in` (heap buffer keeps `handle_conn` future small).
-            let mut tmp = vec![0u8; 4096];
-            let n = self.tcp.read(&mut tmp).await?;
+            // Cancel-safe raw TCP read into `self.raw_in` via a reusable 4 KiB scratch buffer.
+            if self.read_tmp.is_empty() {
+                self.read_tmp.resize(4096, 0);
+            }
+            let n = self.tcp.read(&mut self.read_tmp).await?;
             if n == 0 {
                 if self.raw_in_pos == self.raw_in.len() {
                     self.eof = true;
@@ -1432,7 +1497,7 @@ impl Tls13ServerReadHalf {
                     "truncated TLS 1.3 record at EOF",
                 ));
             }
-            self.raw_in.extend_from_slice(&tmp[..n]);
+            self.raw_in.extend_from_slice(&self.read_tmp[..n]);
         }
     }
 }
@@ -1444,6 +1509,7 @@ impl Tls13ServerWriteHalf {
 
     fn set_write_direct(&mut self) {
         self.write_direct_flag.store(true, Ordering::Release);
+        self.seal_buf = Vec::new();
     }
 
     /// Send `KeyUpdate(update_not_requested = 0)` and rotate write traffic keys atomically
@@ -1505,7 +1571,8 @@ impl Tls13ServerWriteHalf {
             return self.tcp.flush().await;
         }
         for chunk in data.chunks(TLS_MAX_PLAINTEXT) {
-            let rec = seal_tls13_record(
+            seal_tls13_record_into(
+                &mut self.seal_buf,
                 &self.write_cipher,
                 &self.write_iv,
                 &mut self.write_seq,
@@ -1514,7 +1581,7 @@ impl Tls13ServerWriteHalf {
                 0,
             )
             .map_err(io::Error::other)?;
-            self.tcp.write_all(&rec).await?;
+            self.tcp.write_all(&self.seal_buf).await?;
         }
         self.tcp.flush().await
     }
@@ -2275,6 +2342,7 @@ async fn accept_reality_or_fallback(
                 useless_records: 0,
                 raw_in: Vec::new(),
                 raw_in_pos: 0,
+                read_tmp: Vec::new(),
                 read_direct: false,
                 write_direct_flag: Arc::clone(&write_direct_flag),
                 eof: false,
@@ -2287,6 +2355,7 @@ async fn accept_reality_or_fallback(
                 write_iv: srv_app_iv,
                 write_seq: srv_app_seq,
                 write_direct_flag,
+                seal_buf: Vec::new(),
             },
         },
         preauth_permit,
@@ -2309,6 +2378,7 @@ pub struct RealityVlessServer {
     conn_sem: Arc<Semaphore>,
     preauth_sem: Arc<Semaphore>,
     fallback_sem: Arc<Semaphore>,
+    udp_sem: Arc<Semaphore>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -2357,6 +2427,7 @@ impl RealityVlessServer {
             conn_sem: Arc::new(Semaphore::new(max_conns)),
             preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_HANDSHAKES)),
             fallback_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FALLBACKS)),
+            udp_sem: Arc::new(Semaphore::new(MAX_UDP_CONNS)),
             clock,
         }))
     }
@@ -2584,6 +2655,16 @@ impl RealityVlessServer {
                     tls.send_close_notify(&stop).await;
                     return Ok(());
                 }
+                let Ok(_udp_permit) = self.udp_sem.clone().try_acquire_owned() else {
+                    let _ = cancel_or_timeout(
+                        CLOSE_NOTIFY_TIMEOUT,
+                        &stop,
+                        tls.write_app_data(&[0x00, 0x00]),
+                    )
+                    .await;
+                    tls.send_close_notify(&stop).await;
+                    return Ok(());
+                };
                 self.handle_vless_udp(
                     tls,
                     target,
@@ -2908,7 +2989,9 @@ impl RealityVlessServer {
             let cancel = relay_cancel.clone();
             let stop_close = stop.clone();
             async move {
-                let mut up_buf = vec![0u8; 16_384];
+                let mut up_buf = vec![0u8; REALITY_TCP_BUF_SIZE];
+                let mut to_write = Vec::new();
+                let mut wrapped = Vec::new();
                 let mut resp_hdr_sent = false;
                 let mut ku_closed = false;
                 let mut sent_close = false;
@@ -2948,13 +3031,13 @@ impl RealityVlessServer {
                             Ok(n) => {
                                 idle.touch();
                                 let payload = &up_buf[..n];
-                                let mut to_write = Vec::with_capacity(n + 64);
-                                if !resp_hdr_sent {
-                                    to_write.extend_from_slice(&[0x00, 0x00]);
-                                    resp_hdr_sent = true;
-                                }
-                                let switch_now = if let Some(ref v_mu) = vision {
-                                    let mut wrapped = Vec::with_capacity(n + 32);
+                                to_write.clear();
+                                let (switch_now, release_scratch) = if let Some(ref v_mu) = vision {
+                                    if !resp_hdr_sent {
+                                        to_write.extend_from_slice(&[0x00, 0x00]);
+                                        resp_hdr_sent = true;
+                                    }
+                                    wrapped.clear();
                                     let (did_wrap, sw) = {
                                         let mut v = v_mu.lock().unwrap_or_else(|e| e.into_inner());
                                         let did = v.wrap(payload, true, &mut wrapped);
@@ -2963,19 +3046,28 @@ impl RealityVlessServer {
                                     };
                                     if did_wrap {
                                         to_write.extend_from_slice(&wrapped);
-                                    } else {
+                                    } else if !to_write.is_empty() {
                                         to_write.extend_from_slice(payload);
                                     }
-                                    sw
-                                } else {
+                                    (sw, !did_wrap || sw)
+                                } else if !resp_hdr_sent {
+                                    to_write.extend_from_slice(&[0x00, 0x00]);
                                     to_write.extend_from_slice(payload);
-                                    false
+                                    resp_hdr_sent = true;
+                                    (false, true)
+                                } else {
+                                    (false, false)
+                                };
+                                let write_slice: &[u8] = if to_write.is_empty() {
+                                    payload
+                                } else {
+                                    &to_write
                                 };
                                 if !matches!(
                                     cancel_or_timeout(
                                         RELAY_WRITE_TIMEOUT,
                                         &cancel,
-                                        tls_wr.write_app_data(&to_write),
+                                        tls_wr.write_app_data(write_slice),
                                     )
                                     .await,
                                     Some(Ok(()))
@@ -2983,6 +3075,14 @@ impl RealityVlessServer {
                                     write_broken = true;
                                     cancel.cancel();
                                     break;
+                                }
+                                if release_scratch {
+                                    if to_write.capacity() > 0 {
+                                        to_write = Vec::new();
+                                    }
+                                    if wrapped.capacity() > 0 {
+                                        wrapped = Vec::new();
+                                    }
                                 }
                                 if switch_now {
                                     tls_wr.set_write_direct();
@@ -3068,7 +3168,8 @@ impl RealityVlessServer {
         let mut resp_hdr_sent = false;
         let mut empty_frames = 0usize;
         let mut uplink_eof = false;
-        let mut udp_buf = vec![0u8; 65_535];
+        let mut udp_buf = vec![0u8; REALITY_UDP_RECV_BUF];
+        let mut frame = Vec::new();
         let idle = IdleTracker::new();
         idle.touch();
 
@@ -3114,6 +3215,9 @@ impl RealityVlessServer {
             if acc_pos > 0 {
                 if acc_pos >= acc.len() {
                     acc.clear();
+                    if acc.capacity() > 16 * 1024 {
+                        acc.shrink_to(4 * 1024);
+                    }
                 } else {
                     acc.drain(..acc_pos);
                 }
@@ -3164,7 +3268,7 @@ impl RealityVlessServer {
                             continue;
                         }
                         idle.touch();
-                        let mut frame = Vec::with_capacity(4 + n);
+                        frame.clear();
                         if !resp_hdr_sent {
                             frame.extend_from_slice(&[0x00, 0x00]);
                             resp_hdr_sent = true;
@@ -5958,6 +6062,7 @@ mod tests {
             useless_records: 0,
             raw_in: Vec::new(),
             raw_in_pos: 0,
+            read_tmp: Vec::new(),
             read_direct: false,
             write_direct_flag: Arc::new(AtomicBool::new(false)),
             eof: false,

@@ -49,7 +49,7 @@ const STREAM_RX_CHANNEL_CAP: usize = 32;
 #[cfg(target_pointer_width = "64")]
 const WRITER_TX_CHANNEL_CAP: usize = 256;
 #[cfg(not(target_pointer_width = "64"))]
-const WRITER_TX_CHANNEL_CAP: usize = 64;
+const WRITER_TX_CHANNEL_CAP: usize = 32;
 #[cfg(target_pointer_width = "64")]
 const MAX_STREAM_RX_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -57,11 +57,11 @@ const MAX_STREAM_RX_BYTES: usize = 256 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MAX_SESSION_RX_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_SESSION_RX_BYTES: usize = 1536 * 1024;
+const MAX_SESSION_RX_BYTES: usize = 512 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MAX_ANYTLS_POOL_SESSIONS: usize = 16;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_ANYTLS_POOL_SESSIONS: usize = 8;
+const MAX_ANYTLS_POOL_SESSIONS: usize = 4;
 const STREAM_RX_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_PADDING_SCHEME: &str = "\
 stop=8\n\
@@ -1167,6 +1167,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
     rx_waiters: Arc<AtomicUsize>,
 ) {
     let mut hdr = [0u8; 7];
+    let mut waste_sink = vec![0u8; 4096];
     'reader: loop {
         let hdr_ok = tokio::select! {
             biased;
@@ -1179,6 +1180,24 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
         let cmd = hdr[0];
         let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
         let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+
+        if matches!(cmd, CMD_WASTE | CMD_HEART_RESPONSE) {
+            let mut rem = len;
+            while rem > 0 {
+                let want = rem.min(waste_sink.len());
+                let ok = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&v| v) => false,
+                    r = rx.read_exact(&mut waste_sink[..want]) => r.is_ok(),
+                };
+                if !ok {
+                    break 'reader;
+                }
+                rem -= want;
+            }
+            last_active.store(monotonic_now_secs(), Ordering::Relaxed);
+            continue;
+        }
 
         let mut data = vec![0u8; len];
         if len > 0 {

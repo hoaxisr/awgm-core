@@ -34,17 +34,20 @@ pub(crate) const MUX_OPT_ERROR: u8 = 0x02;
 pub(crate) const MUX_NET_TCP: u8 = 0x01;
 pub(crate) const MUX_NET_UDP: u8 = 0x02;
 
+#[cfg(target_pointer_width = "32")]
+pub(crate) const MUX_MAX_SUBS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
 pub(crate) const MUX_MAX_SUBS: usize = 32;
 #[cfg(target_pointer_width = "32")]
-pub(crate) const MUX_MAX_UDP_SUBS: usize = 8;
+pub(crate) const MUX_MAX_UDP_SUBS: usize = 4;
 #[cfg(not(target_pointer_width = "32"))]
 pub(crate) const MUX_MAX_UDP_SUBS: usize = 16;
 #[cfg(target_pointer_width = "32")]
-pub(crate) const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 512 * 1024;
+pub(crate) const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 pub(crate) const MUX_MAX_UPLINK_QUEUED_BYTES: usize = 1024 * 1024;
 #[cfg(target_pointer_width = "32")]
-pub(crate) const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 512 * 1024;
+pub(crate) const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 pub(crate) const MUX_MAX_DOWNLINK_QUEUED_BYTES: usize = 1024 * 1024;
 pub(crate) const MUX_SUB_CHAN_CAP: usize = 16;
@@ -54,7 +57,14 @@ pub(crate) const MUX_MAX_SNIFF_BYTES: usize = 4096;
 pub(crate) const MUX_META_MAX: usize = 1024;
 pub(crate) const MUX_DOWN_BUF: usize = 8192;
 pub(crate) const MUX_TCP_COALESCE_SIZE: usize = 16 * 1024;
+#[cfg(target_pointer_width = "32")]
+pub(crate) const MUX_ACC_MAX_BYTES: usize = 96 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
 pub(crate) const MUX_ACC_MAX_BYTES: usize = 256 * 1024;
+#[cfg(target_pointer_width = "32")]
+const MUX_UDP_RECV_BUF: usize = 16 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const MUX_UDP_RECV_BUF: usize = 65_535;
 pub(crate) const MUX_ACC_FEED_STEP: usize = MUX_TCP_COALESCE_SIZE;
 pub(crate) const MUX_ACC_SHRINK_THRESHOLD: usize = 32 * 1024;
 
@@ -530,33 +540,38 @@ pub(crate) fn encode_mux_keep_tcp(sub_id: u16, data: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn encode_mux_keep_udp(sub_id: u16, target: &TargetAddr, data: &[u8]) -> Vec<u8> {
-    let mut addr_meta = Vec::with_capacity(32);
-    addr_meta.push(MUX_NET_UDP);
-    addr_meta.extend_from_slice(&target.port().to_be_bytes());
-    match target {
+    // Format address metadata on the stack (max 1 + 2 + 1 + 1 + 255 = 260 B) to avoid
+    // a second per-datagram heap allocation on the UDP reply hot path.
+    let mut addr_meta = [0u8; 260];
+    addr_meta[0] = MUX_NET_UDP;
+    addr_meta[1..3].copy_from_slice(&target.port().to_be_bytes());
+    let addr_len = match target {
         TargetAddr::Ip(SocketAddr::V4(v4)) => {
-            addr_meta.push(VLESS_ADDR_IPV4);
-            addr_meta.extend_from_slice(&v4.ip().octets());
+            addr_meta[3] = VLESS_ADDR_IPV4;
+            addr_meta[4..8].copy_from_slice(&v4.ip().octets());
+            8
         }
         TargetAddr::Ip(SocketAddr::V6(v6)) => {
-            addr_meta.push(VLESS_ADDR_IPV6);
-            addr_meta.extend_from_slice(&v6.ip().octets());
+            addr_meta[3] = VLESS_ADDR_IPV6;
+            addr_meta[4..20].copy_from_slice(&v6.ip().octets());
+            20
         }
         TargetAddr::Domain(host, _) => {
-            addr_meta.push(VLESS_ADDR_DOMAIN);
+            addr_meta[3] = VLESS_ADDR_DOMAIN;
             let b = host.as_bytes();
             let n = b.len().min(255);
-            addr_meta.push(n as u8);
-            addr_meta.extend_from_slice(&b[..n]);
+            addr_meta[4] = n as u8;
+            addr_meta[5..5 + n].copy_from_slice(&b[..n]);
+            5 + n
         }
-    }
-    let meta_len = (4 + addr_meta.len()) as u16;
+    };
+    let meta_len = (4 + addr_len) as u16;
     let mut out = Vec::with_capacity(2 + meta_len as usize + 2 + data.len());
     out.extend_from_slice(&meta_len.to_be_bytes());
     out.extend_from_slice(&sub_id.to_be_bytes());
     out.push(MUX_STATUS_KEEP);
     out.push(MUX_OPT_DATA);
-    out.extend_from_slice(&addr_meta);
+    out.extend_from_slice(&addr_meta[..addr_len]);
     out.extend_from_slice(&(data.len() as u16).to_be_bytes());
     out.extend_from_slice(data);
     out
@@ -699,7 +714,7 @@ pub(crate) async fn run_mux_subsession(
             return;
         };
         let can_multiplex_targets = can_mux_before && outbound.udp_multiplexes_targets();
-        let mut buf = vec![0u8; 65_535];
+        let mut buf = vec![0u8; MUX_UDP_RECV_BUF];
         let mut up_closed = false;
         let mut down_failed = false;
         let mut multi_target = false;

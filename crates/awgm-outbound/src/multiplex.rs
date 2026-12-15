@@ -537,6 +537,64 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
 
 // ---- H2Mux Session (HTTP/2 CONNECT `localhost`, matching `sing-mux/h2mux.go`) ----
 
+const H2_READ_IDLE: Duration = Duration::from_secs(30);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn h2_health_check(
+    mut ping: h2::PingPong,
+    last_read: Arc<std::sync::Mutex<tokio::time::Instant>>,
+) {
+    loop {
+        let due = *last_read.lock().unwrap_or_else(|e| e.into_inner()) + H2_READ_IDLE;
+        if tokio::time::Instant::now() < due {
+            tokio::time::sleep_until(due).await;
+            continue;
+        }
+        match tokio::time::timeout(H2_PING_TIMEOUT, ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            _ => return,
+        }
+    }
+}
+
+struct ReadStamp {
+    inner: ProxyStream,
+    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
+}
+
+impl AsyncRead for ReadStamp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
+        }
+        res
+    }
+}
+
+impl AsyncWrite for ReadStamp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 struct H2MuxSession {
     send: SendRequest<Bytes>,
     closed: Arc<AtomicBool>,
@@ -665,22 +723,33 @@ impl AsyncWrite for H2RawStream {
 
 impl H2MuxSession {
     async fn connect(underlay: ProxyStream) -> Result<Self> {
-        let (send, h2_conn) = tokio::time::timeout(
+        let last_read = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let stamped = ReadStamp {
+            inner: underlay,
+            last: Arc::clone(&last_read),
+        };
+        let (send, mut h2_conn) = tokio::time::timeout(
             MUX_HANDSHAKE_TIMEOUT,
             h2::client::Builder::new()
                 .initial_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONN_WINDOW)
                 .enable_push(false)
-                .handshake::<_, Bytes>(underlay),
+                .handshake::<_, Bytes>(stamped),
         )
         .await
         .context("h2mux handshake timeout")?
         .context("h2mux handshake failed")?;
+        let ping = h2_conn
+            .ping_pong()
+            .context("h2mux ping handle already taken")?;
 
         let closed = Arc::new(AtomicBool::new(false));
         let closed_bg = Arc::clone(&closed);
         tokio::spawn(async move {
-            let _ = h2_conn.await;
+            tokio::select! {
+                _ = &mut h2_conn => {}
+                _ = h2_health_check(ping, last_read) => {}
+            }
             closed_bg.store(true, Ordering::Release);
         });
 
@@ -2318,6 +2387,31 @@ mod tests {
         drop(udp);
         drop(pool);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2mux_closes_a_session_whose_peer_stops_answering_pings() {
+        for answers in [true, false] {
+            let (cli, srv) = tokio::io::duplex(65_536);
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(srv).await.unwrap();
+                if answers {
+                    while conn.accept().await.is_some() {}
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let session = H2MuxSession::connect(Box::new(cli)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(44)).await;
+            assert!(!session.closed.load(Ordering::Acquire));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                session.closed.load(Ordering::Acquire),
+                !answers,
+                "answers {answers}"
+            );
+            server.abort();
+        }
     }
 
     #[tokio::test]

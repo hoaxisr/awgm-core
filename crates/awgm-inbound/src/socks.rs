@@ -12,7 +12,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use awgm_proto::config::{InboundConfig, InboundUser};
 use awgm_proto::{Network, PacketStream, TargetAddr};
-use awgm_router::{MatchContext, RouteAction};
+use awgm_router::{MatchContext, Resume, RouteAction, RouteStep};
 
 use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp, route_udp};
 
@@ -100,16 +100,19 @@ pub async fn handle_socks5_stream(
 
     match cmd {
         0x01 => {
-            let decision = rt.router.route(&MatchContext {
-                inbound: cfg.tag.clone(),
-                network: Network::Tcp,
-                source_ip: Some(peer.ip()),
-                target: target.clone(),
-                protocol: None,
-                sniffed_domain: None,
-                client: None,
-            });
-            if decision.action == RouteAction::Reject {
+            let step = rt.router.route_from(
+                &MatchContext {
+                    inbound: cfg.tag.clone(),
+                    network: Network::Tcp,
+                    source_ip: Some(peer.ip()),
+                    target: target.clone(),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                },
+                Resume::default(),
+            );
+            if matches!(step, RouteStep::Done(d) if d.action == RouteAction::Reject) {
                 let _ = stream
                     .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
@@ -432,6 +435,43 @@ mod tests {
             .unwrap()
             .unwrap()
             .1
+    }
+
+    async fn connect_reply(rules: &str) -> u8 {
+        let cfg: InboundConfig =
+            serde_json::from_str(r#"{"type":"socks","tag":"s","listen_port":1}"#).unwrap();
+        let ac = awgm_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":[{rules}{{"domain_suffix":["allowed.test"],"outbound":"direct"}},{{"action":"reject"}}]}}}}"#
+        ))
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(awgm_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: awgm_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: awgm_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_socks5_stream(s, peer, &cfg, rt, false).await;
+        });
+        let mut ctrl = TcpStream::connect(addr).await.unwrap();
+        ctrl.write_all(&[5, 1, 0]).await.unwrap();
+        let mut b = [0u8; 2];
+        ctrl.read_exact(&mut b).await.unwrap();
+        ctrl.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 9])
+            .await
+            .unwrap();
+        let mut r = [0u8; 10];
+        ctrl.read_exact(&mut r).await.unwrap();
+        r[1]
+    }
+
+    #[tokio::test]
+    async fn connect_is_answered_before_a_sniff_can_change_a_reject() {
+        assert_eq!(connect_reply(r#"{"action":"sniff"},"#).await, 0x00);
+        assert_eq!(connect_reply("").await, 0x02);
     }
 
     #[tokio::test]

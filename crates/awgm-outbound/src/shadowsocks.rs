@@ -287,14 +287,14 @@ impl ShadowsocksTcpStream {
             tx_nonce: [0u8; AEAD_NONCE_LEN],
             tx_salt: salt,
             tx_header_sent: false,
-            tx_buf: Vec::with_capacity(36 * 1024),
+            tx_buf: Vec::new(),
             tx_pos: 0,
             rx_phase: RxPhase::ReadSalt,
             rx_cipher: None,
             rx_nonce: [0u8; AEAD_NONCE_LEN],
-            raw_in: Vec::with_capacity(36 * 1024),
+            raw_in: Vec::new(),
             raw_pos: 0,
-            plain_in: Vec::with_capacity(36 * 1024),
+            plain_in: Vec::new(),
             plain_pos: 0,
             read_eof: false,
         })
@@ -927,6 +927,27 @@ impl PacketStream for ShadowsocksUdpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_tcp_stream_holds_no_buffers_until_data_flows() {
+        let (io, _peer) = tokio::io::duplex(64);
+        let kind = SsCipherKind::Aes128Gcm;
+        let s = ShadowsocksTcpStream::new(
+            Box::new(io),
+            kind,
+            Arc::new(vec![7u8; kind.key_len()]),
+            TargetAddr::from_host_port("example.com", 443),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                s.tx_buf.capacity(),
+                s.raw_in.capacity(),
+                s.plain_in.capacity()
+            ),
+            (0, 0, 0)
+        );
+    }
 
     #[test]
     fn ss2022_replay_window_blocks_duplicates_and_stale_packets() {

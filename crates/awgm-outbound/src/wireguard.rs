@@ -1062,7 +1062,48 @@ impl PeerState {
         None
     }
 
+    fn apply_swap(&mut self, new_cfg: &PeerConfig, local_priv: &[u8; 32]) {
+        let pub_changed = self.cfg.public_key != new_cfg.public_key;
+        self.cfg = new_cfg.clone();
+        if pub_changed {
+            self.activity
+                .udp_window
+                .store(DEFAULT_UDP_WINDOW, Ordering::Relaxed);
+        }
+        if pub_changed && let Ok(ss) = x25519_shared(local_priv, &self.cfg.public_key) {
+            self.precomputed_ss = ss;
+            self.mac1_key = blake2s256_pair(WG_LABEL_MAC1, &self.cfg.public_key);
+            self.cookie_key = blake2s256_pair(WG_LABEL_COOKIE, &self.cfg.public_key);
+        }
+        self.resolved_addrs = match &self.cfg.endpoint_target {
+            TargetAddr::Ip(sa) => vec![*sa],
+            TargetAddr::Domain(h, p) => h
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| vec![SocketAddr::new(ip, *p)])
+                .unwrap_or_default(),
+        };
+        self.addr_idx = 0;
+        self.dns_in_flight = false;
+        self.rehandshake_on_dns = false;
+        self.dns_backoff = Duration::from_secs(1);
+        self.next_dns_retry = None;
+        self.current = None;
+        self.previous = None;
+        self.pending_hs = None;
+        self.cookie = None;
+        self.hs_attempts = 0;
+    }
+
     fn set_active_addr(&mut self, addr: SocketAddr) {
+        if self.resolved_addrs.get(self.addr_idx) != Some(&addr) {
+            self.activity
+                .udp_window
+                .store(DEFAULT_UDP_WINDOW, Ordering::Relaxed);
+        }
         if let Some(pos) = self.resolved_addrs.iter().position(|&a| a == addr) {
             self.addr_idx = pos;
         } else {
@@ -2882,35 +2923,7 @@ async fn run_wg_control(
                         || !peer.staged.is_empty()
                         || peer.next_persistent_keepalive.is_some();
                     peer0_was_active_before_swap = was_active;
-                    let pub_changed = peer.cfg.public_key != new_cfg.public_key;
-                    peer.cfg = new_cfg.clone();
-                    if pub_changed && let Ok(ss) = x25519_shared(&local_priv, &peer.cfg.public_key)
-                    {
-                        peer.precomputed_ss = ss;
-                        peer.mac1_key = blake2s256_pair(WG_LABEL_MAC1, &peer.cfg.public_key);
-                        peer.cookie_key = blake2s256_pair(WG_LABEL_COOKIE, &peer.cfg.public_key);
-                    }
-                    peer.resolved_addrs = match &peer.cfg.endpoint_target {
-                        TargetAddr::Ip(sa) => vec![*sa],
-                        TargetAddr::Domain(h, p) => h
-                            .trim()
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .parse::<IpAddr>()
-                            .ok()
-                            .map(|ip| vec![SocketAddr::new(ip, *p)])
-                            .unwrap_or_default(),
-                    };
-                    peer.addr_idx = 0;
-                    peer.dns_in_flight = false;
-                    peer.rehandshake_on_dns = false;
-                    peer.dns_backoff = Duration::from_secs(1);
-                    peer.next_dns_retry = None;
-                    peer.current = None;
-                    peer.previous = None;
-                    peer.pending_hs = None;
-                    peer.cookie = None;
-                    peer.hs_attempts = 0;
+                    peer.apply_swap(new_cfg, &local_priv);
                     peer.max_hs_attempts = rng.pick_range(obf.max_handshake_attempts).max(1);
                 }
                 has_reserved =
@@ -4930,6 +4943,55 @@ mod tests {
         };
         assert_eq!(raw_sa6.sin6_flowinfo, 0x0001_2345u32.to_be());
         assert_eq!(storage_to_socket_addr(&st6, len6), Some(v6));
+    }
+
+    #[test]
+    fn swapping_to_a_new_public_key_resets_the_udp_window() {
+        let cfg = |ip: &str, key: u8| PeerConfig {
+            endpoint_target: TargetAddr::Ip(format!("{ip}:51820").parse().unwrap()),
+            public_key: [key; 32],
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let local = [7u8; 32];
+        let mut peer =
+            PeerState::new(&local, cfg("127.0.0.1", 9), &AwgObfConfig::default()).unwrap();
+        let window = |p: &PeerState| p.activity.udp_window.load(Ordering::Relaxed);
+        peer.activity.observe_udp_window(1400);
+        peer.apply_swap(&cfg("192.0.2.9", 9), &local);
+        assert_eq!(window(&peer), 1400);
+        peer.apply_swap(&cfg("192.0.2.9", 5), &local);
+        assert_eq!(window(&peer), 500);
+        assert_eq!(peer.mac1_key, blake2s256_pair(WG_LABEL_MAC1, &[5u8; 32]));
+    }
+
+    #[test]
+    fn roaming_to_a_new_endpoint_resets_the_udp_window() {
+        let pcfg = PeerConfig {
+            endpoint_target: TargetAddr::Ip("127.0.0.1:51820".parse().unwrap()),
+            public_key: [9u8; 32],
+            preshared_key: [0u8; 32],
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            persistent_keepalive: UintRangeField::single(0),
+            reserved: None,
+        };
+        let mut peer = PeerState::new(&[7u8; 32], pcfg, &AwgObfConfig::default()).unwrap();
+        let window = |p: &PeerState| p.activity.udp_window.load(Ordering::Relaxed);
+        peer.activity.observe_udp_window(1400);
+        peer.set_active_addr("127.0.0.1:51820".parse().unwrap());
+        assert_eq!(window(&peer), 1400);
+        peer.set_active_addr("192.0.2.9:51820".parse().unwrap());
+        assert_eq!(window(&peer), 500);
+        peer.activity.observe_udp_window(1300);
+        peer.set_active_addr("192.0.2.9:51820".parse().unwrap());
+        assert_eq!(window(&peer), 1300);
+        peer.set_active_addr("127.0.0.1:51820".parse().unwrap());
+        assert_eq!(window(&peer), 500);
+        peer.activity.observe_udp_window(1200);
+        peer.set_active_addr("127.0.0.1:51820".parse().unwrap());
+        assert_eq!(window(&peer), 1200);
     }
 
     #[tokio::test]

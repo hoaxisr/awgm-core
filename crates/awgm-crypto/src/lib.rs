@@ -11,6 +11,8 @@ pub mod mieru_crypto;
     test
 ))]
 pub mod mips32r2_chacha;
+#[cfg(not(feature = "aws-lc"))]
+pub mod pq_kx;
 pub mod quic_crypto;
 pub mod reality;
 pub mod tls;

@@ -1068,6 +1068,15 @@ impl StreamSecurity {
         default_host: &str,
         transport: &StreamTransport,
     ) -> Result<Self> {
+        Self::from_config_with(tls, default_host, transport, false)
+    }
+
+    pub fn from_config_with(
+        tls: Option<&TlsConfig>,
+        default_host: &str,
+        transport: &StreamTransport,
+        force_utls: bool,
+    ) -> Result<Self> {
         let Some(tls) = tls else {
             return Ok(StreamSecurity::None);
         };
@@ -1109,7 +1118,7 @@ impl StreamSecurity {
                 fragment: tls.fragment || tls.record_fragment,
                 force_aes_first: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
-        } else if tls_uses_utls(tls) {
+        } else if force_utls || tls_uses_utls(tls) {
             let (ucfg, ech_query_domain) =
                 build_utls_client_config_from_tls(tls, &sni, alpn, None, None)?;
             Ok(StreamSecurity::Utls {
@@ -1335,6 +1344,134 @@ impl StreamSecurity {
         }
     }
 
+    /// Dials TCP to `server` and returns a concrete `Tls13Stream<ProxyStream>` for REALITY or uTLS
+    /// (used by VLESS `xtls-rprx-vision`), preserving both REALITY legacy-AES fallback and RFC 9849
+    /// single-shot ECH `retry_configs` recovery.
+    pub async fn dial_tls13(
+        &self,
+        server: &awgm_proto::TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Option<Tls13Stream<ProxyStream>>> {
+        match self {
+            StreamSecurity::Reality {
+                cfg: rc,
+                fragment,
+                force_aes_first,
+            } => {
+                let s = Self::dial_reality_stream(
+                    server,
+                    dial_opts,
+                    rc,
+                    *fragment,
+                    force_aes_first,
+                    timeout,
+                    label,
+                )
+                .await?;
+                Ok(Some(s))
+            }
+            StreamSecurity::Utls { .. } => {
+                let tcp = crate::direct::dial_tcp_stream(server, dial_opts)
+                    .await
+                    .with_context(|| format!("{label} dial server {server}"))?;
+                match self
+                    .connect_tls13_inner(tcp, Some(dial_opts), timeout, label, None)
+                    .await
+                {
+                    Ok(s) => Ok(s),
+                    Err(first_err) => {
+                        let Some(retry_cfgs) = extract_valid_ech_retry_configs(&first_err) else {
+                            return Err(first_err);
+                        };
+                        log::debug!(
+                            "{label}: ECH rejected by {server}; retrying once with {}B retry_configs",
+                            retry_cfgs.len()
+                        );
+                        let tcp2 = crate::direct::dial_tcp_stream(server, dial_opts)
+                            .await
+                            .with_context(|| format!("{label} ECH retry dial server {server}"))?;
+                        self.connect_tls13_inner(
+                            tcp2,
+                            Some(dial_opts),
+                            timeout,
+                            label,
+                            Some(retry_cfgs),
+                        )
+                        .await
+                    }
+                }
+            }
+            StreamSecurity::None | StreamSecurity::Tls { .. } => Ok(None),
+        }
+    }
+
+    pub async fn connect_tls13(
+        &self,
+        tcp: ProxyStream,
+        dial_opts: Option<&crate::direct::DialOptions>,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Option<Tls13Stream<ProxyStream>>> {
+        self.connect_tls13_inner(tcp, dial_opts, timeout, label, None)
+            .await
+    }
+
+    async fn connect_tls13_inner(
+        &self,
+        tcp: ProxyStream,
+        dial_opts: Option<&crate::direct::DialOptions>,
+        timeout: Duration,
+        label: &str,
+        ech_override: Option<Vec<u8>>,
+    ) -> Result<Option<Tls13Stream<ProxyStream>>> {
+        match self {
+            StreamSecurity::Reality {
+                cfg: rc,
+                fragment,
+                force_aes_first,
+            } => {
+                let wire: ProxyStream = if *fragment {
+                    Box::new(FragmentedTlsStream::new(tcp))
+                } else {
+                    tcp
+                };
+                let prefer_chacha =
+                    prefer_chacha20_cipher() && !force_aes_first.load(Ordering::Relaxed);
+                let s = tokio::time::timeout(
+                    timeout,
+                    Tls13Stream::connect_reality_with_cipher_order(wire, rc, prefer_chacha),
+                )
+                .await
+                .with_context(|| format!("{label} REALITY handshake timeout"))?
+                .with_context(|| format!("{label} REALITY handshake failed"))?;
+                Ok(Some(s))
+            }
+            StreamSecurity::Utls {
+                cfg,
+                ech_query_domain,
+            } => {
+                let ucfg = resolve_utls_cfg(
+                    cfg,
+                    ech_query_domain.as_deref(),
+                    dial_opts,
+                    timeout,
+                    label,
+                    ech_override,
+                )
+                .await?;
+                let s =
+                    tokio::time::timeout(timeout, awgm_crypto::utls::connect_utls_tls13(tcp, ucfg))
+                        .await
+                        .with_context(|| format!("{label} uTLS handshake timeout"))?
+                        .with_context(|| format!("{label} uTLS handshake failed"))?;
+                Ok(Some(s))
+            }
+            StreamSecurity::None | StreamSecurity::Tls { .. } => Ok(None),
+        }
+    }
+
     pub async fn wrap_stream_with_resolver(
         &self,
         tcp: ProxyStream,
@@ -1381,32 +1518,15 @@ impl StreamSecurity {
                 cfg,
                 ech_query_domain,
             } => {
-                let mut ucfg = cfg.clone();
-                if let Some(override_ech) = ech_override {
-                    ucfg.ech_config_list = Some(override_ech);
-                } else if ucfg.ech_config_list.is_none()
-                    && let Some(dom) = ech_query_domain
-                {
-                    let Some(res) = dial_opts.and_then(|o| o.attached_resolver()) else {
-                        bail!(
-                            "{label}: tls.ech enabled without static config and no DNS resolver for '{dom}'"
-                        );
-                    };
-                    let server_tag = dial_opts.and_then(|o| o.domain_resolver_tag.as_deref());
-                    let ech_wire = tokio::time::timeout(
-                        timeout,
-                        res.lookup_ech_config(dom, server_tag),
-                    )
-                    .await
-                    .with_context(|| format!("{label}: DNS HTTPS ECH lookup timeout for '{dom}'"))?
-                    .with_context(|| format!("{label}: DNS HTTPS ECH lookup failed for '{dom}'"))?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "{label}: DNS HTTPS record for '{dom}' published no supported ECH config"
-                        )
-                    })?;
-                    ucfg.ech_config_list = Some(ech_wire);
-                }
+                let ucfg = resolve_utls_cfg(
+                    cfg,
+                    ech_query_domain.as_deref(),
+                    dial_opts,
+                    timeout,
+                    label,
+                    ech_override,
+                )
+                .await?;
                 let tls_stream = tokio::time::timeout(timeout, connect_utls(tcp, ucfg))
                     .await
                     .with_context(|| format!("{label} uTLS handshake timeout"))?
@@ -1438,6 +1558,38 @@ impl StreamSecurity {
             }
         }
     }
+}
+
+async fn resolve_utls_cfg(
+    cfg: &UtlsClientConfig,
+    ech_query_domain: Option<&str>,
+    dial_opts: Option<&crate::direct::DialOptions>,
+    timeout: Duration,
+    label: &str,
+    ech_override: Option<Vec<u8>>,
+) -> Result<UtlsClientConfig> {
+    let mut ucfg = cfg.clone();
+    if let Some(override_ech) = ech_override {
+        ucfg.ech_config_list = Some(override_ech);
+    } else if ucfg.ech_config_list.is_none()
+        && let Some(dom) = ech_query_domain
+    {
+        let Some(res) = dial_opts.and_then(|o| o.attached_resolver()) else {
+            bail!("{label}: tls.ech enabled without static config and no DNS resolver for '{dom}'");
+        };
+        let server_tag = dial_opts.and_then(|o| o.domain_resolver_tag.as_deref());
+        let ech_wire = tokio::time::timeout(timeout, res.lookup_ech_config(dom, server_tag))
+            .await
+            .with_context(|| format!("{label}: DNS HTTPS ECH lookup timeout for '{dom}'"))?
+            .with_context(|| format!("{label}: DNS HTTPS ECH lookup failed for '{dom}'"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{label}: DNS HTTPS record for '{dom}' published no supported ECH config"
+                )
+            })?;
+        ucfg.ech_config_list = Some(ech_wire);
+    }
+    Ok(ucfg)
 }
 
 fn strip_ed_query_param(raw: &str) -> (String, Option<usize>) {

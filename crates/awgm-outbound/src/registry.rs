@@ -2482,4 +2482,23 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn dropping_the_registry_frees_grouped_and_detoured_outbounds() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"outbounds":[
+                {"type":"direct","tag":"leaf"},
+                {"type":"direct","tag":"hop","detour":"leaf"},
+                {"type":"selector","tag":"sel","outbounds":["leaf","hop"]},
+                {"type":"urltest","tag":"auto","outbounds":["leaf"]}
+            ]}"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let weak: Vec<_> = ["leaf", "hop", "sel", "auto"]
+            .map(|t| Arc::downgrade(&reg.get(t).unwrap()))
+            .into();
+        drop(reg);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
 }

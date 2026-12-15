@@ -153,16 +153,21 @@ impl ClashApiServer {
         } else {
             RESP_503_NO_CORS
         };
+        let mut retry = Duration::ZERO;
         loop {
             let (stream, _peer) = match listener.accept().await {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    retry = Duration::ZERO;
+                    pair
+                }
                 Err(e) => match e.kind() {
                     std::io::ErrorKind::Interrupted
                     | std::io::ErrorKind::ConnectionAborted
                     | std::io::ErrorKind::ConnectionReset => continue,
                     _ => {
-                        log::warn!("Clash API accept error: {e}; retrying");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        retry = (retry * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
+                        log::error!("Clash API accept error: {e}; retrying in {retry:?}");
+                        tokio::time::sleep(retry).await;
                         continue;
                     }
                 },

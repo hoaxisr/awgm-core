@@ -3237,10 +3237,66 @@ impl RealityVlessServer {
                 let mut local_ctrl: VecDeque<Vec<u8>> = VecDeque::new();
                 let mut subs: HashMap<u16, MuxSubHandle> = HashMap::new();
                 let mut uplink_eof = false;
+                let mut backlog: HashMap<u16, VecDeque<Vec<u8>>> = HashMap::new();
+                let mut backlog_end: HashSet<u16> = HashSet::new();
 
                 loop {
                     // Reap finished sub-sessions before checking MUX_MAX_SUBS on new frames.
                     subs.retain(|_, s| !s.task.is_finished());
+
+                    let mut blocked_txs: Vec<mpsc::Sender<MuxSubMsg>> = Vec::new();
+                    let mut blocked_need_budget: Option<usize> = None;
+                    backlog.retain(|sid, q| {
+                        let Some(tx) = subs
+                            .get(sid)
+                            .filter(|s| !s.is_udp)
+                            .and_then(|s| s.tx.as_ref())
+                            .filter(|tx| !tx.is_closed())
+                        else {
+                            return false;
+                        };
+                        while let Some(chunk) = q.pop_front() {
+                            let Some(permit) = uplink_budget.try_acquire(chunk.len()) else {
+                                blocked_need_budget = Some(
+                                    blocked_need_budget
+                                        .map_or(chunk.len(), |cur| cur.min(chunk.len())),
+                                );
+                                q.push_front(chunk);
+                                return true;
+                            };
+                            let dlen = chunk.len() as u64;
+                            match tx.try_send(MuxSubMsg {
+                                data: chunk,
+                                target_override: None,
+                                _permit: permit,
+                            }) {
+                                Ok(()) => {
+                                    idle.touch();
+                                    lease.record_activity(dlen, 0);
+                                }
+                                Err(mpsc::error::TrySendError::Full(m)) => {
+                                    blocked_txs.push(tx.clone());
+                                    q.push_front(m.data);
+                                    return true;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                            }
+                        }
+                        false
+                    });
+                    backlog_end.retain(|sid| {
+                        if backlog.contains_key(sid) {
+                            return true;
+                        }
+                        if let Some(sub) = subs.get_mut(sid)
+                            && sub.half_closed
+                            && !sub.is_udp
+                        {
+                            sub.tx = None;
+                        }
+                        false
+                    });
+                    let blocked = !backlog.is_empty();
 
                     // Parse complete Mux.Cool frames from `acc` without ever blocking on sub-session channels.
                     // Coalesce consecutive TCP uplink payloads per `sub_id` into <= 16 KiB chunks so a burst
@@ -3276,7 +3332,7 @@ impl RealityVlessServer {
                             }
                         };
 
-                    while let Some(res) = try_pop_mux_frame(&mut acc) {
+                    while !blocked && let Some(res) = try_pop_mux_frame(&mut acc) {
                         let Ok(frame) = res else {
                             parse_err = true;
                             break;
@@ -3555,15 +3611,24 @@ impl RealityVlessServer {
                     }
 
                     // Flush coalesced TCP uplink chunks into sub-session channels under `uplink_budget`.
+                    // If a sub-session channel or shared uplink budget is full, park the remaining
+                    // chunks in `backlog` and pause TLS reads until backpressure clears rather than
+                    // killing the sub-session.
                     for (sid, chunks) in pending_tcp_data {
-                        let mut overflowed = false;
                         if let Some(sub) = subs.get(&sid)
                             && !sub.is_udp
                             && let Some(ref tx) = sub.tx
+                            && !tx.is_closed()
                         {
-                            for chunk in chunks {
+                            let mut chunks = VecDeque::from(chunks);
+                            while let Some(chunk) = chunks.pop_front() {
                                 let Some(permit) = uplink_budget.try_acquire(chunk.len()) else {
-                                    overflowed = true;
+                                    blocked_need_budget = Some(
+                                        blocked_need_budget
+                                            .map_or(chunk.len(), |cur| cur.min(chunk.len())),
+                                    );
+                                    chunks.push_front(chunk);
+                                    backlog.insert(sid, chunks);
                                     break;
                                 };
                                 let dlen = chunk.len() as u64;
@@ -3572,23 +3637,26 @@ impl RealityVlessServer {
                                     target_override: None,
                                     _permit: permit,
                                 }) {
-                                    Ok(()) => lease.record_activity(dlen, 0),
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        overflowed = true;
+                                    Ok(()) => {
+                                        idle.touch();
+                                        lease.record_activity(dlen, 0);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(m)) => {
+                                        blocked_txs.push(tx.clone());
+                                        chunks.push_front(m.data);
+                                        backlog.insert(sid, chunks);
                                         break;
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                         }
-                        if overflowed && let Some(sub) = subs.remove(&sid) {
-                            pending_tcp_end.remove(&sid);
-                            sub.cancel.cancel();
-                            sub.task.abort();
-                            local_ctrl.push_back(encode_mux_end(sid, true));
-                        }
                     }
                     for sid in pending_tcp_end {
+                        if backlog.contains_key(&sid) {
+                            backlog_end.insert(sid);
+                            continue;
+                        }
                         if let Some(sub) = subs.get_mut(&sid)
                             && sub.half_closed
                             && !sub.is_udp
@@ -3619,9 +3687,23 @@ impl RealityVlessServer {
                     if paused_for_ctrl {
                         continue;
                     }
+                    if !backlog.is_empty() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = wait_any_tx_ready(&blocked_txs), if !blocked_txs.is_empty() => {}
+                            _ = async {
+                                if let Some(need) = blocked_need_budget {
+                                    uplink_budget.wait_for_space(need, &cancel).await;
+                                }
+                            }, if blocked_need_budget.is_some() => {}
+                        }
+                        continue;
+                    }
                     if uplink_eof {
                         // Defer uplink half-close until AFTER any buffered bytes (including
-                        // `< 21`-byte `VisionState::flush_eof_pre` frames) have been dispatched.
+                        // `< 21`-byte `VisionState::flush_eof_pre` frames) and pending backlog
+                        // chunks have been dispatched.
                         for sub in subs.values_mut() {
                             sub.tx = None;
                         }
@@ -3944,11 +4026,48 @@ impl MuxByteBudget {
             }
         }
     }
+
+    async fn wait_for_space(self: &Arc<Self>, bytes: usize, stop: &CancellationToken) {
+        if bytes > self.limit {
+            stop.cancelled().await;
+            return;
+        }
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.used.load(Ordering::Acquire).saturating_add(bytes) <= self.limit {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = &mut notified => {}
+            }
+        }
+    }
 }
 
 struct MuxDownFrame {
     data: Vec<u8>,
     _permit: Option<MuxBudgetPermit>,
+}
+
+async fn wait_any_tx_ready(txs: &[mpsc::Sender<MuxSubMsg>]) {
+    if txs.is_empty() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let mut futs: Vec<_> = txs.iter().map(|tx| Box::pin(tx.reserve())).collect();
+    std::future::poll_fn(|cx| {
+        for fut in &mut futs {
+            if std::future::Future::poll(fut.as_mut(), cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 async fn write_mux_down_frame(
@@ -5653,26 +5772,42 @@ mod tests {
         }
         assert_eq!(got, b"ab".repeat(40));
 
-        // 2 MiB full-duplex TCP echo exceeding OS socket buffers (verifies fair select! with no deadlock).
+        // 8 MiB full-duplex TCP bulk transfer where upstream writes all 8 MiB before reading
+        // (exceeds OS socket buffers on both sides; verifies no deadlock).
         {
-            const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+            const TOTAL: usize = 8 * 1024 * 1024;
+            let talker_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let talker_port = talker_lis.local_addr().unwrap().port();
+            let talker = tokio::spawn(async move {
+                let (mut s, _) = talker_lis.accept().await.unwrap();
+                let block = vec![0x6bu8; 64 * 1024];
+                for _ in 0..TOTAL / block.len() {
+                    s.write_all(&block).await.unwrap();
+                }
+                let mut got = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
+                while got < TOTAL {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    assert!(buf[..n].iter().all(|&b| b == 0x5a));
+                    got += n;
+                }
+            });
             let tcp2 = TcpStream::connect(srv_addr).await.unwrap();
             let tls2 = awgm_crypto::reality::Tls13Stream::connect_reality(tcp2, &cli_cfg)
                 .await
                 .unwrap();
             let (mut r, mut w) = tokio::io::split(tls2);
-            let hdr_req = build_vless_tcp_req(client_uuid, echo_port, &[]);
-            w.write_all(&hdr_req).await.unwrap();
-            w.flush().await.unwrap();
-
+            w.write_all(&build_vless_tcp_req(client_uuid, talker_port, &[]))
+                .await
+                .unwrap();
             let writer = tokio::spawn(async move {
-                let block = vec![0x6bu8; 16 * 1024];
-                let mut sent = 0usize;
-                while sent < TOTAL_BYTES {
+                let block = vec![0x5au8; 16 * 1024];
+                for _ in 0..TOTAL / block.len() {
                     w.write_all(&block).await.unwrap();
-                    sent += block.len();
                 }
                 w.flush().await.unwrap();
+                w
             });
             let mut resp_hdr = [0u8; 2];
             timeout(Duration::from_secs(5), r.read_exact(&mut resp_hdr))
@@ -5682,7 +5817,7 @@ mod tests {
             assert_eq!(resp_hdr, [0x00, 0x00]);
             let mut recvd = 0usize;
             let mut buf = vec![0u8; 16 * 1024];
-            while recvd < TOTAL_BYTES {
+            while recvd < TOTAL {
                 let n = timeout(Duration::from_secs(5), r.read(&mut buf))
                     .await
                     .unwrap()
@@ -5691,12 +5826,136 @@ mod tests {
                 assert!(buf[..n].iter().all(|&b| b == 0x6b));
                 recvd += n;
             }
-            writer.await.unwrap();
+            let _w = timeout(Duration::from_secs(10), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(10), talker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // 8 MiB full-duplex Mux TCP bulk transfer where upstream writes all 8 MiB before reading
+        // (verifies mux_reader pauses TLS reads under backpressure instead of killing the sub).
+        {
+            const TOTAL: usize = 8 * 1024 * 1024;
+            let talker_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let talker_port = talker_lis.local_addr().unwrap().port();
+            let talker = tokio::spawn(async move {
+                let (mut s, _) = talker_lis.accept().await.unwrap();
+                let block = vec![0x6bu8; 64 * 1024];
+                for _ in 0..TOTAL / block.len() {
+                    s.write_all(&block).await.unwrap();
+                }
+                let mut got = 0usize;
+                let mut buf = vec![0u8; 64 * 1024];
+                while got < TOTAL {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    assert!(buf[..n].iter().all(|&b| b == 0x5a));
+                    got += n;
+                }
+            });
+            let tcp3 = TcpStream::connect(srv_addr).await.unwrap();
+            let tls3 = awgm_crypto::reality::Tls13Stream::connect_reality(tcp3, &cli_cfg)
+                .await
+                .unwrap();
+            let (mut r, mut w) = tokio::io::split(tls3);
+            let mut open = vec![0x00];
+            open.extend_from_slice(client_uuid.as_bytes());
+            open.extend_from_slice(&[0x00, VLESS_CMD_MUX]);
+            open.extend_from_slice(&12u16.to_be_bytes());
+            open.extend_from_slice(&1u16.to_be_bytes());
+            open.extend_from_slice(&[MUX_STATUS_NEW, 0, MUX_NET_TCP]);
+            open.extend_from_slice(&talker_port.to_be_bytes());
+            open.push(VLESS_ADDR_IPV4);
+            open.extend_from_slice(&[127, 0, 0, 1]);
+            w.write_all(&open).await.unwrap();
+            let writer = tokio::spawn(async move {
+                let data = vec![0x5au8; 16 * 1024];
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&4u16.to_be_bytes());
+                frame.extend_from_slice(&1u16.to_be_bytes());
+                frame.extend_from_slice(&[MUX_STATUS_KEEP, MUX_OPT_DATA]);
+                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&data);
+                for _ in 0..TOTAL / data.len() {
+                    w.write_all(&frame).await.unwrap();
+                }
+                w.flush().await.unwrap();
+                w
+            });
+            let mut resp_hdr = [0u8; 2];
+            timeout(Duration::from_secs(5), r.read_exact(&mut resp_hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp_hdr, [0x00, 0x00]);
+            let mut recvd = 0usize;
+            while recvd < TOTAL {
+                let mut mlen = [0u8; 2];
+                timeout(Duration::from_secs(5), r.read_exact(&mut mlen))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut meta = vec![0u8; u16::from_be_bytes(mlen) as usize];
+                r.read_exact(&mut meta).await.unwrap();
+                assert_eq!(meta[2], MUX_STATUS_KEEP);
+                if meta[3] & MUX_OPT_DATA != 0 {
+                    let mut dlen = [0u8; 2];
+                    r.read_exact(&mut dlen).await.unwrap();
+                    let mut data = vec![0u8; u16::from_be_bytes(dlen) as usize];
+                    r.read_exact(&mut data).await.unwrap();
+                    assert!(data.iter().all(|&b| b == 0x6b));
+                    recvd += data.len();
+                }
+            }
+            let _w = timeout(Duration::from_secs(10), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(10), talker)
+                .await
+                .unwrap()
+                .unwrap();
         }
 
         shutdown.cancel();
         dest_task.abort();
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_any_tx_ready_wakes_when_second_full_channel_drains() {
+        let budget = Arc::new(MuxByteBudget::new(64 * 1024));
+        let (tx1, _rx1) = mpsc::channel::<MuxSubMsg>(1);
+        let (tx2, mut rx2) = mpsc::channel::<MuxSubMsg>(1);
+        tx1.try_send(MuxSubMsg {
+            data: vec![1],
+            target_override: None,
+            _permit: budget.try_acquire(1).unwrap(),
+        })
+        .unwrap();
+        tx2.try_send(MuxSubMsg {
+            data: vec![2],
+            target_override: None,
+            _permit: budget.try_acquire(1).unwrap(),
+        })
+        .unwrap();
+
+        let waiter = tokio::spawn(async move {
+            wait_any_tx_ready(&[tx1, tx2]).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "both channels are still full");
+
+        // Drain only the second channel while the first remains permanently full.
+        assert!(rx2.recv().await.is_some());
+        timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_any_tx_ready must wake when second channel drains")
+            .unwrap();
     }
 
     #[tokio::test]

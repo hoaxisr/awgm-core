@@ -73,7 +73,7 @@ pub struct RealityClientConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tls13Suite {
+pub(crate) enum Tls13Suite {
     Aes128GcmSha256,
     Aes256GcmSha384,
     ChaCha20Poly1305Sha256,
@@ -421,9 +421,15 @@ fn build_reality_client_hello_with_cipher_order(
     push_ext(&mut rec, 0x0023, &[])?;
 
     // 5. ALPN (0x0010)
-    if !cfg.alpn.is_empty() {
+    let default_alpn = ["h2".to_string(), "http/1.1".to_string()];
+    let alpn: &[String] = if cfg.alpn.is_empty() {
+        &default_alpn
+    } else {
+        &cfg.alpn
+    };
+    {
         let mut list = Vec::new();
-        for p in &cfg.alpn {
+        for p in alpn {
             let pb = p.as_bytes();
             if pb.is_empty() || pb.len() > 255 {
                 continue;
@@ -1062,6 +1068,7 @@ pub struct Tls13Stream<S = TcpStream> {
     pending_err: Option<io::Error>,
 
     // Write state
+    max_write_plaintext: usize,
     enc_out: Vec<u8>,
     enc_out_pos: usize,
     write_direct: bool,
@@ -1367,17 +1374,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             .context("write Client Finished")?;
         stream.flush().await?;
 
-        Ok(Self {
-            io: stream,
+        Ok(Self::from_traffic_keys(
+            stream,
             suite,
-            read_cipher,
-            read_iv,
+            (read_cipher, read_iv, server_app_secret),
+            (write_cipher, write_iv, client_app_secret),
+            MAX_TLS_PLAINTEXT,
+        ))
+    }
+}
+
+impl<S> Tls13Stream<S> {
+    pub(crate) fn from_traffic_keys(
+        io: S,
+        suite: Tls13Suite,
+        read: (
+            AeadCipher,
+            Zeroizing<[u8; AEAD_NONCE_LEN]>,
+            Zeroizing<Vec<u8>>,
+        ),
+        write: (
+            AeadCipher,
+            Zeroizing<[u8; AEAD_NONCE_LEN]>,
+            Zeroizing<Vec<u8>>,
+        ),
+        max_write_plaintext: usize,
+    ) -> Self {
+        Self {
+            io,
+            suite,
+            read_cipher: read.0,
+            read_iv: read.1,
             read_seq: 0,
-            server_app_secret,
-            write_cipher,
-            write_iv,
+            server_app_secret: read.2,
+            write_cipher: write.0,
+            write_iv: write.1,
             write_seq: 0,
-            client_app_secret,
+            client_app_secret: write.2,
             raw_in: Vec::with_capacity(MAX_TLS_RECORD_LEN + 5),
             raw_in_pos: 0,
             plain_in: Vec::new(),
@@ -1389,16 +1422,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
             read_direct: false,
             batch_read: true,
             pending_err: None,
+            max_write_plaintext: max_write_plaintext.clamp(1, MAX_TLS_PLAINTEXT),
             enc_out: Vec::new(),
             enc_out_pos: 0,
             write_direct: false,
             write_shutdown: false,
             writer_parked: false,
-        })
+        }
     }
-}
-
-impl<S> Tls13Stream<S> {
     /// Enables or disables multi-record coalescing within a single `poll_read`.
     /// Must be disabled while `xtls-rprx-vision` is scanning for `VISION_CMD_DIRECT`
     /// so a coalesced raw inner TLS record is not decrypted with the outer cipher.
@@ -1483,6 +1514,7 @@ impl<S> Tls13Stream<S> {
             read_direct: false,
             batch_read: true,
             pending_err: None,
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
@@ -1981,8 +2013,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
             return Poll::Ready(Err(e));
         }
 
-        // Encrypt up to 16 KiB per TLS 1.3 record
-        let chunk_len = buf.len().min(MAX_TLS_PLAINTEXT);
+        // Encrypt up to negotiated `max_write_plaintext` (RFC 8449 record_size_limit, <= 16 KiB)
+        let chunk_len = buf.len().min(this.max_write_plaintext);
         if let Err(e) = encrypt_tls13_record_into(
             &this.write_cipher,
             &this.write_iv,
@@ -2377,6 +2409,7 @@ mod tests {
             read_direct: false,
             batch_read: true,
             pending_err: None,
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
@@ -2593,6 +2626,7 @@ mod tests {
             read_direct: false,
             batch_read: true,
             pending_err: None,
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
             enc_out: Vec::with_capacity(32 * 1024),
             enc_out_pos: 0,
             write_direct: false,
@@ -2709,6 +2743,7 @@ mod tests {
             read_direct: false,
             batch_read: true,
             pending_err: None,
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
             enc_out: Vec::new(),
             enc_out_pos: 0,
             write_direct: false,
@@ -2954,5 +2989,98 @@ mod tests {
             "expected RealityCertAuthFailed in error chain, got: {err:#}"
         );
         srv_task.await.unwrap();
+    }
+
+    fn hello_ext(record: &[u8], ty: u16) -> Option<Vec<u8>> {
+        let hs = &record[5..];
+        let mut p = 39 + hs[38] as usize;
+        p += 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 1 + hs[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2;
+        while p + 4 <= end {
+            let et = u16::from_be_bytes([hs[p], hs[p + 1]]);
+            let el = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+            if et == ty {
+                return Some(hs[p + 4..p + 4 + el].to_vec());
+            }
+            p += 4 + el;
+        }
+        None
+    }
+
+    #[test]
+    fn reality_client_hello_without_configured_alpn_offers_h2_and_http11() {
+        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+            let cfg = RealityClientConfig {
+                server_name: "example.com".to_string(),
+                public_key: PublicKey::from(&StaticSecret::from([0x22u8; 32])).to_bytes(),
+                short_id: vec![1, 2],
+                fingerprint,
+                alpn: vec![],
+            };
+            let out = build_reality_client_hello(&cfg).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x0c\x02h2\x08http/1.1"[..])
+            );
+            let only_h2 = RealityClientConfig {
+                alpn: vec!["h2".to_string()],
+                ..cfg
+            };
+            let out = build_reality_client_hello(&only_h2).unwrap();
+            assert_eq!(
+                hello_ext(&out.record, 0x0010).as_deref(),
+                Some(&b"\x00\x03\x02h2"[..])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tls13_stream_respects_negotiated_max_write_plaintext() {
+        let (client_io, mut wire_io) = tokio::io::duplex(65_536);
+        let key = [0x33u8; 16];
+        let iv = [0x44u8; AEAD_NONCE_LEN];
+        let mut s = Tls13Stream::from_traffic_keys(
+            client_io,
+            Tls13Suite::Aes128GcmSha256,
+            (
+                AeadCipher::new_aes128_gcm(&key),
+                Zeroizing::new(iv),
+                Zeroizing::new(vec![0x11u8; 32]),
+            ),
+            (
+                AeadCipher::new_aes128_gcm(&key),
+                Zeroizing::new(iv),
+                Zeroizing::new(vec![0x22u8; 32]),
+            ),
+            1024,
+        );
+        let payload = vec![0x7au8; 2500];
+        s.write_all(&payload).await.unwrap();
+        s.flush().await.unwrap();
+        drop(s);
+
+        let mut record_plain_lens = Vec::new();
+        loop {
+            let mut hdr = [0u8; 5];
+            match wire_io.read_exact(&mut hdr).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("unexpected wire error: {e}"),
+            }
+            assert_eq!(hdr[0], 0x17);
+            let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; rlen];
+            wire_io.read_exact(&mut body).await.unwrap();
+            // TLS 1.3 ciphertext = plaintext + 1B content type + 16B AEAD tag
+            let plain_len = rlen - 1 - AEAD_TAG_LEN;
+            assert!(
+                plain_len <= 1024,
+                "record exceeded negotiated max_write_plaintext: {plain_len}"
+            );
+            record_plain_lens.push(plain_len);
+        }
+        assert_eq!(record_plain_lens, vec![1024, 1024, 452]);
     }
 }

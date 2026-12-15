@@ -40,5 +40,5 @@ awgm-servers = { workspace = true, optional = true }
 awgm-scout = { workspace = true, optional = true }
 awgm-desync = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -1363,7 +1363,37 @@ fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
     builder.build().context("failed to build Tokio runtime")
 }
 
+#[cfg(unix)]
+fn lift_nofile() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `l` is a valid `rlimit` struct for `getrlimit` to populate and `setrlimit` to read.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+            let orig_cur = l.rlim_cur;
+            l.rlim_cur = l.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &l) != 0 {
+                // Descending fallback ladder handles macOS (`OPEN_MAX = 10_240` with `RLIM_INFINITY`)
+                // and Linux containers where `rlim_max` exceeds `/proc/sys/fs/nr_open`.
+                for &cap in &[65_536u64, 32_768, 16_384, 10_240, 4_096] {
+                    let fallback = (cap as libc::rlim_t).min(l.rlim_max);
+                    if fallback > orig_cur {
+                        l.rlim_cur = fallback;
+                        if libc::setrlimit(libc::RLIMIT_NOFILE, &l) == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    lift_nofile();
     let argv0 = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -1547,6 +1577,63 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_lifts_the_open_files_soft_limit_to_the_hard_one() {
+        let get = || {
+            let mut l = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `l` is a valid `rlimit` struct for `getrlimit` to fill.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
+            l
+        };
+        let orig = get();
+        struct RestoreGuard(libc::rlimit);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was obtained directly from `getrlimit`.
+                unsafe {
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &self.0);
+                }
+            }
+        }
+        let _guard = RestoreGuard(orig);
+
+        let hard = orig.rlim_max;
+        let floor_target = (4_096 as libc::rlim_t).min(hard);
+        // Never starve concurrent tests in this binary: lower only slightly below `floor_target`
+        // (or keep `orig.rlim_cur` untouched if it is already below `floor_target`).
+        let lowered = if orig.rlim_cur < floor_target {
+            orig.rlim_cur
+        } else {
+            floor_target.saturating_sub(1)
+        };
+        if lowered != orig.rlim_cur {
+            let low = libc::rlimit {
+                rlim_cur: lowered,
+                rlim_max: hard,
+            };
+            // SAFETY: `low` is a valid `rlimit` struct with `rlim_cur <= rlim_max`.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        }
+        lift_nofile();
+        let after = get();
+        assert!(
+            after.rlim_cur == hard || after.rlim_cur >= floor_target,
+            "expected lifted rlim_cur to reach hard ({hard}) or fallback floor ({floor_target}), got {}",
+            after.rlim_cur
+        );
+        if lowered < floor_target {
+            assert!(
+                after.rlim_cur > lowered,
+                "expected lift_nofile() to raise rlim_cur above {lowered}, got {}",
+                after.rlim_cur
+            );
+        }
+    }
 
     #[test]
     fn merges_config_directory_in_sorted_order_ignoring_non_json() {

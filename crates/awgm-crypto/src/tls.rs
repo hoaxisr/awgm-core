@@ -154,6 +154,7 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
         {
             let mut prov = rustls_rustcrypto::provider();
             prov.cipher_suites = crate::quic_crypto::quic_enabled_tls13_suites();
+            prov.kx_groups.insert(0, crate::pq_kx::X25519_MLKEM768);
             order_provider_kx_groups(&mut prov.kx_groups);
             Arc::new(prov)
         }
@@ -187,10 +188,46 @@ pub fn build_quic_client_config_with_ca(
 
 pub fn root_cert_store() -> Arc<RootCertStore> {
     Arc::clone(ROOT_STORE.get_or_init(|| {
-        let mut store = RootCertStore::empty();
-        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let env_path = std::env::var_os("SSL_CERT_FILE").filter(|p| !p.is_empty());
+        let pem = env_path.as_ref().and_then(|p| match std::fs::read_to_string(p) {
+            Ok(content) => Some(content),
+            Err(e) => {
+                log::warn!(
+                    "failed to read SSL_CERT_FILE '{}': {e}; falling back to bundled roots",
+                    p.to_string_lossy()
+                );
+                None
+            }
+        });
+        let (store, used_custom) = roots_from_bundle_checked(pem.as_deref());
+        if let Some(p) = &env_path
+            && pem.is_some()
+            && !used_custom
+        {
+            log::warn!(
+                "SSL_CERT_FILE '{}' contained no usable X.509 certificates; falling back to bundled roots",
+                p.to_string_lossy()
+            );
+        }
         Arc::new(store)
     }))
+}
+
+fn roots_from_bundle_checked(pem: Option<&str>) -> (RootCertStore, bool) {
+    let mut store = RootCertStore::empty();
+    if let Some(certs) = pem.and_then(|p| parse_pem_certificates(p).ok()) {
+        store.add_parsable_certificates(certs);
+    }
+    let used_custom = !store.is_empty();
+    if !used_custom {
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    (store, used_custom)
+}
+
+#[cfg(test)]
+fn roots_from_bundle(pem: Option<&str>) -> RootCertStore {
+    roots_from_bundle_checked(pem).0
 }
 
 #[derive(Debug)]
@@ -312,15 +349,26 @@ pub fn build_server_cert_verifier(
             expected_p256_point,
         }));
     }
-    let roots = if !extra_ca_pems.is_empty() {
+    let (roots, anchors) = if !extra_ca_pems.is_empty() {
         let mut store = RootCertStore::empty();
+        let mut anchors = Vec::new();
         let mut added = 0usize;
         for pem in extra_ca_pems {
             let parsed = parse_pem_certificates(pem)?;
             if parsed.is_empty() {
                 bail!("custom TLS certificate entry contained no valid PEM CERTIFICATE blocks");
             }
-            let (ok, ignored) = store.add_parsable_certificates(parsed);
+            let mut ok = 0usize;
+            let mut ignored = 0usize;
+            for cert in parsed {
+                match store.add(cert.clone()) {
+                    Ok(()) => {
+                        anchors.push(cert);
+                        ok += 1;
+                    }
+                    Err(_) => ignored += 1,
+                }
+            }
             if ignored > 0 {
                 log::warn!(
                     "ignored {ignored} unparsable root certificate(s) in custom CA bundle ({ok} added)"
@@ -334,14 +382,84 @@ pub fn build_server_cert_verifier(
         if added == 0 {
             bail!("custom TLS certificate list contained no valid PEM CERTIFICATE blocks");
         }
-        Arc::new(store)
+        (Arc::new(store), anchors)
     } else {
-        root_cert_store()
+        (root_cert_store(), Vec::new())
     };
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
         .build()
         .context("failed to build WebPKI server certificate verifier")?;
-    Ok(verifier)
+    if anchors.is_empty() {
+        return Ok(verifier);
+    }
+    Ok(Arc::new(AnchoredLeafVerifier {
+        inner: verifier,
+        anchors,
+    }))
+}
+
+#[derive(Debug)]
+struct AnchoredLeafVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    anchors: Vec<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for AnchoredLeafVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if self
+            .anchors
+            .iter()
+            .any(|a| a.as_ref() == end_entity.as_ref())
+        {
+            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            rustls::client::verify_server_name(&parsed, server_name)?;
+            let (not_before, not_after) = extract_x509_validity_unix(end_entity.as_ref())
+                .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+            if now_secs < not_before {
+                return Err(TlsError::InvalidCertificate(
+                    rustls::CertificateError::NotValidYet,
+                ));
+            }
+            if now_secs > not_after {
+                return Err(TlsError::InvalidCertificate(
+                    rustls::CertificateError::Expired,
+                ));
+            }
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Builds a dynamic self-signed ECDSA P-256 client certificate resolver (for MASQUE mTLS over uTLS).
@@ -397,28 +515,14 @@ pub fn build_tls_client_config_with_ca(
             .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier { provider }))
             .with_no_client_auth()
     } else if !extra_ca_pems.is_empty() {
-        let mut store = RootCertStore::empty();
-        let mut added = 0usize;
-        for pem in extra_ca_pems {
-            let parsed = parse_pem_certificates(pem)?;
-            if parsed.is_empty() {
-                bail!("custom TLS certificate entry contained no valid PEM CERTIFICATE blocks");
-            }
-            let (ok, ignored) = store.add_parsable_certificates(parsed);
-            if ignored > 0 {
-                log::warn!(
-                    "ignored {ignored} unparsable root certificate(s) in custom CA bundle ({ok} added)"
-                );
-            }
-            if ok == 0 {
-                bail!("custom TLS certificate entry contained no usable X.509 CA certificates");
-            }
-            added += ok;
-        }
-        if added == 0 {
-            bail!("custom TLS certificate list contained no valid PEM CERTIFICATE blocks");
-        }
-        builder.with_root_certificates(store).with_no_client_auth()
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(build_server_cert_verifier(
+                false,
+                extra_ca_pems,
+                None,
+            )?)
+            .with_no_client_auth()
     } else {
         builder
             .with_root_certificates(root_cert_store())
@@ -721,6 +825,108 @@ pub fn extract_x509_spki_der(cert_der: &[u8]) -> Result<&[u8]> {
         bail!("X.509 TBSCertificate missing SubjectPublicKeyInfo SEQUENCE");
     }
     Ok(&before[..before.len() - after.len()])
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Result<i64> {
+    let mut val = 0i64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            bail!("non-digit in X.509 time");
+        }
+        val = val * 10 + i64::from(b - b'0');
+    }
+    Ok(val)
+}
+
+fn parse_x509_time_unix(tag: u8, val: &[u8]) -> Result<i64> {
+    let (year, rest) = match tag {
+        0x17 => {
+            // UTCTime: YYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.1)
+            if val.len() != 13 || val[12] != b'Z' {
+                bail!("invalid X.509 UTCTime length or suffix");
+            }
+            let yy = parse_ascii_digits(&val[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &val[2..12])
+        }
+        0x18 => {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.2)
+            if val.len() != 15 || val[14] != b'Z' {
+                bail!("invalid X.509 GeneralizedTime length or suffix");
+            }
+            let year = parse_ascii_digits(&val[0..4])?;
+            (year, &val[4..14])
+        }
+        _ => bail!("unsupported X.509 time tag {tag:#04x}"),
+    };
+    let month = parse_ascii_digits(&rest[0..2])?;
+    let day = parse_ascii_digits(&rest[2..4])?;
+    let hour = parse_ascii_digits(&rest[4..6])?;
+    let minute = parse_ascii_digits(&rest[6..8])?;
+    let second = parse_ascii_digits(&rest[8..10])?;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        bail!("out-of-range X.509 time field");
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        bail!("invalid X.509 calendar day");
+    }
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn extract_x509_validity_unix(cert_der: &[u8]) -> Result<(i64, i64)> {
+    let (outer_tag, outer_body, outer_tail) = read_der_tlv(cert_der)?;
+    if outer_tag != 0x30 || !outer_tail.is_empty() {
+        bail!("X.509 certificate must be a DER SEQUENCE");
+    }
+    let (tbs_tag, mut tbs_rest, _) = read_der_tlv(outer_body)?;
+    if tbs_tag != 0x30 {
+        bail!("X.509 certificate missing TBSCertificate SEQUENCE");
+    }
+    if tbs_rest.first() == Some(&0xa0) {
+        let (_, _, next) = read_der_tlv(tbs_rest)?;
+        tbs_rest = next;
+    }
+    // Skip 3 mandatory fields: serialNumber, signature, issuer
+    for _ in 0..3 {
+        let (_, _, next) = read_der_tlv(tbs_rest)?;
+        tbs_rest = next;
+    }
+    let (val_tag, val_body, _) = read_der_tlv(tbs_rest)?;
+    if val_tag != 0x30 {
+        bail!("X.509 TBSCertificate missing Validity SEQUENCE");
+    }
+    let (nb_tag, nb_val, rest) = read_der_tlv(val_body)?;
+    let (na_tag, na_val, tail) = read_der_tlv(rest)?;
+    if !tail.is_empty() {
+        bail!("trailing bytes in X.509 Validity SEQUENCE");
+    }
+    Ok((
+        parse_x509_time_unix(nb_tag, nb_val)?,
+        parse_x509_time_unix(na_tag, na_val)?,
+    ))
 }
 
 fn encode_positive_der_serial(mut serial_bytes: [u8; 8]) -> Vec<u8> {
@@ -1411,6 +1617,119 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn verify_with_ca(ca: &str, presented: &str, name: &str) -> Result<(), TlsError> {
+        let v = build_server_cert_verifier(false, &[ca.to_string()], None).unwrap();
+        let ee = parse_pem_certificates(presented).unwrap().remove(0);
+        let name = ServerName::try_from(name.to_string()).unwrap();
+        v.verify_server_cert(&ee, &[], &name, &[], rustls::pki_types::UnixTime::now())
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn rustls_client_with_ca_accepts_a_server_presenting_that_leaf() {
+        let pem = include_str!("testdata/anchor.pem");
+        let cert = parse_pem_certificates(pem).unwrap().remove(0);
+        let mut sec1 = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1.extend_from_slice(&[0u8; 31]);
+        sec1.push(11);
+        sec1.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                rustls::pki_types::PrivateKeyDer::Sec1(sec1.into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let (c, s) = tokio::io::duplex(65_536);
+        let srv = tokio::spawn(async move {
+            let mut tls = acceptor.accept(s).await.unwrap();
+            tls.write_all(b"ok").await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let cfg = build_tls_client_config_with_ca(&[], false, &[pem.to_string()]).unwrap();
+        let name = ServerName::try_from("anchor.test".to_string()).unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(name, c)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok");
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn cert_file_bundle_replaces_the_builtin_roots() {
+        let store = roots_from_bundle(Some(include_str!("testdata/anchor.pem")));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn missing_or_empty_cert_file_keeps_the_builtin_roots() {
+        let builtin = webpki_roots::TLS_SERVER_ROOTS.len();
+        assert_eq!(roots_from_bundle(None).len(), builtin);
+        assert_eq!(roots_from_bundle(Some("no pem here")).len(), builtin);
+        let corrupt_der_pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let (store, used_custom) = roots_from_bundle_checked(Some(corrupt_der_pem));
+        assert!(!used_custom);
+        assert_eq!(store.len(), builtin);
+    }
+
+    #[test]
+    fn leaf_listed_as_ca_is_trusted_for_its_own_name() {
+        let anchor = include_str!("testdata/anchor.pem");
+        assert!(verify_with_ca(anchor, anchor, "anchor.test").is_ok());
+    }
+
+    #[test]
+    fn leaf_listed_as_ca_still_needs_a_matching_name() {
+        let anchor = include_str!("testdata/anchor.pem");
+        assert!(verify_with_ca(anchor, anchor, "other.test").is_err());
+    }
+
+    #[test]
+    fn leaf_not_in_the_ca_list_is_refused() {
+        let anchor = include_str!("testdata/anchor.pem");
+        let other = include_str!("testdata/other.pem");
+        assert!(verify_with_ca(anchor, other, "other.test").is_err());
+    }
+
+    #[test]
+    fn anchored_leaf_enforces_not_before_and_not_after_validity_window() {
+        // `testdata/anchor.pem` is valid 2026-01-01T00:00:00Z ..= 2126-01-01T00:00:00Z.
+        let anchor = include_str!("testdata/anchor.pem");
+        let v = build_server_cert_verifier(false, &[anchor.to_string()], None).unwrap();
+        let ee = parse_pem_certificates(anchor).unwrap().remove(0);
+        let name = ServerName::try_from("anchor.test".to_string()).unwrap();
+
+        let (nb, na) = extract_x509_validity_unix(ee.as_ref()).unwrap();
+        assert!(nb > 0 && na > nb);
+
+        let before = UnixTime::since_unix_epoch(Duration::from_secs((nb - 1) as u64));
+        assert!(matches!(
+            v.verify_server_cert(&ee, &[], &name, &[], before),
+            Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::NotValidYet
+            ))
+        ));
+
+        let within = UnixTime::since_unix_epoch(Duration::from_secs((nb + 60) as u64));
+        assert!(v.verify_server_cert(&ee, &[], &name, &[], within).is_ok());
+
+        let after = UnixTime::since_unix_epoch(Duration::from_secs((na + 1) as u64));
+        assert!(matches!(
+            v.verify_server_cert(&ee, &[], &name, &[], after),
+            Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::Expired
+            ))
+        ));
+    }
+
     #[tokio::test]
     async fn fragmented_tls_stream_splits_client_hello_and_passes_subsequent_writes() {
         let (mut client, mut server) = tokio::io::duplex(4096);
@@ -1602,15 +1921,13 @@ mod tests {
             tls13_quic_count >= 3,
             "active provider must enable QUIC on all 3 TLS 1.3 suites, got {tls13_quic_count}"
         );
+        assert_eq!(
+            prov.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
         #[cfg(feature = "aws-lc")]
         {
             assert!(crate::has_hw_asm_crypto());
-            assert!(
-                prov.kx_groups
-                    .iter()
-                    .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
-                "aws-lc provider must expose post-quantum X25519MLKEM768"
-            );
         }
         #[cfg(not(feature = "aws-lc"))]
         {

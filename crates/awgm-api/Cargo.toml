@@ -29,3 +29,6 @@ awgm-router.workspace = true
 awgm-outbound.workspace = true
 awgm-scout = { workspace = true, optional = true }
 awgm-proton = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

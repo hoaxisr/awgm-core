@@ -42,7 +42,7 @@ const SMUX_CMD_FIN: u8 = 1;
 const SMUX_CMD_PSH: u8 = 2;
 const SMUX_CMD_NOP: u8 = 3;
 const SMUX_CMD_UPD: u8 = 4;
-const SMUX_MAX_STREAM_BUF: usize = 1024 * 1024;
+const SMUX_RX_BUDGET: isize = 4 * 1024 * 1024;
 const SMUX_MAX_PAYLOAD: usize = 32 * 1024;
 
 const YAMUX_VER: u8 = 0;
@@ -742,13 +742,59 @@ struct StreamRxInner {
     waker: Option<std::task::Waker>,
 }
 
+struct RxBudget {
+    tokens: std::sync::atomic::AtomicIsize,
+    refill: Notify,
+}
+
+impl RxBudget {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tokens: std::sync::atomic::AtomicIsize::new(SMUX_RX_BUDGET),
+            refill: Notify::new(),
+        })
+    }
+
+    fn give(&self, n: usize) {
+        if n > 0 {
+            self.tokens.fetch_add(n as isize, Ordering::AcqRel);
+            self.refill.notify_one();
+        }
+    }
+
+    async fn wait(&self) {
+        loop {
+            let refilled = self.refill.notified();
+            if self.tokens.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            refilled.await;
+        }
+    }
+}
+
 struct StreamRxQueue {
     inner: std::sync::Mutex<StreamRxInner>,
+    budget: Option<Arc<RxBudget>>,
+}
+
+impl Drop for StreamRxQueue {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.give(
+                self.inner
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .buffered_bytes,
+            );
+        }
+    }
 }
 
 impl StreamRxQueue {
-    fn new() -> Arc<Self> {
+    fn new(budget: Option<Arc<RxBudget>>) -> Arc<Self> {
         Arc::new(Self {
+            budget,
             inner: std::sync::Mutex::new(StreamRxInner {
                 chunks: VecDeque::new(),
                 buffered_bytes: 0,
@@ -777,6 +823,9 @@ impl StreamRxQueue {
             return false;
         }
         g.buffered_bytes += data.len();
+        if let Some(b) = &self.budget {
+            b.tokens.fetch_sub(data.len() as isize, Ordering::AcqRel);
+        }
         g.chunks.push_back(data);
         if let Some(w) = g.waker.take() {
             w.wake();
@@ -823,6 +872,7 @@ struct FramedMuxSession {
     streams: Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     closed: Arc<AtomicBool>,
     active_streams: Arc<AtomicUsize>,
+    rx_budget: Option<Arc<RxBudget>>,
 }
 
 fn encode_smux_frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
@@ -873,6 +923,8 @@ impl FramedMuxSession {
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let active_streams = Arc::new(AtomicUsize::new(0));
+        let rx_budget = (proto == MuxProtocol::Smux).then(RxBudget::new);
+        let budget_r = rx_budget.clone();
 
         let closed_w = Arc::clone(&closed);
         let streams_w = Arc::clone(&streams);
@@ -943,7 +995,9 @@ impl FramedMuxSession {
         tokio::spawn(async move {
             let reader_fut = async {
                 match proto {
-                    MuxProtocol::Smux => run_smux_reader(&mut rd, &streams_r, &tx_ctrl_r).await,
+                    MuxProtocol::Smux => {
+                        run_smux_reader(&mut rd, &streams_r, &tx_ctrl_r, budget_r.as_deref()).await
+                    }
                     MuxProtocol::Yamux => {
                         run_yamux_reader(
                             &mut rd,
@@ -977,6 +1031,7 @@ impl FramedMuxSession {
             streams,
             closed,
             active_streams,
+            rx_budget,
         }
     }
 
@@ -1005,7 +1060,7 @@ impl FramedMuxSession {
             bail!("multiplex session closed");
         }
         let sid = self.next_sid.fetch_add(2, Ordering::Relaxed);
-        let rx = StreamRxQueue::new();
+        let rx = StreamRxQueue::new(self.rx_budget.clone());
         let send_window = Arc::new(AtomicU32::new(match self.proto {
             MuxProtocol::Yamux => YAMUX_INIT_WINDOW,
             MuxProtocol::Smux | MuxProtocol::H2Mux => u32::MAX,
@@ -1069,9 +1124,13 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
     rd: &mut R,
     streams: &Arc<std::sync::Mutex<HashMap<u32, FramedStreamEntry>>>,
     tx_ctrl: &mpsc::Sender<Vec<u8>>,
+    budget: Option<&RxBudget>,
 ) -> Result<()> {
     let mut hdr = [0u8; 8];
     loop {
+        if let Some(b) = budget {
+            b.wait().await;
+        }
         rd.read_exact(&mut hdr).await?;
         let ver = hdr[0];
         if ver != SMUX_V1_VER && ver != 2 {
@@ -1095,7 +1154,7 @@ async fn run_smux_reader<R: AsyncRead + Unpin>(
                     .get(&sid)
                     .map(|e| Arc::clone(&e.rx));
                 if let Some(rx) = rx_opt
-                    && !rx.push_nonblocking(Bytes::from(payload), SMUX_MAX_STREAM_BUF)
+                    && !rx.push_nonblocking(Bytes::from(payload), usize::MAX)
                 {
                     if let Some(removed) = streams
                         .lock()
@@ -1437,6 +1496,9 @@ impl AsyncRead for FramedMuxStream {
             let mut g = this.rx.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(chunk) = g.chunks.pop_front() {
                 g.buffered_bytes = g.buffered_bytes.saturating_sub(chunk.len());
+                if let Some(b) = &this.rx.budget {
+                    b.give(chunk.len());
+                }
                 Some(Ok(chunk))
             } else if g.reset {
                 Some(Err(io::Error::new(
@@ -2256,6 +2318,52 @@ mod tests {
         drop(udp);
         drop(pool);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn smux_session_stops_reading_at_the_receive_budget() {
+        let (cli, mut srv) = tokio::io::duplex(65_536);
+        let session = Arc::new(FramedMuxSession::start(MuxProtocol::Smux, Box::new(cli)));
+        let mut a = session.open_raw_stream().await.unwrap();
+        let b = session.open_raw_stream().await.unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let w = Arc::clone(&written);
+        tokio::spawn(async move {
+            let mut hdr = [0u8; 8];
+            for _ in 0..2 {
+                srv.read_exact(&mut hdr).await.unwrap();
+            }
+            let (mut rd, mut wr) = tokio::io::split(srv);
+            tokio::spawn(async move {
+                let mut sink = vec![0u8; 4096];
+                while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            let chunk = vec![7u8; 32 * 1024];
+            for _ in 0..96 {
+                for sid in [1u32, 3] {
+                    wr.write_all(&encode_smux_frame(SMUX_CMD_PSH, sid, &chunk))
+                        .await
+                        .unwrap();
+                    w.fetch_add(chunk.len(), Ordering::SeqCst);
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = written.load(Ordering::SeqCst);
+        assert!(
+            (4 * 1024 * 1024..4 * 1024 * 1024 + 4 * 32 * 1024).contains(&held),
+            "{held}"
+        );
+        drop(b);
+        let mut got = vec![0u8; 3 * 1024 * 1024];
+        tokio::time::timeout(Duration::from_secs(5), a.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.iter().all(|&x| x == 7));
+        let budget = session.rx_budget.as_ref().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(budget.tokens.load(Ordering::SeqCst), SMUX_RX_BUDGET);
     }
 
     #[tokio::test]

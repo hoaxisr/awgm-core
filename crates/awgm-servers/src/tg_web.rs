@@ -1671,7 +1671,6 @@ impl Session {
         let mut to_spawn: Vec<PendingStreamSpawn> = Vec::new();
         let mut to_close_streams: Vec<u32> = Vec::new();
         let mut lane_notifies: Vec<Arc<Notify>> = Vec::new();
-        let mut to_emit_pongs: Vec<Vec<u8>> = Vec::new();
         let mut credit_notifies: Vec<Arc<Notify>> = Vec::new();
 
         {
@@ -1881,9 +1880,6 @@ impl Session {
                         planned_closed.insert(f.stream_id);
                         to_close_streams.push(f.stream_id);
                     }
-                    FrameType::Ping => {
-                        to_emit_pongs.push(f.payload);
-                    }
                     FrameType::Pong => {}
                     _ => return Err(ProcessUpError::Protocol),
                 }
@@ -2015,14 +2011,6 @@ impl Session {
 
         for n in lane_notifies {
             n.notify_waiters();
-        }
-
-        for payload in to_emit_pongs {
-            self.queue_downlink_frame(Frame {
-                kind: FrameType::Pong,
-                stream_id: 0,
-                payload,
-            });
         }
 
         for sid in to_close_streams {
@@ -6550,6 +6538,77 @@ mod tests {
 #[cfg(test)]
 mod scan_cost {
     use super::*;
+
+    fn server(n: u8) -> Arc<TgWebProxyServer> {
+        let profiles = (0..n)
+            .map(|i| TgWebProfile {
+                name: format!("p{i}"),
+                user_id: Some(format!("u{i}")),
+                secret: decode_profile_secret(&format!("dd{i:02x}112233445566778899aabbccddeeff"))
+                    .unwrap(),
+                carrier_mode: CarrierMode::Https,
+                backend: TgWebBackend::Tcp("127.0.0.1:1".parse().unwrap()),
+                carrier_batch_bytes: MAX_CARRIER_BATCH_BYTES,
+            })
+            .collect();
+        TgWebProxyServer::new(
+            TgWebConfig {
+                public_hostname: "sec.example.com".to_string(),
+                base_path: String::new(),
+                token_signer: TokenSigner::random().unwrap(),
+                cover: PublicCoverMode::NotFound,
+                limits: TgWebLimits::default(),
+                timeouts: TgWebTimeouts::default(),
+                profiles,
+                self_hop_label: "tproxy:sec".to_string(),
+                trusted_proxies: Vec::new(),
+                trust_cf_connecting_ip: false,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    fn session(srv: &TgWebProxyServer) -> Arc<Session> {
+        let profile = srv.state.read().unwrap().profiles[0].clone();
+        Session::new(
+            profile,
+            "198.51.100.1".to_string(),
+            None,
+            None,
+            Arc::clone(&srv.metrics),
+            srv.limits.clone(),
+            srv.timeouts.clone(),
+            Arc::clone(&srv.global_space_notify),
+        )
+    }
+
+    fn frame(kind: FrameType, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        Frame {
+            kind,
+            stream_id,
+            payload: payload.to_vec(),
+        }
+        .encode()
+    }
+
+    #[tokio::test]
+    async fn a_client_ping_is_a_protocol_error_and_a_pong_is_not() {
+        let srv = server(1);
+        let s = session(&srv);
+        let pong = frame(FrameType::Pong, 0, b"abc");
+        assert!(
+            s.process_up_batch(0, 1, &pong, None, "198.51.100.1")
+                .is_ok()
+        );
+        let ping = frame(FrameType::Ping, 0, b"abc");
+        assert!(matches!(
+            s.process_up_batch(0, 2, &ping, None, "198.51.100.1"),
+            Err(ProcessUpError::Protocol)
+        ));
+        assert_eq!(s.inner.lock().unwrap().pending_bytes, 0);
+        assert!(s.inner.lock().unwrap().lanes[&0].pending_frames.is_empty());
+    }
 
     #[test]
     fn filter_tag_is_aes_of_the_hmac_derived_key() {

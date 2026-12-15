@@ -33,11 +33,13 @@ pub enum TargetAddr {
 
 impl TargetAddr {
     pub fn from_host_port(host: &str, port: u16) -> Self {
-        let clean = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = clean.parse::<IpAddr>() {
-            TargetAddr::Ip(SocketAddr::new(ip, port))
-        } else {
-            TargetAddr::Domain(clean.to_string(), port)
+        let clean = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        match clean.parse::<IpAddr>() {
+            Ok(ip) => TargetAddr::Ip(SocketAddr::new(ip, port)),
+            Err(_) => TargetAddr::Domain(host.to_string(), port),
         }
     }
 
@@ -168,7 +170,7 @@ impl TargetAddr {
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8"))?
                     .to_string();
                 let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
-                Ok((TargetAddr::Domain(domain, port), 4 + len))
+                Ok((TargetAddr::from_host_port(&domain, port), 4 + len))
             }
             0x04 => {
                 if buf.len() < 19 {
@@ -215,7 +217,7 @@ impl TargetAddr {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid domain utf8")
                 })?;
                 let port = u16::from_be_bytes([b[len], b[len + 1]]);
-                Ok(TargetAddr::Domain(domain, port))
+                Ok(TargetAddr::from_host_port(&domain, port))
             }
             0x04 => {
                 let mut b = [0u8; 18];
@@ -272,6 +274,58 @@ impl fmt::Display for TargetAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_brackets_unwrap_only_when_balanced_like_sing() {
+        let ip = |s: &str| TargetAddr::Ip(SocketAddr::new(s.parse().unwrap(), 1));
+        let dom = |s: &str| TargetAddr::Domain(s.to_string(), 1);
+        for (host, want) in [
+            ("[::1]", ip("::1")),
+            ("[1.2.3.4]", ip("1.2.3.4")),
+            ("2001:db8::1", ip("2001:db8::1")),
+            ("[example.com", dom("[example.com")),
+            ("example.com]", dom("example.com]")),
+            ("[[::1]]", dom("[[::1]]")),
+            ("[::1", dom("[::1")),
+            ("[]", dom("[]")),
+            ("[example.com]", dom("[example.com]")),
+        ] {
+            assert_eq!(TargetAddr::from_host_port(host, 1), want, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_fqdn_holding_an_ip_literal_decodes_as_an_ip() {
+        for (fqdn, want) in [
+            ("1.2.3.4", "1.2.3.4:443"),
+            ("2001:db8::1", "[2001:db8::1]:443"),
+            ("[::1]", "[::1]:443"),
+        ] {
+            let mut wire = vec![0x03, fqdn.len() as u8];
+            wire.extend_from_slice(fqdn.as_bytes());
+            wire.extend_from_slice(&443u16.to_be_bytes());
+            let want = TargetAddr::Ip(want.parse().unwrap());
+            assert_eq!(
+                TargetAddr::decode_socks5_slice(&wire).unwrap(),
+                (want.clone(), wire.len())
+            );
+            assert_eq!(
+                TargetAddr::decode_socks5_async(&mut &wire[..])
+                    .await
+                    .unwrap(),
+                want
+            );
+        }
+        let mut wire = vec![0x03, 6];
+        wire.extend_from_slice(b"[a.b]x");
+        wire.extend_from_slice(&80u16.to_be_bytes());
+        assert_eq!(
+            TargetAddr::decode_socks5_async(&mut &wire[..])
+                .await
+                .unwrap(),
+            TargetAddr::Domain("[a.b]x".to_string(), 80)
+        );
+    }
 
     #[test]
     fn socks5_roundtrip_all_types() {

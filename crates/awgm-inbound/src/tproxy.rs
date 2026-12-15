@@ -138,8 +138,6 @@ async fn run_tproxy_tcp(
 #[cfg(target_os = "linux")]
 struct TproxyUdpSession {
     tx: mpsc::Sender<Vec<u8>>,
-    /// Seconds elapsed since `run_tproxy_udp` start, shared with the spawned session task
-    /// so packets arriving directly via connected `reply_sock` or downstream replies keep the session alive.
     last_active_secs: Arc<AtomicU64>,
 }
 
@@ -263,7 +261,7 @@ async fn run_tproxy_udp(
                 let Some(dns) = &rt_c.dns else {
                     return;
                 };
-                let reply_sock = match bind_tproxy_reply_socket(orig_dst, peer, reply_mark).await {
+                let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark) {
                     Ok(s) => s,
                     Err(e) => {
                         log::debug!(
@@ -272,22 +270,9 @@ async fn run_tproxy_udp(
                         return;
                     }
                 };
-                let mut direct_buf = vec![0u8; 4096];
-                loop {
-                    let pkt = tokio::select! {
-                        res = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
-                            match res {
-                                Ok(Some(d)) => d,
-                                _ => break,
-                            }
-                        }
-                        res = reply_sock.recv(&mut direct_buf) => {
-                            match res {
-                                Ok(n) if n > 0 => direct_buf[..n].to_vec(),
-                                _ => break,
-                            }
-                        }
-                    };
+                while let Ok(Some(pkt)) =
+                    tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+                {
                     last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                     if let Some(reply) = dns.handle_udp_query(&pkt, Some(peer.ip())).await
                         && reply_sock.send(&reply).await.is_err()
@@ -298,7 +283,7 @@ async fn run_tproxy_udp(
                 return;
             }
 
-            let reply_sock = match bind_tproxy_reply_socket(orig_dst, peer, reply_mark).await {
+            let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     log::debug!("tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}");
@@ -336,10 +321,6 @@ async fn run_tproxy_udp(
                 }
             });
 
-            // Poll BOTH the listener channel (`rx`) and the 4-tuple connected transparent `reply_sock`
-            // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
-            // are forwarded seamlessly without blackholing or stealing other clients' flows.
-            let mut direct_buf = vec![0u8; 65_535];
             let idle = dec.udp_timeout.unwrap_or(inbound_idle);
             let deadline = tokio::time::sleep(idle);
             tokio::pin!(deadline);
@@ -362,19 +343,6 @@ async fn run_tproxy_udp(
                         last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
                         deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                         if pkt_arc.send_to(&data, &dial_target).await.is_err() {
-                            break;
-                        }
-                    }
-                    res = reply_sock.recv(&mut direct_buf) => {
-                        let Ok(rn) = res else {
-                            break;
-                        };
-                        if rn == 0 {
-                            continue;
-                        }
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                        if pkt_arc.send_to(&direct_buf[..rn], &dial_target).await.is_err() {
                             break;
                         }
                     }
@@ -410,35 +378,113 @@ fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-async fn bind_tproxy_reply_socket(
-    orig_dst: SocketAddr,
+struct ReplySock {
+    sock: UdpSocket,
+    src: SocketAddr,
     peer: SocketAddr,
-    routing_mark: Option<u32>,
-) -> Result<UdpSocket> {
-    let domain = if orig_dst.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
+}
+
+impl ReplySock {
+    fn bind(orig_dst: SocketAddr, peer: SocketAddr, mark: Option<u32>) -> Result<Self> {
+        let src = SocketAddr::new(orig_dst.ip().to_canonical(), orig_dst.port());
+        let ipv6 = src.is_ipv6();
+        let bind_ip: std::net::IpAddr = if ipv6 {
+            std::net::Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1).into()
+        } else {
+            std::net::Ipv4Addr::new(192, 0, 0, 8).into()
+        };
+        let sock = Socket::new(
+            if ipv6 { Domain::IPV6 } else { Domain::IPV4 },
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        if ipv6 {
+            let _ = sock.set_only_v6(true);
+        }
+        if let Some(m) = mark
+            && m != 0
+        {
+            sock.set_mark(m)?;
+        }
+        set_ip_transparent(&sock, ipv6)?;
+        sock.bind(&SocketAddr::new(bind_ip, src.port()).into())?;
+        let std_udp: std::net::UdpSocket = sock.into();
+        Ok(Self {
+            sock: UdpSocket::from_std(std_udp)?,
+            src,
+            peer: SocketAddr::new(peer.ip().to_canonical(), peer.port()),
+        })
+    }
+
+    async fn send(&self, data: &[u8]) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        self.sock
+            .async_io(tokio::io::Interest::WRITABLE, || {
+                send_from(self.sock.as_raw_fd(), data, self.src.ip(), self.peer)
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_from(
+    fd: std::os::unix::io::RawFd,
+    data: &[u8],
+    src: std::net::IpAddr,
+    peer: SocketAddr,
+) -> std::io::Result<usize> {
+    let peer: socket2::SockAddr = peer.into();
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
     };
-    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
-    let _ = sock.set_reuse_port(true);
-    sock.set_nonblocking(true)?;
-    if orig_dst.is_ipv6() {
-        let _ = sock.set_only_v6(true);
+    let mut cbuf = AlignedCmsgBuf([0u8; 256]);
+    let (level, kind, info): (libc::c_int, libc::c_int, Vec<u8>) = match src {
+        std::net::IpAddr::V4(ip) => {
+            let mut info = vec![0u8; std::mem::size_of::<libc::in_pktinfo>()];
+            info[4..8].copy_from_slice(&ip.octets());
+            (libc::SOL_IP, libc::IP_PKTINFO, info)
+        }
+        std::net::IpAddr::V6(ip) => {
+            let mut info = vec![0u8; std::mem::size_of::<libc::in6_pktinfo>()];
+            info[..16].copy_from_slice(&ip.octets());
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info)
+        }
+    };
+    // SAFETY: msghdr points at live locals; the control buffer is aligned and large enough for one cmsg.
+    let n = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_name = peer.as_ptr() as *mut libc::c_void;
+        msg.msg_namelen = peer.len();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.0.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(info.len() as u32) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = kind;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(info.len() as u32) as _;
+        std::ptr::copy_nonoverlapping(info.as_ptr(), libc::CMSG_DATA(cmsg), info.len());
+        libc::sendmsg(fd, &msg, 0)
+    };
+    if n < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
     }
-    if let Some(m) = routing_mark
-        && m != 0
-    {
-        sock.set_mark(m)?;
-    }
-    set_ip_transparent(&sock, orig_dst.is_ipv6())?;
-    sock.bind(&orig_dst.into())?;
-    let std_udp: std::net::UdpSocket = sock.into();
-    let udp = UdpSocket::from_std(std_udp)?;
-    // Connect to the exact client 4-tuple so Linux `-m socket` / `DIVERT` matches only this flow.
-    udp.connect(peer).await?;
-    Ok(udp)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_from(
+    _fd: std::os::unix::io::RawFd,
+    _data: &[u8],
+    _src: std::net::IpAddr,
+    _peer: SocketAddr,
+) -> std::io::Result<usize> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
@@ -605,6 +651,42 @@ fn set_ip_transparent(_sock: &Socket, _ipv6: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn replies_leave_from_the_original_destination_through_an_isolated_socket() {
+        if std::env::var_os("AWGM_TUN_TESTS").is_none() {
+            return;
+        }
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (client, orig, bound) in [
+            ("127.0.0.1:0", "203.0.113.5:53", "192.0.0.8:53"),
+            ("[::1]:0", "[2001:db8::5]:443", "[100::1]:443"),
+        ] {
+            let client = UdpSocket::bind(client).await.unwrap();
+            let peer = client.local_addr().unwrap();
+            let orig: SocketAddr = orig.parse().unwrap();
+            let a = ReplySock::bind(orig, peer, None).unwrap();
+            let b = ReplySock::bind(orig, peer, None).unwrap();
+            for s in [&a, &b] {
+                assert_eq!(s.sock.local_addr().unwrap(), bound.parse().unwrap());
+                assert!(s.sock.peer_addr().is_err());
+            }
+            a.send(b"one").await.unwrap();
+            b.send(b"two").await.unwrap();
+            let mut buf = [0u8; 16];
+            for want in [&b"one"[..], &b"two"[..]] {
+                let (n, from) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!((&buf[..n], from), (want, orig));
+            }
+        }
+    }
     use super::*;
 
     #[test]

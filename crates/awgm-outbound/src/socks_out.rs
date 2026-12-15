@@ -529,20 +529,8 @@ impl Outbound for HttpOutbound {
                     buf.extend_from_slice(&tmp[..n]);
                 };
 
-                let head = std::str::from_utf8(&buf[..header_end])
-                    .context("HTTP CONNECT response not UTF-8")?;
-                let status_line = head.split("\r\n").next().unwrap_or("");
-                let code = status_line
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(0);
-                if !(200..300).contains(&code) {
-                    bail!(
-                        "http '{}' CONNECT rejected with HTTP {code} ({status_line})",
-                        self.tag
-                    );
-                }
+                connect_status(&buf[..header_end])
+                    .with_context(|| format!("http '{}' CONNECT", self.tag))?;
                 Ok::<Vec<u8>, anyhow::Error>(buf[header_end + 4..].to_vec())
             })
             .await
@@ -554,6 +542,29 @@ impl Outbound for HttpOutbound {
                 Ok(Box::new(PrefixedStream::new(stream, leftover)) as ProxyStream)
             }
         })
+    }
+}
+
+fn connect_status(head: &[u8]) -> Result<()> {
+    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
+    let Some((proto, rest)) = line.split_once(' ') else {
+        bail!("malformed HTTP response {line:?}");
+    };
+    let status = rest.trim_start_matches(' ');
+    let code = status.split(' ').next().unwrap_or_default();
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("malformed HTTP status code {code:?}");
+    }
+    let version = proto.strip_prefix("HTTP/").map(str::as_bytes);
+    if !matches!(version, Some([b'0'..=b'9', b'.', b'0'..=b'9'])) {
+        bail!("malformed HTTP version {proto:?}");
+    }
+    match code {
+        "200" => Ok(()),
+        "407" => bail!("authentication required"),
+        "405" => bail!("method not allowed"),
+        _ => bail!("unexpected status: {status}"),
     }
 }
 
@@ -593,6 +604,35 @@ fn format_validated_connect_authority(target: &TargetAddr) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_succeeds_only_on_an_http_200_status_line() {
+        let st = |h: &[u8]| connect_status(h).map_err(|e| e.to_string());
+        assert_eq!(st(b"HTTP/1.1 200 OK\r\nX: \xff\xfe"), Ok(()));
+        assert_eq!(st(b"HTTP/1.0 200 Connection established"), Ok(()));
+        assert_eq!(
+            st(b"HTTP/1.1 204 No Content"),
+            Err("unexpected status: 204 No Content".into())
+        );
+        assert_eq!(
+            st(b"HTTP/1.1 407 Proxy Auth"),
+            Err("authentication required".into())
+        );
+        assert_eq!(st(b"HTTP/1.1 405 Nope"), Err("method not allowed".into()));
+        for bad in [
+            &b"SSH-2.0 200 x"[..],
+            b"FOO 200",
+            b"HTTP/1.1 2000 OK",
+            b"HTTP/1.1 20 OK",
+            b"HTTP/1.1 2x0 OK",
+        ] {
+            assert!(
+                st(bad).is_err_and(|e| e.starts_with("malformed HTTP")),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
     use tokio::net::TcpListener;
 
     #[tokio::test]

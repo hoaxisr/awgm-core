@@ -10,8 +10,13 @@ use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use anyhow::{Result, bail};
 use bytes::BytesMut;
-#[cfg(not(feature = "aws-lc"))]
+#[cfg(all(
+    not(feature = "aws-lc"),
+    not(all(target_arch = "mips", target_endian = "little"))
+))]
 use chacha20poly1305::ChaCha20Poly1305;
+#[cfg(all(not(feature = "aws-lc"), target_arch = "mips", target_endian = "little"))]
+use crate::mips32r2_chacha::{MIPS_TLS13_CHACHA20_POLY1305, MipsChaCha20Poly1305};
 use quinn_proto::crypto::{
     self, CryptoError, ExportKeyingMaterialError, HeaderKey, HmacKey, KeyPair, Keys, PacketKey,
     Session,
@@ -264,7 +269,10 @@ mod pure_quic_suites {
     enum PacketAead {
         Aes128(Box<Aes128Gcm>),
         Aes256(Box<Aes256Gcm>),
+        #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
         ChaCha20(Box<ChaCha20Poly1305>),
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        ChaCha20(Box<MipsChaCha20Poly1305>),
     }
 
     struct PureRustlsPacketKey {
@@ -282,9 +290,14 @@ mod pure_quic_suites {
                 QuicAeadAlg::Aes256Gcm => PacketAead::Aes256(Box::new(
                     Aes256Gcm::new_from_slice(key.as_ref()).expect("valid aes256 key"),
                 )),
-                QuicAeadAlg::ChaCha20Poly1305 => PacketAead::ChaCha20(Box::new(
-                    ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("valid chacha key"),
-                )),
+                QuicAeadAlg::ChaCha20Poly1305 => {
+                    #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
+                    let c = ChaCha20Poly1305::new_from_slice(key.as_ref()).expect("valid chacha key");
+                    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+                    let c = MipsChaCha20Poly1305::new_from_slice(key.as_ref())
+                        .expect("valid chacha key");
+                    PacketAead::ChaCha20(Box::new(c))
+                }
             };
             Self { alg, aead, iv }
         }
@@ -307,10 +320,13 @@ mod pure_quic_suites {
                     .encrypt_in_place_detached((&nonce).into(), header, payload)
                     .map_err(|_| rustls::Error::EncryptError)?
                     .into(),
+                #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
                 PacketAead::ChaCha20(c) => c
                     .encrypt_in_place_detached((&nonce).into(), header, payload)
                     .map_err(|_| rustls::Error::EncryptError)?
                     .into(),
+                #[cfg(all(target_arch = "mips", target_endian = "little"))]
+                PacketAead::ChaCha20(c) => c.seal_in_place_detached(&nonce, header, payload),
             };
             Ok(quic::Tag::from(tag_bytes.as_slice()))
         }
@@ -336,8 +352,13 @@ mod pure_quic_suites {
                 PacketAead::Aes256(c) => c
                     .decrypt_in_place_detached((&nonce).into(), header, ct, (&tag).into())
                     .map_err(|_| rustls::Error::DecryptError)?,
+                #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
                 PacketAead::ChaCha20(c) => c
                     .decrypt_in_place_detached((&nonce).into(), header, ct, (&tag).into())
+                    .map_err(|_| rustls::Error::DecryptError)?,
+                #[cfg(all(target_arch = "mips", target_endian = "little"))]
+                PacketAead::ChaCha20(c) => c
+                    .open_in_place_detached(&nonce, header, ct, &tag)
                     .map_err(|_| rustls::Error::DecryptError)?,
             }
             Ok(&payload[..plain_len])
@@ -362,47 +383,11 @@ mod pure_quic_suites {
         }
     }
 
-    fn cipher_suite_rank(cs: SupportedCipherSuite, prefer_chacha20: bool) -> u8 {
-        let suite = cs.suite();
-        let fallback = if matches!(cs, SupportedCipherSuite::Tls13(_)) {
-            3
-        } else {
-            10
-        };
-        if prefer_chacha20 {
-            match suite {
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 0,
-                CipherSuite::TLS13_AES_128_GCM_SHA256 => 1,
-                CipherSuite::TLS13_AES_256_GCM_SHA384 => 2,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => 4,
-                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 5,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 6,
-                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 7,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 8,
-                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 9,
-                _ => fallback,
-            }
-        } else {
-            match suite {
-                CipherSuite::TLS13_AES_128_GCM_SHA256 => 0,
-                CipherSuite::TLS13_AES_256_GCM_SHA384 => 1,
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 2,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 4,
-                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 5,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 6,
-                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 7,
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => 8,
-                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 9,
-                _ => fallback,
-            }
-        }
-    }
-
     pub(crate) fn order_provider_cipher_suites(
         suites: &mut [SupportedCipherSuite],
         prefer_chacha20: bool,
     ) {
-        suites.sort_by_key(|cs| cipher_suite_rank(*cs, prefer_chacha20));
+        crate::tls::order_provider_cipher_suites(suites, prefer_chacha20);
     }
 
     /// Returns the TLS 1.3 (+ TLS 1.2) cipher suites cloned from `rustls-rustcrypto` with
@@ -421,6 +406,16 @@ mod pure_quic_suites {
                 };
                 // Leak the small static Tls13CipherSuite once at startup (3 structs total, <200 bytes)
                 // because `SupportedCipherSuite::Tls13` requires `&'static Tls13CipherSuite`.
+                #[cfg(all(target_arch = "mips", target_endian = "little"))]
+                let aead_alg: &'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm =
+                    if s13.common.suite == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 {
+                        &MIPS_TLS13_CHACHA20_POLY1305
+                    } else {
+                        s13.aead_alg
+                    };
+                #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
+                let aead_alg = s13.aead_alg;
+
                 let upgraded: &'static RustlsTls13CipherSuite =
                     Box::leak(Box::new(RustlsTls13CipherSuite {
                         common: CipherSuiteCommon {
@@ -429,7 +424,7 @@ mod pure_quic_suites {
                             confidentiality_limit: s13.common.confidentiality_limit,
                         },
                         hkdf_provider: s13.hkdf_provider,
-                        aead_alg: s13.aead_alg,
+                        aead_alg,
                         quic: Some(quic_alg),
                     }));
                 out.push(SupportedCipherSuite::Tls13(upgraded));

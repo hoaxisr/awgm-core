@@ -78,7 +78,7 @@ pub(crate) async fn serve_redirect_listener(
             continue;
         };
         let peer = normalize_sockaddr(peer);
-        let _ = stream.set_nodelay(true);
+        crate::tune_accepted_tcp(&stream);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -87,7 +87,7 @@ pub(crate) async fn serve_redirect_listener(
                 return;
             };
             let local = normalize_sockaddr(local_raw);
-            match get_original_dst(&stream) {
+            match get_original_dst_with_local(&stream, local_raw) {
                 Ok(orig_raw) => {
                     let orig = normalize_sockaddr(orig_raw);
                     if orig == local || is_self_listen_target(orig, bind_addr) {
@@ -124,6 +124,15 @@ pub(crate) async fn serve_redirect_listener(
 
 #[cfg(target_os = "linux")]
 pub fn get_original_dst(stream: &tokio::net::TcpStream) -> Result<SocketAddr> {
+    let local = stream.local_addr()?;
+    get_original_dst_with_local(stream, local)
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_original_dst_with_local(
+    stream: &tokio::net::TcpStream,
+    local: SocketAddr,
+) -> Result<SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::os::unix::io::AsRawFd;
 
@@ -131,7 +140,6 @@ pub fn get_original_dst(stream: &tokio::net::TcpStream) -> Result<SocketAddr> {
     const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
 
     let fd = stream.as_raw_fd();
-    let local = stream.local_addr()?;
     // M11: On dual-stack `[::]` listeners, IPv4 clients arrive with IPv4-mapped IPv6 addresses
     // (`::ffff:a.b.c.d`) and must query IPv4 conntrack via `SOL_IP` / `SO_ORIGINAL_DST`.
     let is_v4 = match local.ip() {
@@ -180,5 +188,13 @@ pub fn get_original_dst(stream: &tokio::net::TcpStream) -> Result<SocketAddr> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn get_original_dst(_stream: &tokio::net::TcpStream) -> Result<SocketAddr> {
+    anyhow::bail!("SO_ORIGINAL_DST redirect inbound is only supported on Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_original_dst_with_local(
+    _stream: &tokio::net::TcpStream,
+    _local: SocketAddr,
+) -> Result<SocketAddr> {
     anyhow::bail!("SO_ORIGINAL_DST redirect inbound is only supported on Linux")
 }

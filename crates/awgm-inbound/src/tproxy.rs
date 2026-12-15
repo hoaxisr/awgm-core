@@ -210,7 +210,7 @@ async fn serve_tproxy_tcp(
             continue;
         };
         let peer = normalize_sockaddr(peer);
-        let _ = stream.set_nodelay(true);
+        crate::tune_accepted_tcp(&stream);
         let orig_dst = match stream.local_addr() {
             Ok(addr) => normalize_sockaddr(addr),
             Err(e) => {
@@ -268,6 +268,12 @@ fn bind_tproxy_udp_listener(bind_addr: SocketAddr) -> Result<UdpSocket> {
         let _ = set_ip_transparent(&sock, false);
         let _ = set_recv_orig_dst_addr(&sock, false);
     }
+    #[cfg(target_pointer_width = "64")]
+    const TPROXY_UDP_SOCKBUF: usize = 1024 * 1024;
+    #[cfg(not(target_pointer_width = "64"))]
+    const TPROXY_UDP_SOCKBUF: usize = 512 * 1024;
+    let _ = sock.set_recv_buffer_size(TPROXY_UDP_SOCKBUF);
+    let _ = sock.set_send_buffer_size(TPROXY_UDP_SOCKBUF);
     sock.bind(&bind_addr.into())?;
 
     let std_udp: std::net::UdpSocket = sock.into();
@@ -327,18 +333,28 @@ async fn serve_tproxy_udp(
     let idle_secs = udp_idle_timeout.as_secs();
 
     loop {
-        let (n, peer, orig_dst) = loop {
-            listener.readable().await?;
-            match listener.try_io(Interest::READABLE, || {
+        listener.readable().await?;
+        let now_secs = start_instant.elapsed().as_secs();
+        if last_sweep.elapsed() >= Duration::from_secs(10) {
+            sessions.retain(|_, s| {
+                !s.tx.is_closed()
+                    && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
+                        < idle_secs
+            });
+            last_sweep = Instant::now();
+        }
+
+        // Drain up to 32 ready datagrams per epoll wakeup to amortize task/timer overhead.
+        for _ in 0..32 {
+            let (n, peer, orig_dst) = match listener.try_io(Interest::READABLE, || {
                 recv_tproxy_udp(listener.as_raw_fd(), &mut buf)
             }) {
-                Ok(v) => break v,
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::InvalidData
+                        io::ErrorKind::Interrupted | io::ErrorKind::InvalidData
                     ) =>
                 {
                     continue;
@@ -349,352 +365,381 @@ async fn serve_tproxy_udp(
                 Err(e) => {
                     log::debug!("tproxy udp recvmsg error: {e}");
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
+                    break;
                 }
-            }
-        };
+            };
 
-        let peer = normalize_sockaddr(peer);
-        let orig_dst = normalize_sockaddr(orig_dst);
-        if peer.is_ipv6() != orig_dst.is_ipv6() {
-            continue;
-        }
-        if is_tproxy_self_target(orig_dst, bind_addr) {
-            log::debug!("tproxy udp dropped self-loop {peer} -> {orig_dst}");
-            continue;
-        }
-        let payload = buf[..n].to_vec();
-        let key = (peer, orig_dst);
-        let now_secs = start_instant.elapsed().as_secs();
-
-        if last_sweep.elapsed() >= Duration::from_secs(10) {
-            sessions.retain(|_, s| {
-                !s.tx.is_closed()
-                    && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                        < idle_secs
-            });
-            last_sweep = Instant::now();
-        }
-
-        if let Some(entry) = sessions.get_mut(&key) {
-            if !entry.tx.is_closed() {
-                entry.last_active_secs.store(now_secs, Ordering::Relaxed);
-                let _ = entry.tx.try_send(payload);
+            let peer = normalize_sockaddr(peer);
+            let orig_dst = normalize_sockaddr(orig_dst);
+            if peer.is_ipv6() != orig_dst.is_ipv6() {
                 continue;
             }
-            sessions.remove(&key);
-        }
+            if is_tproxy_self_target(orig_dst, bind_addr) {
+                log::debug!("tproxy udp dropped self-loop {peer} -> {orig_dst}");
+                continue;
+            }
+            let key = (peer, orig_dst);
 
-        // Route synchronously BEFORE evicting live sessions or spawning tasks so rejected
-        // (e.g. QUIC UDP/443) or unsupported flows never churn the NAT table or allocate tasks.
-        let target = TargetAddr::Ip(orig_dst);
-        let dec = rt.router.route(&MatchContext {
-            inbound: cfg.tag.clone(),
-            network: Network::Udp,
-            source_ip: Some(peer.ip()),
-            target: target.clone(),
-            protocol: None,
-            sniffed_domain: None,
-        });
-        let resolved_ob = match dec.action {
-            RouteAction::Reject => continue,
-            RouteAction::HijackDns => {
-                if rt.dns.is_none() {
+            if let Some(entry) = sessions.get_mut(&key) {
+                if !entry.tx.is_closed() {
+                    entry.last_active_secs.store(now_secs, Ordering::Relaxed);
+                    let _ = entry.tx.try_send(buf[..n].to_vec());
                     continue;
                 }
-                None
+                sessions.remove(&key);
             }
-            RouteAction::Route => {
-                let Some(ob) = rt.outbounds.get(&dec.outbound) else {
-                    continue;
-                };
-                if !ob.supports_udp() {
-                    continue;
-                }
-                Some(ob)
-            }
-        };
 
-        // Reap finished/idle sessions and acquire a hard concurrency permit.
-        let permit = match session_sem.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                let before_len = sessions.len();
+            // Route synchronously BEFORE allocating payload or evicting live sessions so rejected
+            // (e.g. QUIC UDP/443) or unsupported flows pay zero heap allocations.
+            let target = TargetAddr::Ip(orig_dst);
+            let dec = rt.router.route(&MatchContext {
+                inbound: cfg.tag.clone(),
+                network: Network::Udp,
+                source_ip: Some(peer.ip()),
+                target: target.clone(),
+                protocol: None,
+                sniffed_domain: None,
+            });
+            let resolved_ob = match dec.action {
+                RouteAction::Reject => continue,
+                RouteAction::HijackDns => {
+                    if rt.dns.is_none() {
+                        continue;
+                    }
+                    None
+                }
+                RouteAction::Route => {
+                    let Some(ob) = rt.outbounds.get(&dec.outbound) else {
+                        continue;
+                    };
+                    if !ob.supports_udp() {
+                        continue;
+                    }
+                    Some(ob)
+                }
+            };
+            let payload = buf[..n].to_vec();
+
+            // Reap finished/idle sessions and acquire a hard concurrency permit.
+            let permit = match session_sem.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    let before_len = sessions.len();
+                    sessions.retain(|_, s| {
+                        !s.tx.is_closed()
+                            && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
+                                < idle_secs
+                    });
+                    let mut evicted_any = sessions.len() < before_len;
+                    if let Ok(p) = session_sem.clone().try_acquire_owned() {
+                        p
+                    } else {
+                        // Only evict one oldest live entry when no eviction is already in flight
+                        // (`sessions.len() >= MAX_TPROXY_UDP_SESSIONS`), preventing a queued burst
+                        // from wiping out the entire NAT table before unwinding tasks release permits.
+                        if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
+                            && let Some(oldest_key) = sessions
+                                .iter()
+                                .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
+                                .map(|(k, _)| *k)
+                        {
+                            sessions.remove(&oldest_key);
+                            evicted_any = true;
+                        }
+                        if evicted_any {
+                            tokio::task::yield_now().await;
+                        }
+                        let Ok(p) = session_sem.clone().try_acquire_owned() else {
+                            // An evicted task is still unwinding; drop this packet rather than
+                            // evicting additional live sessions or exceeding MAX_TPROXY_UDP_SESSIONS.
+                            continue;
+                        };
+                        p
+                    }
+                }
+            };
+
+            if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
                 sessions.retain(|_, s| {
                     !s.tx.is_closed()
                         && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
                             < idle_secs
                 });
-                let mut evicted_any = sessions.len() < before_len;
-                if let Ok(p) = session_sem.clone().try_acquire_owned() {
-                    p
-                } else {
-                    // Only evict one oldest live entry when no eviction is already in flight
-                    // (`sessions.len() >= MAX_TPROXY_UDP_SESSIONS`), preventing a queued burst
-                    // from wiping out the entire NAT table before unwinding tasks release permits.
-                    if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
-                        && let Some(oldest_key) = sessions
-                            .iter()
-                            .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                            .map(|(k, _)| *k)
-                    {
-                        sessions.remove(&oldest_key);
-                        evicted_any = true;
-                    }
-                    if evicted_any {
-                        tokio::task::yield_now().await;
-                    }
-                    let Ok(p) = session_sem.clone().try_acquire_owned() else {
-                        // An evicted task is still unwinding; drop this packet rather than
-                        // evicting additional live sessions or exceeding MAX_TPROXY_UDP_SESSIONS.
-                        continue;
-                    };
-                    p
+                if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
+                    && let Some(oldest_key) = sessions
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
+                        .map(|(k, _)| *k)
+                {
+                    sessions.remove(&oldest_key);
                 }
             }
-        };
 
-        if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
-            sessions.retain(|_, s| {
-                !s.tx.is_closed()
-                    && now_secs.saturating_sub(s.last_active_secs.load(Ordering::Relaxed))
-                        < idle_secs
-            });
-            if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
-                && let Some(oldest_key) = sessions
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                    .map(|(k, _)| *k)
-            {
-                sessions.remove(&oldest_key);
-            }
-        }
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(TPROXY_UDP_CHAN_CAP);
+            let (evict_tx, evict_rx) = tokio::sync::oneshot::channel::<()>();
+            let _ = tx.try_send(payload);
+            let last_active_secs = Arc::new(AtomicU64::new(now_secs));
+            sessions.insert(
+                key,
+                TproxyUdpSession {
+                    tx,
+                    _evict_tx: evict_tx,
+                    last_active_secs: Arc::clone(&last_active_secs),
+                },
+            );
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(TPROXY_UDP_CHAN_CAP);
-        let (evict_tx, evict_rx) = tokio::sync::oneshot::channel::<()>();
-        let _ = tx.try_send(payload);
-        let last_active_secs = Arc::new(AtomicU64::new(now_secs));
-        sessions.insert(
-            key,
-            TproxyUdpSession {
-                tx,
-                _evict_tx: evict_tx,
-                last_active_secs: Arc::clone(&last_active_secs),
-            },
-        );
+            let rt_c = Arc::clone(&rt);
+            let dial_target = dec
+                .resolved_domain
+                .map(|d| TargetAddr::Domain(d, orig_dst.port()))
+                .unwrap_or(target);
+            tokio::spawn(async move {
+                let _permit = Arc::new(permit);
+                let mut rx = rx;
+                let mut evict_rx = evict_rx;
+                if dec.action == RouteAction::HijackDns {
+                    let Some(dns) = &rt_c.dns else {
+                        return;
+                    };
+                    let reply_sock = tokio::select! {
+                        biased;
+                        _ = &mut evict_rx => return,
+                        res = bind_tproxy_reply_socket(orig_dst, peer, reply_mark) => match res {
+                            Ok(s) => s,
+                            Err(e) => {
+                                log::debug!(
+                                    "tproxy udp bind DNS reply socket {orig_dst} -> {peer} failed: {e:#}"
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    let mut direct_buf = vec![0u8; TPROXY_UDP_BUF_SIZE];
+                    let dns_deadline = tokio::time::sleep(Duration::from_secs(10));
+                    tokio::pin!(dns_deadline);
+                    loop {
+                        let pkt = tokio::select! {
+                            biased;
+                            _ = &mut evict_rx => break,
+                            _ = &mut dns_deadline => break,
+                            res = rx.recv() => {
+                                match res {
+                                    Some(d) => d,
+                                    None => break,
+                                }
+                            }
+                            res = recv_reply_sock_checked(&reply_sock, &mut direct_buf, peer) => {
+                                match res {
+                                    Ok(Some(rn)) => direct_buf[..rn].to_vec(),
+                                    Ok(None) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                        };
+                        last_active_secs
+                            .store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                        dns_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(10));
+                        let reply_opt = tokio::select! {
+                            biased;
+                            _ = &mut evict_rx => break,
+                            r = dns.handle_query_with_client(&pkt, Some(peer.ip())) => r,
+                        };
+                        if let Some(reply) = reply_opt {
+                            let wire = awgm_router::dns::truncate_dns_reply_for_udp(&pkt, &reply);
+                            match reply_sock.send(&wire).await {
+                                Ok(_) => {}
+                                Err(e) if crate::is_oversize_udp_err(&e) => {
+                                    log::debug!(
+                                        "tproxy udp dropped oversize DNS reply to {peer}: {e}"
+                                    );
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    return;
+                }
 
-        let rt_c = Arc::clone(&rt);
-        let dial_target = dec
-            .resolved_domain
-            .map(|d| TargetAddr::Domain(d, orig_dst.port()))
-            .unwrap_or(target);
-        tokio::spawn(async move {
-            let _permit = Arc::new(permit);
-            let mut rx = rx;
-            let mut evict_rx = evict_rx;
-            if dec.action == RouteAction::HijackDns {
-                let Some(dns) = &rt_c.dns else {
+                let Some(ob) = resolved_ob else {
                     return;
                 };
+                // Bound the upstream dial and abort immediately if evicted.
+                let dial_res = tokio::select! {
+                    biased;
+                    _ = &mut evict_rx => return,
+                    r = tokio::time::timeout(
+                        TPROXY_UDP_DIAL_TIMEOUT,
+                        awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)),
+                    ) => r,
+                };
+                let Ok(Ok(pkt_stream)) = dial_res else {
+                    return;
+                };
+
+                // Bind the transparent reply socket only after the upstream exists.
                 let reply_sock = tokio::select! {
                     biased;
                     _ = &mut evict_rx => return,
                     res = bind_tproxy_reply_socket(orig_dst, peer, reply_mark) => match res {
-                        Ok(s) => s,
+                        Ok(s) => Arc::new(s),
                         Err(e) => {
                             log::debug!(
-                                "tproxy udp bind DNS reply socket {orig_dst} -> {peer} failed: {e:#}"
+                                "tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}"
                             );
                             return;
                         }
                     }
                 };
+                let pkt_arc = Arc::new(pkt_stream);
+                let pkt_rx = Arc::clone(&pkt_arc);
+                let reply_rx = Arc::clone(&reply_sock);
+                let expected_target = dial_target.clone();
+                let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
+                let rx_permit = Arc::clone(&_permit);
+
+                let mut rx_task = AbortOnDrop(tokio::spawn(async move {
+                    let _rx_permit = rx_permit;
+                    let mut rbuf = vec![0u8; TPROXY_UDP_BUF_SIZE];
+                    'rx_loop: while let Ok((mut rn, mut from_addr)) =
+                        pkt_rx.recv_from(&mut rbuf).await
+                    {
+                        let mut burst = 0usize;
+                        loop {
+                            if sender_matches_expected(&expected_target, &from_addr) {
+                                let _ = down_act_tx.try_send(());
+                                match reply_rx.send(&rbuf[..rn]).await {
+                                    Ok(_) => {}
+                                    Err(e) if crate::is_oversize_udp_err(&e) => {
+                                        log::debug!(
+                                            "tproxy udp dropped oversize downlink datagram to {peer}: {e}"
+                                        );
+                                    }
+                                    Err(_) => break 'rx_loop,
+                                }
+                            }
+                            burst += 1;
+                            if burst >= 16 {
+                                break;
+                            }
+                            match pkt_rx.try_recv_from(&mut rbuf) {
+                                Ok(Some(next)) => {
+                                    rn = next.0;
+                                    from_addr = next.1;
+                                }
+                                Ok(None) => break,
+                                Err(e) if crate::is_retryable_try_io_err(&e) => break,
+                                Err(_) => break 'rx_loop,
+                            }
+                        }
+                    }
+                }));
+
+                // Poll BOTH the listener channel (`rx`) and the 4-tuple connected transparent `reply_sock`
+                // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
+                // are forwarded seamlessly without blackholing or stealing other clients' flows.
                 let mut direct_buf = vec![0u8; TPROXY_UDP_BUF_SIZE];
-                let dns_deadline = tokio::time::sleep(Duration::from_secs(10));
-                tokio::pin!(dns_deadline);
+                let deadline = tokio::time::sleep(udp_idle_timeout);
+                tokio::pin!(deadline);
+
                 loop {
-                    let pkt = tokio::select! {
+                    tokio::select! {
                         biased;
                         _ = &mut evict_rx => break,
-                        _ = &mut dns_deadline => break,
+                        _ = &mut rx_task.0 => break,
+                        _ = &mut deadline => break,
                         res = rx.recv() => {
-                            match res {
-                                Some(d) => d,
-                                None => break,
+                            let Some(data) = res else {
+                                break;
+                            };
+                            last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                            deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
+                            let keep_alive = match pkt_arc.try_send_to(&data, &dial_target) {
+                                Some(Ok(_)) => true,
+                                Some(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                    log::debug!(
+                                        "tproxy udp dropped oversize datagram to {dial_target}: {e}"
+                                    );
+                                    true
+                                }
+                                Some(Err(e)) if !crate::is_retryable_try_io_err(&e) => false,
+                                _ => tokio::select! {
+                                    biased;
+                                    _ = &mut evict_rx => false,
+                                    r = tokio::time::timeout(
+                                        TPROXY_UDP_SEND_TIMEOUT,
+                                        pkt_arc.send_to(&data, &dial_target)
+                                    ) => match r {
+                                        Ok(Ok(_)) => true,
+                                        Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                            log::debug!(
+                                                "tproxy udp dropped oversize datagram to {dial_target}: {e}"
+                                            );
+                                            true
+                                        }
+                                        _ => false,
+                                    },
+                                },
+                            };
+                            if !keep_alive {
+                                break;
                             }
                         }
                         res = recv_reply_sock_checked(&reply_sock, &mut direct_buf, peer) => {
-                            match res {
-                                Ok(Some(rn)) => direct_buf[..rn].to_vec(),
+                            let rn = match res {
+                                Ok(Some(n)) => n,
                                 Ok(None) => continue,
                                 Err(_) => break,
-                            }
-                        }
-                    };
-                    last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                    dns_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + Duration::from_secs(10));
-                    let reply_opt = tokio::select! {
-                        biased;
-                        _ = &mut evict_rx => break,
-                        r = dns.handle_query_with_client(&pkt, Some(peer.ip())) => r,
-                    };
-                    if let Some(reply) = reply_opt {
-                        let wire = awgm_router::dns::truncate_dns_reply_for_udp(&pkt, &reply);
-                        match reply_sock.send(&wire).await {
-                            Ok(_) => {}
-                            Err(e) if crate::is_oversize_udp_err(&e) => {
-                                log::debug!("tproxy udp dropped oversize DNS reply to {peer}: {e}");
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                return;
-            }
-
-            let Some(ob) = resolved_ob else {
-                return;
-            };
-            // Bound the upstream dial and abort immediately if evicted.
-            let dial_res = tokio::select! {
-                biased;
-                _ = &mut evict_rx => return,
-                r = tokio::time::timeout(
-                    TPROXY_UDP_DIAL_TIMEOUT,
-                    awgm_proto::scope_client_ip(peer.ip(), ob.dial_udp(&dial_target)),
-                ) => r,
-            };
-            let Ok(Ok(pkt_stream)) = dial_res else {
-                return;
-            };
-
-            // Bind the transparent reply socket only after the upstream exists.
-            let reply_sock = tokio::select! {
-                biased;
-                _ = &mut evict_rx => return,
-                res = bind_tproxy_reply_socket(orig_dst, peer, reply_mark) => match res {
-                    Ok(s) => Arc::new(s),
-                    Err(e) => {
-                        log::debug!(
-                            "tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}"
-                        );
-                        return;
-                    }
-                }
-            };
-            let pkt_arc = Arc::new(pkt_stream);
-            let pkt_rx = Arc::clone(&pkt_arc);
-            let reply_rx = Arc::clone(&reply_sock);
-            let expected_target = dial_target.clone();
-            let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
-            let rx_permit = Arc::clone(&_permit);
-
-            let mut rx_task = AbortOnDrop(tokio::spawn(async move {
-                let _rx_permit = rx_permit;
-                let mut rbuf = vec![0u8; TPROXY_UDP_BUF_SIZE];
-                while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-                    if !sender_matches_expected(&expected_target, &from_addr) {
-                        continue;
-                    }
-                    let _ = down_act_tx.try_send(());
-                    match reply_rx.send(&rbuf[..rn]).await {
-                        Ok(_) => {}
-                        Err(e) if crate::is_oversize_udp_err(&e) => {
-                            log::debug!(
-                                "tproxy udp dropped oversize downlink datagram to {peer}: {e}"
-                            );
-                            continue;
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }));
-
-            // Poll BOTH the listener channel (`rx`) and the 4-tuple connected transparent `reply_sock`
-            // so packets diverted directly to `reply_sock` under Linux `-m socket` / `DIVERT` rules
-            // are forwarded seamlessly without blackholing or stealing other clients' flows.
-            let mut direct_buf = vec![0u8; TPROXY_UDP_BUF_SIZE];
-            let deadline = tokio::time::sleep(udp_idle_timeout);
-            tokio::pin!(deadline);
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut evict_rx => break,
-                    _ = &mut rx_task.0 => break,
-                    _ = &mut deadline => break,
-                    res = rx.recv() => {
-                        let Some(data) = res else {
-                            break;
-                        };
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        let keep_alive = tokio::select! {
-                            biased;
-                            _ = &mut evict_rx => false,
-                            r = tokio::time::timeout(
-                                TPROXY_UDP_SEND_TIMEOUT,
-                                pkt_arc.send_to(&data, &dial_target)
-                            ) => match r {
-                                Ok(Ok(_)) => true,
-                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                            };
+                            last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                            deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
+                            let keep_alive = match pkt_arc.try_send_to(&direct_buf[..rn], &dial_target) {
+                                Some(Ok(_)) => true,
+                                Some(Err(e)) if crate::is_oversize_udp_err(&e) => {
                                     log::debug!(
                                         "tproxy udp dropped oversize datagram to {dial_target}: {e}"
                                     );
                                     true
                                 }
-                                _ => false,
-                            },
-                        };
-                        if !keep_alive {
-                            break;
+                                Some(Err(e)) if !crate::is_retryable_try_io_err(&e) => false,
+                                _ => tokio::select! {
+                                    biased;
+                                    _ = &mut evict_rx => false,
+                                    r = tokio::time::timeout(
+                                        TPROXY_UDP_SEND_TIMEOUT,
+                                        pkt_arc.send_to(&direct_buf[..rn], &dial_target)
+                                    ) => match r {
+                                        Ok(Ok(_)) => true,
+                                        Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                            log::debug!(
+                                                "tproxy udp dropped oversize datagram to {dial_target}: {e}"
+                                            );
+                                            true
+                                        }
+                                        _ => false,
+                                    },
+                                },
+                            };
+                            if !keep_alive {
+                                break;
+                            }
                         }
-                    }
-                    res = recv_reply_sock_checked(&reply_sock, &mut direct_buf, peer) => {
-                        let rn = match res {
-                            Ok(Some(n)) => n,
-                            Ok(None) => continue,
-                            Err(_) => break,
-                        };
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
-                        let keep_alive = tokio::select! {
-                            biased;
-                            _ = &mut evict_rx => false,
-                            r = tokio::time::timeout(
-                                TPROXY_UDP_SEND_TIMEOUT,
-                                pkt_arc.send_to(&direct_buf[..rn], &dial_target)
-                            ) => match r {
-                                Ok(Ok(_)) => true,
-                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
-                                    log::debug!(
-                                        "tproxy udp dropped oversize datagram to {dial_target}: {e}"
-                                    );
-                                    true
-                                }
-                                _ => false,
-                            },
-                        };
-                        if !keep_alive {
-                            break;
+                        // Poll downlink liveness notifications last so heavy downlink bursts never
+                        // starve uplink packet forwarding (QUIC/DTLS ACKs) under `biased;`.
+                        act = down_act_rx.recv() => {
+                            if act.is_none() {
+                                break;
+                            }
+                            last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                            deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
                         }
-                    }
-                    // Poll downlink liveness notifications last so heavy downlink bursts never
-                    // starve uplink packet forwarding (QUIC/DTLS ACKs) under `biased;`.
-                    act = down_act_rx.recv() => {
-                        if act.is_none() {
-                            break;
-                        }
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + udp_idle_timeout);
                     }
                 }
-            }
-            drop(rx_task);
-        });
+                drop(rx_task);
+            });
+        }
     }
 }
 

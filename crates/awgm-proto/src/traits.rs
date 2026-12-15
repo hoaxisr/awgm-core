@@ -47,6 +47,19 @@ pub trait PacketStream: Send + Sync {
     fn addr_families(&self) -> (bool, bool) {
         (true, true)
     }
+
+    /// Optional synchronous fast-path to enqueue a datagram without allocating a `BoxFuture`.
+    /// Returns `None` when the caller should fall back to `send_to(...).await` (e.g. domain
+    /// resolution required or outbound channel currently full).
+    fn try_send_to(&self, _data: &[u8], _target: &TargetAddr) -> Option<io::Result<usize>> {
+        None
+    }
+
+    /// Optional non-blocking drain of an already-queued inbound datagram without allocating a
+    /// `BoxFuture`. Returns `Ok(None)` when no buffered datagram is immediately available.
+    fn try_recv_from(&self, _buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        Ok(None)
+    }
 }
 
 /// Metadata of a native L3 tunnel's inner IPv4/IPv6 addresses, MTU, and disjoint NAT port pool.

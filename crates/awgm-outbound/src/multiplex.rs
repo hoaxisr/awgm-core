@@ -595,6 +595,8 @@ struct H2RawStream {
     recv: Option<RecvStream>,
     resp_fut: Option<Pin<Box<dyn std::future::Future<Output = Result<RecvStream>> + Send>>>,
     read_buf: Bytes,
+    read_eof: bool,
+    pending_err: Option<io::Error>,
     active_streams: Arc<AtomicUsize>,
     decremented: bool,
 }
@@ -618,20 +620,39 @@ impl AsyncRead for H2RawStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.as_mut().get_mut();
+        let start_filled = buf.filled().len();
         if !this.read_buf.is_empty() {
             let n = this.read_buf.len().min(buf.remaining());
             buf.put_slice(&this.read_buf[..n]);
             this.read_buf.advance(n);
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        if this.pending_err.is_some() {
+            if buf.filled().len() > start_filled {
+                return Poll::Ready(Ok(()));
+            }
+            return Poll::Ready(Err(this.pending_err.take().unwrap()));
+        }
+        if this.read_eof {
             return Poll::Ready(Ok(()));
         }
         if this.recv.is_none() {
             let Some(fut) = this.resp_fut.as_mut() else {
+                this.read_eof = true;
                 return Poll::Ready(Ok(()));
             };
             match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if buf.filled().len() > start_filled {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => {
                     this.resp_fut = None;
+                    this.read_eof = true;
                     return Poll::Ready(Err(io::Error::other(e.to_string())));
                 }
                 Poll::Ready(Ok(r)) => {
@@ -641,16 +662,33 @@ impl AsyncRead for H2RawStream {
             }
         }
         let Some(recv) = this.recv.as_mut() else {
+            this.read_eof = true;
             return Poll::Ready(Ok(()));
         };
-        loop {
+        let mut frames = 0usize;
+        while buf.remaining() > 0 && frames < 32 {
             match recv.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    if buf.filled().len() > start_filled {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    this.read_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(format!("h2mux read: {e}"))));
+                    this.read_eof = true;
+                    let err = io::Error::other(format!("h2mux read: {e}"));
+                    if buf.filled().len() > start_filled {
+                        this.pending_err = Some(err);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Some(Ok(data))) => {
+                    frames += 1;
                     if data.is_empty() {
                         continue;
                     }
@@ -659,10 +697,16 @@ impl AsyncRead for H2RawStream {
                     buf.put_slice(&data[..n]);
                     if n < data.len() {
                         this.read_buf = data.slice(n..);
+                        break;
                     }
-                    return Poll::Ready(Ok(()));
                 }
             }
+        }
+        if buf.filled().len() > start_filled {
+            Poll::Ready(Ok(()))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
         }
     }
 }
@@ -720,6 +764,7 @@ impl H2MuxSession {
             h2::client::Builder::new()
                 .initial_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONN_WINDOW)
+                .max_frame_size(32_768)
                 .max_send_buffer_size(H2_MAX_SEND_BUF)
                 .enable_push(false)
                 .handshake::<_, Bytes>(underlay),
@@ -801,6 +846,8 @@ impl H2MuxSession {
             recv: None,
             resp_fut: Some(resp_box),
             read_buf: Bytes::new(),
+            read_eof: false,
+            pending_err: None,
             active_streams: Arc::clone(&self.active_streams),
             decremented: false,
         }) as ProxyStream)
@@ -1077,6 +1124,8 @@ impl FramedMuxSession {
         let last_tx_w = Arc::clone(&last_tx_sec);
         tokio::spawn(async move {
             let mut pending_defer: VecDeque<DeferCloseFrame> = VecDeque::new();
+            let mut write_batch: Vec<u8> = Vec::with_capacity(4096);
+            let mut batch_data_frames: Vec<DataTxFrame> = Vec::with_capacity(16);
             loop {
                 if *shutdown_rx_w.borrow() {
                     let _ = tokio::time::timeout(FRAMED_MUX_SHUTDOWN_TIMEOUT, async {
@@ -1103,17 +1152,25 @@ impl FramedMuxSession {
                 // 4) Ready deferred Drop FIN/RST (whose stream's `tx_in_flight == 0`: strictly AFTER
                 //    this stream's queued DATA, yet never starved by other streams' continuous uploads)
                 // 5) Ordered data & explicit FIN
+                write_batch.clear();
+                batch_data_frames.clear();
                 let pending_ping = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take();
-                let mut active_data_frame: Option<DataTxFrame> = None;
-                let frame = if let Some(val) = pending_ping {
-                    encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[])
+                let mut single_frame: Option<Vec<u8>> = None;
+                if let Some(val) = pending_ping {
+                    single_frame = Some(encode_yamux_frame(
+                        YAMUX_TYPE_PING,
+                        YAMUX_FLAG_ACK,
+                        0,
+                        val,
+                        &[],
+                    ));
                 } else if let Ok(f) = rx_ctrl.try_recv() {
-                    f
+                    single_frame = Some(f);
                 } else if let Some(pos) = pending_defer
                     .iter()
                     .position(|d| d.in_flight.load(Ordering::Acquire) == 0)
                 {
-                    pending_defer.remove(pos).unwrap().frame
+                    single_frame = Some(pending_defer.remove(pos).unwrap().frame);
                 } else {
                     tokio::select! {
                         biased;
@@ -1131,22 +1188,17 @@ impl FramedMuxSession {
                         }
                         _ = ping_notify_w.notified() => {
                             if let Some(val) = ping_slot_w.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                                encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[])
+                                single_frame = Some(encode_yamux_frame(YAMUX_TYPE_PING, YAMUX_FLAG_ACK, 0, val, &[]));
                             } else {
                                 continue;
                             }
                         }
                         ctrl = rx_ctrl.recv() => match ctrl {
-                            Some(f) => f,
+                            Some(f) => single_frame = Some(f),
                             None => break,
                         },
                         data = rx_data.recv() => match data {
-                            Some(df) => {
-                                let bytes = std::mem::take(&mut active_data_frame);
-                                drop(bytes);
-                                active_data_frame = Some(df);
-                                Vec::new()
-                            }
+                            Some(df) => batch_data_frames.push(df),
                             None => break,
                         },
                         defer = rx_defer_close.recv(), if pending_defer.len() < 256 => match defer {
@@ -1157,10 +1209,60 @@ impl FramedMuxSession {
                             None => break,
                         },
                     }
-                };
-                let wire_slice: &[u8] = match active_data_frame.as_ref() {
-                    Some(df) => &df.frame,
-                    None => &frame,
+                }
+                // Opportunistically coalesce up to 15 additional immediately-ready frames (<= 48 KiB)
+                // into a single TLS/TCP write+flush while preserving exact `in_flight` drop ordering.
+                let first_len = single_frame
+                    .as_ref()
+                    .map(Vec::len)
+                    .or_else(|| batch_data_frames.first().map(|df| df.frame.len()))
+                    .unwrap_or(0);
+                let mut total_len = first_len;
+                let mut batched = 1usize;
+                let mut coalesced = false;
+                while batched < 16 && total_len < 48 * 1024 {
+                    let next_ctrl = rx_ctrl.try_recv().ok();
+                    let next_defer = if next_ctrl.is_none() {
+                        pending_defer
+                            .iter()
+                            .position(|d| d.in_flight.load(Ordering::Acquire) == 0)
+                            .map(|pos| pending_defer.remove(pos).unwrap().frame)
+                    } else {
+                        None
+                    };
+                    let next_data = if next_ctrl.is_none() && next_defer.is_none() {
+                        rx_data.try_recv().ok()
+                    } else {
+                        None
+                    };
+                    if next_ctrl.is_none() && next_defer.is_none() && next_data.is_none() {
+                        break;
+                    }
+                    if !coalesced {
+                        if let Some(f) = single_frame.take() {
+                            write_batch.extend_from_slice(&f);
+                        } else if let Some(df) = batch_data_frames.first() {
+                            write_batch.extend_from_slice(&df.frame);
+                        }
+                        coalesced = true;
+                    }
+                    if let Some(f) = next_ctrl.or(next_defer) {
+                        total_len += f.len();
+                        write_batch.extend_from_slice(&f);
+                    } else if let Some(df) = next_data {
+                        total_len += df.frame.len();
+                        write_batch.extend_from_slice(&df.frame);
+                        batch_data_frames.push(df);
+                    }
+                    batched += 1;
+                }
+
+                let wire_slice: &[u8] = if coalesced {
+                    &write_batch
+                } else if let Some(ref f) = single_frame {
+                    f.as_slice()
+                } else {
+                    &batch_data_frames[0].frame
                 };
                 let write_ok = tokio::select! {
                     biased;
@@ -1170,7 +1272,11 @@ impl FramedMuxSession {
                         wr.flush().await
                     }) => matches!(timed, Ok(Ok(()))),
                 };
-                drop(active_data_frame);
+                batch_data_frames.clear();
+                if write_batch.capacity() > 64 * 1024 {
+                    write_batch.clear();
+                    write_batch.shrink_to(16 * 1024);
+                }
                 if !write_ok {
                     break;
                 }

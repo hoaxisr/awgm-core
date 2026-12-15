@@ -1300,6 +1300,69 @@ fn is_direct_firc_worker_invocation(argv0: &str, args: &[String]) -> bool {
             .is_some_and(|a| a == "--control" || a == "--probe")
 }
 
+#[derive(Clone, Copy)]
+enum RuntimeRole {
+    Daemon,
+    FircWorker,
+    Autolist,
+}
+
+/// Builds a router-tuned Tokio runtime avoiding 2 MiB stacks and 512-thread blocking pools on
+/// RAM-constrained MIPS/MIPSEL routers while scaling cleanly on multi-core AArch64.
+fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::Runtime> {
+    let env_workers = std::env::var("AWGM_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1);
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = env_workers.unwrap_or_else(|| {
+        #[cfg(target_pointer_width = "32")]
+        {
+            match role {
+                RuntimeRole::Daemon | RuntimeRole::FircWorker => cpus.min(2),
+                RuntimeRole::Autolist => 1,
+            }
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            match role {
+                RuntimeRole::Daemon => cpus.min(4),
+                RuntimeRole::FircWorker | RuntimeRole::Autolist => cpus.min(2),
+            }
+        }
+    });
+
+    #[cfg(target_pointer_width = "32")]
+    let max_blocking: usize = 16;
+    #[cfg(not(target_pointer_width = "32"))]
+    let max_blocking: usize = 32;
+
+    let mut builder = if workers <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        b.worker_threads(workers);
+        b
+    };
+    builder
+        .enable_all()
+        .max_blocking_threads(max_blocking)
+        .thread_keep_alive(std::time::Duration::from_secs(10));
+
+    // Compact stacks in release builds (debug builds keep 2 MiB for unoptimized TLS/ML-KEM frames).
+    #[cfg(not(debug_assertions))]
+    {
+        #[cfg(target_pointer_width = "32")]
+        builder.thread_stack_size(512 * 1024);
+        #[cfg(not(target_pointer_width = "32"))]
+        builder.thread_stack_size(1024 * 1024);
+    }
+
+    builder.build().context("failed to build Tokio runtime")
+}
+
 fn main() -> Result<()> {
     let argv0 = std::env::args().next().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1338,9 +1401,7 @@ fn main() -> Result<()> {
     // directly as the first argument (without intercepting `awgm-core firc-worker --control`).
     if is_direct_firc_worker_invocation(&argv0, &args) {
         init_logger("warn", false);
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_tokio_runtime(RuntimeRole::FircWorker)?;
         return rt.block_on(firc_worker::run_firc_worker(&args, VERSION));
     }
 
@@ -1352,17 +1413,13 @@ fn main() -> Result<()> {
     match args[0].as_str() {
         "autolist" => {
             init_logger("info", false);
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let rt = build_tokio_runtime(RuntimeRole::Autolist)?;
             rt.block_on(autolist_cmd::run_autolist_cmd(&args[1..], VERSION))
         }
         "ipset" => ipset_nl::cmd_ipset_sync(&args[1..]),
         "firc-worker" => {
             init_logger("warn", false);
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let rt = build_tokio_runtime(RuntimeRole::FircWorker)?;
             rt.block_on(firc_worker::run_firc_worker(&args[1..], VERSION))
         }
         "version" | "-v" | "--version" => {
@@ -1458,16 +1515,12 @@ fn main() -> Result<()> {
         }
         "run" => {
             let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let rt = build_tokio_runtime(RuntimeRole::Daemon)?;
             rt.block_on(cmd_run(cfg))
         }
         "tun-mux" => {
             let cfg = load_config_from_args(&args[1..])?;
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
+            let rt = build_tokio_runtime(RuntimeRole::Daemon)?;
             rt.block_on(cmd_run(cfg))
         }
         #[cfg(feature = "servers")]

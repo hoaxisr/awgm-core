@@ -29,11 +29,11 @@ const MAX_STACK_TCP_FLOWS: usize = 128;
 #[cfg(target_pointer_width = "64")]
 const MAX_STACK_UDP_PORTS: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_STACK_UDP_PORTS: usize = 256;
+const MAX_STACK_UDP_PORTS: usize = 128;
 #[cfg(target_pointer_width = "64")]
-const UDP_PORT_CHANNEL_CAP: usize = 64;
+const UDP_PORT_CHANNEL_CAP: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
-const UDP_PORT_CHANNEL_CAP: usize = 32;
+const UDP_PORT_CHANNEL_CAP: usize = 128;
 #[cfg(target_pointer_width = "64")]
 const TCP_SOCKET_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -130,11 +130,137 @@ impl L3Hub {
     }
 }
 
+struct UdpPortTableInner {
+    ports: HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+    next_port: u16,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDispatchOutcome {
+    Delivered,
+    DroppedMalformed,
+    NotMatched,
+}
+
+enum InboundUdpParse<'a> {
+    NotLocalUdp,
+    InvalidChecksum,
+    Valid {
+        dst_port: u16,
+        src_sa: SocketAddr,
+        payload: &'a [u8],
+    },
+}
+
+/// Shared inbound UDP demux table allowing `L3Dispatcher` to deliver datagrams for bound
+/// `VirtualUdpStream` sockets (such as nested WireGuard/Proton over MASQUE) directly on the
+/// outer tunnel's RX thread without hopping through `stack_tx` and waking the `smoltcp` loop.
+pub struct UdpBypassTable {
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+    inner: std::sync::RwLock<UdpPortTableInner>,
+    has_any: AtomicBool,
+}
+
+impl UdpBypassTable {
+    fn new(cfg: &VirtualIpConfig) -> Arc<Self> {
+        Arc::new(Self {
+            local_v4: cfg.ipv4_addr(),
+            local_v6: cfg.ipv6_addr(),
+            inner: std::sync::RwLock::new(UdpPortTableInner {
+                ports: HashMap::new(),
+                next_port: EPHEMERAL_PORT_MIN,
+                closed: false,
+            }),
+            has_any: AtomicBool::new(false),
+        })
+    }
+
+    fn close_all(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.ports.clear();
+        self.has_any.store(false, Ordering::Release);
+    }
+
+    fn bind(&self, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) -> Result<u16> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            bail!("virtual IP stack stopped");
+        }
+        guard.ports.retain(|_, existing| !existing.is_closed());
+        if guard.ports.len() >= MAX_STACK_UDP_PORTS {
+            self.has_any
+                .store(!guard.ports.is_empty(), Ordering::Release);
+            bail!("virtual IP stack UDP port limit ({MAX_STACK_UDP_PORTS}) reached");
+        }
+        let mut cursor = guard.next_port;
+        let Some(port) = alloc_ephemeral_port(&mut cursor, |p| guard.ports.contains_key(&p)) else {
+            guard.next_port = cursor;
+            self.has_any
+                .store(!guard.ports.is_empty(), Ordering::Release);
+            bail!("no free ephemeral UDP ports");
+        };
+        guard.next_port = cursor;
+        guard.ports.insert(port, tx);
+        self.has_any.store(true, Ordering::Release);
+        Ok(port)
+    }
+
+    fn unbind(&self, port: u16) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if guard.ports.get(&port).is_some_and(|tx| tx.is_closed()) {
+            guard.ports.remove(&port);
+        }
+        self.has_any
+            .store(!guard.ports.is_empty(), Ordering::Release);
+    }
+
+    fn try_dispatch(&self, pkt: &[u8]) -> UdpDispatchOutcome {
+        if !self.has_any.load(Ordering::Acquire) {
+            return UdpDispatchOutcome::NotMatched;
+        }
+        match parse_inbound_udp(pkt, self.local_v4, self.local_v6) {
+            InboundUdpParse::NotLocalUdp => UdpDispatchOutcome::NotMatched,
+            InboundUdpParse::InvalidChecksum => UdpDispatchOutcome::DroppedMalformed,
+            InboundUdpParse::Valid {
+                dst_port,
+                src_sa,
+                payload,
+            } => {
+                let mut matched = false;
+                let mut closed = false;
+                {
+                    let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(tx) = guard.ports.get(&dst_port) {
+                        matched = true;
+                        if let Err(mpsc::error::TrySendError::Closed(_)) =
+                            tx.try_send((payload.to_vec(), src_sa))
+                        {
+                            closed = true;
+                        }
+                    }
+                }
+                if closed {
+                    self.unbind(dst_port);
+                }
+                if matched {
+                    UdpDispatchOutcome::Delivered
+                } else {
+                    UdpDispatchOutcome::NotMatched
+                }
+            }
+        }
+    }
+}
+
 /// Zero-extra-task inbound L3 packet dispatcher shared by WireGuard/AWG/MASQUE engines.
 #[derive(Clone)]
 pub struct L3Dispatcher {
     stack_tx: mpsc::Sender<Vec<u8>>,
     hub: Option<Arc<L3Hub>>,
+    udp_bypass: Option<Arc<UdpBypassTable>>,
 }
 
 impl L3Dispatcher {
@@ -142,7 +268,13 @@ impl L3Dispatcher {
         Self {
             stack_tx,
             hub: Some(hub),
+            udp_bypass: None,
         }
+    }
+
+    pub fn with_udp_bypass(mut self, udp_bypass: Arc<UdpBypassTable>) -> Self {
+        self.udp_bypass = Some(udp_bypass);
+        self
     }
 
     #[cfg(test)]
@@ -150,6 +282,7 @@ impl L3Dispatcher {
         Self {
             stack_tx,
             hub: None,
+            udp_bypass: None,
         }
     }
 
@@ -179,6 +312,12 @@ impl L3Dispatcher {
                     hub.has_any.store(any, Ordering::Release);
                 }
                 return;
+            }
+        }
+        if let Some(udp_bypass) = &self.udp_bypass {
+            match udp_bypass.try_dispatch(&pkt) {
+                UdpDispatchOutcome::Delivered | UdpDispatchOutcome::DroppedMalformed => return,
+                UdpDispatchOutcome::NotMatched => {}
             }
         }
         let _ = self.stack_tx.try_send(pkt);
@@ -285,14 +424,27 @@ pub struct VirtualIpStack {
     wake_tx: mpsc::Sender<()>,
     ip_id: Arc<AtomicU16>,
     active_tcp_flows: Arc<AtomicUsize>,
+    udp_bypass: Arc<UdpBypassTable>,
     _loop_guard: Arc<LoopAbortGuard>,
 }
 
-struct LoopAbortGuard(tokio::task::JoinHandle<()>);
+struct LoopAbortGuard {
+    handle: tokio::task::JoinHandle<()>,
+    udp_bypass: Arc<UdpBypassTable>,
+}
 
 impl Drop for LoopAbortGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.udp_bypass.close_all();
+        self.handle.abort();
+    }
+}
+
+struct UdpBypassCloseGuard(Arc<UdpBypassTable>);
+
+impl Drop for UdpBypassCloseGuard {
+    fn drop(&mut self) {
+        self.0.close_all();
     }
 }
 
@@ -300,13 +452,6 @@ enum StackCommand {
     ConnectTcp {
         remote: SocketAddr,
         reply: oneshot::Sender<Result<VirtualTcpStream>>,
-    },
-    BindUdp {
-        tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
-        reply: oneshot::Sender<Result<u16>>,
-    },
-    UnbindUdp {
-        port: u16,
     },
 }
 
@@ -349,11 +494,13 @@ impl VirtualIpStack {
         let (wake_tx, wake_rx) = mpsc::channel(128);
         let ip_id = Arc::new(AtomicU16::new(1));
         let active_tcp_flows = Arc::new(AtomicUsize::new(0));
+        let udp_bypass = UdpBypassTable::new(&cfg);
 
         let loop_cfg = cfg.clone();
         let loop_tx_tunnel = tx_to_tunnel.clone();
         let loop_wake_tx = wake_tx.clone();
         let loop_active_tcp = Arc::clone(&active_tcp_flows);
+        let loop_udp_bypass = Arc::clone(&udp_bypass);
         let handle = tokio::spawn(async move {
             run_ip_stack_loop(
                 loop_cfg,
@@ -363,6 +510,7 @@ impl VirtualIpStack {
                 loop_wake_tx,
                 wake_rx,
                 loop_active_tcp,
+                loop_udp_bypass,
                 fin_wait2_timeout,
             )
             .await;
@@ -375,8 +523,15 @@ impl VirtualIpStack {
             wake_tx,
             ip_id,
             active_tcp_flows,
-            _loop_guard: Arc::new(LoopAbortGuard(handle)),
+            udp_bypass: Arc::clone(&udp_bypass),
+            _loop_guard: Arc::new(LoopAbortGuard { handle, udp_bypass }),
         }))
+    }
+
+    /// Returns the shared direct inbound UDP demux table so `L3Dispatcher` can deliver bound
+    /// UDP datagrams directly without hopping through `smoltcp`.
+    pub fn udp_bypass_table(&self) -> Arc<UdpBypassTable> {
+        Arc::clone(&self.udp_bypass)
     }
 
     pub fn active_tcp_flows(&self) -> usize {
@@ -445,20 +600,11 @@ impl VirtualIpStack {
     /// Allocates an ephemeral UDP socket on the virtual IP stack capable of multiplexing
     /// arbitrary IPv4/IPv6 destinations.
     pub async fn dial_udp(&self, dial_opts: DialOptions) -> Result<Box<dyn PacketStream>> {
+        if self.cmd_tx.is_closed() || self.tx_to_tunnel.is_closed() {
+            bail!("virtual IP stack stopped");
+        }
         let (pkt_tx, pkt_rx) = mpsc::channel(UDP_PORT_CHANNEL_CAP);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(StackCommand::BindUdp {
-                tx: pkt_tx,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("virtual IP stack stopped"))?;
-        let _ = self.wake_tx.try_send(());
-
-        let local_port = reply_rx
-            .await
-            .map_err(|_| anyhow::anyhow!("virtual IP stack dropped UDP bind reply"))??;
+        let local_port = self.udp_bypass.bind(pkt_tx)?;
 
         Ok(Box::new(VirtualUdpStream {
             local_port,
@@ -466,7 +612,7 @@ impl VirtualIpStack {
             local_v6: self.cfg.ipv6_addr(),
             mtu: self.cfg.mtu,
             tx_to_tunnel: self.tx_to_tunnel.clone(),
-            cmd_tx: self.cmd_tx.clone(),
+            udp_bypass: Arc::clone(&self.udp_bypass),
             rx: Mutex::new(pkt_rx),
             ip_id: Arc::clone(&self.ip_id),
             dial_opts,
@@ -480,20 +626,71 @@ struct VirtualUdpStream {
     local_v6: Option<Ipv6Addr>,
     mtu: usize,
     tx_to_tunnel: mpsc::Sender<Vec<u8>>,
-    cmd_tx: mpsc::Sender<StackCommand>,
+    udp_bypass: Arc<UdpBypassTable>,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     ip_id: Arc<AtomicU16>,
     dial_opts: DialOptions,
 }
 
+impl VirtualUdpStream {
+    fn build_datagram_for_ip(&self, data: &[u8], remote: SocketAddr) -> io::Result<Vec<u8>> {
+        let hdr_len = match remote {
+            SocketAddr::V4(_) => {
+                if self.local_v4.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "no local IPv4 address",
+                    ));
+                }
+                28usize
+            }
+            SocketAddr::V6(_) => {
+                if self.local_v6.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "no local IPv6 address",
+                    ));
+                }
+                48usize
+            }
+        };
+        let wire_len = hdr_len.saturating_add(data.len());
+        if self.mtu > 0 && wire_len > self.mtu {
+            #[cfg(unix)]
+            return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
+            #[cfg(not(unix))]
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "UDP packet ({wire_len} bytes) exceeds tunnel MTU ({})",
+                    self.mtu
+                ),
+            ));
+        }
+
+        match remote {
+            SocketAddr::V4(dst) => {
+                let src = self.local_v4.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no local IPv4 address")
+                })?;
+                let id = self.ip_id.fetch_add(1, Ordering::Relaxed);
+                build_ipv4_udp_packet(src, self.local_port, *dst.ip(), dst.port(), data, id)
+            }
+            SocketAddr::V6(dst) => {
+                let src = self.local_v6.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "no local IPv6 address")
+                })?;
+                build_ipv6_udp_packet(src, self.local_port, *dst.ip(), dst.port(), data)
+            }
+        }
+    }
+}
+
 impl Drop for VirtualUdpStream {
     fn drop(&mut self) {
-        // Close `rx` BEFORE enqueuing `UnbindUdp` so `tx.is_closed()` is guaranteed `true`
-        // when the stack loop handles `UnbindUdp` on another thread.
+        // Close `rx` BEFORE unbinding so `tx.is_closed()` is guaranteed `true` under the table lock.
         self.rx.get_mut().close();
-        let _ = self.cmd_tx.try_send(StackCommand::UnbindUdp {
-            port: self.local_port,
-        });
+        self.udp_bypass.unbind(self.local_port);
     }
 }
 
@@ -502,68 +699,78 @@ impl PacketStream for VirtualUdpStream {
         (self.local_v4.is_some(), self.local_v6.is_some())
     }
 
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> Option<io::Result<usize>> {
+        let TargetAddr::Ip(remote) = target else {
+            return None;
+        };
+        match self.tx_to_tunnel.try_reserve() {
+            Ok(permit) => match self.build_datagram_for_ip(data, *remote) {
+                Ok(pkt) => {
+                    permit.send(pkt);
+                    Some(Ok(data.len()))
+                }
+                Err(e) => Some(Err(e)),
+            },
+            Err(mpsc::error::TrySendError::Full(())) => None,
+            Err(mpsc::error::TrySendError::Closed(())) => Some(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tunnel TX closed",
+            ))),
+        }
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            let addrs = resolve_target_with_opts(target, &self.dial_opts)
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            let remote = addrs
-                .into_iter()
-                .find(|a| match a {
-                    SocketAddr::V4(_) => self.local_v4.is_some(),
-                    SocketAddr::V6(_) => self.local_v6.is_some(),
-                })
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        format!("no compatible IP family for UDP target {target}"),
-                    )
-                })?;
-
-            let hdr_len = match remote {
-                SocketAddr::V4(_) => 28usize,
-                SocketAddr::V6(_) => 48usize,
-            };
-            let wire_len = hdr_len.saturating_add(data.len());
-            if self.mtu > 0 && wire_len > self.mtu {
-                #[cfg(unix)]
-                return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
-                #[cfg(not(unix))]
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "UDP packet ({wire_len} bytes) exceeds tunnel MTU ({})",
-                        self.mtu
-                    ),
-                ));
-            }
-
-            let pkt = match remote {
-                SocketAddr::V4(dst) => {
-                    let src = self.local_v4.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no local IPv4 address")
-                    })?;
-                    let id = self.ip_id.fetch_add(1, Ordering::Relaxed);
-                    build_ipv4_udp_packet(src, self.local_port, *dst.ip(), dst.port(), data, id)?
-                }
-                SocketAddr::V6(dst) => {
-                    let src = self.local_v6.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no local IPv6 address")
-                    })?;
-                    build_ipv6_udp_packet(src, self.local_port, *dst.ip(), dst.port(), data)?
+            let remote = match target {
+                TargetAddr::Ip(sa) => *sa,
+                TargetAddr::Domain(_, _) => {
+                    let addrs = resolve_target_with_opts(target, &self.dial_opts)
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    addrs
+                        .into_iter()
+                        .find(|a| match a {
+                            SocketAddr::V4(_) => self.local_v4.is_some(),
+                            SocketAddr::V6(_) => self.local_v6.is_some(),
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::AddrNotAvailable,
+                                format!("no compatible IP family for UDP target {target}"),
+                            )
+                        })?
                 }
             };
 
+            let pkt = self.build_datagram_for_ip(data, remote)?;
             self.tx_to_tunnel
                 .send(pkt)
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel TX closed"))?;
             Ok(data.len())
         })
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        let Ok(mut rx) = self.rx.try_lock() else {
+            return Ok(None);
+        };
+        match rx.try_recv() {
+            Ok((payload, src)) => {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                Ok(Some((n, TargetAddr::Ip(src))))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "virtual UDP socket closed",
+            )),
+        }
     }
 
     fn recv_from<'a>(
@@ -625,8 +832,10 @@ async fn run_ip_stack_loop(
     wake_tx: mpsc::Sender<()>,
     mut wake_rx: mpsc::Receiver<()>,
     active_tcp_flows: Arc<AtomicUsize>,
+    udp_bypass: Arc<UdpBypassTable>,
     fin_wait2_timeout: Duration,
 ) {
+    let _udp_close_guard = UdpBypassCloseGuard(Arc::clone(&udp_bypass));
     let mut device = VirtualIpDevice::new(cfg.mtu);
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     let mut seed = [0u8; 8];
@@ -654,9 +863,7 @@ async fn run_ip_stack_loop(
     let mut tcp_flows: Vec<TcpClientFlow> = Vec::new();
     let mut used_tcp_ports: HashSet<u16> = HashSet::new();
     let mut time_wait_ports: VecDeque<(u16, Instant)> = VecDeque::new();
-    let mut udp_ports: HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
     let mut next_tcp_port: u16 = EPHEMERAL_PORT_MIN;
-    let mut next_udp_port: u16 = EPHEMERAL_PORT_MIN;
 
     loop {
         reclaim_time_wait_ports(&mut time_wait_ports, &mut used_tcp_ports);
@@ -1014,9 +1221,7 @@ async fn run_ip_stack_loop(
                                     &mut sockets,
                                     &mut tcp_flows,
                                     &mut used_tcp_ports,
-                                    &mut udp_ports,
                                     &mut next_tcp_port,
-                                    &mut next_udp_port,
                                 );
                             }
                             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1026,7 +1231,7 @@ async fn run_ip_stack_loop(
                     for _ in 0..64 {
                         match rx_from_tunnel.try_recv() {
                             Ok(pkt) => {
-                                dispatch_inbound_ip_packet(pkt, &cfg, &mut device, &mut udp_ports);
+                                dispatch_inbound_ip_packet(pkt, &mut device, &udp_bypass);
                             }
                             Err(mpsc::error::TryRecvError::Empty) => break,
                             Err(mpsc::error::TryRecvError::Disconnected) => return,
@@ -1058,9 +1263,7 @@ async fn run_ip_stack_loop(
                     &mut sockets,
                     &mut tcp_flows,
                     &mut used_tcp_ports,
-                    &mut udp_ports,
                     &mut next_tcp_port,
-                    &mut next_udp_port,
                 );
                 for _ in 0..64 {
                     match cmd_rx.try_recv() {
@@ -1071,9 +1274,7 @@ async fn run_ip_stack_loop(
                             &mut sockets,
                             &mut tcp_flows,
                             &mut used_tcp_ports,
-                            &mut udp_ports,
                             &mut next_tcp_port,
-                            &mut next_udp_port,
                         ),
                         Err(_) => break,
                     }
@@ -1083,10 +1284,10 @@ async fn run_ip_stack_loop(
                 let Some(pkt) = maybe_pkt else {
                     break;
                 };
-                dispatch_inbound_ip_packet(pkt, &cfg, &mut device, &mut udp_ports);
+                dispatch_inbound_ip_packet(pkt, &mut device, &udp_bypass);
                 for _ in 0..64 {
                     match rx_from_tunnel.try_recv() {
-                        Ok(p) => dispatch_inbound_ip_packet(p, &cfg, &mut device, &mut udp_ports),
+                        Ok(p) => dispatch_inbound_ip_packet(p, &mut device, &udp_bypass),
                         Err(_) => break,
                     }
                 }
@@ -1103,9 +1304,7 @@ fn handle_stack_command(
     sockets: &mut SocketSet<'static>,
     tcp_flows: &mut Vec<TcpClientFlow>,
     used_tcp_ports: &mut HashSet<u16>,
-    udp_ports: &mut HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     next_tcp_port: &mut u16,
-    next_udp_port: &mut u16,
 ) {
     match cmd {
         StackCommand::ConnectTcp { remote, reply } => {
@@ -1170,31 +1369,6 @@ fn handle_stack_command(
                 time_wait_since: None,
             });
         }
-        StackCommand::BindUdp { tx, reply } => {
-            if reply.is_closed() || tx.is_closed() {
-                return;
-            }
-            // Reclaim ports whose VirtualUdpStream was dropped while `cmd_tx` was full.
-            udp_ports.retain(|_, existing| !existing.is_closed());
-            if udp_ports.len() >= MAX_STACK_UDP_PORTS {
-                let _ = reply.send(Err(anyhow::anyhow!(
-                    "virtual IP stack UDP port limit ({MAX_STACK_UDP_PORTS}) reached"
-                )));
-                return;
-            }
-            let Some(port) = alloc_ephemeral_port(next_udp_port, |p| udp_ports.contains_key(&p))
-            else {
-                let _ = reply.send(Err(anyhow::anyhow!("no free ephemeral UDP ports")));
-                return;
-            };
-            udp_ports.insert(port, tx);
-            let _ = reply.send(Ok(port));
-        }
-        StackCommand::UnbindUdp { port } => {
-            if udp_ports.get(&port).is_some_and(|tx| tx.is_closed()) {
-                udp_ports.remove(&port);
-            }
-        }
     }
 }
 
@@ -1213,31 +1387,30 @@ fn alloc_ephemeral_port(cursor: &mut u16, is_used: impl Fn(u16) -> bool) -> Opti
     None
 }
 
-fn dispatch_inbound_ip_packet(
-    pkt: Vec<u8>,
-    cfg: &VirtualIpConfig,
-    device: &mut VirtualIpDevice,
-    udp_ports: &mut HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>>,
-) {
+fn parse_inbound_udp<'a>(
+    pkt: &'a [u8],
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+) -> InboundUdpParse<'a> {
     if pkt.is_empty() {
-        return;
+        return InboundUdpParse::NotLocalUdp;
     }
     match pkt[0] >> 4 {
         4 => {
             if pkt.len() < 20 {
-                return;
+                return InboundUdpParse::NotLocalUdp;
             }
             let ihl = ((pkt[0] & 0x0f) as usize) * 4;
             let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
             if ihl < 20 || total_len < ihl || total_len > pkt.len() {
-                return;
+                return InboundUdpParse::NotLocalUdp;
             }
             let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
             if pkt[9] == 17 && (frag & 0x3fff) == 0 && total_len >= ihl + 8 {
                 let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-                if cfg.ipv4_addr() == Some(dst_ip) {
+                if local_v4 == Some(dst_ip) {
                     if internet_checksum_fold(internet_checksum_sum(&pkt[..ihl])) != 0 {
-                        return;
+                        return InboundUdpParse::InvalidChecksum;
                     }
                     let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
                     let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
@@ -1252,42 +1425,33 @@ fn dispatch_inbound_ip_packet(
                                 + (udp_len as u32)
                                 + internet_checksum_sum(&pkt[ihl..ihl + udp_len]);
                             if internet_checksum_fold(sum) != 0 {
-                                return;
+                                return InboundUdpParse::InvalidChecksum;
                             }
                         }
-                        let mut remove_port = false;
-                        if let Some(tx) = udp_ports.get(&dst_port) {
-                            let payload = pkt[ihl + 8..ihl + udp_len].to_vec();
-                            let src_sa = SocketAddr::new(IpAddr::V4(src_ip), src_port);
-                            if let Err(mpsc::error::TrySendError::Closed(_)) =
-                                tx.try_send((payload, src_sa))
-                            {
-                                remove_port = true;
-                            }
-                            if remove_port {
-                                udp_ports.remove(&dst_port);
-                            }
-                            return;
-                        }
+                        return InboundUdpParse::Valid {
+                            dst_port,
+                            src_sa: SocketAddr::new(IpAddr::V4(src_ip), src_port),
+                            payload: &pkt[ihl + 8..ihl + udp_len],
+                        };
                     }
                 }
             }
-            device.rx_queue.push_back(pkt[..total_len].to_vec());
+            InboundUdpParse::NotLocalUdp
         }
         6 => {
             if pkt.len() < 40 {
-                return;
+                return InboundUdpParse::NotLocalUdp;
             }
             let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
             let total_len = 40 + payload_len;
             if total_len > pkt.len() {
-                return;
+                return InboundUdpParse::NotLocalUdp;
             }
             if pkt[6] == 17 && payload_len >= 8 {
                 let mut dst_bytes = [0u8; 16];
                 dst_bytes.copy_from_slice(&pkt[24..40]);
                 let dst_ip = Ipv6Addr::from(dst_bytes);
-                if cfg.ipv6_addr() == Some(dst_ip) {
+                if local_v6 == Some(dst_ip) {
                     let mut src_bytes = [0u8; 16];
                     src_bytes.copy_from_slice(&pkt[8..24]);
                     let src_ip = Ipv6Addr::from(src_bytes);
@@ -1298,7 +1462,7 @@ fn dispatch_inbound_ip_packet(
                         // RFC 8200 §8.1: IPv6 UDP checksum is mandatory (0x0000 MUST be discarded).
                         let udp_csum = u16::from_be_bytes([pkt[46], pkt[47]]);
                         if udp_csum == 0 {
-                            return;
+                            return InboundUdpParse::InvalidChecksum;
                         }
                         let sum = internet_checksum_sum(&pkt[8..24])
                             + internet_checksum_sum(&pkt[24..40])
@@ -1306,26 +1470,58 @@ fn dispatch_inbound_ip_packet(
                             + 17u32
                             + internet_checksum_sum(&pkt[40..40 + udp_len]);
                         if internet_checksum_fold(sum) != 0 {
-                            return;
+                            return InboundUdpParse::InvalidChecksum;
                         }
-                        let mut remove_port = false;
-                        if let Some(tx) = udp_ports.get(&dst_port) {
-                            let payload = pkt[48..40 + udp_len].to_vec();
-                            let src_sa = SocketAddr::new(IpAddr::V6(src_ip), src_port);
-                            if let Err(mpsc::error::TrySendError::Closed(_)) =
-                                tx.try_send((payload, src_sa))
-                            {
-                                remove_port = true;
-                            }
-                            if remove_port {
-                                udp_ports.remove(&dst_port);
-                            }
-                            return;
-                        }
+                        return InboundUdpParse::Valid {
+                            dst_port,
+                            src_sa: SocketAddr::new(IpAddr::V6(src_ip), src_port),
+                            payload: &pkt[48..40 + udp_len],
+                        };
                     }
                 }
             }
-            device.rx_queue.push_back(pkt[..total_len].to_vec());
+            InboundUdpParse::NotLocalUdp
+        }
+        _ => InboundUdpParse::NotLocalUdp,
+    }
+}
+
+fn dispatch_inbound_ip_packet(
+    mut pkt: Vec<u8>,
+    device: &mut VirtualIpDevice,
+    udp_bypass: &UdpBypassTable,
+) {
+    if pkt.is_empty() {
+        return;
+    }
+    match udp_bypass.try_dispatch(&pkt) {
+        UdpDispatchOutcome::Delivered | UdpDispatchOutcome::DroppedMalformed => return,
+        UdpDispatchOutcome::NotMatched => {}
+    }
+    match pkt[0] >> 4 {
+        4 => {
+            if pkt.len() < 20 {
+                return;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            let total_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            if ihl < 20 || total_len < ihl || total_len > pkt.len() {
+                return;
+            }
+            pkt.truncate(total_len);
+            device.rx_queue.push_back(pkt);
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return;
+            }
+            let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            let total_len = 40 + payload_len;
+            if total_len > pkt.len() {
+                return;
+            }
+            pkt.truncate(total_len);
+            device.rx_queue.push_back(pkt);
         }
         _ => {}
     }
@@ -1512,7 +1708,6 @@ impl AsyncRead for VirtualTcpStream {
                 this.read_buf.clear();
                 this.read_pos = 0;
             }
-            let _ = this.wake_tx.try_send(());
             return Poll::Ready(Ok(()));
         }
         match this.rx.poll_recv(cx) {
@@ -1561,7 +1756,7 @@ impl AsyncWrite for VirtualTcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let _ = self.wake_tx.try_send(());
+        // `poll_write` and `poll_shutdown` already signal `wake_tx` after enqueueing frames.
         Poll::Ready(Ok(()))
     }
 
@@ -1597,15 +1792,25 @@ pub fn internet_checksum_fold(mut sum: u32) -> u16 {
 }
 
 pub fn internet_checksum_sum(data: &[u8]) -> u32 {
-    let mut sum: u32 = 0;
-    let (chunks, remainder) = data.as_chunks::<2>();
-    for &c in chunks {
-        sum += u32::from(u16::from_be_bytes(c));
+    // Endian-safe 32-bit word accumulation: halves loop iterations & shifts vs 16-bit reads
+    // while keeping identical ones-complement sum on big-endian (mips) and little-endian targets.
+    let mut sum: u64 = 0;
+    let (words, tail) = data.as_chunks::<4>();
+    for &w in words {
+        sum += u64::from(u32::from_be_bytes(w));
     }
-    if let Some(&rem) = remainder.first() {
-        sum += u32::from(u16::from_be_bytes([rem, 0]));
+    let mut rem = tail;
+    if rem.len() >= 2 {
+        sum += u64::from(u16::from_be_bytes([rem[0], rem[1]]));
+        rem = &rem[2..];
     }
-    sum
+    if let Some(&b) = rem.first() {
+        sum += u64::from(u16::from_be_bytes([b, 0]));
+    }
+    // Fold 64-bit accumulator into 32-bit ones-complement sum so callers can keep adding u32 terms.
+    sum = (sum & 0xffff_ffff) + (sum >> 32);
+    sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u32
 }
 
 pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
@@ -1619,8 +1824,8 @@ pub fn ipv4_header_checksum(hdr: &[u8]) -> u16 {
     internet_checksum_fold(sum)
 }
 
-/// Decrements IPv4 TTL (and recomputes IPv4 header checksum) or IPv6 Hop Limit in place,
-/// matching RFC 9484 CONNECT-IP / `connect-ip-go` forwarding semantics.
+/// Decrements IPv4 TTL (and updates IPv4 header checksum incrementally per RFC 1624) or IPv6
+/// Hop Limit in place, matching RFC 9484 CONNECT-IP / `connect-ip-go` forwarding semantics.
 pub fn decrement_ip_ttl_in_place(pkt: &mut [u8]) -> Result<()> {
     if pkt.is_empty() {
         bail!("empty IP packet");
@@ -1638,8 +1843,15 @@ pub fn decrement_ip_ttl_in_place(pkt: &mut [u8]) -> Result<()> {
                 bail!("IPv4 TTL <= 1");
             }
             pkt[8] -= 1;
-            let csum = ipv4_header_checksum(&pkt[..ihl]);
-            pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+            // RFC 1624 eq. 3: HC' = ~(~HC + ~m + m'). Decrementing TTL (high byte of 16-bit word
+            // `[ttl, proto]`) reduces `m` by `0x0100`, so `~m + m' == 0xFEFF` (mod 0xFFFF).
+            // Max `sum` is `0xFFFF + 0xFEFF = 0x1FEFE`, so a single end-around carry suffices and
+            // handles both `0xFEFF -> 0x0000` and RFC 1141 `0xFFFF -> 0x0100` identically.
+            let old_csum = u16::from_be_bytes([pkt[10], pkt[11]]);
+            let sum = u32::from(!old_csum) + 0xFEFF;
+            let folded = (sum & 0xffff) + (sum >> 16);
+            let new_csum = !(folded as u16);
+            pkt[10..12].copy_from_slice(&new_csum.to_be_bytes());
             Ok(())
         }
         6 => {
@@ -2027,6 +2239,71 @@ mod tests {
         );
         pkt[8] = 1;
         assert!(decrement_ip_ttl_in_place(&mut pkt).is_err());
+
+        // RFC 1624 boundary cases: old checksum 0xFEFF -> 0x0000, 0x0000 -> 0x0100, 0xFFFF -> 0x0100
+        for &target_old in &[0xFEFFu16, 0x0000u16, 0xFF00u16, 0xFEFEu16] {
+            let mut p = build_ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                1234,
+                Ipv4Addr::new(8, 8, 8, 8),
+                53,
+                b"edge",
+                0,
+            )
+            .unwrap();
+            let base = ipv4_header_checksum(&p[..20]);
+            // Choose IPv4 ID so header checksum equals `target_old` (mod 0xFFFF).
+            let delta = u32::from(base) + u32::from(!target_old);
+            let id = ((delta & 0xffff) + (delta >> 16)) as u16;
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            let actual_old = ipv4_header_checksum(&p[..20]);
+            p[10..12].copy_from_slice(&actual_old.to_be_bytes());
+            decrement_ip_ttl_in_place(&mut p).unwrap();
+            assert_eq!(
+                u16::from_be_bytes([p[10], p[11]]),
+                ipv4_header_checksum(&p[..20]),
+                "RFC 1624 mismatch for target_old=0x{target_old:04x} (actual_old=0x{actual_old:04x})"
+            );
+        }
+        // RFC 1141 negative-zero (0xFFFF) behaves identically to 0x0000.
+        let mut p_neg0 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 0, 0, 2),
+            1234,
+            Ipv4Addr::new(8, 8, 8, 8),
+            53,
+            b"neg0",
+            0,
+        )
+        .unwrap();
+        let base = ipv4_header_checksum(&p_neg0[..20]);
+        p_neg0[4..6].copy_from_slice(&base.to_be_bytes());
+        assert_eq!(ipv4_header_checksum(&p_neg0[..20]), 0x0000);
+        p_neg0[10..12].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        decrement_ip_ttl_in_place(&mut p_neg0).unwrap();
+        assert_eq!(
+            u16::from_be_bytes([p_neg0[10], p_neg0[11]]),
+            ipv4_header_checksum(&p_neg0[..20])
+        );
+    }
+
+    #[test]
+    fn internet_checksum_word_loop_matches_16bit_reference() {
+        for len in 0..=67usize {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let mut ref_sum = 0u32;
+            let (chunks, rem) = data.as_chunks::<2>();
+            for &c in chunks {
+                ref_sum += u32::from(u16::from_be_bytes(c));
+            }
+            if let Some(&b) = rem.first() {
+                ref_sum += u32::from(u16::from_be_bytes([b, 0]));
+            }
+            assert_eq!(
+                internet_checksum_fold(internet_checksum_sum(&data)),
+                internet_checksum_fold(ref_sum),
+                "checksum mismatch at len={len}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2782,5 +3059,232 @@ mod tests {
             .expect("zero-len poll_read must not block")
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn l3_dispatcher_udp_bypass_delivers_directly_and_supports_sync_try_io() {
+        let local_v4 = Ipv4Addr::new(172, 16, 0, 2);
+        let remote_v4 = Ipv4Addr::new(185, 107, 56, 10);
+        let cfg = VirtualIpConfig {
+            local_v4: Some((local_v4, 32)),
+            local_v6: None,
+            mtu: 1280,
+        };
+        let (tx_to_tunnel, mut rx_from_stack) = mpsc::channel::<Vec<u8>>(4);
+        let (tx_to_stack, mut rx_to_stack_unused) = mpsc::channel::<Vec<u8>>(4);
+        let (_dummy_tx, dummy_rx) = mpsc::channel::<Vec<u8>>(4);
+        let l3_hub = L3Hub::new(cfg.clone(), tx_to_tunnel.clone());
+        let stack = VirtualIpStack::spawn(cfg, tx_to_tunnel, dummy_rx).unwrap();
+        let disp = L3Dispatcher::new(tx_to_stack, l3_hub).with_udp_bypass(stack.udp_bypass_table());
+
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let dst_sa = SocketAddr::new(IpAddr::V4(remote_v4), 51820);
+        let target = TargetAddr::Ip(dst_sa);
+
+        // 1. Synchronous fast-path try_send_to builds IPv4+UDP without async BoxFuture.
+        let sent = udp.try_send_to(b"wg-init", &target).unwrap().unwrap();
+        assert_eq!(sent, 7);
+        let out_pkt = rx_from_stack.try_recv().unwrap();
+        assert_eq!(out_pkt[0] >> 4, 4);
+        assert_eq!(out_pkt[9], 17);
+        let local_port = u16::from_be_bytes([out_pkt[20], out_pkt[21]]);
+
+        // 2. When outbound channel is full, try_send_to returns None so caller falls back to .await.
+        for _ in 0..4 {
+            assert!(udp.try_send_to(b"fill", &target).unwrap().is_ok());
+        }
+        assert!(udp.try_send_to(b"overflow", &target).is_none());
+        while rx_from_stack.try_recv().is_ok() {}
+
+        // 3. Inbound UDP matching bound port is delivered directly via UdpBypassTable
+        //    without ever hitting `stack_tx` (`smoltcp`).
+        let reply1 =
+            build_ipv4_udp_packet(remote_v4, 51820, local_v4, local_port, b"pkt-1", 10).unwrap();
+        let reply2 =
+            build_ipv4_udp_packet(remote_v4, 51820, local_v4, local_port, b"pkt-2", 11).unwrap();
+        disp.dispatch(reply1);
+        disp.dispatch(reply2);
+        assert!(
+            rx_to_stack_unused.try_recv().is_err(),
+            "bound UDP datagrams must bypass stack_tx completely"
+        );
+
+        let mut buf = [0u8; 64];
+        let (n1, src1) = udp.try_recv_from(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n1], b"pkt-1");
+        assert_eq!(src1, TargetAddr::Ip(dst_sa));
+        let (n2, src2) = udp.try_recv_from(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n2], b"pkt-2");
+        assert_eq!(src2, TargetAddr::Ip(dst_sa));
+        assert!(udp.try_recv_from(&mut buf).unwrap().is_none());
+
+        // 4. Corrupted UDP checksum is dropped before reaching VirtualUdpStream or smoltcp.
+        let mut bad_reply =
+            build_ipv4_udp_packet(remote_v4, 51820, local_v4, local_port, b"corrupt", 12).unwrap();
+        bad_reply[28] ^= 0xff;
+        disp.dispatch(bad_reply);
+        assert!(udp.try_recv_from(&mut buf).unwrap().is_none());
+        assert!(rx_to_stack_unused.try_recv().is_err());
+
+        // 5. After drop, port is unbound cleanly and inbound packets fall through to stack_tx.
+        drop(udp);
+        let after_drop =
+            build_ipv4_udp_packet(remote_v4, 51820, local_v4, local_port, b"late", 13).unwrap();
+        disp.dispatch(after_drop);
+        assert!(rx_to_stack_unused.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_bypass_closes_streams_on_stack_drop_and_tunnel_eof() {
+        let cfg = VirtualIpConfig {
+            local_v4: Some((Ipv4Addr::new(172, 16, 0, 2), 32)),
+            local_v6: None,
+            mtu: 1280,
+        };
+
+        // Case A: Dropping VirtualIpStack immediately wakes blocked recv_from with UnexpectedEof.
+        let (tx_to_tunnel, _rx_from_stack) = mpsc::channel::<Vec<u8>>(4);
+        let (_tx_from_tunnel, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(4);
+        let stack = VirtualIpStack::spawn(cfg.clone(), tx_to_tunnel, rx_from_tunnel).unwrap();
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let recv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            udp.recv_from(&mut buf).await
+        });
+        tokio::task::yield_now().await;
+        drop(stack);
+        let err = tokio::time::timeout(Duration::from_secs(1), recv_task)
+            .await
+            .expect("recv_from must not hang after stack drop")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Case B: Closing rx_from_tunnel terminates the loop, wakes recv_from/try_recv_from with
+        // UnexpectedEof, and rejects subsequent dial_udp calls.
+        let (tx_to_tunnel2, _rx_from_stack2) = mpsc::channel::<Vec<u8>>(4);
+        let (tx_from_tunnel2, rx_from_tunnel2) = mpsc::channel::<Vec<u8>>(4);
+        let stack2 = VirtualIpStack::spawn(cfg, tx_to_tunnel2, rx_from_tunnel2).unwrap();
+        let udp2 = stack2.dial_udp(DialOptions::default()).await.unwrap();
+        drop(tx_from_tunnel2);
+        let mut buf = [0u8; 64];
+        let err2 = tokio::time::timeout(Duration::from_secs(1), udp2.recv_from(&mut buf))
+            .await
+            .expect("recv_from must wake on rx_from_tunnel close")
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::UnexpectedEof);
+        let try_err = udp2.try_recv_from(&mut buf).unwrap_err();
+        assert_eq!(try_err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(stack2.dial_udp(DialOptions::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_bypass_coexists_with_l3_hub_ipv6_checksum_and_try_send_edge_cases() {
+        let local_v4 = Ipv4Addr::new(172, 16, 0, 2);
+        let local_v6 = Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 2);
+        let remote_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let cfg = VirtualIpConfig {
+            local_v4: Some((local_v4, 32)),
+            local_v6: Some((local_v6, 128)),
+            mtu: 1280,
+        };
+        let (tx_to_tunnel, mut rx_from_stack) = mpsc::channel::<Vec<u8>>(8);
+        let (tx_to_stack, mut rx_to_stack) = mpsc::channel::<Vec<u8>>(8);
+        let (_tx_in, rx_in) = mpsc::channel::<Vec<u8>>(8);
+        let l3_hub = L3Hub::new(cfg.clone(), tx_to_tunnel.clone());
+        let mut l3_ch = l3_hub.attach().unwrap();
+        let stack = VirtualIpStack::spawn(cfg, tx_to_tunnel, rx_in).unwrap();
+        let disp = L3Dispatcher::new(tx_to_stack, l3_hub).with_udp_bypass(stack.udp_bypass_table());
+
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let dst_v6 = SocketAddr::new(IpAddr::V6(remote_v6), 443);
+
+        // Domain targets return None from try_send_to so caller uses async DNS resolution.
+        assert!(
+            udp.try_send_to(b"dns", &TargetAddr::Domain("example.com".into(), 443))
+                .is_none()
+        );
+        // Oversized MTU datagram returns an error directly.
+        let big = vec![0u8; 1300];
+        assert!(
+            udp.try_send_to(&big, &TargetAddr::Ip(dst_v6))
+                .unwrap()
+                .is_err()
+        );
+
+        // IPv6 try_send_to succeeds and reveals bound ephemeral local port.
+        assert_eq!(
+            udp.try_send_to(b"hi6", &TargetAddr::Ip(dst_v6))
+                .unwrap()
+                .unwrap(),
+            3
+        );
+        let out6 = rx_from_stack.try_recv().unwrap();
+        assert_eq!(out6[0] >> 4, 6);
+        let local_port = u16::from_be_bytes([out6[40], out6[41]]);
+
+        // Valid IPv6 UDP reply goes directly to VirtualUdpStream via UdpBypassTable.
+        let reply_v6 =
+            build_ipv6_udp_packet(remote_v6, 443, local_v6, local_port, b"pong6").unwrap();
+        disp.dispatch(reply_v6);
+        let mut buf = [0u8; 64];
+        let (n, src) = udp.try_recv_from(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n], b"pong6");
+        assert_eq!(src, TargetAddr::Ip(dst_v6));
+        assert!(rx_to_stack.try_recv().is_err());
+
+        // RFC 8200 §8.1: IPv6 UDP checksum == 0x0000 MUST be discarded before both UDP and smoltcp.
+        let mut zero_csum =
+            build_ipv6_udp_packet(remote_v6, 443, local_v6, local_port, b"bad6").unwrap();
+        zero_csum[46] = 0;
+        zero_csum[47] = 0;
+        disp.dispatch(zero_csum);
+        assert!(udp.try_recv_from(&mut buf).unwrap().is_none());
+        assert!(rx_to_stack.try_recv().is_err());
+
+        // L3Hub NAT slot packet (40_000..=45_999) still routes to L3Channel without colliding.
+        let nat_pkt = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            local_v4,
+            l3_ch.info.nat_port_min,
+            b"nat",
+            9,
+        )
+        .unwrap();
+        disp.dispatch(nat_pkt);
+        assert!(l3_ch.rx.try_recv().is_ok());
+        assert!(udp.try_recv_from(&mut buf).unwrap().is_none());
+
+        // Family mismatch (IPv4-only stack) returns AddrNotAvailable; closed TX returns BrokenPipe.
+        let v4_only_cfg = VirtualIpConfig {
+            local_v4: Some((local_v4, 32)),
+            local_v6: None,
+            mtu: 1280,
+        };
+        let (tx_closed, rx_closed) = mpsc::channel::<Vec<u8>>(2);
+        let (_tx_in2, rx_in2) = mpsc::channel::<Vec<u8>>(2);
+        let stack_v4 = VirtualIpStack::spawn(v4_only_cfg, tx_closed, rx_in2).unwrap();
+        let udp_v4 = stack_v4.dial_udp(DialOptions::default()).await.unwrap();
+        assert_eq!(
+            udp_v4
+                .try_send_to(b"v6", &TargetAddr::Ip(dst_v6))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        drop(rx_closed);
+        assert_eq!(
+            udp_v4
+                .try_send_to(
+                    b"v4",
+                    &TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53))
+                )
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

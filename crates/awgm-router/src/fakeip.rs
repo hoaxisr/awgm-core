@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -17,10 +18,10 @@ struct PoolInner {
     v6_base: u128,
     v6_size: u128,
     v6_cursor: u128,
-    domain_to_v4: LruCache<String, Ipv4Addr>,
-    v4_to_domain: LruCache<Ipv4Addr, String>,
-    domain_to_v6: LruCache<String, Ipv6Addr>,
-    v6_to_domain: LruCache<Ipv6Addr, String>,
+    domain_to_v4: LruCache<Arc<str>, Ipv4Addr>,
+    v4_to_domain: LruCache<Ipv4Addr, Arc<str>>,
+    domain_to_v6: LruCache<Arc<str>, Ipv6Addr>,
+    v6_to_domain: LruCache<Ipv6Addr, Arc<str>>,
 }
 
 /// Thread-safe bidirectional FakeIP allocator (`198.18.0.0/15` + `fc00::/18`) with bounded LRU memory.
@@ -102,12 +103,12 @@ impl FakeIpPool {
     /// Allocates or returns the cached FakeIPv4 for `domain`, returning `None` for empty,
     /// overlong (`> 253` bytes), or control-character hostnames so LRU memory stays bounded.
     pub fn try_allocate_v4(&self, domain: &str) -> Option<Ipv4Addr> {
-        let key = normalize_domain(domain);
+        let key = normalize_domain_cow(domain);
         if key.is_empty() || key.len() > 253 || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return None;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&ip) = g.domain_to_v4.get(&key) {
+        if let Some(&ip) = g.domain_to_v4.get(key.as_ref()) {
             g.v4_to_domain.get(&ip);
             return Some(ip);
         }
@@ -132,12 +133,20 @@ impl FakeIpPool {
             }
             chosen
         };
-        if let Some((evicted_ip, old_domain)) = g.v4_to_domain.push(ip, key.clone())
-            && (evicted_ip != ip || old_domain != key)
+        // Reuse existing `Arc<str>` from IPv6 table when present so dual-stack domains share one
+        // single heap string across all four LRU maps.
+        let key_arc: Arc<str> = g
+            .domain_to_v6
+            .peek(key.as_ref())
+            .copied()
+            .and_then(|v6| g.v6_to_domain.peek(&v6).cloned())
+            .unwrap_or_else(|| Arc::from(key.as_ref()));
+        if let Some((evicted_ip, old_domain)) = g.v4_to_domain.push(ip, Arc::clone(&key_arc))
+            && (evicted_ip != ip || old_domain != key_arc)
         {
             g.domain_to_v4.pop(&old_domain);
         }
-        if let Some((evicted_domain, evicted_ip)) = g.domain_to_v4.push(key, ip)
+        if let Some((evicted_domain, evicted_ip)) = g.domain_to_v4.push(key_arc, ip)
             && evicted_ip != ip
         {
             let _ = evicted_domain;
@@ -155,12 +164,12 @@ impl FakeIpPool {
     /// Allocates or returns the cached FakeIPv6 for `domain`, returning `None` for empty,
     /// overlong (`> 253` bytes), or control-character hostnames so LRU memory stays bounded.
     pub fn try_allocate_v6(&self, domain: &str) -> Option<Ipv6Addr> {
-        let key = normalize_domain(domain);
+        let key = normalize_domain_cow(domain);
         if key.is_empty() || key.len() > 253 || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return None;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&ip) = g.domain_to_v6.get(&key) {
+        if let Some(&ip) = g.domain_to_v6.get(key.as_ref()) {
             g.v6_to_domain.get(&ip);
             return Some(ip);
         }
@@ -185,12 +194,18 @@ impl FakeIpPool {
             }
             chosen
         };
-        if let Some((evicted_ip, old_domain)) = g.v6_to_domain.push(ip, key.clone())
-            && (evicted_ip != ip || old_domain != key)
+        let key_arc: Arc<str> = g
+            .domain_to_v4
+            .peek(key.as_ref())
+            .copied()
+            .and_then(|v4| g.v4_to_domain.peek(&v4).cloned())
+            .unwrap_or_else(|| Arc::from(key.as_ref()));
+        if let Some((evicted_ip, old_domain)) = g.v6_to_domain.push(ip, Arc::clone(&key_arc))
+            && (evicted_ip != ip || old_domain != key_arc)
         {
             g.domain_to_v6.pop(&old_domain);
         }
-        if let Some((evicted_domain, evicted_ip)) = g.domain_to_v6.push(key, ip)
+        if let Some((evicted_domain, evicted_ip)) = g.domain_to_v6.push(key_arc, ip)
             && evicted_ip != ip
         {
             let _ = evicted_domain;
@@ -210,24 +225,36 @@ impl FakeIpPool {
         if !self.contains(ip) {
             return None;
         }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match ip {
-            IpAddr::V4(v4) => {
-                let d = g.v4_to_domain.get(&v4).cloned()?;
-                g.domain_to_v4.get(&d);
-                Some(d)
+        let domain_arc = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match ip {
+                IpAddr::V4(v4) => {
+                    let d = g.v4_to_domain.get(&v4).cloned()?;
+                    g.domain_to_v4.get(&d);
+                    d
+                }
+                IpAddr::V6(v6) => {
+                    let d = g.v6_to_domain.get(&v6).cloned()?;
+                    g.domain_to_v6.get(&d);
+                    d
+                }
             }
-            IpAddr::V6(v6) => {
-                let d = g.v6_to_domain.get(&v6).cloned()?;
-                g.domain_to_v6.get(&d);
-                Some(d)
-            }
-        }
+        };
+        Some(domain_arc.to_string())
+    }
+}
+
+fn normalize_domain_cow(d: &str) -> Cow<'_, str> {
+    let trimmed = d.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
     }
 }
 
 pub fn normalize_domain(d: &str) -> String {
-    d.trim().trim_end_matches('.').to_ascii_lowercase()
+    normalize_domain_cow(d).into_owned()
 }
 
 #[cfg(test)]

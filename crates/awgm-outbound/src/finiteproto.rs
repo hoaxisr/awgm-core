@@ -355,7 +355,7 @@ impl BufferedConn {
                 self.buf.clear();
                 self.pos = 0;
             }
-            let mut tmp = vec![0u8; 4096];
+            let mut tmp = [0u8; 2048];
             let n = self.stream.read(&mut tmp).await?;
             if n == 0 {
                 bail!("unexpected EOF reading HTTP line");
@@ -1381,9 +1381,27 @@ impl AsyncWrite for FiniteProtoStream {
                 "FiniteProto uplink already shut down",
             )));
         };
-        let fut = this
-            .pending_reserve
-            .get_or_insert_with(|| Box::pin(tx.clone().reserve_owned()));
+        if this.pending_reserve.is_none() {
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    this.pending_flush_reserve = None;
+                    this.pending_flush = None;
+                    let take = buf.len().min(FP_UP_CHUNK_BODY);
+                    permit.send(UpCmd::Data(Bytes::copy_from_slice(&buf[..take])));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "FiniteProto uplink worker exited",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    this.pending_reserve = Some(Box::pin(tx.clone().reserve_owned()));
+                }
+            }
+        }
+        let fut = this.pending_reserve.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(_)) => {
@@ -1503,9 +1521,10 @@ impl AsyncWrite for FiniteProtoStream {
                 )))
             };
         };
-        let fut = this
-            .pending_reserve
-            .get_or_insert_with(|| Box::pin(tx.clone().reserve_owned()));
+        if this.pending_reserve.is_none() {
+            this.pending_reserve = Some(Box::pin(tx.clone().reserve_owned()));
+        }
+        let fut = this.pending_reserve.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(_)) => {

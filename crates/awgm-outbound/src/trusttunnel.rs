@@ -374,6 +374,8 @@ impl TrustTunnelOutbound {
             h2::client::Builder::new()
                 .initial_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONN_WINDOW)
+                .max_frame_size(32_768)
+                .enable_push(false)
                 .handshake::<_, Bytes>(tls),
         )
         .await

@@ -1,3 +1,6 @@
+#[cfg(not(any(feature = "aws-lc", feature = "pure-rust-tls")))]
+compile_error!("awgm-crypto requires either the `pure-rust-tls` or `aws-lc` feature");
+
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -25,41 +28,133 @@ use tokio_rustls::TlsConnector;
 
 static CRYPTO_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
 static ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+static CPU_HAS_AES_HW: OnceLock<bool> = OnceLock::new();
+static SHARED_HTTP1_TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
-/// Returns `true` on target architectures without hardware AES-GCM acceleration
-/// (32/64-bit MIPS, 32-bit ARM, RISC-V in pure-Rust builds), where software
-/// ChaCha20-Poly1305 is 2–4× faster than software AES-GCM.
-/// Mirrors Chrome/BoringSSL (`!EVP_has_aes_hardware()`) and Go `crypto/tls` (`!hasGCMAsm`).
+/// Runtime detection of hardware AES + carryless-multiply (GHASH/PMULL) instructions.
+///
+/// Mirrors Chrome/BoringSSL (`EVP_has_aes_hardware()`), Go `crypto/tls` (`hasGCMAsm`), and
+/// `tunvless` (`cpu_has_aes()`):
+/// - `x86` / `x86_64`: checks CPUID `aes` + `pclmulqdq`.
+/// - `aarch64`: checks kernel `AT_HWCAP` for BOTH `aes` and `pmull` (safe on Cortex-A53 cores
+///   without ARMv8 Crypto Extensions; avoids SIGILL and prefers NEON ChaCha20 there).
+/// - `mips` / `mipsel` / 32-bit ARM / RISC-V: always `false`.
+///
+/// Optional override `AWGM_CIPHER=aes|chacha` allows A/B benchmarking on live routers.
+pub fn cpu_has_aes_hw() -> bool {
+    *CPU_HAS_AES_HW.get_or_init(|| {
+        if let Ok(val) = std::env::var("AWGM_CIPHER") {
+            let v = val.trim();
+            if v.eq_ignore_ascii_case("aes") {
+                return true;
+            }
+            if v.eq_ignore_ascii_case("chacha") {
+                return false;
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            std::is_x86_feature_detected!("aes") && std::is_x86_feature_detected!("pclmulqdq")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("aes")
+                && std::arch::is_aarch64_feature_detected!("pmull")
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
+    })
+}
+
+/// Returns `true` on CPUs without hardware AES-GCM acceleration (MIPS/MIPSEL, ARM32, RISC-V,
+/// and AArch64 SoCs lacking ARMv8 Crypto Extensions), where ChaCha20-Poly1305 is 2–6× faster
+/// than software AES-GCM.
 #[inline]
-pub const fn prefer_chacha20_cipher() -> bool {
-    #[cfg(feature = "aws-lc")]
-    {
-        false
+pub fn prefer_chacha20_cipher() -> bool {
+    !cpu_has_aes_hw()
+}
+
+fn cipher_suite_rank(cs: rustls::SupportedCipherSuite, prefer_chacha20: bool) -> u8 {
+    use rustls::{CipherSuite, SupportedCipherSuite};
+    let suite = cs.suite();
+    let fallback = if matches!(cs, SupportedCipherSuite::Tls13(_)) {
+        3
+    } else {
+        15
+    };
+    if prefer_chacha20 {
+        match suite {
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 0,
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => 1,
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => 2,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => 4,
+            CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 5,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 6,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 7,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 8,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 9,
+            _ => fallback,
+        }
+    } else {
+        match suite {
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => 0,
+            CipherSuite::TLS13_AES_256_GCM_SHA384 => 1,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 2,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 4,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 5,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 6,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 7,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => 8,
+            CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 9,
+            _ => fallback,
+        }
     }
-    #[cfg(not(feature = "aws-lc"))]
-    {
-        !cfg!(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64"
-        ))
+}
+
+pub(crate) fn order_provider_cipher_suites(
+    suites: &mut [rustls::SupportedCipherSuite],
+    prefer_chacha20: bool,
+) {
+    suites.sort_by_key(|cs| cipher_suite_rank(*cs, prefer_chacha20));
+}
+
+fn kx_group_rank(name: rustls::NamedGroup) -> u8 {
+    match name {
+        rustls::NamedGroup::X25519MLKEM768 => 0,
+        rustls::NamedGroup::X25519 => 1,
+        rustls::NamedGroup::secp256r1 => 2,
+        rustls::NamedGroup::secp384r1 => 3,
+        _ => 4,
     }
+}
+
+pub(crate) fn order_provider_kx_groups(
+    groups: &mut [&'static dyn rustls::crypto::SupportedKxGroup],
+) {
+    groups.sort_by_key(|g| kx_group_rank(g.name()));
 }
 
 /// Returns the active `rustls::crypto::CryptoProvider`:
 /// - When built with `--features aws-lc`: AWS-LC / BoringSSL hardware assembly backend
-///   (ARMv8-CE AES-GCM/PMULL/SHA256, NEON ChaCha20-Poly1305, X25519MLKEM768 PQ, native QUIC HP/AEAD).
+///   (ARMv8-CE AES-GCM/PMULL/SHA256, NEON ChaCha20-Poly1305, X25519MLKEM768 PQ, native QUIC HP/AEAD),
+///   ordered with AES-128-GCM before AES-256-GCM (or ChaCha20 first on non-AES-CE CPUs) and X25519 before P-384.
 /// - Otherwise: 100% pure-Rust RustCrypto provider with pure-Rust QUIC header & packet protection.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::clone(CRYPTO_PROVIDER.get_or_init(|| {
         #[cfg(feature = "aws-lc")]
         {
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            let mut prov = rustls::crypto::aws_lc_rs::default_provider();
+            order_provider_cipher_suites(&mut prov.cipher_suites, prefer_chacha20_cipher());
+            order_provider_kx_groups(&mut prov.kx_groups);
+            Arc::new(prov)
         }
         #[cfg(not(feature = "aws-lc"))]
         {
             let mut prov = rustls_rustcrypto::provider();
             prov.cipher_suites = crate::quic_crypto::quic_enabled_tls13_suites();
+            order_provider_kx_groups(&mut prov.kx_groups);
             Arc::new(prov)
         }
     }))
@@ -181,6 +276,25 @@ pub fn build_tls_client_config(alpn: &[String], insecure: bool) -> Result<Arc<Cl
     build_tls_client_config_with_ca(alpn, insecure, &[])
 }
 
+/// Returns a process-wide cached `rustls::ClientConfig` for verified HTTP/1.1 probes and
+/// fetches, avoiding per-call `WebPkiServerVerifier` / `RootCertStore` reconstruction.
+/// TLS session resumption is explicitly disabled so sharing across `direct` and VPN outbounds
+/// never leaks `NewSessionTicket` PSKs between egress identities or skews URLTest latencies.
+pub fn shared_http1_client_config() -> Result<Arc<ClientConfig>> {
+    if let Some(cfg) = SHARED_HTTP1_TLS.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("failed to configure TLS protocol versions")?
+        .with_root_certificates(root_cert_store())
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
+    let built = Arc::new(cfg);
+    Ok(Arc::clone(SHARED_HTTP1_TLS.get_or_init(|| built)))
+}
+
 /// Builds a `ServerCertVerifier` supporting `insecure`, ECDSA P-256 SPKI pinning (Cloudflare WARP),
 /// custom PEM root CA certificates, or the bundled Mozilla `webpki-roots` trust store.
 pub fn build_server_cert_verifier(
@@ -231,8 +345,12 @@ pub fn build_server_cert_verifier(
 }
 
 /// Builds a dynamic self-signed ECDSA P-256 client certificate resolver (for MASQUE mTLS over uTLS).
+/// Caches the 24-hour self-signed certificate for 12 hours to avoid ECDSA signing on every reconnect.
 pub fn build_p256_client_cert_resolver(key: &P256SigningKey) -> Arc<dyn ResolvesClientCert> {
-    Arc::new(DynamicP256ClientCertResolver { key: key.clone() })
+    Arc::new(DynamicP256ClientCertResolver {
+        key: key.clone(),
+        cached: std::sync::RwLock::new(None),
+    })
 }
 
 /// Loads static ECHConfigList wire bytes from inline PEM/base64 strings or an optional file path.
@@ -705,13 +823,46 @@ impl RustlsSigningKey for P256ClientSigningKey {
     }
 }
 
+const P256_CERT_CACHE_TTL: Duration = Duration::from_secs(12 * 3600);
+
 struct DynamicP256ClientCertResolver {
     key: P256SigningKey,
+    cached: std::sync::RwLock<Option<(Instant, u64, Arc<CertifiedKey>)>>,
 }
 
 impl std::fmt::Debug for DynamicP256ClientCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DynamicP256ClientCertResolver")
+    }
+}
+
+impl DynamicP256ClientCertResolver {
+    fn resolve_at(
+        &self,
+        now_inst: Instant,
+        now_unix: u64,
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        if !sigschemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
+            return None;
+        }
+        if let Ok(guard) = self.cached.read()
+            && let Some((issued_inst, issued_unix, ref ck)) = *guard
+            && now_inst.saturating_duration_since(issued_inst) < P256_CERT_CACHE_TTL
+            && now_unix < issued_unix.saturating_add(P256_CERT_CACHE_TTL.as_secs())
+            && now_unix >= issued_unix.saturating_sub(30)
+        {
+            return Some(Arc::clone(ck));
+        }
+        let cert = generate_self_signed_p256_cert(&self.key).ok()?;
+        let signer: Arc<dyn RustlsSigningKey> = Arc::new(P256ClientSigningKey {
+            key: self.key.clone(),
+        });
+        let ck = Arc::new(CertifiedKey::new(vec![cert], signer));
+        if let Ok(mut guard) = self.cached.write() {
+            *guard = Some((now_inst, now_unix, Arc::clone(&ck)));
+        }
+        Some(ck)
     }
 }
 
@@ -721,14 +872,12 @@ impl ResolvesClientCert for DynamicP256ClientCertResolver {
         _root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        if !sigschemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
-            return None;
-        }
-        let cert = generate_self_signed_p256_cert(&self.key).ok()?;
-        let signer: Arc<dyn RustlsSigningKey> = Arc::new(P256ClientSigningKey {
-            key: self.key.clone(),
-        });
-        Some(Arc::new(CertifiedKey::new(vec![cert], signer)))
+        let now_inst = Instant::now();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.resolve_at(now_inst, now_unix, sigschemes)
     }
 
     fn has_certs(&self) -> bool {
@@ -848,8 +997,7 @@ pub fn build_masque_tls_client_config(
     };
 
     let mut cfg = if let Some(key) = client_key {
-        wants_auth
-            .with_client_cert_resolver(Arc::new(DynamicP256ClientCertResolver { key: key.clone() }))
+        wants_auth.with_client_cert_resolver(build_p256_client_cert_resolver(key))
     } else {
         wants_auth.with_no_client_auth()
     };
@@ -914,6 +1062,16 @@ impl<S> FragmentedTlsStream<S> {
                 in_buf: Vec::with_capacity(512),
                 expected_total: None,
             },
+        }
+    }
+
+    /// Returns a reference to the inner stream once ClientHello fragmentation has finished
+    /// and all subsequent I/O passes straight through.
+    pub fn direct_inner(&self) -> Option<&S> {
+        if matches!(self.state, FragmentState::Passthrough) {
+            Some(&self.inner)
+        } else {
+            None
         }
     }
 
@@ -1458,5 +1616,160 @@ mod tests {
         {
             assert!(!crate::has_hw_asm_crypto());
         }
+
+        // Verify fast cipher suite & KX ordering (AES-128 before AES-256 when HW AES is present,
+        // ChaCha20 first otherwise; X25519 always before secp384r1).
+        let first_suite = prov.cipher_suites[0].suite();
+        if prefer_chacha20_cipher() {
+            assert_eq!(
+                first_suite,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            );
+        } else {
+            assert_eq!(first_suite, rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        }
+        let pos_x25519 = prov
+            .kx_groups
+            .iter()
+            .position(|g| g.name() == rustls::NamedGroup::X25519);
+        let pos_p384 = prov
+            .kx_groups
+            .iter()
+            .position(|g| g.name() == rustls::NamedGroup::secp384r1);
+        if let (Some(x), Some(p)) = (pos_x25519, pos_p384) {
+            assert!(x < p, "X25519 must be preferred ahead of secp384r1");
+        }
+    }
+
+    #[test]
+    fn shared_http1_config_and_p256_resolver_are_cached() {
+        let a = shared_http1_client_config().unwrap();
+        let b = shared_http1_client_config().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+
+        // Verify `shared_http1_client_config()` disables TLS session resumption so `direct` and
+        // VPN probes cannot share `NewSessionTicket` PSKs across egress identities.
+        {
+            use std::io::Write as _;
+
+            #[derive(Debug)]
+            struct StaticServerCert(Arc<CertifiedKey>);
+            impl rustls::server::ResolvesServerCert for StaticServerCert {
+                fn resolve(
+                    &self,
+                    _client_hello: rustls::server::ClientHello<'_>,
+                ) -> Option<Arc<CertifiedKey>> {
+                    Some(Arc::clone(&self.0))
+                }
+            }
+
+            let srv_sk = P256SigningKey::from_slice(&[0x55u8; 32]).unwrap();
+            let srv_cert = generate_self_signed_p256_cert(&srv_sk).unwrap();
+            let srv_signer: Arc<dyn RustlsSigningKey> =
+                Arc::new(P256ClientSigningKey { key: srv_sk });
+            let srv_ck = Arc::new(CertifiedKey::new(vec![srv_cert], srv_signer));
+            let srv_cfg = Arc::new(
+                rustls::ServerConfig::builder_with_provider(crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(StaticServerCert(srv_ck))),
+            );
+            let mut cli_cfg = (*a).clone();
+            cli_cfg
+                .dangerous()
+                .set_certificate_verifier(build_server_cert_verifier(true, &[], None).unwrap());
+            let shared_cli_cfg = Arc::new(cli_cfg);
+
+            let mut control_cfg = (*shared_cli_cfg).clone();
+            control_cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
+            let control_cli_cfg = Arc::new(control_cfg);
+
+            let run_hs = |cli_cfg: &Arc<ClientConfig>, srv_cfg: &Arc<rustls::ServerConfig>| {
+                let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                let mut cli = rustls::ClientConnection::new(Arc::clone(cli_cfg), sni).unwrap();
+                let mut srv = rustls::ServerConnection::new(Arc::clone(srv_cfg)).unwrap();
+                let mut c2s = Vec::new();
+                let mut s2c = Vec::new();
+                let mut sent_post_hs = false;
+                for _ in 0..16 {
+                    c2s.clear();
+                    let _ = cli.write_tls(&mut c2s).unwrap();
+                    if !c2s.is_empty() {
+                        let _ = srv.read_tls(&mut &c2s[..]).unwrap();
+                        let _ = srv.process_new_packets().unwrap();
+                    }
+                    if !srv.is_handshaking() && !sent_post_hs {
+                        sent_post_hs = true;
+                        let _ = srv.writer().write_all(b"x");
+                    }
+                    s2c.clear();
+                    let _ = srv.write_tls(&mut s2c).unwrap();
+                    if !s2c.is_empty() {
+                        let _ = cli.read_tls(&mut &s2c[..]).unwrap();
+                        let _ = cli.process_new_packets().unwrap();
+                    }
+                    if !cli.is_handshaking()
+                        && !srv.is_handshaking()
+                        && sent_post_hs
+                        && s2c.is_empty()
+                        && c2s.is_empty()
+                    {
+                        break;
+                    }
+                }
+                cli.handshake_kind()
+            };
+
+            // Positive control: server issues usable TLS 1.3 tickets when resumption is enabled.
+            assert_eq!(
+                run_hs(&control_cli_cfg, &srv_cfg),
+                Some(rustls::HandshakeKind::Full)
+            );
+            assert_eq!(
+                run_hs(&control_cli_cfg, &srv_cfg),
+                Some(rustls::HandshakeKind::Resumed)
+            );
+
+            // Actual shared config MUST stay Full on repeated handshakes.
+            assert_eq!(
+                run_hs(&shared_cli_cfg, &srv_cfg),
+                Some(rustls::HandshakeKind::Full)
+            );
+            assert_eq!(
+                run_hs(&shared_cli_cfg, &srv_cfg),
+                Some(rustls::HandshakeKind::Full),
+                "shared_http1_client_config must not resume TLS session tickets across handshakes"
+            );
+        }
+
+        let sk = P256SigningKey::from_slice(&[0x44u8; 32]).unwrap();
+        let resolver = build_p256_client_cert_resolver(&sk);
+        let schemes = [SignatureScheme::ECDSA_NISTP256_SHA256];
+        let c1 = resolver.resolve(&[], &schemes).unwrap();
+        let c2 = resolver.resolve(&[], &schemes).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c2));
+
+        // Verify NTP forward and backward wall-clock jumps invalidate cached cert immediately
+        // (critical on Keenetic routers without battery-backed RTCs).
+        let dyn_res = DynamicP256ClientCertResolver {
+            key: sk,
+            cached: std::sync::RwLock::new(None),
+        };
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let k0 = dyn_res.resolve_at(t0, unix0, &schemes).unwrap();
+        let k_same = dyn_res.resolve_at(t0, unix0 + 60, &schemes).unwrap();
+        assert!(Arc::ptr_eq(&k0, &k_same));
+        // Forward NTP jump past 12h TTL regenerates cert
+        let k_fwd = dyn_res
+            .resolve_at(t0, unix0 + P256_CERT_CACHE_TTL.as_secs(), &schemes)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&k0, &k_fwd));
+        // Backward NTP jump > 30s regenerates cert
+        let k_back = dyn_res
+            .resolve_at(t0, unix0 + P256_CERT_CACHE_TTL.as_secs() - 31, &schemes)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&k_fwd, &k_back));
     }
 }

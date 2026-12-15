@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pure-rust-tls"]
+pure-rust-tls = ["awgm-outbound/pure-rust-tls"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

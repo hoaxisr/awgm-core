@@ -480,12 +480,33 @@ pub struct VisionTls13Stream<S = TcpStream> {
     pending_vless_req: Option<Vec<u8>>,
     vless_resp_parsed: bool,
     vless_resp_buf: Vec<u8>,
+    rx_tmp: Vec<u8>,
     rx_out: Vec<u8>,
     rx_out_pos: usize,
     tx_buf: Vec<u8>,
     tx_buf_pos: usize,
     pending_tx_direct: bool,
     may_direct: bool,
+}
+
+impl<S> VisionTls13Stream<S> {
+    pub fn inner_ref(&self) -> &S {
+        self.inner.inner_ref()
+    }
+
+    /// Returns `true` once VLESS+Vision has transitioned both directions into raw direct-copy
+    /// mode with zero pending framed bytes, enabling Linux `splice(2)` on the underlying socket.
+    pub fn can_splice_direct(&self) -> bool {
+        self.vless_resp_parsed
+            && self.state.recv_done
+            && self.state.recv_direct
+            && self.rx_out_pos >= self.rx_out.len()
+            && self.pending_vless_req.is_none()
+            && !self.state.is_padding
+            && !self.pending_tx_direct
+            && self.tx_buf_pos >= self.tx_buf.len()
+            && self.inner.can_splice_direct()
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
@@ -504,10 +525,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
             state: VisionState::new_with_direct(uuid, may_direct),
             pending_vless_req: Some(vless_req_header),
             vless_resp_parsed: false,
-            vless_resp_buf: Vec::with_capacity(16),
-            rx_out: Vec::with_capacity(16_384),
+            vless_resp_buf: Vec::new(),
+            rx_tmp: Vec::new(),
+            rx_out: Vec::new(),
             rx_out_pos: 0,
-            tx_buf: Vec::with_capacity(16_384),
+            tx_buf: Vec::new(),
             tx_buf_pos: 0,
             pending_tx_direct: false,
             may_direct,
@@ -528,7 +550,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
                 Poll::Ready(Ok(n)) => self.tx_buf_pos += n,
             }
         }
-        self.tx_buf.clear();
+        if self.pending_vless_req.is_none() && !self.state.is_padding {
+            // Release Vision TX scratch capacity once padding has ended.
+            self.tx_buf = Vec::new();
+        } else {
+            self.tx_buf.clear();
+        }
         self.tx_buf_pos = 0;
 
         if self.pending_tx_direct {
@@ -538,6 +565,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
                 Poll::Ready(Ok(())) => {
                     self.inner.enable_write_direct();
                     self.pending_tx_direct = false;
+                    self.tx_buf = Vec::new();
                 }
             }
         }
@@ -559,23 +587,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
             buf.put_slice(&avail[..n]);
             this.rx_out_pos += n;
             if this.rx_out_pos == this.rx_out.len() {
-                this.rx_out.clear();
+                if this.vless_resp_parsed && this.state.recv_done {
+                    this.rx_out = Vec::new();
+                    this.rx_tmp = Vec::new();
+                } else {
+                    this.rx_out.clear();
+                }
                 this.rx_out_pos = 0;
             }
             return Poll::Ready(Ok(()));
         }
 
-        // Fast path: once VLESS response parsed & Vision RX is finished, read straight from Tls13Stream
+        // Fast path: once VLESS response parsed & Vision RX is finished, release Vision RX
+        // scratch buffers and read straight from Tls13Stream.
         if this.vless_resp_parsed && this.state.recv_done {
+            if this.rx_out.capacity() > 0 {
+                this.rx_out = Vec::new();
+            }
+            if this.rx_tmp.capacity() > 0 {
+                this.rx_tmp = Vec::new();
+            }
+            if this.vless_resp_buf.capacity() > 0 {
+                this.vless_resp_buf = Vec::new();
+            }
             if !this.state.recv_direct {
                 this.inner.set_batch_read(true);
             }
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
-        let mut tmp = vec![0u8; 16_384];
+        if this.rx_tmp.capacity() < 16_384 {
+            this.rx_tmp.reserve(16_384 - this.rx_tmp.len());
+        }
         loop {
-            let mut rbuf = ReadBuf::new(&mut tmp);
+            let mut rbuf = ReadBuf::uninit(&mut this.rx_tmp.spare_capacity_mut()[..16_384]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -594,11 +639,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
                             buf.put_slice(&avail[..n]);
                             this.rx_out_pos += n;
                             if this.rx_out_pos == this.rx_out.len() {
-                                this.rx_out.clear();
+                                this.rx_out = Vec::new();
+                                this.rx_tmp = Vec::new();
                                 this.rx_out_pos = 0;
                             }
                             return Poll::Ready(Ok(()));
                         }
+                        this.rx_tmp = Vec::new();
                         return Poll::Ready(Ok(()));
                     }
 
@@ -622,7 +669,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
                             continue;
                         }
                         let leftover = this.vless_resp_buf.split_off(2 + addon_len);
-                        this.vless_resp_buf.clear();
+                        this.vless_resp_buf = Vec::new();
                         this.vless_resp_parsed = true;
                         if leftover.is_empty() {
                             continue;
@@ -630,16 +677,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
                         if let Err(e) = this.state.unwrap_into(&leftover, &mut this.rx_out) {
                             return Poll::Ready(Err(e));
                         }
-                    } else {
-                        if let Err(e) = this.state.unwrap_into(data, &mut this.rx_out) {
-                            return Poll::Ready(Err(e));
-                        }
+                    } else if let Err(e) = this.state.unwrap_into(data, &mut this.rx_out) {
+                        return Poll::Ready(Err(e));
                     }
 
                     if this.state.is_filtering() && !this.rx_out.is_empty() {
-                        let copy = this.rx_out.clone();
-                        for chunk in copy.chunks(VISION_BUF) {
-                            if this.state.filter_packet(chunk) {
+                        let state = &mut this.state;
+                        let rx_out = &this.rx_out;
+                        for chunk in rx_out.chunks(VISION_BUF) {
+                            if state.filter_packet(chunk) {
                                 break;
                             }
                         }
@@ -662,12 +708,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionTls13Stream<S> {
                         buf.put_slice(&this.rx_out[..n]);
                         this.rx_out_pos = n;
                         if this.rx_out_pos == this.rx_out.len() {
-                            this.rx_out.clear();
+                            if this.vless_resp_parsed && this.state.recv_done {
+                                this.rx_out = Vec::new();
+                                this.rx_tmp = Vec::new();
+                            } else {
+                                this.rx_out.clear();
+                            }
                             this.rx_out_pos = 0;
                         }
                         return Poll::Ready(Ok(()));
                     }
-                    let _ = data;
+                    if this.vless_resp_parsed && this.state.recv_done {
+                        this.rx_out = Vec::new();
+                        this.rx_tmp = Vec::new();
+                        if !this.state.recv_direct {
+                            this.inner.set_batch_read(true);
+                        }
+                        return Pin::new(&mut this.inner).poll_read(cx, buf);
+                    }
                 }
             }
         }
@@ -905,5 +963,47 @@ mod tests {
         // 5. Subsequent downlink writes bypass Vision padding.
         let mut out3 = Vec::new();
         assert!(!srv.wrap(&app_rec, true, &mut out3));
+    }
+
+    #[tokio::test]
+    async fn vision_stream_releases_scratch_buffers_after_direct_mode() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let uuid = [0x33u8; 16];
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 12];
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+
+        let tls = Tls13Stream::from_raw_for_test(client_io, key, iv);
+        let mut vis = VisionTls13Stream::new(tls, uuid, vec![0x00, 0x01, 0x02], true);
+        assert_eq!(vis.rx_out.capacity(), 0);
+        assert_eq!(vis.tx_buf.capacity(), 0);
+        assert_eq!(vis.rx_tmp.capacity(), 0);
+
+        // Simulate server sending VLESS response + Vision END frame + raw tail.
+        let mut srv_wire = vec![0x00, 0x00]; // VLESS response header (ver=0, addon=0)
+        srv_wire.extend_from_slice(&uuid);
+        srv_wire.push(VISION_CMD_END);
+        srv_wire.extend_from_slice(&5u16.to_be_bytes());
+        srv_wire.extend_from_slice(&0u16.to_be_bytes());
+        srv_wire.extend_from_slice(b"hello");
+
+        let mut rec = Vec::new();
+        let mut seq = 0u64;
+        crate::reality::encrypt_test_record(&key, &iv, &mut seq, &srv_wire, &mut rec);
+        server_io.write_all(&rec).await.unwrap();
+        drop(server_io);
+
+        let mut buf = [0u8; 32];
+        let n = vis.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert!(vis.vless_resp_parsed && vis.state.recv_done);
+        assert_eq!(vis.rx_out.capacity(), 0, "rx_out capacity must be freed");
+        assert_eq!(vis.rx_tmp.capacity(), 0, "rx_tmp capacity must be freed");
+        assert_eq!(
+            vis.vless_resp_buf.capacity(),
+            0,
+            "vless_resp_buf capacity must be freed"
+        );
     }
 }

@@ -196,7 +196,7 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
             continue;
         };
         let peer = normalize_sockaddr(peer);
-        let _ = stream.set_nodelay(true);
+        crate::tune_accepted_tcp(&stream);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -224,8 +224,9 @@ pub async fn handle_socks5_stream(
             }
         }
         let nmethods = stream.read_u8().await? as usize;
-        let mut methods = vec![0u8; nmethods];
-        stream.read_exact(&mut methods).await?;
+        let mut methods_buf = [0u8; 255];
+        let methods = &mut methods_buf[..nmethods];
+        stream.read_exact(methods).await?;
 
         let need_auth = !cfg.users.is_empty();
         if need_auth {
@@ -314,18 +315,18 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
         bail!("unsupported socks5 auth subnegotiation version {ver}");
     }
     let ulen = stream.read_u8().await? as usize;
-    let mut ubuf = vec![0u8; ulen];
-    stream.read_exact(&mut ubuf).await?;
+    let mut ubuf = [0u8; 255];
+    stream.read_exact(&mut ubuf[..ulen]).await?;
     let plen = stream.read_u8().await? as usize;
-    let mut pbuf = vec![0u8; plen];
-    stream.read_exact(&mut pbuf).await?;
+    let mut pbuf = [0u8; 255];
+    stream.read_exact(&mut pbuf[..plen]).await?;
 
     let ok = users.iter().any(|u| {
         let eu = u.username.as_bytes();
         let ep = u.password.as_bytes();
-        ubuf.len() == eu.len()
-            && pbuf.len() == ep.len()
-            && bool::from(ubuf.as_slice().ct_eq(eu) & pbuf.as_slice().ct_eq(ep))
+        ulen == eu.len()
+            && plen == ep.len()
+            && bool::from(ubuf[..ulen].ct_eq(eu) & pbuf[..plen].ct_eq(ep))
     });
     if ok {
         stream.write_all(&[0x01, 0x00]).await?;
@@ -333,6 +334,64 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
     } else {
         let _ = stream.write_all(&[0x01, 0x01]).await;
         bail!("socks5 auth rejected");
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct UdpUpstreamEntry {
+    tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    task: AbortOnDrop,
+    last_used: Instant,
+}
+
+/// Attempts to enqueue a datagram on an existing SOCKS5 UDP upstream session.
+/// Returns `true` if handled (enqueued, or dropped on transient `TrySendError::Full` backpressure
+/// while keeping the live session), or `false` if the entry was missing/dead (`Closed` or
+/// finished task) and evicted from `upstreams`.
+fn try_dispatch_socks_udp_upstream(
+    upstreams: &mut HashMap<String, UdpUpstreamEntry>,
+    key: &str,
+    payload: &[u8],
+    dial_target: &TargetAddr,
+    now: Instant,
+) -> bool {
+    let Some(existing) = upstreams.get_mut(key) else {
+        return false;
+    };
+    if !existing.task.0.is_finished() {
+        existing.last_used = now;
+        if !matches!(
+            existing
+                .tx
+                .try_send((payload.to_vec(), dial_target.clone())),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            return true;
+        }
+    }
+    upstreams.remove(key);
+    false
+}
+
+/// Ensures room for a new SOCKS5 UDP upstream session by reaping finished tasks first before
+/// falling back to oldest-used live LRU eviction.
+fn make_room_for_socks_udp_upstream(upstreams: &mut HashMap<String, UdpUpstreamEntry>, cap: usize) {
+    if upstreams.len() >= cap {
+        upstreams.retain(|_, v| !v.task.0.is_finished());
+    }
+    if upstreams.len() >= cap
+        && let Some(oldest_key) = upstreams
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone())
+    {
+        upstreams.remove(&oldest_key);
     }
 }
 
@@ -373,22 +432,20 @@ async fn handle_socks5_udp_associate(
     let mut ctrl_buf = [0u8; 16];
     let mut client_udp: Option<SocketAddr> = None;
 
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    struct UdpUpstreamEntry {
-        tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
-        task: AbortOnDrop,
-        last_used: Instant,
+    struct CachedUdpRoute {
+        cache_key: String,
+        dial_target: TargetAddr,
+        expires_at: Instant,
     }
 
     // Couple each upstream relay (dial + TX + RX) in one task fed via bounded channel so slow
     // dials never freeze other flows or TCP control EOF, and eviction/close cancels cleanly.
     let mut upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+    // Short-lived per-target route/mux-policy cache so sustained UDP flows (QUIC/gaming/VoIP)
+    // skip full Router + 3×HashSet mux resolution + String formatting on every datagram while
+    // still reacting promptly (<= 2s) to Clash API selector changes.
+    let mut route_cache: HashMap<TargetAddr, CachedUdpRoute> = HashMap::new();
+    let mut last_prune = Instant::now();
     let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(16);
     let deadline = tokio::time::sleep(SOCKS_UDP_IDLE_TIMEOUT);
     tokio::pin!(deadline);
@@ -442,6 +499,25 @@ async fn handle_socks5_udp_associate(
                 }
                 deadline.as_mut().reset(tokio::time::Instant::now() + SOCKS_UDP_IDLE_TIMEOUT);
                 let payload = &buf[3 + consumed..n];
+                let now = Instant::now();
+
+                // Fast path: reuse cached route + live upstream for repeated datagrams to the same target.
+                // Only evict on `TrySendError::Closed` (or finished task); transient backpressure
+                // (`TrySendError::Full`) drops only the excess packet without aborting the live session.
+                if let Some(cached) = route_cache.get(&target)
+                    && now < cached.expires_at
+                {
+                    if try_dispatch_socks_udp_upstream(
+                        &mut upstreams,
+                        &cached.cache_key,
+                        payload,
+                        &cached.dial_target,
+                        now,
+                    ) {
+                        continue;
+                    }
+                    route_cache.remove(&target);
+                }
 
                 let decision = rt.router.route(&MatchContext {
                     inbound: cfg.tag.clone(),
@@ -487,6 +563,7 @@ async fn handle_socks5_udp_associate(
                     }
                     continue;
                 }
+                let orig_target = target.clone();
                 // Preserve original FakeIP target so replies from the resolved real IP are
                 // unmapped back to the client's FakeIP (required by QUIC/UDP stacks).
                 let (dial_target, reply_override) = if let Some(d) = decision.resolved_domain {
@@ -494,8 +571,12 @@ async fn handle_socks5_udp_associate(
                 } else {
                     (target, None)
                 };
-                // Prune finished upstream tasks so dead upstreams are redialed cleanly.
-                upstreams.retain(|_, v| !v.task.0.is_finished());
+                // Prune finished upstream tasks periodically instead of on every packet.
+                if now.saturating_duration_since(last_prune) >= Duration::from_secs(2) {
+                    upstreams.retain(|_, v| !v.task.0.is_finished());
+                    route_cache.retain(|_, v| now < v.expires_at);
+                    last_prune = now;
+                }
 
                 let Some((dial_ob, resolved_tag, leaf_tag, base_can_mux)) =
                     resolve_socks_udp_mux_policy(&decision.outbound, &rt.outbounds)
@@ -527,25 +608,29 @@ async fn handle_socks5_udp_associate(
                     format!("{}|{}|{}", decision.outbound, resolved_tag, leaf_tag)
                 };
 
-                if let Some(existing) = upstreams.get_mut(&cache_key) {
-                    existing.last_used = Instant::now();
-                    if let Err(mpsc::error::TrySendError::Closed(_)) =
-                        existing.tx.try_send((payload.to_vec(), dial_target.clone()))
-                    {
-                        upstreams.remove(&cache_key);
-                    } else {
-                        continue;
-                    }
+                if route_cache.len() >= 64 && !route_cache.contains_key(&orig_target) {
+                    route_cache.clear();
+                }
+                route_cache.insert(
+                    orig_target,
+                    CachedUdpRoute {
+                        cache_key: cache_key.clone(),
+                        dial_target: dial_target.clone(),
+                        expires_at: now + Duration::from_secs(2),
+                    },
+                );
+
+                if try_dispatch_socks_udp_upstream(
+                    &mut upstreams,
+                    &cache_key,
+                    payload,
+                    &dial_target,
+                    now,
+                ) {
+                    continue;
                 }
 
-                if upstreams.len() >= MAX_UDP_ASSOC_UPSTREAMS
-                    && let Some(oldest_key) = upstreams
-                        .iter()
-                        .min_by_key(|(_, v)| v.last_used)
-                        .map(|(k, _)| k.clone())
-                {
-                    upstreams.remove(&oldest_key);
-                }
+                make_room_for_socks_udp_upstream(&mut upstreams, MAX_UDP_ASSOC_UPSTREAMS);
 
                 let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(SOCKS_UDP_CHAN_CAP);
                 let _ = tx.try_send((payload.to_vec(), dial_target.clone()));
@@ -570,22 +655,39 @@ async fn handle_socks5_udp_associate(
                     let mut rx_task = AbortOnDrop(tokio::spawn(async move {
                         let mut rbuf = vec![0u8; SOCKS_UDP_BUF_SIZE];
                         let mut frame = Vec::with_capacity(SOCKS_UDP_BUF_SIZE + 64);
-                        while let Ok((rn, from_addr)) = rx_stream.recv_from(&mut rbuf).await {
-                            if validate_sender
-                                && !crate::tproxy::sender_matches_expected(
-                                    &expected_target,
-                                    &from_addr,
-                                )
-                            {
-                                continue;
-                            }
-                            let _ = act_tx.try_send(());
-                            frame.clear();
-                            frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                            let reply_addr = reply_override.as_ref().unwrap_or(&from_addr);
-                            if reply_addr.encode_socks5(&mut frame).is_ok() {
-                                frame.extend_from_slice(&rbuf[..rn]);
-                                let _ = sock_tx.send_to(&frame, c_addr).await;
+                        'rx_loop: while let Ok((mut rn, mut from_addr)) =
+                            rx_stream.recv_from(&mut rbuf).await
+                        {
+                            let mut burst = 0usize;
+                            loop {
+                                if !validate_sender
+                                    || crate::tproxy::sender_matches_expected(
+                                        &expected_target,
+                                        &from_addr,
+                                    )
+                                {
+                                    let _ = act_tx.try_send(());
+                                    frame.clear();
+                                    frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                    let reply_addr = reply_override.as_ref().unwrap_or(&from_addr);
+                                    if reply_addr.encode_socks5(&mut frame).is_ok() {
+                                        frame.extend_from_slice(&rbuf[..rn]);
+                                        let _ = sock_tx.send_to(&frame, c_addr).await;
+                                    }
+                                }
+                                burst += 1;
+                                if burst >= 16 {
+                                    break;
+                                }
+                                match rx_stream.try_recv_from(&mut rbuf) {
+                                    Ok(Some(next)) => {
+                                        rn = next.0;
+                                        from_addr = next.1;
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) if crate::is_retryable_try_io_err(&e) => break,
+                                    Err(_) => break 'rx_loop,
+                                }
                             }
                         }
                     }));
@@ -596,12 +698,18 @@ async fn handle_socks5_udp_associate(
                                 let Some((data, tgt)) = send_item else {
                                     break;
                                 };
-                                match tokio::time::timeout(
-                                    SOCKS_UDP_SEND_TIMEOUT,
-                                    pkt_stream.send_to(&data, &tgt)
-                                )
-                                .await
-                                {
+                                let send_res = match pkt_stream.try_send_to(&data, &tgt) {
+                                    Some(Ok(n)) => Ok(Ok(n)),
+                                    Some(Err(e)) if !crate::is_retryable_try_io_err(&e) => {
+                                        Ok(Err(e))
+                                    }
+                                    _ => tokio::time::timeout(
+                                        SOCKS_UDP_SEND_TIMEOUT,
+                                        pkt_stream.send_to(&data, &tgt),
+                                    )
+                                    .await,
+                                };
+                                match send_res {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(e))
                                         if crate::is_oversize_udp_err(&e)
@@ -722,5 +830,131 @@ mod tests {
         let broken = io::Error::new(io::ErrorKind::BrokenPipe, "closed");
         assert!(!crate::is_oversize_udp_err(&broken));
         assert!(!is_nonfatal_mux_udp_send_err(&broken));
+        assert!(crate::is_retryable_try_io_err(&io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "would block"
+        )));
+        assert!(crate::is_retryable_try_io_err(&io::Error::new(
+            io::ErrorKind::Interrupted,
+            "eintr"
+        )));
+        assert!(!crate::is_retryable_try_io_err(&broken));
+    }
+
+    #[tokio::test]
+    async fn socks_udp_fast_path_backpressure_does_not_evict_live_entry() {
+        let mut upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+        let tgt = TargetAddr::Ip("1.1.1.1:53".parse().unwrap());
+        let now = Instant::now();
+
+        // 1. Live task + channel capacity 1: first packet enqueues, second hits Full without eviction.
+        let (tx, mut rx) = mpsc::channel::<(Vec<u8>, TargetAddr)>(1);
+        let pending_task = tokio::spawn(std::future::pending::<()>());
+        upstreams.insert(
+            "live".to_string(),
+            UdpUpstreamEntry {
+                tx,
+                task: AbortOnDrop(pending_task),
+                last_used: now,
+            },
+        );
+        assert!(try_dispatch_socks_udp_upstream(
+            &mut upstreams,
+            "live",
+            b"pkt1",
+            &tgt,
+            now
+        ));
+        assert!(try_dispatch_socks_udp_upstream(
+            &mut upstreams,
+            "live",
+            b"pkt2-dropped-full",
+            &tgt,
+            now
+        ));
+        assert!(
+            upstreams.contains_key("live"),
+            "transient Full backpressure must not evict live upstream"
+        );
+        assert_eq!(rx.try_recv().unwrap().0, b"pkt1");
+
+        // 2. Closed receiver evicts the entry and returns false.
+        drop(rx);
+        assert!(!try_dispatch_socks_udp_upstream(
+            &mut upstreams,
+            "live",
+            b"pkt3-closed",
+            &tgt,
+            now
+        ));
+        assert!(!upstreams.contains_key("live"));
+
+        // 3. Finished task evicts the entry even while channel still has capacity.
+        let (tx2, _rx2) = mpsc::channel::<(Vec<u8>, TargetAddr)>(4);
+        let done_task = tokio::spawn(async {});
+        while !done_task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        upstreams.insert(
+            "finished".to_string(),
+            UdpUpstreamEntry {
+                tx: tx2,
+                task: AbortOnDrop(done_task),
+                last_used: now,
+            },
+        );
+        assert!(!try_dispatch_socks_udp_upstream(
+            &mut upstreams,
+            "finished",
+            b"pkt4",
+            &tgt,
+            now
+        ));
+        assert!(!upstreams.contains_key("finished"));
+
+        // 4. Capacity eviction must reap newer finished tasks BEFORE evicting an older live flow.
+        let t0 = Instant::now();
+        let (tx_live, _rx_live) = mpsc::channel::<(Vec<u8>, TargetAddr)>(1);
+        upstreams.insert(
+            "older-live".to_string(),
+            UdpUpstreamEntry {
+                tx: tx_live,
+                task: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+                last_used: t0,
+            },
+        );
+        let (tx_dead, _rx_dead) = mpsc::channel::<(Vec<u8>, TargetAddr)>(1);
+        let done_task2 = tokio::spawn(async {});
+        while !done_task2.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        upstreams.insert(
+            "newer-finished".to_string(),
+            UdpUpstreamEntry {
+                tx: tx_dead,
+                task: AbortOnDrop(done_task2),
+                last_used: t0 + Duration::from_millis(500),
+            },
+        );
+        make_room_for_socks_udp_upstream(&mut upstreams, 2);
+        assert!(
+            upstreams.contains_key("older-live"),
+            "finished tasks must be reaped before evicting an older live flow"
+        );
+        assert!(!upstreams.contains_key("newer-finished"));
+
+        // 5. When all entries are live at capacity, LRU evicts the oldest live entry.
+        let (tx_live2, _rx_live2) = mpsc::channel::<(Vec<u8>, TargetAddr)>(1);
+        upstreams.insert(
+            "newer-live".to_string(),
+            UdpUpstreamEntry {
+                tx: tx_live2,
+                task: AbortOnDrop(tokio::spawn(std::future::pending::<()>())),
+                last_used: t0 + Duration::from_secs(1),
+            },
+        );
+        make_room_for_socks_udp_upstream(&mut upstreams, 2);
+        assert!(!upstreams.contains_key("older-live"));
+        assert!(upstreams.contains_key("newer-live"));
     }
 }

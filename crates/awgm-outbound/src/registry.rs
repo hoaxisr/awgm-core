@@ -950,8 +950,7 @@ async fn probe_outbound_delay_timed_inner(
             "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: awgm-core\r\nConnection: close\r\n\r\n"
         );
         if is_https {
-            let tls_cfg =
-                awgm_crypto::tls::build_tls_client_config(&["http/1.1".to_string()], false)?;
+            let tls_cfg = awgm_crypto::tls::shared_http1_client_config()?;
             let connector = tokio_rustls::TlsConnector::from(tls_cfg);
             let sni_clean = host
                 .trim_start_matches('[')
@@ -1358,8 +1357,7 @@ async fn fetch_http_bytes_via_outbound_inner(
                 ob.dial_tcp(&target).await?
             };
             if is_https {
-                let tls_cfg =
-                    awgm_crypto::tls::build_tls_client_config(&["http/1.1".to_string()], false)?;
+                let tls_cfg = awgm_crypto::tls::shared_http1_client_config()?;
                 let connector = tokio_rustls::TlsConnector::from(tls_cfg);
                 let sni = rustls::pki_types::ServerName::try_from(host.clone())
                     .map_err(|_| anyhow::anyhow!("invalid TLS SNI '{host}'"))?;

@@ -1,13 +1,19 @@
 #[cfg(target_os = "linux")]
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::Ordering;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 #[cfg(target_os = "linux")]
 use tokio::net::TcpStream;
 
@@ -17,9 +23,22 @@ use awgm_proto::{Network, ProxyStream, TargetAddr};
 use awgm_router::{DnsServer, MatchContext, RouteAction, Router};
 
 #[cfg(target_pointer_width = "32")]
-const RELAY_BUF_SIZE: usize = 16 * 1024;
+const RELAY_BUF_SIZE: usize = 32 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const RELAY_BUF_SIZE: usize = 64 * 1024;
+#[cfg(target_pointer_width = "32")]
+const RELAY_BUF_POOL_MAX: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
+const RELAY_BUF_POOL_MAX: usize = 32;
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+const PIPE_POOL_MAX: usize = 16;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "32")))]
+const PIPE_POOL_MAX: usize = 32;
+/// Flush per-connection byte counts to `StatsRegistry` once this many bytes accumulate locally
+/// (or immediately on idle/EOF/drop), avoiding per-chunk MIPS32 `AtomicU64` spinlocks and ARM64 cache-line contention.
+const STATS_BATCH_BYTES: u64 = 64 * 1024;
+/// Bound consecutive ready iterations per poll so neither direction starves the sibling or Tokio tasks.
+const MAX_BURST_STEPS: usize = 16;
 /// Both directions silent for this long => the relay is a zombie (dead NAT/mobile peer).
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// After one side half-closed, the remaining direction gets a shorter silence budget.
@@ -29,170 +48,176 @@ const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bounded FIN/TLS close_notify shutdown timeout.
 const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shared liveness for both relay directions: any read in either direction refreshes it,
-/// so a long one-way download never trips the timeout on the silent upload side.
+static RELAY_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+struct PooledBuf(Vec<u8>);
+
+impl PooledBuf {
+    fn acquire() -> Self {
+        if let Ok(mut pool) = RELAY_BUF_POOL.lock()
+            && let Some(buf) = pool.pop()
+        {
+            return Self(buf);
+        }
+        Self(vec![0u8; RELAY_BUF_SIZE])
+    }
+}
+
+impl std::ops::Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if self.0.len() == RELAY_BUF_SIZE
+            && let Ok(mut pool) = RELAY_BUF_POOL.lock()
+            && pool.len() < RELAY_BUF_POOL_MAX
+        {
+            pool.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// RAII accumulator that flushes batched upload/download counters on drop so cancellation or
+/// errors never lose accounted bytes.
+struct StatsBatch<'a> {
+    stats: &'a StatsRegistry,
+    conn: &'a ActiveConnection,
+    pending_up: u64,
+    pending_down: u64,
+}
+
+impl<'a> StatsBatch<'a> {
+    fn new(stats: &'a StatsRegistry, conn: &'a ActiveConnection) -> Self {
+        Self {
+            stats,
+            conn,
+            pending_up: 0,
+            pending_down: 0,
+        }
+    }
+
+    #[inline]
+    fn add_upload(&mut self, n: u64) {
+        self.pending_up += n;
+        if self.pending_up >= STATS_BATCH_BYTES {
+            self.stats.add_upload(self.conn, self.pending_up);
+            self.pending_up = 0;
+        }
+    }
+
+    #[inline]
+    fn add_download(&mut self, n: u64) {
+        self.pending_down += n;
+        if self.pending_down >= STATS_BATCH_BYTES {
+            self.stats.add_download(self.conn, self.pending_down);
+            self.pending_down = 0;
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.pending_up > 0 {
+            self.stats.add_upload(self.conn, self.pending_up);
+            self.pending_up = 0;
+        }
+        if self.pending_down > 0 {
+            self.stats.add_download(self.conn, self.pending_down);
+            self.pending_down = 0;
+        }
+    }
+}
+
+impl Drop for StatsBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Shared liveness for Linux `splice` directions using a lock-free `AtomicU32` elapsed-seconds
+/// stamp (no MIPS32 `AtomicU64` spinlock) and reusable pinned `Sleep` timers.
+#[cfg(target_os = "linux")]
 struct RelayIdle {
     start: tokio::time::Instant,
-    last_ms: portable_atomic::AtomicU64,
+    last_secs: AtomicU32,
     half_closed: AtomicBool,
 }
 
+#[cfg(target_os = "linux")]
 impl RelayIdle {
     fn new() -> Self {
         Self {
             start: tokio::time::Instant::now(),
-            last_ms: portable_atomic::AtomicU64::new(0),
+            last_secs: AtomicU32::new(0),
             half_closed: AtomicBool::new(false),
         }
     }
 
-    fn new_half_closed() -> Self {
-        Self {
-            start: tokio::time::Instant::now(),
-            last_ms: portable_atomic::AtomicU64::new(0),
-            half_closed: AtomicBool::new(true),
-        }
+    #[inline]
+    fn now_secs(&self, now: tokio::time::Instant) -> u32 {
+        now.saturating_duration_since(self.start)
+            .as_secs()
+            .min(u32::MAX as u64) as u32
     }
 
-    fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis().min(u64::MAX as u128) as u64
+    #[inline]
+    fn touch_at(&self, now: tokio::time::Instant) {
+        self.last_secs.store(self.now_secs(now), Ordering::Relaxed);
     }
 
-    /// Remaining silence budget, or `None` when the relay must be torn down.
-    fn remaining(&self) -> Option<Duration> {
+    fn remaining(&self, now: tokio::time::Instant) -> Option<Duration> {
         let budget = if self.half_closed.load(Ordering::Relaxed) {
             RELAY_HALF_CLOSE_TIMEOUT
         } else {
             RELAY_IDLE_TIMEOUT
         };
-        let idle_ms = self
-            .now_ms()
-            .saturating_sub(self.last_ms.load(Ordering::Relaxed));
+        let idle_secs = self
+            .now_secs(now)
+            .saturating_sub(self.last_secs.load(Ordering::Relaxed));
         budget
-            .checked_sub(Duration::from_millis(idle_ms))
+            .checked_sub(Duration::from_secs(u64::from(idle_secs)))
             .filter(|d| !d.is_zero())
     }
+}
 
-    /// Reads with the shared idle deadline; `TimedOut` once both sides stayed silent too long.
-    async fn read<R: AsyncRead + Unpin + ?Sized>(
-        &self,
-        r: &mut R,
-        buf: &mut [u8],
-    ) -> io::Result<usize> {
-        loop {
-            let Some(left) = self.remaining() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay idle timeout",
-                ));
-            };
-            // `read` on tokio streams is cancel-safe: a timed-out poll consumes no bytes.
-            // Cap each wait slice to `RELAY_HALF_CLOSE_TIMEOUT` so a sibling half-close
-            // shortens an already-parked read promptly instead of waiting the full 300s.
-            let slice = left.min(RELAY_HALF_CLOSE_TIMEOUT);
-            if let Ok(res) = tokio::time::timeout(slice, r.read(buf)).await {
-                let n = res?;
-                self.last_ms.store(self.now_ms(), Ordering::Relaxed);
-                return Ok(n);
-            }
-        }
+/// Extracts the underlying raw Linux `TcpStream` when a `ProxyStream` is either a direct
+/// `TcpStream` or a `VisionTls13Stream` / `FragmentedTlsStream` that has cleanly entered
+/// raw zero-copy direct pass-through mode with zero buffered bytes.
+#[cfg(target_os = "linux")]
+fn direct_tcp_stream(stream: &dyn awgm_proto::AsyncReadWrite) -> Option<&TcpStream> {
+    let any = stream.as_any();
+    if let Some(tcp) = any.downcast_ref::<TcpStream>() {
+        return Some(tcp);
     }
-
-    /// Writes all bytes with bounded per-step timeout so a stalled peer (`WIN=0` / dead NAT)
-    /// cannot block a half-closed or reverse-trickled relay indefinitely.
-    async fn write_all<W: AsyncWrite + Unpin + ?Sized>(
-        &self,
-        w: &mut W,
-        mut data: &[u8],
-    ) -> io::Result<()> {
-        while !data.is_empty() {
-            let Some(left) = self.remaining() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay write idle timeout",
-                ));
-            };
-            let step = left.min(RELAY_WRITE_TIMEOUT);
-            let n = tokio::time::timeout(step, w.write(data))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay write timeout"))??;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "relay write zero bytes",
-                ));
-            }
-            self.last_ms.store(self.now_ms(), Ordering::Relaxed);
-            data = &data[n..];
-        }
-        Ok(())
-    }
-
-    async fn flush<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) -> io::Result<()> {
-        let Some(left) = self.remaining() else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay flush idle timeout",
-            ));
-        };
-        let step = left.min(RELAY_WRITE_TIMEOUT);
-        tokio::time::timeout(step, w.flush())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay flush timeout"))??;
-        Ok(())
-    }
-
-    async fn shutdown<W: AsyncWrite + Unpin + ?Sized>(&self, w: &mut W) {
-        let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, w.flush()).await;
-        let _ = tokio::time::timeout(RELAY_SHUTDOWN_TIMEOUT, w.shutdown()).await;
-    }
-
-    /// Waits for a Linux `TcpStream` to become readable/writable under the shared idle deadline.
-    #[cfg(target_os = "linux")]
-    async fn wait_io<F, Fut>(&self, mut wait_fn: F) -> io::Result<()>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = io::Result<()>>,
+    if let Some(vis) = any.downcast_ref::<awgm_crypto::vision::VisionTls13Stream<ProxyStream>>()
+        && vis.can_splice_direct()
     {
-        loop {
-            let Some(left) = self.remaining() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay idle timeout",
-                ));
-            };
-            let slice = left.min(RELAY_HALF_CLOSE_TIMEOUT);
-            if let Ok(res) = tokio::time::timeout(slice, wait_fn()).await {
-                return res;
-            }
-        }
+        return direct_tcp_stream(vis.inner_ref().as_ref());
     }
-
-    /// Waits for a Linux `TcpStream` to become writable with a hard per-step `RELAY_WRITE_TIMEOUT`
-    /// cap (matching `write_all`), so a `WIN=0` stalled peer cannot pin `splice` indefinitely
-    /// even when reverse-direction traffic keeps refreshing `last_ms`.
-    #[cfg(target_os = "linux")]
-    async fn wait_write<F, Fut>(&self, mut wait_fn: F) -> io::Result<()>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = io::Result<()>>,
+    if let Some(vis) = any.downcast_ref::<awgm_crypto::vision::VisionTls13Stream<TcpStream>>()
+        && vis.can_splice_direct()
     {
-        let Some(left) = self.remaining() else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay write idle timeout",
-            ));
-        };
-        let step = left.min(RELAY_WRITE_TIMEOUT);
-        tokio::time::timeout(step, wait_fn())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay write timeout"))?
+        return Some(vis.inner_ref());
     }
-
-    #[cfg(target_os = "linux")]
-    fn touch(&self) {
-        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+    if let Some(frag) = any.downcast_ref::<awgm_crypto::tls::FragmentedTlsStream<ProxyStream>>()
+        && let Some(inner) = frag.direct_inner()
+    {
+        return direct_tcp_stream(inner.as_ref());
     }
+    if let Some(frag) = any.downcast_ref::<awgm_crypto::tls::FragmentedTlsStream<TcpStream>>() {
+        return frag.direct_inner();
+    }
+    None
 }
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
 
@@ -564,13 +589,21 @@ where
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
     // skip the 50ms proxy-header bundling wait when `pre_buf` is empty and use in-kernel
-    // zero-copy `splice(2)` (no userspace copies, no 128 KiB per-connection heap buffers).
+    // zero-copy `splice(2)` (no userspace copies, no per-connection heap buffers).
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut pre_flushed = false;
     #[cfg(target_os = "linux")]
-    if (&client as &dyn Any).is::<TcpStream>()
-        && upstream.as_ref().as_any().is::<TcpStream>()
-        && let Ok((up_pipe, down_pipe)) = PipePair::new_pair()
+    let mut splice_supported = true;
+    #[cfg(target_os = "linux")]
+    let client_is_tcp = (&client as &dyn Any).is::<TcpStream>();
+    #[cfg(target_os = "linux")]
+    let upstream_is_raw_tcp = direct_tcp_stream(upstream.as_ref()).is_some();
+    #[cfg(not(target_os = "linux"))]
+    let upstream_is_raw_tcp = false;
+    #[cfg(target_os = "linux")]
+    if client_is_tcp
+        && upstream_is_raw_tcp
+        && let Ok((up_pipe, down_pipe)) = PipePair::acquire_pair()
     {
         if !pre_buf.is_empty() {
             tokio::time::timeout(RELAY_WRITE_TIMEOUT, async {
@@ -587,13 +620,14 @@ where
         }
         if let (Some(c_tcp), Some(u_tcp)) = (
             (&client as &dyn Any).downcast_ref::<TcpStream>(),
-            upstream.as_ref().as_any().downcast_ref::<TcpStream>(),
+            direct_tcp_stream(upstream.as_ref()),
         ) {
             match splice_bidirectional_tracked(c_tcp, u_tcp, up_pipe, down_pipe, &rt.stats, &conn)
                 .await
             {
                 Ok(()) | Err(SpliceOutcome::Io) => return Ok(()),
                 Err(SpliceOutcome::UnsupportedBeforeMove) => {
+                    splice_supported = false;
                     // Fall back losslessly to userspace relay without re-sending `pre_buf`
                 }
             }
@@ -603,13 +637,14 @@ where
     // H11: Wait briefly (50ms) for client's first write so client-speaks-first protocols (HTTP/TLS)
     // still bundle proxy request headers + first payload in 1 RTT (preserving Vision camouflage),
     // while server-speaks-first protocols (SSH/SMTP/MySQL) flush the proxy header automatically after 50ms!
+    // Skip the wait for raw direct TCP upstreams (e.g. TUN -> Direct) that have no proxy header to bundle.
     let mut client_eof = false;
-    if pre_buf.is_empty() && !pre_flushed {
-        let mut first = vec![0u8; 8192];
-        match tokio::time::timeout(EARLY_DATA_WAIT, client.read(&mut first)).await {
+    if pre_buf.is_empty() && !pre_flushed && !upstream_is_raw_tcp {
+        let mut first_buf = PooledBuf::acquire();
+        let cap = first_buf.len().min(8192);
+        match tokio::time::timeout(EARLY_DATA_WAIT, client.read(&mut first_buf[..cap])).await {
             Ok(Ok(n)) if n > 0 => {
-                first.truncate(n);
-                pre_buf = first;
+                pre_buf.extend_from_slice(&first_buf[..n]);
             }
             Ok(Ok(_)) => {
                 client_eof = true;
@@ -644,10 +679,53 @@ where
 
     if client_eof {
         let _ = copy_downstream_only(&mut client, &mut upstream, &rt.stats, &conn).await;
-    } else {
-        let _ = copy_bidirectional_tracked(&mut client, &mut upstream, &rt.stats, &conn).await;
+        return Ok(());
     }
-    Ok(())
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut allow_upgrade = client_is_tcp && splice_supported;
+        loop {
+            match copy_bidirectional_tracked_impl(
+                &mut client,
+                &mut upstream,
+                &rt.stats,
+                &conn,
+                allow_upgrade,
+            )
+            .await
+            {
+                Ok(CopyOutcome::Done) | Err(_) => return Ok(()),
+                Ok(CopyOutcome::UpgradeToSplice) => {
+                    if let (Some(c_tcp), Some(u_tcp), Ok((up_pipe, down_pipe))) = (
+                        (&client as &dyn Any).downcast_ref::<TcpStream>(),
+                        direct_tcp_stream(upstream.as_ref()),
+                        PipePair::acquire_pair(),
+                    ) {
+                        match splice_bidirectional_tracked(
+                            c_tcp, u_tcp, up_pipe, down_pipe, &rt.stats, &conn,
+                        )
+                        .await
+                        {
+                            Ok(()) | Err(SpliceOutcome::Io) => return Ok(()),
+                            Err(SpliceOutcome::UnsupportedBeforeMove) => {
+                                allow_upgrade = false;
+                                continue;
+                            }
+                        }
+                    }
+                    allow_upgrade = false;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ =
+            copy_bidirectional_tracked_impl(&mut client, &mut upstream, &rt.stats, &conn, false)
+                .await;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -655,6 +733,9 @@ enum SpliceOutcome {
     UnsupportedBeforeMove,
     Io,
 }
+
+#[cfg(target_os = "linux")]
+static PIPE_POOL: Mutex<Vec<PipePair>> = Mutex::new(Vec::new());
 
 #[cfg(target_os = "linux")]
 struct PipePair {
@@ -670,27 +751,97 @@ impl PipePair {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        // Keep the default 64 KiB kernel pipe size (matches RELAY_BUF_SIZE without inflating
-        // `pipe-user-pages-soft` quota on low-RAM MIPS routers).
+        // On low-RAM 32-bit MIPS routers, shrink kernel pipe capacity to 32 KiB (matches 32 KiB
+        // `RELAY_BUF_SIZE` chunks 1:1 while halving `pipe-user-pages-soft` consumption).
+        #[cfg(target_pointer_width = "32")]
+        {
+            const F_SETPIPE_SZ: libc::c_int = 1031;
+            let _ = unsafe { libc::fcntl(fds[1], F_SETPIPE_SZ, 32 * 1024) };
+        }
         Ok(Self {
             r: fds[0],
             w: fds[1],
         })
     }
 
-    fn new_pair() -> io::Result<(Self, Self)> {
-        let a = Self::new()?;
-        let b = Self::new()?;
+    fn acquire() -> io::Result<Self> {
+        if let Ok(mut pool) = PIPE_POOL.lock()
+            && let Some(p) = pool.pop()
+        {
+            return Ok(p);
+        }
+        Self::new()
+    }
+
+    fn acquire_pair() -> io::Result<(Self, Self)> {
+        let a = Self::acquire()?;
+        let b = Self::acquire()?;
         Ok((a, b))
+    }
+
+    #[cfg(test)]
+    fn new_pair() -> io::Result<(Self, Self)> {
+        Self::acquire_pair()
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for PipePair {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.r);
-            libc::close(self.w);
+        if self.r >= 0 {
+            unsafe {
+                libc::close(self.r);
+            }
+        }
+        if self.w >= 0 {
+            unsafe {
+                libc::close(self.w);
+            }
+        }
+    }
+}
+
+/// Guards a `PipePair` during `splice`: returns it to `PIPE_POOL` on drop ONLY when guaranteed
+/// empty (`!dirty`), ensuring cancellation mid-transfer can never leak bytes across connections.
+#[cfg(target_os = "linux")]
+struct PoolablePipe {
+    pipe: Option<PipePair>,
+    dirty: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PoolablePipe {
+    fn new(pipe: PipePair) -> Self {
+        Self {
+            pipe: Some(pipe),
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    fn fds(&self) -> (std::os::fd::RawFd, std::os::fd::RawFd) {
+        let p = self.pipe.as_ref().expect("pipe present");
+        (p.r, p.w)
+    }
+
+    fn release_into(&mut self, pool: &mut Vec<PipePair>) {
+        if !self.dirty
+            && let Some(p) = self.pipe.take()
+            && pool.len() < PIPE_POOL_MAX
+        {
+            pool.push(p);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PoolablePipe {
+    fn drop(&mut self) {
+        if !self.dirty
+            && self.pipe.is_some()
+            && let Ok(mut pool) = PIPE_POOL.lock()
+        {
+            self.release_into(&mut pool);
         }
     }
 }
@@ -732,47 +883,75 @@ fn splice_once(
 }
 
 #[cfg(target_os = "linux")]
-async fn splice_one_direction<F>(
+#[allow(clippy::too_many_arguments)]
+async fn splice_one_direction(
     src: &TcpStream,
     dst: &TcpStream,
     pipe: PipePair,
     any_moved: &AtomicBool,
     idle: &RelayIdle,
-    on_bytes: F,
-) -> Result<(), SpliceOutcome>
-where
-    F: Fn(u64),
-{
+    stats: &StatsRegistry,
+    conn: &ActiveConnection,
+    is_upload: bool,
+) -> Result<(), SpliceOutcome> {
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
+    let mut pipe = PoolablePipe::new(pipe);
+    let (pipe_r, pipe_w) = pipe.fds();
     let mut in_pipe = 0usize;
     let mut eof = false;
+    let mut ops_since_touch: u32 = 0;
+    let mut burst_steps: usize = 0;
+    let mut batch = StatsBatch::new(stats, conn);
+
+    // Single reusable timer armed only on WouldBlock (zero timer-wheel churn during active bursts).
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
+    tokio::pin!(sleep);
 
     loop {
         // Invariant: `in_pipe == 0` before reading `src` -> pipe is empty, so EAGAIN means `src`
         // is not readable (never that the pipe is full).
         while in_pipe == 0 && !eof {
-            idle.wait_io(|| src.readable())
-                .await
-                .map_err(|_| SpliceOutcome::Io)?;
             match src.try_io(Interest::READABLE, || {
-                splice_once(src_fd, pipe.w, RELAY_BUF_SIZE)
+                splice_once(src_fd, pipe_w, RELAY_BUF_SIZE)
             }) {
                 Ok(0) => {
                     any_moved.store(true, Ordering::Release);
-                    idle.touch();
+                    idle.touch_at(tokio::time::Instant::now());
                     idle.half_closed.store(true, Ordering::Relaxed);
                     eof = true;
                 }
                 Ok(n) => {
                     any_moved.store(true, Ordering::Release);
-                    idle.touch();
+                    pipe.dirty = true;
                     in_pipe = n;
+                    ops_since_touch = ops_since_touch.wrapping_add(1);
+                    if ops_since_touch & 15 == 0 {
+                        idle.touch_at(tokio::time::Instant::now());
+                    }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    burst_steps = 0;
+                    batch.flush();
+                    let now = tokio::time::Instant::now();
+                    if ops_since_touch > 0 {
+                        idle.touch_at(now);
+                        ops_since_touch = 0;
+                    }
+                    let Some(left) = idle.remaining(now) else {
+                        return Err(SpliceOutcome::Io);
+                    };
+                    let slice = left.min(RELAY_HALF_CLOSE_TIMEOUT);
+                    sleep.as_mut().reset(now + slice);
+                    tokio::select! {
+                        biased;
+                        res = src.readable() => res.map_err(|_| SpliceOutcome::Io)?,
+                        _ = sleep.as_mut() => continue,
+                    }
+                }
                 Err(e) if is_splice_unsupported_err(&e) && !any_moved.load(Ordering::Acquire) => {
                     return Err(SpliceOutcome::UnsupportedBeforeMove);
                 }
@@ -782,25 +961,72 @@ where
 
         // Invariant: `in_pipe > 0` before writing `dst` -> pipe is non-empty, so EAGAIN means `dst`
         // is not writable (never that the pipe is empty).
+        let mut write_stalled_since: Option<tokio::time::Instant> = None;
         while in_pipe > 0 {
-            idle.wait_write(|| dst.writable())
-                .await
-                .map_err(|_| SpliceOutcome::Io)?;
-            match dst.try_io(Interest::WRITABLE, || splice_once(pipe.r, dst_fd, in_pipe)) {
+            match dst.try_io(Interest::WRITABLE, || splice_once(pipe_r, dst_fd, in_pipe)) {
                 Ok(0) => return Err(SpliceOutcome::Io),
                 Ok(n) => {
                     in_pipe -= n;
-                    idle.touch();
-                    on_bytes(n as u64);
+                    if in_pipe == 0 {
+                        pipe.dirty = false;
+                    }
+                    write_stalled_since = None;
+                    if is_upload {
+                        batch.add_upload(n as u64);
+                    } else {
+                        batch.add_download(n as u64);
+                    }
+                    ops_since_touch = ops_since_touch.wrapping_add(1);
+                    if ops_since_touch & 15 == 0 {
+                        idle.touch_at(tokio::time::Instant::now());
+                    }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    burst_steps = 0;
+                    batch.flush();
+                    let now = tokio::time::Instant::now();
+                    if ops_since_touch > 0 {
+                        idle.touch_at(now);
+                        ops_since_touch = 0;
+                    }
+                    let Some(left) = idle.remaining(now) else {
+                        return Err(SpliceOutcome::Io);
+                    };
+                    let stalled_at = *write_stalled_since.get_or_insert(now);
+                    let Some(write_left) = RELAY_WRITE_TIMEOUT
+                        .checked_sub(now.saturating_duration_since(stalled_at))
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(SpliceOutcome::Io);
+                    };
+                    let step = left.min(write_left);
+                    sleep.as_mut().reset(now + step);
+                    tokio::select! {
+                        biased;
+                        res = dst.writable() => res.map_err(|_| SpliceOutcome::Io)?,
+                        _ = sleep.as_mut() => continue,
+                    }
+                }
                 Err(_) => return Err(SpliceOutcome::Io),
             }
         }
 
         if eof {
+            batch.flush();
             let _ = unsafe { libc::shutdown(dst_fd, libc::SHUT_WR) };
             return Ok(());
+        }
+
+        // Cooperatively yield after sustained synchronous ready bursts so the sibling direction,
+        // Clash API `conn.wait_closed()`, and other tasks on 1-2 core MIPS routers are never starved.
+        burst_steps += 1;
+        if burst_steps >= 32 {
+            burst_steps = 0;
+            if ops_since_touch > 0 {
+                idle.touch_at(tokio::time::Instant::now());
+                ops_since_touch = 0;
+            }
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -816,18 +1042,226 @@ async fn splice_bidirectional_tracked(
 ) -> Result<(), SpliceOutcome> {
     let any_moved = AtomicBool::new(false);
     let idle = RelayIdle::new();
-    let up_fut = splice_one_direction(client, upstream, up_pipe, &any_moved, &idle, |n| {
-        stats.add_upload(conn, n);
-    });
-    let down_fut = splice_one_direction(upstream, client, down_pipe, &any_moved, &idle, |n| {
-        stats.add_download(conn, n);
-    });
+    let up_fut = splice_one_direction(
+        client, upstream, up_pipe, &any_moved, &idle, stats, conn, true,
+    );
+    let down_fut = splice_one_direction(
+        upstream, client, down_pipe, &any_moved, &idle, stats, conn, false,
+    );
 
     tokio::select! {
         _ = conn.wait_closed() => Ok(()),
         res = async { tokio::try_join!(up_fut, down_fut) } => {
             res.map(|_| ())
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyOutcome {
+    Done,
+    #[cfg(target_os = "linux")]
+    UpgradeToSplice,
+}
+
+/// One half of a single-task bidirectional copy (zero `BiLock`, lazy pooled buffer, smart flush).
+struct DirCopy {
+    buf: Option<PooledBuf>,
+    pos: usize,
+    cap: usize,
+    need_flush: bool,
+    read_done: bool,
+    shutdown_done: bool,
+    write_stalled_since: Option<tokio::time::Instant>,
+    shutdown_since: Option<tokio::time::Instant>,
+}
+
+impl DirCopy {
+    fn new() -> Self {
+        Self {
+            buf: None,
+            pos: 0,
+            cap: 0,
+            need_flush: false,
+            read_done: false,
+            shutdown_done: false,
+            write_stalled_since: None,
+            shutdown_since: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn is_clean_for_splice(&self) -> bool {
+        // `need_flush` is intentionally omitted: splice upgrade is only checked when
+        // `allow_splice_upgrade && direct_tcp_stream(upstream).is_some()`, guaranteeing both
+        // endpoints are raw `TcpStream`s (no-op `poll_flush`) with zero buffered userspace bytes.
+        // Checking `!need_flush` would block mid-stream Vision->splice upgrades during sustained
+        // transfers where `src.poll_read` never pauses (`Poll::Pending`).
+        self.pos >= self.cap && !self.read_done && !self.shutdown_done
+    }
+
+    /// Drives up to `MAX_BURST_STEPS` ready read/write steps for one direction.
+    /// Returns `(Poll::Ready(Ok(())) when direction finished, made_progress, hit_burst_limit)`.
+    fn poll_step<R, W>(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        src: &mut R,
+        dst: &mut W,
+        half_closed: &mut bool,
+        mut on_written: impl FnMut(u64),
+    ) -> (Poll<io::Result<()>>, bool, bool)
+    where
+        R: AsyncRead + Unpin + ?Sized,
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        if self.shutdown_done {
+            return (Poll::Ready(Ok(())), false, false);
+        }
+        let mut made_progress = false;
+        for _ in 0..MAX_BURST_STEPS {
+            // 1. Drain buffered bytes into `dst` first.
+            if self.pos < self.cap {
+                let slice = &self.buf.as_ref().expect("buf present")[self.pos..self.cap];
+                match Pin::new(&mut *dst).poll_write(cx, slice) {
+                    Poll::Ready(Ok(0)) => {
+                        return (
+                            Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "relay write zero bytes",
+                            ))),
+                            made_progress,
+                            false,
+                        );
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.pos += n;
+                        self.need_flush = true;
+                        self.write_stalled_since = None;
+                        made_progress = true;
+                        on_written(n as u64);
+                        if self.pos >= self.cap {
+                            self.pos = 0;
+                            self.cap = 0;
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => return (Poll::Ready(Err(e)), made_progress, false),
+                    Poll::Pending => {
+                        self.write_stalled_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                        return (Poll::Pending, made_progress, false);
+                    }
+                }
+            }
+
+            // 2. If `src` hit EOF, flush any buffered outbound tail then best-effort shutdown `dst`.
+            if self.read_done {
+                self.write_stalled_since = None;
+                if self.need_flush {
+                    match Pin::new(&mut *dst).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.need_flush = false;
+                            self.shutdown_since = None;
+                            made_progress = true;
+                        }
+                        Poll::Ready(Err(_)) => {
+                            self.need_flush = false;
+                            self.shutdown_done = true;
+                            self.shutdown_since = None;
+                            return (Poll::Ready(Ok(())), made_progress, false);
+                        }
+                        Poll::Pending => {
+                            self.shutdown_since
+                                .get_or_insert_with(tokio::time::Instant::now);
+                            return (Poll::Pending, made_progress, false);
+                        }
+                    }
+                }
+                match Pin::new(&mut *dst).poll_shutdown(cx) {
+                    Poll::Ready(Ok(())) | Poll::Ready(Err(_)) => {
+                        self.shutdown_done = true;
+                        self.shutdown_since = None;
+                        return (Poll::Ready(Ok(())), true, false);
+                    }
+                    Poll::Pending => {
+                        self.shutdown_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                        return (Poll::Pending, made_progress, false);
+                    }
+                }
+            }
+
+            // 3. Buffer is empty; lazily acquire pooled buffer and read from `src`.
+            let buf = self.buf.get_or_insert_with(PooledBuf::acquire);
+            let mut rbuf = ReadBuf::new(&mut buf[..]);
+            match Pin::new(&mut *src).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Ok(())) => {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        self.read_done = true;
+                        self.write_stalled_since = None;
+                        self.buf = None; // return buffer to pool immediately on half-close
+                        *half_closed = true;
+                        made_progress = true;
+                        continue;
+                    }
+                    self.pos = 0;
+                    self.cap = n;
+                    made_progress = true;
+                }
+                Poll::Ready(Err(e)) => return (Poll::Ready(Err(e)), made_progress, false),
+                Poll::Pending => {
+                    // Smart flush: only flush `dst` when `src` burst pauses (`Pending`), avoiding
+                    // per-chunk `flush()` syscalls while preserving H2's no-stuck-tail guarantee.
+                    if self.need_flush {
+                        match Pin::new(&mut *dst).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                self.need_flush = false;
+                                self.write_stalled_since = None;
+                                made_progress = true;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                return (Poll::Ready(Err(e)), made_progress, false);
+                            }
+                            Poll::Pending => {
+                                self.write_stalled_since
+                                    .get_or_insert_with(tokio::time::Instant::now);
+                            }
+                        }
+                    }
+                    return (Poll::Pending, made_progress, false);
+                }
+            }
+        }
+        (Poll::Pending, made_progress, true)
+    }
+
+    /// Expires a stalled best-effort shutdown cleanly so half-close never stalls a relay.
+    fn expire_shutdown_if_due(&mut self, now: tokio::time::Instant) -> bool {
+        if let Some(since) = self.shutdown_since
+            && now.saturating_duration_since(since) >= RELAY_SHUTDOWN_TIMEOUT
+        {
+            self.need_flush = false;
+            self.write_stalled_since = None;
+            self.shutdown_done = true;
+            self.shutdown_since = None;
+            return true;
+        }
+        false
+    }
+
+    fn next_deadline(&self) -> Option<(tokio::time::Instant, bool)> {
+        if self.shutdown_done {
+            return None;
+        }
+        if let Some(since) = self.write_stalled_since {
+            return Some((since + RELAY_WRITE_TIMEOUT, true));
+        }
+        if let Some(since) = self.shutdown_since {
+            return Some((since + RELAY_SHUTDOWN_TIMEOUT, false));
+        }
+        None
     }
 }
 
@@ -841,80 +1275,234 @@ where
     A: AsyncWrite + Unpin,
     B: AsyncRead + Unpin,
 {
-    let idle = RelayIdle::new_half_closed();
-    let down_fut = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+    let mut down = DirCopy::new();
+    let mut half_closed = true;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut armed_deadline: Option<tokio::time::Instant> = None;
+    let sleep = tokio::time::sleep_until(last_activity + RELAY_HALF_CLOSE_TIMEOUT);
+    tokio::pin!(sleep);
+    let mut batch = StatsBatch::new(stats, conn);
+
+    let copy_fut = std::future::poll_fn(|cx| {
         loop {
-            let n = idle.read(upstream, &mut buf).await?;
-            if n == 0 {
-                idle.shutdown(client).await;
-                return Ok::<(), io::Error>(());
+            let (res, progressed, burst_hit) =
+                down.poll_step(cx, upstream, client, &mut half_closed, |n| {
+                    batch.add_download(n);
+                });
+            match res {
+                Poll::Ready(Ok(())) => {
+                    batch.flush();
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(e)) => {
+                    batch.flush();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {}
             }
-            idle.write_all(client, &buf[..n]).await?;
-            idle.flush(client).await?;
-            stats.add_download(conn, n as u64);
+            if burst_hit {
+                let now = tokio::time::Instant::now();
+                last_activity = now;
+                if down.expire_shutdown_if_due(now) {
+                    batch.flush();
+                    return Poll::Ready(Ok(()));
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            batch.flush();
+            let now = tokio::time::Instant::now();
+            if progressed {
+                last_activity = now;
+            }
+            if down.expire_shutdown_if_due(now) {
+                return Poll::Ready(Ok(()));
+            }
+            let idle_deadline = last_activity + RELAY_HALF_CLOSE_TIMEOUT;
+            if now >= idle_deadline {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay idle timeout",
+                )));
+            }
+            let mut next_deadline = idle_deadline;
+            if let Some((d, is_fatal)) = down.next_deadline() {
+                if is_fatal && now >= d {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "relay write timeout",
+                    )));
+                }
+                if d < next_deadline {
+                    next_deadline = d;
+                }
+            }
+            if armed_deadline.is_none_or(|armed| next_deadline < armed) {
+                sleep.as_mut().reset(next_deadline);
+                armed_deadline = Some(next_deadline);
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
+                armed_deadline = None;
+                continue;
+            }
+            return Poll::Pending;
         }
-    };
+    });
+
     tokio::select! {
         _ = conn.wait_closed() => Ok(()),
-        res = down_fut => res,
+        res = copy_fut => res,
     }
 }
 
-async fn copy_bidirectional_tracked<A, B>(
+async fn copy_bidirectional_tracked_impl<A>(
     client: &mut A,
-    upstream: &mut B,
+    upstream: &mut ProxyStream,
     stats: &StatsRegistry,
     conn: &ActiveConnection,
-) -> io::Result<()>
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] allow_splice_upgrade: bool,
+) -> io::Result<CopyOutcome>
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let mut up = DirCopy::new();
+    let mut down = DirCopy::new();
+    let mut half_closed = false;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut armed_deadline: Option<tokio::time::Instant> = None;
+    let sleep = tokio::time::sleep_until(last_activity + RELAY_IDLE_TIMEOUT);
+    tokio::pin!(sleep);
+    let mut batch = StatsBatch::new(stats, conn);
 
-    let idle = RelayIdle::new();
-
-    // H2: Always flush after write_all so buffered outbounds (Tls13Stream, Shadowsocks, Vision)
-    // never leave encrypted record tail bytes stuck in userspace when TCP send buffers transiently fill.
-    let up_fut = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
+    let copy_fut = std::future::poll_fn(|cx| {
         loop {
-            let n = idle.read(&mut cr, &mut buf).await?;
-            if n == 0 {
-                idle.half_closed.store(true, Ordering::Relaxed);
-                idle.shutdown(&mut uw).await;
-                return Ok::<(), io::Error>(());
+            #[cfg(target_os = "linux")]
+            if allow_splice_upgrade
+                && up.is_clean_for_splice()
+                && down.is_clean_for_splice()
+                && direct_tcp_stream(upstream.as_ref()).is_some()
+            {
+                batch.flush();
+                return Poll::Ready(Ok(CopyOutcome::UpgradeToSplice));
             }
-            idle.write_all(&mut uw, &buf[..n]).await?;
-            idle.flush(&mut uw).await?;
-            stats.add_upload(conn, n as u64);
-        }
-    };
 
-    let down_fut = async {
-        let mut buf = vec![0u8; RELAY_BUF_SIZE];
-        loop {
-            let n = idle.read(&mut ur, &mut buf).await?;
-            if n == 0 {
-                idle.half_closed.store(true, Ordering::Relaxed);
-                idle.shutdown(&mut cw).await;
-                return Ok::<(), io::Error>(());
+            let (up_res, up_prog, up_burst) =
+                up.poll_step(cx, client, upstream, &mut half_closed, |n| {
+                    batch.add_upload(n);
+                });
+            if let Poll::Ready(Err(e)) = up_res {
+                batch.flush();
+                return Poll::Ready(Err(e));
             }
-            idle.write_all(&mut cw, &buf[..n]).await?;
-            idle.flush(&mut cw).await?;
-            stats.add_download(conn, n as u64);
-        }
-    };
 
-    // M2: try_join! immediately cancels the sibling direction on transport error while still
-    // allowing clean TCP half-close when one side returns Ok(()).
+            let (down_res, down_prog, down_burst) =
+                down.poll_step(cx, upstream, client, &mut half_closed, |n| {
+                    batch.add_download(n);
+                });
+            if let Poll::Ready(Err(e)) = down_res {
+                batch.flush();
+                return Poll::Ready(Err(e));
+            }
+
+            if up.shutdown_done && down.shutdown_done {
+                batch.flush();
+                return Poll::Ready(Ok(CopyOutcome::Done));
+            }
+
+            // Mid-stream Linux `splice(2)` upgrade: once Vision + REALITY transitions both directions
+            // into raw direct-copy pass-through with zero buffered bytes, drop relay buffers and hand
+            // off directly to kernel zero-copy `splice`.
+            #[cfg(target_os = "linux")]
+            if allow_splice_upgrade
+                && up.is_clean_for_splice()
+                && down.is_clean_for_splice()
+                && direct_tcp_stream(upstream.as_ref()).is_some()
+            {
+                batch.flush();
+                return Poll::Ready(Ok(CopyOutcome::UpgradeToSplice));
+            }
+
+            if up_burst || down_burst {
+                let now = tokio::time::Instant::now();
+                last_activity = now;
+                let expired_up = up.expire_shutdown_if_due(now);
+                let expired_down = down.expire_shutdown_if_due(now);
+                if (expired_up || expired_down) && up.shutdown_done && down.shutdown_done {
+                    batch.flush();
+                    return Poll::Ready(Ok(CopyOutcome::Done));
+                }
+                for dir in [&up, &down] {
+                    if let Some((d, true)) = dir.next_deadline()
+                        && now >= d
+                    {
+                        batch.flush();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "relay write timeout",
+                        )));
+                    }
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            batch.flush();
+            let now = tokio::time::Instant::now();
+            if up_prog || down_prog {
+                last_activity = now;
+            }
+
+            let expired_up = up.expire_shutdown_if_due(now);
+            let expired_down = down.expire_shutdown_if_due(now);
+            if (expired_up || expired_down) && up.shutdown_done && down.shutdown_done {
+                return Poll::Ready(Ok(CopyOutcome::Done));
+            }
+
+            let budget = if half_closed {
+                RELAY_HALF_CLOSE_TIMEOUT
+            } else {
+                RELAY_IDLE_TIMEOUT
+            };
+            let idle_deadline = last_activity + budget;
+            if now >= idle_deadline {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay idle timeout",
+                )));
+            }
+
+            let mut next_deadline = idle_deadline;
+            for dir in [&up, &down] {
+                if let Some((d, is_fatal)) = dir.next_deadline() {
+                    if is_fatal && now >= d {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "relay write timeout",
+                        )));
+                    }
+                    if d < next_deadline {
+                        next_deadline = d;
+                    }
+                }
+            }
+
+            // Only reset the Tokio timer wheel when no timer is armed or the deadline moved earlier
+            // (write stall, half-close, or 5s shutdown). Moving the idle deadline later costs 0 ops!
+            if armed_deadline.is_none_or(|armed| next_deadline < armed) {
+                sleep.as_mut().reset(next_deadline);
+                armed_deadline = Some(next_deadline);
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
+                armed_deadline = None;
+                continue;
+            }
+            return Poll::Pending;
+        }
+    });
+
     tokio::select! {
-        _ = conn.wait_closed() => Ok(()),
-        res = async { tokio::try_join!(up_fut, down_fut) } => {
-            res.map(|_| ())
-        }
+        _ = conn.wait_closed() => Ok(CopyOutcome::Done),
+        res = copy_fut => res,
     }
 }
 
@@ -1523,5 +2111,566 @@ mod tests {
         relay_task.await.unwrap();
         echo_task.await.unwrap();
         assert_eq!(echoed, payload);
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_batches_stats_and_handles_half_close() {
+        let (mut cli_a, mut cli_b) = tokio::io::duplex(64 * 1024);
+        let (mut up_a, up_b) = tokio::io::duplex(64 * 1024);
+        let mut upstream: ProxyStream = Box::new(up_b);
+
+        let stats = StatsRegistry::new();
+        let conn = stats.register(
+            ConnectionMeta {
+                network: "tcp".into(),
+                conn_type: "test".into(),
+                source_ip: "127.0.0.1".into(),
+                source_port: "1".into(),
+                destination_ip: "127.0.0.1".into(),
+                destination_port: "2".into(),
+                host: String::new(),
+            },
+            vec!["direct".into()],
+            "Match".into(),
+            String::new(),
+        );
+
+        let up_payload: Vec<u8> = (0..180 * 1024).map(|i| (i % 251) as u8).collect();
+        let down_payload: Vec<u8> = (0..150 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
+        let up_expected = up_payload.clone();
+        let down_expected = down_payload.clone();
+
+        let cli_task = tokio::spawn(async move {
+            cli_a.write_all(&up_payload).await.unwrap();
+            cli_a.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            cli_a.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let srv_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            up_a.read_to_end(&mut got).await.unwrap();
+            up_a.write_all(&down_payload).await.unwrap();
+            up_a.shutdown().await.unwrap();
+            got
+        });
+
+        let outcome =
+            copy_bidirectional_tracked_impl(&mut cli_b, &mut upstream, &stats, &conn, false)
+                .await
+                .unwrap();
+        assert_eq!(outcome, CopyOutcome::Done);
+
+        let got_down = cli_task.await.unwrap();
+        let got_up = srv_task.await.unwrap();
+        assert_eq!(got_up, up_expected);
+        assert_eq!(got_down, down_expected);
+        assert_eq!(
+            conn.upload.load(Ordering::Relaxed),
+            up_expected.len() as u64
+        );
+        assert_eq!(
+            conn.download.load(Ordering::Relaxed),
+            down_expected.len() as u64
+        );
+        let (tot_up, tot_down) = stats.totals();
+        assert_eq!(tot_up, up_expected.len() as u64);
+        assert_eq!(tot_down, down_expected.len() as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn copy_bidirectional_upgrades_direct_tcp_stream_to_splice() {
+        use tokio::net::TcpListener;
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let (mut s, _) = echo_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+
+        let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_listener.local_addr().unwrap();
+        let stats = StatsRegistry::new();
+        let stats_c = Arc::clone(&stats);
+
+        let relay_task = tokio::spawn(async move {
+            let (mut cli, _) = front_listener.accept().await.unwrap();
+            let up = TcpStream::connect(echo_addr).await.unwrap();
+            let mut upstream: ProxyStream = Box::new(up);
+            let conn = stats_c.register(
+                ConnectionMeta {
+                    network: "tcp".into(),
+                    conn_type: "test".into(),
+                    source_ip: "127.0.0.1".into(),
+                    source_port: "1".into(),
+                    destination_ip: "127.0.0.1".into(),
+                    destination_port: echo_addr.port().to_string(),
+                    host: String::new(),
+                },
+                vec!["direct".into()],
+                "Match".into(),
+                String::new(),
+            );
+            let outcome =
+                copy_bidirectional_tracked_impl(&mut cli, &mut upstream, &stats_c, &conn, true)
+                    .await
+                    .unwrap();
+            assert_eq!(outcome, CopyOutcome::UpgradeToSplice);
+            let u_tcp = direct_tcp_stream(upstream.as_ref()).unwrap();
+            let (up_pipe, down_pipe) = PipePair::acquire_pair().unwrap();
+            splice_bidirectional_tracked(&cli, u_tcp, up_pipe, down_pipe, &stats_c, &conn)
+                .await
+                .map_err(|_| io::Error::other("splice failed"))
+                .unwrap();
+            stats_c.unregister(conn.id);
+        });
+
+        let client = TcpStream::connect(front_addr).await.unwrap();
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let payload_clone = payload.clone();
+        let (mut rd, mut wr) = client.into_split();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&payload_clone).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut echoed = Vec::new();
+        rd.read_to_end(&mut echoed).await.unwrap();
+        writer.await.unwrap();
+        relay_task.await.unwrap();
+        echo_task.await.unwrap();
+        assert_eq!(echoed, payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poolable_pipe_only_returns_clean_pipes_to_pool() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // Test deterministically against a local Vec so parallel splice tests using global
+        // `PIPE_POOL` can never race with our length assertions.
+        let mut local_pool: Vec<PipePair> = Vec::new();
+        let read_dup: OwnedFd;
+        {
+            let mut p = PoolablePipe::new(PipePair::new().unwrap());
+            let dup_fd = unsafe { libc::fcntl(p.fds().0, libc::F_DUPFD_CLOEXEC, 0) };
+            assert!(dup_fd >= 0, "F_DUPFD_CLOEXEC failed");
+            read_dup = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+            p.dirty = true;
+            p.release_into(&mut local_pool);
+        }
+        assert_eq!(local_pool.len(), 0);
+        // Immediate EOF (0) on our dup of the non-blocking read end proves `p` closed its sole
+        // write end on drop — immune to POSIX lowest-FD reuse by parallel tests.
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(read_dup.as_raw_fd(), &mut byte as *mut u8 as *mut _, 1) };
+        assert_eq!(n, 0, "dirty pipe write end must be closed on drop (EOF)");
+
+        // Clean pipe is returned to local_pool up to PIPE_POOL_MAX, excess pipes are dropped.
+        for _ in 0..(PIPE_POOL_MAX + 2) {
+            let mut p = PoolablePipe::new(PipePair::new().unwrap());
+            p.release_into(&mut local_pool);
+        }
+        assert_eq!(local_pool.len(), PIPE_POOL_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_flush_across_eof_clears_write_stall_and_honors_shutdown_timeout() {
+        // Regression test for stale `write_stalled_since` across EOF/shutdown:
+        // Case A: transient Pending flush -> EOF + clean shutdown -> `next_deadline()` must be None
+        //         so a healthy sibling stream running > 60s is NOT aborted with "relay write timeout".
+        // Case B: Pending flush persisting across EOF -> `next_deadline()` must arm the 5s
+        //         best-effort shutdown timeout (`is_fatal == false`), NOT the 60s fatal write timeout.
+        struct ScriptedRead {
+            steps: std::collections::VecDeque<Option<&'static [u8]>>,
+        }
+        impl AsyncRead for ScriptedRead {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                match self.steps.pop_front() {
+                    Some(Some(data)) => {
+                        buf.put_slice(data);
+                        Poll::Ready(Ok(()))
+                    }
+                    Some(None) => Poll::Pending,
+                    None => Poll::Ready(Ok(())), // EOF
+                }
+            }
+        }
+        struct ScriptedFlushWrite {
+            pending_flushes: usize,
+        }
+        impl AsyncWrite for ScriptedFlushWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_flushes > 0 {
+                    self.pending_flushes -= 1;
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+
+        // Case A
+        let mut dir_a = DirCopy::new();
+        let mut src_a = ScriptedRead {
+            steps: std::collections::VecDeque::from([Some(b"req".as_slice()), None]),
+        };
+        let mut dst_a = ScriptedFlushWrite { pending_flushes: 1 };
+        let mut half_closed = false;
+        // Poll 1: reads "req", writes it, then src returns Pending -> poll_flush returns Pending,
+        // setting `write_stalled_since`.
+        let (r1, _, _) = dir_a.poll_step(&mut cx, &mut src_a, &mut dst_a, &mut half_closed, |_| {});
+        assert!(matches!(r1, Poll::Pending));
+        assert!(dir_a.next_deadline().is_some_and(|(_, fatal)| fatal));
+        // Poll 2: src returns EOF, flush & shutdown succeed cleanly -> `next_deadline()` MUST be None.
+        let (r2, _, _) = dir_a.poll_step(&mut cx, &mut src_a, &mut dst_a, &mut half_closed, |_| {});
+        assert!(matches!(r2, Poll::Ready(Ok(()))));
+        assert!(dir_a.shutdown_done);
+        assert!(
+            dir_a.next_deadline().is_none(),
+            "completed shutdown must clear write_stalled_since and return no deadline"
+        );
+
+        // Case B
+        let mut dir_b = DirCopy::new();
+        let mut src_b = ScriptedRead {
+            steps: std::collections::VecDeque::from([Some(b"req".as_slice()), None]),
+        };
+        let mut dst_b = ScriptedFlushWrite {
+            pending_flushes: 100,
+        };
+        let mut half_b = false;
+        let _ = dir_b.poll_step(&mut cx, &mut src_b, &mut dst_b, &mut half_b, |_| {});
+        assert!(dir_b.next_deadline().is_some_and(|(_, fatal)| fatal));
+        // Now src hits EOF while flush remains Pending -> must switch to 5s non-fatal shutdown timer.
+        let _ = dir_b.poll_step(&mut cx, &mut src_b, &mut dst_b, &mut half_b, |_| {});
+        let (dl, is_fatal) = dir_b
+            .next_deadline()
+            .expect("shutdown timer must be armed after EOF");
+        assert!(
+            !is_fatal,
+            "EOF flush stall must use 5s non-fatal shutdown timer"
+        );
+        tokio::time::advance(RELAY_SHUTDOWN_TIMEOUT).await;
+        assert!(tokio::time::Instant::now() >= dl);
+        assert!(dir_b.expire_shutdown_if_due(tokio::time::Instant::now()));
+        assert!(dir_b.shutdown_done);
+        assert!(dir_b.next_deadline().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_burst_refreshes_last_activity_and_avoids_spurious_idle_timeout() {
+        struct BurstThenPauseReader {
+            burst_reads_left: usize,
+            pause_polls_left: usize,
+            sent_final: bool,
+        }
+        impl AsyncRead for BurstThenPauseReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.burst_reads_left > 0 {
+                    self.burst_reads_left -= 1;
+                    let n = buf.remaining().min(1024);
+                    buf.initialize_unfilled_to(n).fill(0x42);
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                if self.pause_polls_left > 0 {
+                    self.pause_polls_left -= 1;
+                    return Poll::Pending;
+                }
+                if !self.sent_final {
+                    self.sent_final = true;
+                    buf.put_slice(b"done");
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for BurstThenPauseReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        struct Sink {
+            bytes: usize,
+            pending_flushes: usize,
+        }
+        impl AsyncRead for Sink {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for Sink {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.bytes += buf.len();
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_flushes > 0 {
+                    self.pending_flushes -= 1;
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stats = StatsRegistry::new();
+        let conn = stats.register(
+            ConnectionMeta {
+                network: "tcp".into(),
+                conn_type: "test".into(),
+                source_ip: "127.0.0.1".into(),
+                source_port: "1".into(),
+                destination_ip: "127.0.0.1".into(),
+                destination_port: "443".into(),
+                host: String::new(),
+            },
+            vec!["direct".into()],
+            "Match".into(),
+            String::new(),
+        );
+        // Each read+write pair uses 2 steps inside `DirCopy::poll_step`, so `MAX_BURST_STEPS / 2`
+        // ready reads trigger one `burst_hit` yield. Space 3 full bursts 25s apart -> total
+        // elapsed 75s > 60s `RELAY_HALF_CLOSE_TIMEOUT`, followed by a Pending poll (where
+        // `pending_flushes = 1` keeps `made_progress == false` so the test strictly depends on
+        // Burst 3 refreshing `last_activity`) + final EOF.
+        let reads_per_burst = MAX_BURST_STEPS / 2;
+        let total_burst_reads = 3 * reads_per_burst;
+        let mut upstream: ProxyStream = Box::new(BurstThenPauseReader {
+            burst_reads_left: total_burst_reads,
+            pause_polls_left: 1,
+            sent_final: false,
+        });
+        let mut client = Sink {
+            bytes: 0,
+            pending_flushes: 1,
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        {
+            let mut fut = Box::pin(copy_downstream_only(
+                &mut client,
+                &mut upstream,
+                &stats,
+                &conn,
+            ));
+            // Burst 1 at t=0s, Burst 2 at t=25s, Burst 3 at t=50s (each returns Pending on burst_hit).
+            for step in 0..3 {
+                assert!(
+                    matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                    "burst {step} must yield Pending"
+                );
+                tokio::time::advance(Duration::from_secs(25)).await;
+            }
+            // At t=75s (> 60s since t=0s, 25s since Burst 3), first non-progress Pending poll
+            // MUST NOT trip "relay idle timeout".
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "pause after recent burst must not trip idle timeout"
+            );
+            // Next poll delivers final 4 bytes + EOF cleanly.
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(())) => {}
+                other => panic!("expected Ready(Ok(())), got {other:?}"),
+            }
+        }
+        assert_eq!(client.bytes, total_burst_reads * 1024 + 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn copy_bidirectional_upgrades_mid_burst_without_requiring_flush_pause() {
+        use tokio::net::TcpListener;
+
+        // Part 1 (deterministic): when `DirCopy::poll_step` exits at `MAX_BURST_STEPS` on a
+        // continuously readable source, `need_flush` is still `true` yet `is_clean_for_splice()`
+        // MUST return `true` so Vision/FragmentedTlsStream can upgrade mid-transfer.
+        struct AlwaysReadyRead;
+        impl AsyncRead for AlwaysReadyRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let n = buf.remaining().min(1024);
+                buf.initialize_unfilled_to(n).fill(0x5A);
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+        }
+        struct AlwaysReadyWrite;
+        impl AsyncWrite for AlwaysReadyWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut dir = DirCopy::new();
+        let mut src = AlwaysReadyRead;
+        let mut dst = AlwaysReadyWrite;
+        let mut half_closed = false;
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        let (_, progressed, burst_hit) =
+            dir.poll_step(&mut cx, &mut src, &mut dst, &mut half_closed, |_| {});
+        assert!(progressed && burst_hit);
+        assert!(
+            dir.need_flush,
+            "burst exit leaves need_flush=true when src never returned Pending"
+        );
+        assert!(
+            dir.is_clean_for_splice(),
+            "is_clean_for_splice must allow upgrade during continuous transfers despite need_flush"
+        );
+
+        // Part 2 (end-to-end): `FragmentedTlsStream` transitions to `Passthrough` mid-upload
+        // before client EOF; `copy_bidirectional_tracked_impl` must upgrade to `splice(2)` and
+        // deliver every byte losslessly.
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (mut s, _) = srv_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_listener.local_addr().unwrap();
+
+        let stats = StatsRegistry::new();
+        let stats_c = Arc::clone(&stats);
+
+        let mut payload = vec![0x16u8, 0x03, 0x01, 0x00, 0x10];
+        payload.extend_from_slice(&[0xABu8; 16]);
+        payload.extend_from_slice(&vec![0xCDu8; 2 * 1024 * 1024]);
+        let expected = payload.clone();
+        let allow_eof = Arc::new(tokio::sync::Notify::new());
+        let allow_eof_c = Arc::clone(&allow_eof);
+
+        let cli_task = tokio::spawn(async move {
+            let mut c = TcpStream::connect(front_addr).await.unwrap();
+            c.write_all(&payload).await.unwrap();
+            allow_eof_c.notified().await;
+            c.shutdown().await.unwrap();
+        });
+
+        let (mut cli, _) = front_listener.accept().await.unwrap();
+        let up_tcp = TcpStream::connect(srv_addr).await.unwrap();
+        let frag = awgm_crypto::tls::FragmentedTlsStream::new(up_tcp);
+        let mut upstream: ProxyStream = Box::new(frag);
+        assert!(
+            direct_tcp_stream(upstream.as_ref()).is_none(),
+            "must start in Fragmenting state before first record"
+        );
+        let conn = stats_c.register(
+            ConnectionMeta {
+                network: "tcp".into(),
+                conn_type: "test".into(),
+                source_ip: "127.0.0.1".into(),
+                source_port: "1".into(),
+                destination_ip: "127.0.0.1".into(),
+                destination_port: srv_addr.port().to_string(),
+                host: String::new(),
+            },
+            vec!["direct".into()],
+            "Match".into(),
+            String::new(),
+        );
+
+        let outcome =
+            copy_bidirectional_tracked_impl(&mut cli, &mut upstream, &stats_c, &conn, true)
+                .await
+                .unwrap();
+        assert_eq!(
+            outcome,
+            CopyOutcome::UpgradeToSplice,
+            "continuous upload must upgrade to splice as soon as upstream enters direct mode"
+        );
+        allow_eof.notify_one();
+        let u_tcp = direct_tcp_stream(upstream.as_ref()).unwrap();
+        let (up_pipe, down_pipe) = PipePair::acquire_pair().unwrap();
+        splice_bidirectional_tracked(&cli, u_tcp, up_pipe, down_pipe, &stats_c, &conn)
+            .await
+            .map_err(|_| io::Error::other("splice failed"))
+            .unwrap();
+        cli_task.await.unwrap();
+        let got = srv_task.await.unwrap();
+        assert_eq!(got, expected);
     }
 }

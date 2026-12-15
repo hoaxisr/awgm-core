@@ -19,11 +19,11 @@ case "${PROFILE}" in
     full)
         DIST_PREFIX="awgm-core"
         EXTRA_FEAT_FLAGS=()
-        AARCH64_AWSLC_FLAGS=(--features aws-lc)
+        AARCH64_AWSLC_FLAGS=(--no-default-features --features "full,aws-lc")
         ;;
     lite)
         DIST_PREFIX="awgm-core-lite"
-        EXTRA_FEAT_FLAGS=(--no-default-features --features lite)
+        EXTRA_FEAT_FLAGS=(--no-default-features --features "lite,pure-rust-tls")
         AARCH64_AWSLC_FLAGS=(--no-default-features --features "lite,aws-lc")
         ;;
     *)
@@ -84,19 +84,19 @@ build_aarch64() {
 
 build_mipsel() {
     local cc="${MIPSEL_CC:-$HOME/toolchains/mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-gcc}"
-    echo "==> Building mipsel-unknown-linux-musl (profile=${PROFILE}, release, soft-float) using ${cc}..."
+    echo "==> Building mipsel-unknown-linux-musl (profile=${PROFILE}, release-mips, soft-float) using ${cc}..."
     CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="${cc}" \
     cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" \
         -Z build-std=std,panic_abort \
-        --release --target mipsel-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"
-    cp "${CARGO_TARGET_DIR}/mipsel-unknown-linux-musl/release/awgm-core" \
+        --profile release-mips --target mipsel-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"
+    cp "${CARGO_TARGET_DIR}/mipsel-unknown-linux-musl/release-mips/awgm-core" \
        "${DIST_DIR}/${DIST_PREFIX}-mipsel"
     ls -lh "${DIST_DIR}/${DIST_PREFIX}-mipsel"
 }
 
 build_mips() {
     local cc="${MIPS_CC:-$HOME/toolchains/mips-linux-muslsf-cross/bin/mips-linux-muslsf-gcc}"
-    echo "==> Building mips-unknown-linux-musl (profile=${PROFILE}, release, soft-float) using ${cc}..."
+    echo "==> Building mips-unknown-linux-musl (profile=${PROFILE}, release-mips, soft-float) using ${cc}..."
     local shim_dir="${CARGO_TARGET_DIR}/mips-unwind-shim"
     mkdir -p "${shim_dir}"
     rm -f "${shim_dir}/libunwind.a"
@@ -109,8 +109,8 @@ build_mips() {
     CARGO_TARGET_MIPS_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=mips32r2 -C target-feature=+crt-static,+soft-float -C link-self-contained=no -L native=${shim_dir}" \
     cargo +nightly build --manifest-path "${ROOT_DIR}/Cargo.toml" \
         -Z build-std=std,panic_abort \
-        --release --target mips-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"
-    cp "${CARGO_TARGET_DIR}/mips-unknown-linux-musl/release/awgm-core" \
+        --profile release-mips --target mips-unknown-linux-musl --bin awgm-core "${EXTRA_FEAT_FLAGS[@]}"
+    cp "${CARGO_TARGET_DIR}/mips-unknown-linux-musl/release-mips/awgm-core" \
        "${DIST_DIR}/${DIST_PREFIX}-mips"
     ls -lh "${DIST_DIR}/${DIST_PREFIX}-mips"
 }

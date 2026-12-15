@@ -6,8 +6,13 @@ use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as AesNonce};
 use anyhow::{Result, bail};
 use base64::Engine;
-#[cfg(not(feature = "aws-lc"))]
+#[cfg(all(
+    not(feature = "aws-lc"),
+    not(all(target_arch = "mips", target_endian = "little"))
+))]
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
+#[cfg(all(not(feature = "aws-lc"), target_arch = "mips", target_endian = "little"))]
+use crate::mips32r2_chacha::MipsChaCha20Poly1305;
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use sha1::Sha1;
@@ -164,6 +169,43 @@ pub fn ss2022_aes_ecb_encrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<
     }
 }
 
+/// Pre-expanded AES-128 / AES-256 ECB block cipher for SS-2022 UDP headers, avoiding
+/// per-packet AES key-schedule expansion on hot UDP paths.
+pub enum Ss2022AesEcb {
+    Aes128(Box<Aes128>),
+    Aes256(Box<Aes256>),
+}
+
+impl Ss2022AesEcb {
+    pub fn new(key: &[u8]) -> Result<Self> {
+        match key.len() {
+            16 => Ok(Self::Aes128(Box::new(
+                Aes128::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid AES-128 key"))?,
+            ))),
+            32 => Ok(Self::Aes256(Box::new(
+                Aes256::new_from_slice(key).map_err(|_| anyhow::anyhow!("invalid AES-256 key"))?,
+            ))),
+            n => bail!("invalid AES-ECB key length: {n}"),
+        }
+    }
+
+    #[inline]
+    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
+        match self {
+            Self::Aes128(c) => c.encrypt_block(block.into()),
+            Self::Aes256(c) => c.encrypt_block(block.into()),
+        }
+    }
+
+    #[inline]
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        match self {
+            Self::Aes128(c) => c.decrypt_block(block.into()),
+            Self::Aes256(c) => c.decrypt_block(block.into()),
+        }
+    }
+}
+
 pub fn ss2022_aes_ecb_decrypt_block(key: &[u8], block: &mut [u8; 16]) -> Result<()> {
     match key.len() {
         16 => {
@@ -195,7 +237,10 @@ enum AeadCipherInner {
 enum AeadCipherInner {
     Aes128Gcm(Box<Aes128Gcm>),
     Aes256Gcm(Box<Aes256Gcm>),
+    #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
     ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+    #[cfg(all(target_arch = "mips", target_endian = "little"))]
+    ChaCha20Poly1305(Box<MipsChaCha20Poly1305>),
 }
 
 #[cfg(feature = "aws-lc")]
@@ -298,7 +343,11 @@ impl AeadCipher {
                 Ok(Self(AeadCipherInner::Aes256Gcm(Box::new(c))))
             }
             SsCipherKind::ChaCha20IetfPoly1305 | SsCipherKind::Blake3ChaCha20Poly1305 => {
+                #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
                 let c = ChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 key"))?;
+                #[cfg(all(target_arch = "mips", target_endian = "little"))]
+                let c = MipsChaCha20Poly1305::new_from_slice(key)
                     .map_err(|_| anyhow::anyhow!("invalid ChaCha20-Poly1305 key"))?;
                 Ok(Self(AeadCipherInner::ChaCha20Poly1305(Box::new(c))))
             }
@@ -318,9 +367,11 @@ impl AeadCipher {
     }
 
     pub fn new_chacha20_poly1305(key: &[u8; 32]) -> Self {
-        Self(AeadCipherInner::ChaCha20Poly1305(Box::new(
-            ChaCha20Poly1305::new(key.into()),
-        )))
+        #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
+        let c = ChaCha20Poly1305::new(key.into());
+        #[cfg(all(target_arch = "mips", target_endian = "little"))]
+        let c = MipsChaCha20Poly1305::new(key);
+        Self(AeadCipherInner::ChaCha20Poly1305(Box::new(c)))
     }
 
     /// Encrypts `buf` in place and returns the 16-byte authentication tag.
@@ -339,10 +390,13 @@ impl AeadCipher {
                 .encrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buf)
                 .map_err(|_| anyhow::anyhow!("AES-256-GCM seal failed"))?
                 .into(),
+            #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
             AeadCipherInner::ChaCha20Poly1305(c) => c
                 .encrypt_in_place_detached(ChaChaNonce::from_slice(nonce), aad, buf)
                 .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 seal failed"))?
                 .into(),
+            #[cfg(all(target_arch = "mips", target_endian = "little"))]
+            AeadCipherInner::ChaCha20Poly1305(c) => c.seal_in_place_detached(nonce, aad, buf),
         };
         Ok(tag)
     }
@@ -362,8 +416,13 @@ impl AeadCipher {
             AeadCipherInner::Aes256Gcm(c) => c
                 .decrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buf, tag.into())
                 .map_err(|_| anyhow::anyhow!("AES-256-GCM auth tag mismatch")),
+            #[cfg(not(all(target_arch = "mips", target_endian = "little")))]
             AeadCipherInner::ChaCha20Poly1305(c) => c
                 .decrypt_in_place_detached(ChaChaNonce::from_slice(nonce), aad, buf, tag.into())
+                .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 auth tag mismatch")),
+            #[cfg(all(target_arch = "mips", target_endian = "little"))]
+            AeadCipherInner::ChaCha20Poly1305(c) => c
+                .open_in_place_detached(nonce, aad, buf, tag)
                 .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 auth tag mismatch")),
         }
     }
@@ -435,6 +494,12 @@ mod tests {
         let mut blk = *b"0123456789abcdef";
         ss2022_aes_ecb_encrypt_block(&psk, &mut blk).unwrap();
         assert_ne!(&blk, b"0123456789abcdef");
+        let ecb = Ss2022AesEcb::new(&psk).unwrap();
+        let mut blk2 = *b"0123456789abcdef";
+        ecb.encrypt_block(&mut blk2);
+        assert_eq!(blk, blk2);
+        ecb.decrypt_block(&mut blk2);
+        assert_eq!(&blk2, b"0123456789abcdef");
         ss2022_aes_ecb_decrypt_block(&psk, &mut blk).unwrap();
         assert_eq!(&blk, b"0123456789abcdef");
     }

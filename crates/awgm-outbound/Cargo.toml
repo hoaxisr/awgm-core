@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["desync"]
+default = ["desync", "pure-rust-tls"]
+pure-rust-tls = ["awgm-crypto/pure-rust-tls"]
 desync = ["dep:awgm-desync"]
 
 [dependencies]
@@ -48,3 +49,5 @@ zeroize.workspace = true
 awgm-proto.workspace = true
 awgm-crypto.workspace = true
 awgm-desync = { workspace = true, optional = true }
+[dev-dependencies]
+hkdf.workspace = true

@@ -911,10 +911,36 @@ async fn connect_one_tcp(
         .with_context(|| format!("TCP connect timeout to {sa}"))?
         .with_context(|| format!("TCP connect failed to {sa}"))?;
     let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
     // Apply TCP_USER_TIMEOUT + SO_KEEPALIVE only after ESTABLISHED (`stack.c:585-613`) so
     // `--silence < --timeout` cannot cut short the TCP SYN connect handshake.
     apply_tcp_silence_options(&stream, opts);
     Ok(stream)
+}
+
+/// Sizes a QUIC/tunnel UDP socket's kernel `SO_RCVBUF`/`SO_SNDBUF` to absorb burst packet
+/// deliveries (`1 MiB` on 32-bit routers, `2 MiB` on 64-bit). Best-effort; kernel clamps to `rmem_max`/`wmem_max`.
+pub(crate) fn tune_udp_sockbuf(sock: &std::net::UdpSocket) {
+    #[cfg(target_pointer_width = "64")]
+    const UDP_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "64"))]
+    const UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
+    let sr = socket2::SockRef::from(sock);
+    let _ = sr.set_recv_buffer_size(UDP_SOCKBUF_BYTES);
+    let _ = sr.set_send_buffer_size(UDP_SOCKBUF_BYTES);
 }
 
 pub fn bind_udp_with_opts(ipv6: bool, opts: &DialOptions) -> Result<UdpSocket> {
@@ -1037,20 +1063,138 @@ impl Outbound for DirectOutbound {
                 v4,
                 v6,
                 opts: self.opts.clone(),
+                dns_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             }) as Box<dyn PacketStream>)
         })
     }
 }
 
+const DIRECT_UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(5);
+const DIRECT_UDP_DNS_CACHE_CAP: usize = 32;
+
 struct DirectPacketStream {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     opts: DialOptions,
+    dns_cache: std::sync::Mutex<
+        std::collections::HashMap<(String, u16), (SocketAddr, std::time::Instant)>,
+    >,
+}
+
+impl DirectPacketStream {
+    fn lookup_cached_domain(&self, host: &str, port: u16) -> Option<SocketAddr> {
+        let now = std::time::Instant::now();
+        let g = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (sa, ts) = g.get(&(host.to_string(), port))?;
+        if now.saturating_duration_since(*ts) < DIRECT_UDP_DNS_CACHE_TTL {
+            Some(*sa)
+        } else {
+            None
+        }
+    }
+
+    fn cache_domain(&self, host: &str, port: u16, sa: SocketAddr) {
+        let now = std::time::Instant::now();
+        let mut g = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= DIRECT_UDP_DNS_CACHE_CAP {
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < DIRECT_UDP_DNS_CACHE_TTL);
+            if g.len() >= DIRECT_UDP_DNS_CACHE_CAP
+                && let Some(oldest) = g
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+        }
+        g.insert((host.to_string(), port), (sa, now));
+    }
+
+    fn evict_cached_domain(&self, host: &str, port: u16) {
+        let mut g = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&(host.to_string(), port));
+    }
+
+    fn try_send_ip(&self, data: &[u8], sa: SocketAddr) -> io::Result<usize> {
+        let sock = match sa {
+            SocketAddr::V4(_) => self.v4.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "IPv4 direct UDP socket unavailable",
+                )
+            })?,
+            SocketAddr::V6(_) => self.v6.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "IPv6 direct UDP socket unavailable",
+                )
+            })?,
+        };
+        sock.try_send_to(data, sa)
+    }
 }
 
 impl PacketStream for DirectPacketStream {
     fn addr_families(&self) -> (bool, bool) {
         (self.v4.is_some(), self.v6.is_some())
+    }
+
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> Option<io::Result<usize>> {
+        match target {
+            TargetAddr::Ip(sa) => match self.try_send_ip(data, *sa) {
+                Ok(n) => Some(Ok(n)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => Some(Err(e)),
+            },
+            TargetAddr::Domain(host, port) => {
+                let sa = self.lookup_cached_domain(host, *port)?;
+                match self.try_send_ip(data, sa) {
+                    Ok(n) => Some(Ok(n)),
+                    Err(e) => {
+                        if !matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) {
+                            self.evict_cached_domain(host, *port);
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        if let Some(s4) = self.v4.as_ref() {
+            match s4.try_recv_from(buf) {
+                Ok((n, sa)) => return Ok(Some((n, TargetAddr::Ip(sa)))),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(s6) = self.v6.as_ref() {
+            match s6.try_recv_from(buf) {
+                Ok((n, sa)) => return Ok(Some((n, TargetAddr::Ip(sa)))),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
     }
 
     fn send_to<'a>(
@@ -1078,7 +1222,19 @@ impl PacketStream for DirectPacketStream {
                     })?;
                     sock.send_to(data, *sa).await
                 }
-                TargetAddr::Domain(_, _) => {
+                TargetAddr::Domain(host, port) => {
+                    if let Some(cached) = self.lookup_cached_domain(host, *port) {
+                        let sock_opt = match cached {
+                            SocketAddr::V4(_) => self.v4.as_ref(),
+                            SocketAddr::V6(_) => self.v6.as_ref(),
+                        };
+                        if let Some(sock) = sock_opt
+                            && let Ok(n) = sock.send_to(data, cached).await
+                        {
+                            return Ok(n);
+                        }
+                        self.evict_cached_domain(host, *port);
+                    }
                     let addrs = resolve_target_with_opts(target, &self.opts)
                         .await
                         .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
@@ -1090,7 +1246,10 @@ impl PacketStream for DirectPacketStream {
                         };
                         if let Some(sock) = sock_opt {
                             match sock.send_to(data, sa).await {
-                                Ok(n) => return Ok(n),
+                                Ok(n) => {
+                                    self.cache_domain(host, *port, sa);
+                                    return Ok(n);
+                                }
                                 Err(e) => last_err = Some(e),
                             }
                         }
@@ -1308,5 +1467,24 @@ mod tests {
         assert_eq!(balanced.len(), MAX_RESOLVED_DNS_IPS);
         assert!(balanced[..8].iter().all(SocketAddr::is_ipv4));
         assert!(balanced[8..].iter().all(SocketAddr::is_ipv6));
+    }
+
+    #[tokio::test]
+    async fn direct_packet_stream_try_send_to_domain_evicts_stale_and_falls_back_to_async() {
+        let s4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ps = DirectPacketStream {
+            v4: Some(s4),
+            v6: None,
+            opts: DialOptions::default(),
+            dns_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        // Cache an IPv6 address on a v4-only stream -> try_send_ip fails with AddrNotAvailable;
+        // try_send_to must evict the stale entry and return None so async send_to can re-resolve.
+        let v6_sa: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        ps.cache_domain("stale.example", 53, v6_sa);
+        assert_eq!(ps.lookup_cached_domain("stale.example", 53), Some(v6_sa));
+        let dom = TargetAddr::Domain("stale.example".to_string(), 53);
+        assert!(ps.try_send_to(b"hi", &dom).is_none());
+        assert_eq!(ps.lookup_cached_domain("stale.example", 53), None);
     }
 }

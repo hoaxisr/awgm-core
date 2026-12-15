@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pure-rust-tls"]
+pure-rust-tls = ["awgm-crypto/pure-rust-tls"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true

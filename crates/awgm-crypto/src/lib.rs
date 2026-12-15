@@ -1,6 +1,16 @@
+#![cfg_attr(
+    all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")),
+    feature(asm_experimental_arch)
+)]
+
 pub mod aead;
 pub mod ech;
 pub mod mieru_crypto;
+#[cfg(any(
+    all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")),
+    test
+))]
+pub mod mips32r2_chacha;
 pub mod quic_crypto;
 pub mod reality;
 pub mod tls;
@@ -19,7 +29,14 @@ pub const fn crypto_backend_name() -> &'static str {
     {
         "aws-lc-rs (hw/asm + PQ)"
     }
-    #[cfg(not(feature = "aws-lc"))]
+    #[cfg(all(not(feature = "aws-lc"), target_arch = "mips", target_endian = "little"))]
+    {
+        "pure-rust (RustCrypto + MIPS32r2 ASM)"
+    }
+    #[cfg(all(
+        not(feature = "aws-lc"),
+        not(all(target_arch = "mips", target_endian = "little"))
+    ))]
     {
         "pure-rust (RustCrypto)"
     }
@@ -28,6 +45,25 @@ pub const fn crypto_backend_name() -> &'static str {
 /// Returns `true` when compiled with the AWS-LC / BoringSSL hardware assembly backend.
 pub const fn has_hw_asm_crypto() -> bool {
     cfg!(feature = "aws-lc")
+}
+
+/// Applies raw RFC 8439 ChaCha20 keystream XOR in place (counter = `counter`),
+/// using the MIPS32r2 ASM kernel on `mipsel` and `chacha20` (NEON/AVX2/soft) elsewhere.
+#[inline]
+pub fn chacha20_xor_bytes(buf: &mut [u8], key: &[u8; 32], counter: u32, nonce: &[u8; 12]) {
+    #[cfg(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc")))]
+    {
+        mips32r2_chacha::chacha20_xor_bytes(buf, key, counter, nonce);
+    }
+    #[cfg(not(all(target_arch = "mips", target_endian = "little", not(feature = "aws-lc"))))]
+    {
+        use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+        let mut cip = chacha20::ChaCha20::new(key.into(), nonce.into());
+        if counter != 0 {
+            cip.seek((counter as u64) * 64);
+        }
+        cip.apply_keystream(buf);
+    }
 }
 
 pub fn random_bytes(buf: &mut [u8]) -> Result<()> {
@@ -147,5 +183,48 @@ mod tests {
         let pub_b = decode_reality_key(&pub_k).unwrap();
         let derived = PublicKey::from(&StaticSecret::from(priv_b));
         assert_eq!(derived.to_bytes(), pub_b);
+    }
+
+    #[test]
+    fn chacha20_xor_bytes_matches_rfc8439_and_mips_backend() {
+        // RFC 8439 §2.4.2 test vector
+        let key: [u8; 32] = hex::decode(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let nonce: [u8; 12] = hex::decode("000000000000004a00000000")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected_ct = hex::decode(
+            "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b\
+             f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8\
+             07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736\
+             5af90bbf74a35be6b40b8eedf2785e42874d",
+        )
+        .unwrap();
+        let mut buf = pt.to_vec();
+        chacha20_xor_bytes(&mut buf, &key, 1, &nonce);
+        assert_eq!(buf, expected_ct);
+
+        // Parity between chacha20_xor_bytes and mips32r2_chacha::chacha20_xor_bytes across counters & lengths
+        for counter in [0u32, 1u32, 7u32] {
+            for len in [0usize, 1, 16, 63, 64, 65, 191] {
+                let src: Vec<u8> = (0..len)
+                    .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                    .collect();
+                let mut a = src.clone();
+                let mut b = src.clone();
+                chacha20_xor_bytes(&mut a, &key, counter, &nonce);
+                mips32r2_chacha::chacha20_xor_bytes(&mut b, &key, counter, &nonce);
+                assert_eq!(a, b, "parity mismatch counter={counter} len={len}");
+                // Involution: applying again recovers original plaintext
+                chacha20_xor_bytes(&mut a, &key, counter, &nonce);
+                assert_eq!(a, src);
+            }
+        }
     }
 }

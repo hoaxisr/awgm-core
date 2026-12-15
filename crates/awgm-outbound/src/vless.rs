@@ -7,13 +7,11 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
-use awgm_crypto::reality::Tls13Stream;
-use awgm_crypto::tls::FragmentedTlsStream;
 use awgm_crypto::vision::VisionTls13Stream;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, dial_tcp_stream};
+use crate::direct::DialOptions;
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
 use crate::replay::ReplayReader;
 use crate::transport::{StreamSecurity, StreamTransport};
@@ -149,20 +147,24 @@ impl VlessOutbound {
         let req_hdr = self.build_request_header(cmd, target, use_vision)?;
         let hs_timeout = self.dial_opts.connect_timeout;
 
-        if use_vision && let StreamSecurity::Reality { cfg: rc, fragment } = &self.security {
-            let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-                .await
-                .with_context(|| format!("vless '{}' dial server {}", self.tag, self.server))?;
-            let wire: ProxyStream = if *fragment {
-                Box::new(FragmentedTlsStream::new(tcp))
-            } else {
-                tcp
-            };
-            let tls_stream =
-                tokio::time::timeout(hs_timeout, Tls13Stream::connect_reality(wire, rc))
-                    .await
-                    .context("vless REALITY handshake timeout")?
-                    .with_context(|| format!("vless '{}' REALITY handshake failed", self.tag))?;
+        let label = format!("vless '{}'", self.tag);
+        if use_vision
+            && let StreamSecurity::Reality {
+                cfg: rc,
+                fragment,
+                force_aes_first,
+            } = &self.security
+        {
+            let tls_stream = StreamSecurity::dial_reality_stream(
+                &self.server,
+                &self.dial_opts,
+                rc,
+                *fragment,
+                force_aes_first,
+                hs_timeout,
+                &label,
+            )
+            .await?;
             // Only TCP streams may enter XTLS direct-copy splice; XUDP (cmd=0x03) stays over outer TLS.
             let may_direct = cmd == VLESS_CMD_TCP;
             return Ok(Box::new(VisionTls13Stream::new(
@@ -170,18 +172,15 @@ impl VlessOutbound {
             )));
         }
 
-        let label = format!("vless '{}'", self.tag);
-        let secured = self
-            .security
-            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
-            .await?;
         let (stream, consumed) = self
             .transport
-            .wrap(
-                secured,
-                self.security.is_reality(),
+            .dial_and_wrap(
+                &self.security,
+                &self.server,
+                &self.dial_opts,
                 Some(&req_hdr),
                 hs_timeout,
+                &label,
             )
             .await
             .with_context(|| format!("vless '{}' transport handshake failed", self.tag))?;
@@ -212,6 +211,7 @@ impl Outbound for VlessOutbound {
     }
 
     fn on_network_change(&self) {
+        self.transport.on_network_change();
         if let Some(mux) = &self.mux {
             mux.on_network_change();
         }
@@ -256,7 +256,7 @@ impl Outbound for VlessOutbound {
             let (reader, writer) = tokio::io::split(stream);
             Ok(Box::new(VlessUdpStream {
                 reader: Mutex::new(ReplayReader::new(reader)),
-                writer: Mutex::new(writer),
+                writer: Mutex::new((writer, Vec::new())),
                 default_target: target.clone(),
             }) as Box<dyn PacketStream>)
         })
@@ -309,7 +309,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessPlainStream<S> {
             buf.put_slice(&avail[..n]);
             this.rx_pos += n;
             if this.rx_pos == this.rx_leftover.len() {
-                this.rx_leftover.clear();
+                this.rx_leftover = Vec::new();
                 this.rx_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -319,7 +319,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessPlainStream<S> {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
-        let mut tmp = vec![0u8; 4096];
+        let mut tmp = [0u8; 256];
         loop {
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
@@ -351,7 +351,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessPlainStream<S> {
                         continue;
                     }
                     let leftover = this.resp_buf.split_off(2 + addon_len);
-                    this.resp_buf.clear();
+                    this.resp_buf = Vec::new();
                     this.resp_parsed = true;
                     if leftover.is_empty() {
                         return Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -389,10 +389,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
+            this.tx_buf = Vec::new();
+            this.tx_pos = 0;
+        }
 
         if let Some(hdr) = this.pending_req.take() {
+            this.tx_buf.reserve_exact(hdr.len() + buf.len());
             this.tx_buf.extend_from_slice(&hdr);
             this.tx_buf.extend_from_slice(buf);
             while this.tx_pos < this.tx_buf.len() {
@@ -409,7 +412,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
                 }
             }
             if this.tx_pos == this.tx_buf.len() {
-                this.tx_buf.clear();
+                this.tx_buf = Vec::new();
                 this.tx_pos = 0;
             }
             return Poll::Ready(Ok(buf.len()));
@@ -436,8 +439,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
-        this.tx_buf.clear();
-        this.tx_pos = 0;
+        if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
+            this.tx_buf = Vec::new();
+            this.tx_pos = 0;
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -453,7 +458,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
 
 struct VlessUdpStream {
     reader: Mutex<ReplayReader<ReadHalf<ProxyStream>>>,
-    writer: Mutex<WriteHalf<ProxyStream>>,
+    writer: Mutex<(WriteHalf<ProxyStream>, Vec<u8>)>,
     default_target: TargetAddr,
 }
 
@@ -470,11 +475,18 @@ impl PacketStream for VlessUdpStream {
                     "UDP datagram too large",
                 ));
             }
-            let mut w = self.writer.lock().await;
-            let len_b = (data.len() as u16).to_be_bytes();
-            w.write_all(&len_b).await?;
-            w.write_all(data).await?;
+            let mut guard = self.writer.lock().await;
+            let (w, tx_buf) = &mut *guard;
+            tx_buf.clear();
+            tx_buf.reserve(2 + data.len());
+            tx_buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            tx_buf.extend_from_slice(data);
+            w.write_all(tx_buf).await?;
             w.flush().await?;
+            if tx_buf.capacity() > 4096 {
+                tx_buf.clear();
+                tx_buf.shrink_to(2048);
+            }
             Ok(data.len())
         })
     }
@@ -489,11 +501,18 @@ impl PacketStream for VlessUdpStream {
             let mut len_b = [0u8; 2];
             r.read_exact(&mut len_b).await?;
             let len = u16::from_be_bytes(len_b) as usize;
-            let mut pkt = vec![0u8; len];
-            r.read_exact(&mut pkt).await?;
-            r.commit();
             let n = len.min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
+            if len <= buf.len() {
+                if len > 0 {
+                    r.read_exact(&mut buf[..len]).await?;
+                }
+                r.commit();
+            } else {
+                let mut pkt = vec![0u8; len];
+                r.read_exact(&mut pkt).await?;
+                r.commit();
+                buf[..n].copy_from_slice(&pkt[..n]);
+            }
             Ok((n, self.default_target.clone()))
         })
     }

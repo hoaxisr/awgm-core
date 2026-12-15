@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
 use http::{Method, Request};
@@ -21,13 +21,21 @@ use crate::transport::format_uri_host;
 const MAX_INFLIGHT_XHTTP_POSTS: usize = 16;
 const MAX_H2_BATCH_FRAMES: usize = 32;
 #[cfg(target_pointer_width = "64")]
-const XHTTP_H2_STREAM_WINDOW: u32 = 1_048_576;
+pub(crate) const XHTTP_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
-const XHTTP_H2_CONN_WINDOW: u32 = 2_097_152;
+pub(crate) const XHTTP_H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const XHTTP_H2_STREAM_WINDOW: u32 = 524_288;
+pub(crate) const XHTTP_H2_STREAM_WINDOW: u32 = 524_288;
 #[cfg(not(target_pointer_width = "64"))]
-const XHTTP_H2_CONN_WINDOW: u32 = 1_048_576;
+pub(crate) const XHTTP_H2_CONN_WINDOW: u32 = 1_048_576;
+#[cfg(target_pointer_width = "64")]
+const XHTTP_H2_MAX_FRAME_SIZE: u32 = 65_536;
+#[cfg(not(target_pointer_width = "64"))]
+const XHTTP_H2_MAX_FRAME_SIZE: u32 = 32_768;
+#[cfg(target_pointer_width = "64")]
+const XHTTP_PACKET_UP_COALESCE_MAX: usize = 128 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const XHTTP_PACKET_UP_COALESCE_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct XhttpConfig {
@@ -37,12 +45,32 @@ pub struct XhttpConfig {
     pub no_grpc: bool,
 }
 
-fn make_xpadding(lo: usize, hi: usize) -> String {
-    let mut r = [0u8; 2];
-    let _ = random_bytes(&mut r);
+const STATIC_XPAD_BYTES: [u8; 1024] = [b'X'; 1024];
+
+thread_local! {
+    /// Batched random pool for XHTTP padding lengths (64 lengths per `getrandom` syscall).
+    static XPAD_RAND_POOL: std::cell::RefCell<([u8; 128], usize)> =
+        const { std::cell::RefCell::new(([0u8; 128], 128)) };
+}
+
+fn next_xpad_u16() -> u16 {
+    XPAD_RAND_POOL.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if g.1 + 2 > g.0.len() {
+            let _ = random_bytes(&mut g.0);
+            g.1 = 0;
+        }
+        let v = u16::from_be_bytes([g.0[g.1], g.0[g.1 + 1]]);
+        g.1 += 2;
+        v
+    })
+}
+
+fn make_xpadding_slice(lo: usize, hi: usize) -> &'static str {
     let span = hi.saturating_sub(lo).max(1);
-    let len = lo + (u16::from_be_bytes(r) as usize) % span;
-    "X".repeat(len)
+    let len = (lo + (next_xpad_u16() as usize) % span).min(STATIC_XPAD_BYTES.len());
+    // SAFETY: `STATIC_XPAD_BYTES` is all ASCII `b'X'`.
+    unsafe { std::str::from_utf8_unchecked(&STATIC_XPAD_BYTES[..len]) }
 }
 
 /// Normalizes an XHTTP path to match Xray-core's `splithttp.Config.GetNormalizedPath()`:
@@ -96,6 +124,8 @@ pub async fn connect_xhttp(
     let (h2_send, conn) = h2::client::Builder::new()
         .initial_window_size(XHTTP_H2_STREAM_WINDOW)
         .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
+        .max_frame_size(XHTTP_H2_MAX_FRAME_SIZE)
+        .enable_push(false)
         .handshake(transport)
         .await
         .context("XHTTP HTTP/2 handshake failed")?;
@@ -106,6 +136,15 @@ pub async fn connect_xhttp(
         }
     });
 
+    open_xhttp_stream(h2_send, cfg, is_reality).await
+}
+
+/// Opens a new XHTTP (`stream-one` or `packet-up`) logical stream over an existing HTTP/2 `SendRequest`.
+pub(crate) async fn open_xhttp_stream(
+    h2_send: SendRequest<Bytes>,
+    cfg: &XhttpConfig,
+    is_reality: bool,
+) -> Result<ProxyStream> {
     let mode = match cfg.mode.as_str() {
         "stream-one" => "stream-one",
         "packet-up" => "packet-up",
@@ -145,8 +184,8 @@ async fn connect_stream_one(
         .await
         .context("XHTTP stream-one H2 not ready")?;
     let uri_host = format_uri_host(host);
-    let pad = make_xpadding(100, 1000);
-    let (uri, referer) = format_xhttp_uri_and_referer(&uri_host, path, query, &pad);
+    let pad = make_xpadding_slice(100, 1000);
+    let (uri, referer) = format_xhttp_uri_and_referer(&uri_host, path, query, pad);
 
     let mut req_b = Request::builder()
         .method(Method::POST)
@@ -197,9 +236,9 @@ async fn connect_packet_up(
     // `base_path` is guaranteed to end with `/` by `normalized_path_and_query`
     let dl_path = format!("{base_path}{sid}");
     let uri_host = format_uri_host(host);
-    let pad = make_xpadding(100, 1000);
+    let pad = make_xpadding_slice(100, 1000);
     let (dl_uri, referer) =
-        format_xhttp_uri_and_referer(&uri_host, &dl_path, base_query.as_deref(), &pad);
+        format_xhttp_uri_and_referer(&uri_host, &dl_path, base_query.as_deref(), pad);
 
     let mut ready = h2_send
         .clone()
@@ -228,11 +267,35 @@ async fn connect_packet_up(
         let mut seq: u64 = 0;
         let mut tasks: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
         let mut errored = false;
-        while let Some(chunk) = rx.recv().await {
+        while let Some(first_chunk) = rx.recv().await {
             if failed_up.load(std::sync::atomic::Ordering::Acquire) {
                 errored = true;
                 break;
             }
+            // Coalesce any immediately queued chunks into a single POST body to slash H2
+            // header/POST overhead during bulk upload without adding latency when idle.
+            let chunk = if first_chunk.len() < XHTTP_PACKET_UP_COALESCE_MAX {
+                if let Ok(second) = rx.try_recv() {
+                    let mut merged = BytesMut::with_capacity(
+                        (first_chunk.len() + second.len()).min(XHTTP_PACKET_UP_COALESCE_MAX),
+                    );
+                    merged.extend_from_slice(&first_chunk);
+                    merged.extend_from_slice(&second);
+                    while merged.len() < XHTTP_PACKET_UP_COALESCE_MAX {
+                        match rx.try_recv() {
+                            Ok(more) => {
+                                merged.extend_from_slice(&more);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    merged.freeze()
+                } else {
+                    first_chunk
+                }
+            } else {
+                first_chunk
+            };
             while let Some(res) = tasks.try_join_next() {
                 if !matches!(res, Ok(true)) {
                     failed_up.store(true, std::sync::atomic::Ordering::Release);
@@ -247,15 +310,18 @@ async fn connect_packet_up(
                 errored = true;
                 break;
             };
-            let Ok(mut r) = h2_send.clone().ready().await else {
+            let Ok(Ok(mut r)) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), h2_send.clone().ready())
+                    .await
+            else {
                 errored = true;
                 break;
             };
             let up_path = format!("{up_base}/{seq}");
             seq += 1;
-            let pad = make_xpadding(100, 1000);
+            let pad = make_xpadding_slice(100, 1000);
             let (up_uri, referer) =
-                format_xhttp_uri_and_referer(&up_host, &up_path, up_query.as_deref(), &pad);
+                format_xhttp_uri_and_referer(&up_host, &up_path, up_query.as_deref(), pad);
             let Ok(req) = Request::builder()
                 .method(Method::POST)
                 .uri(up_uri)
@@ -362,7 +428,7 @@ impl AsyncWrite for H2StreamOne {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_len = buf.len().min(16_384);
+        let chunk_len = buf.len().min(32_768);
         loop {
             this.send.reserve_capacity(chunk_len);
             match this.send.poll_capacity(cx) {

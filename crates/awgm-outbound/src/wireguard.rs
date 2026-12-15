@@ -77,7 +77,10 @@ const DEFAULT_UDP_WINDOW: usize = 500;
 const MAX_STAGED_PACKETS: usize = 128;
 const PADDING_MULTIPLE: usize = 16;
 const WG_BATCH_SIZE: usize = 64;
-const WG_PARALLEL_MIN_BATCH: usize = 4;
+#[cfg(target_pointer_width = "64")]
+const WG_PARALLEL_MIN_BATCH: usize = 12;
+#[cfg(not(target_pointer_width = "64"))]
+const WG_PARALLEL_MIN_BATCH: usize = 16;
 const WG_CRYPTO_WORKER_STACK: usize = 128 * 1024;
 const DEFAULT_DIRECT_WG_MTU: u32 = 1408;
 const DEFAULT_DETOUR_WG_MTU: u32 = 1220;
@@ -889,6 +892,20 @@ impl AwgObfConfig {
         ))
     }
 
+    /// XORs `dst` with the AWG 3.0 header-protection ChaCha20 keystream derived from
+    /// `pkt[..12]`, using MIPS32r2 ASM on `mipsel` and NEON/RustCrypto elsewhere.
+    #[inline]
+    fn apply_header_mask(&self, pkt: &[u8], dst: &mut [u8]) {
+        let Some(hpk) = self.header_protection_key.as_deref() else {
+            return;
+        };
+        let Some(nonce_slice) = pkt.get(..HEADER_CIPHER_NONCE_SIZE) else {
+            return;
+        };
+        let nonce: &[u8; 12] = nonce_slice.try_into().unwrap();
+        awgm_crypto::chacha20_xor_bytes(dst, hpk, 0, nonce);
+    }
+
     fn probe_type(
         &self,
         pkt: &[u8],
@@ -1096,22 +1113,32 @@ struct SessionKeypair {
 
 impl SessionKeypair {
     #[inline]
-    fn is_expired(&self) -> bool {
+    fn is_expired_at(&self, now: Instant) -> bool {
         self.send_nonce.load(Ordering::Relaxed) >= REJECT_AFTER_MESSAGES
-            || self.created.elapsed() >= self.reject_after
+            || now.saturating_duration_since(self.created) >= self.reject_after
+    }
+
+    #[inline]
+    fn is_expired(&self) -> bool {
+        self.is_expired_at(Instant::now())
+    }
+
+    #[inline]
+    fn should_rekey_at(&self, now: Instant) -> bool {
+        !self.is_expired_at(now)
+            && !self.rekey_triggered.load(Ordering::Relaxed)
+            && (self.send_nonce.load(Ordering::Relaxed) >= REKEY_AFTER_MESSAGES
+                || now.saturating_duration_since(self.created) >= self.rekey_after)
     }
 
     #[inline]
     fn should_rekey(&self) -> bool {
-        !self.is_expired()
-            && !self.rekey_triggered.load(Ordering::Relaxed)
-            && (self.send_nonce.load(Ordering::Relaxed) >= REKEY_AFTER_MESSAGES
-                || self.created.elapsed() >= self.rekey_after)
+        self.should_rekey_at(Instant::now())
     }
 
     #[inline]
-    fn next_send_nonce(&self) -> Option<u64> {
-        if self.created.elapsed() >= self.reject_after {
+    fn next_send_nonce_at(&self, now: Instant) -> Option<u64> {
+        if now.saturating_duration_since(self.created) >= self.reject_after {
             return None;
         }
         self.send_nonce
@@ -1119,6 +1146,12 @@ impl SessionKeypair {
                 (n < REJECT_AFTER_MESSAGES).then_some(n + 1)
             })
             .ok()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn next_send_nonce(&self) -> Option<u64> {
+        self.next_send_nonce_at(Instant::now())
     }
 }
 
@@ -1723,7 +1756,32 @@ fn encrypt_transport_into(
     rng: &mut FastCsprng,
     wire: &mut Vec<u8>,
 ) -> Result<bool> {
-    let Some(nonce_val) = kp.next_send_nonce() else {
+    encrypt_transport_into_at(
+        kp,
+        plaintext,
+        peer_reserved,
+        activity,
+        mtu,
+        obf,
+        rng,
+        wire,
+        Instant::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_transport_into_at(
+    kp: &SessionKeypair,
+    plaintext: &[u8],
+    peer_reserved: Option<[u8; 3]>,
+    activity: &PeerActivity,
+    mtu: usize,
+    obf: &AwgObfConfig,
+    rng: &mut FastCsprng,
+    wire: &mut Vec<u8>,
+    now: Instant,
+) -> Result<bool> {
+    let Some(nonce_val) = kp.next_send_nonce_at(now) else {
         return Ok(false);
     };
 
@@ -1734,20 +1792,24 @@ fn encrypt_transport_into(
     let total_len = obf.s4 + MSG_TRANSPORT_HEADER_SIZE + padded_plain_len + AEAD_TAG_SIZE;
 
     wire.clear();
-    wire.resize(total_len, 0);
+    wire.reserve(total_len);
     if obf.s4 > 0 {
+        wire.resize(obf.s4, 0);
         rng.fill_bytes(&mut wire[..obf.s4]);
     }
     let msg_type = obf.pick_msg_type_with_rng(MSG_TRANSPORT_TYPE, obf.h4, peer_reserved, rng);
     let hdr_start = obf.s4;
-    let hdr_end = hdr_start + MSG_TRANSPORT_HEADER_SIZE;
-    wire[hdr_start..hdr_start + 4].copy_from_slice(&msg_type.to_le_bytes());
-    wire[hdr_start + 4..hdr_start + 8].copy_from_slice(&kp.remote_index.to_le_bytes());
-    wire[hdr_start + 8..hdr_start + 16].copy_from_slice(&nonce_val.to_le_bytes());
+    wire.extend_from_slice(&msg_type.to_le_bytes());
+    wire.extend_from_slice(&kp.remote_index.to_le_bytes());
+    wire.extend_from_slice(&nonce_val.to_le_bytes());
+    let hdr_end = wire.len();
 
     let content_start = hdr_end;
-    let content_end = content_start + padded_plain_len;
-    wire[content_start..content_start + plaintext.len()].copy_from_slice(plaintext);
+    wire.extend_from_slice(plaintext);
+    if pad_len > 0 {
+        wire.resize(content_start + padded_plain_len, 0);
+    }
+    let content_end = wire.len();
 
     let mut aead_nonce = [0u8; 12];
     aead_nonce[4..12].copy_from_slice(&nonce_val.to_le_bytes());
@@ -1755,18 +1817,21 @@ fn encrypt_transport_into(
         .send_cipher
         .seal_in_place_detached(&aead_nonce, &[], &mut wire[content_start..content_end])
         .map_err(|_| anyhow::anyhow!("WG transport encrypt failed"))?;
-    wire[content_end..content_end + AEAD_TAG_SIZE].copy_from_slice(&tag);
+    wire.extend_from_slice(&tag);
 
-    if let Some(mut cip) = obf.init_header_cipher(wire) {
-        cip.apply_keystream(&mut wire[hdr_start..hdr_end]);
+    if obf.header_protection_key.is_some() && wire.len() >= HEADER_CIPHER_NONCE_SIZE {
+        let mut nonce = [0u8; HEADER_CIPHER_NONCE_SIZE];
+        nonce.copy_from_slice(&wire[..HEADER_CIPHER_NONCE_SIZE]);
+        obf.apply_header_mask(&nonce, &mut wire[hdr_start..hdr_end]);
     }
     Ok(true)
 }
 
-fn decrypt_transport_with_entry(
+fn decrypt_transport_with_entry_at(
     peer: &PeerFastEntry,
     msg: &mut [u8],
     padding: usize,
+    now: Instant,
 ) -> Option<(Option<Vec<u8>>, bool, u32)> {
     if msg.len() < MSG_TRANSPORT_MIN_SIZE {
         return None;
@@ -1787,7 +1852,7 @@ fn decrypt_transport_with_entry(
         return None;
     };
 
-    if kp.created.elapsed() >= kp.reject_after {
+    if now.saturating_duration_since(kp.created) >= kp.reject_after {
         return None;
     }
 
@@ -1820,7 +1885,7 @@ fn decrypt_transport_with_entry(
     let obs_window = padding + MSG_TRANSPORT_MIN_SIZE + plain.len();
     peer.activity.observe_udp_window(obs_window);
 
-    let need_rekey = if is_current && kp.should_rekey() {
+    let need_rekey = if is_current && kp.should_rekey_at(now) {
         kp.rekey_needed.store(true, Ordering::Relaxed);
         !kp.rekey_notified.swap(true, Ordering::Relaxed)
     } else {
@@ -1876,7 +1941,7 @@ fn decrypt_transport_with_entry(
     }
 
     peer.activity.note_recv(true);
-    Some((Some(trimmed.to_vec()), need_rekey, receiver_index))
+    Some((Some(awgm_proto::take_l3_pkt_buf(trimmed)), need_rekey, receiver_index))
 }
 
 // ---- WireGuard / AmneziaWG Outbound ----
@@ -2129,8 +2194,9 @@ impl WireGuardOutbound {
         let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(WG_TUNNEL_CHAN_CAP);
         let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(WG_TUNNEL_CHAN_CAP);
         let l3_hub = L3Hub::new(self.ip_cfg.clone(), tx_to_tunnel.clone());
-        let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub));
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
+        let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub))
+            .with_udp_bypass(stack.udp_bypass_table());
 
         let start_instant = Instant::now();
         let initial_snap = build_snapshot(&transport, &peer_states, &self.obf);
@@ -2494,38 +2560,77 @@ fn storage_to_socket_addr(
     }
 }
 
+/// Allocates a zero-initialized heap array directly via `Vec` to avoid materializing multi-KiB
+/// temporaries on 128 KiB MIPS32 stacks.
+///
+/// # Safety
+/// `T` must be valid when all-bytes-zeroed (e.g. `libc` POD structs `sockaddr_storage`, `iovec`,
+/// `mmsghdr`).
+#[cfg(target_os = "linux")]
+unsafe fn alloc_zeroed_batch<T>() -> Box<[T; WG_BATCH_SIZE]> {
+    let mut v: Vec<T> = Vec::with_capacity(WG_BATCH_SIZE);
+    for _ in 0..WG_BATCH_SIZE {
+        // SAFETY: Caller guarantees all-zero bit pattern is valid for `T`.
+        v.push(unsafe { std::mem::zeroed() });
+    }
+    v.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[cfg(target_os = "linux")]
+struct TxMmsgScratch {
+    addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>,
+    iovs: Box<[libc::iovec; WG_BATCH_SIZE]>,
+    hdrs: Box<[libc::mmsghdr; WG_BATCH_SIZE]>,
+    slens: Box<[libc::socklen_t; WG_BATCH_SIZE]>,
+}
+
+// SAFETY: `TxMmsgScratch` is exclusively owned by a single TX task; raw pointers stored inside
+// `iovs`/`hdrs` are rewritten synchronously inside `sendmmsg_raw` before each `libc::sendmmsg`
+// call and are never dereferenced across `.await` points.
+#[cfg(target_os = "linux")]
+unsafe impl Send for TxMmsgScratch {}
+
+#[cfg(target_os = "linux")]
+impl TxMmsgScratch {
+    fn new() -> Self {
+        Self {
+            // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `libc::mmsghdr` are C POD
+            // structs whose all-zero bit pattern is valid.
+            addrs: unsafe { alloc_zeroed_batch() },
+            iovs: unsafe { alloc_zeroed_batch() },
+            hdrs: unsafe { alloc_zeroed_batch() },
+            slens: Box::new([0 as libc::socklen_t; WG_BATCH_SIZE]),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn sendmmsg_raw(
     fd: libc::c_int,
     bufs: &[Vec<u8>],
     addrs: &[SocketAddr],
-    scratch_addrs: &mut [libc::sockaddr_storage],
+    scratch: &mut TxMmsgScratch,
 ) -> std::io::Result<usize> {
-    let count = bufs
-        .len()
-        .min(addrs.len())
-        .min(scratch_addrs.len())
-        .min(WG_BATCH_SIZE);
+    let count = bufs.len().min(addrs.len()).min(WG_BATCH_SIZE);
     if count == 0 {
         return Ok(0);
     }
-    let mut iovs: [libc::iovec; WG_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    let mut hdrs: [libc::mmsghdr; WG_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    let mut slens = [0 as libc::socklen_t; WG_BATCH_SIZE];
     for i in 0..count {
         let (st, slen) = socket_addr_to_storage(addrs[i]);
-        scratch_addrs[i] = st;
-        slens[i] = slen;
-        iovs[i].iov_base = bufs[i].as_ptr() as *mut libc::c_void;
-        iovs[i].iov_len = bufs[i].len();
+        scratch.addrs[i] = st;
+        scratch.slens[i] = slen;
+        scratch.iovs[i].iov_base = bufs[i].as_ptr() as *mut libc::c_void;
+        scratch.iovs[i].iov_len = bufs[i].len();
     }
     // Derive base raw pointers once after all slice writes complete so prior pointers
     // are never invalidated by subsequent `&mut slice[i]` reborrows (Stacked Borrows).
-    let addrs_ptr = scratch_addrs.as_mut_ptr();
-    let iovs_ptr = iovs.as_mut_ptr();
-    for (i, hdr) in hdrs.iter_mut().enumerate().take(count) {
+    let addrs_ptr = scratch.addrs.as_mut_ptr();
+    let iovs_ptr = scratch.iovs.as_mut_ptr();
+    for (i, hdr) in scratch.hdrs.iter_mut().enumerate().take(count) {
         hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast();
-        hdr.msg_hdr.msg_namelen = slens[i];
+        hdr.msg_hdr.msg_namelen = scratch.slens[i];
         hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
         hdr.msg_hdr.msg_iovlen = 1 as _;
         hdr.msg_hdr.msg_control = std::ptr::null_mut();
@@ -2537,7 +2642,7 @@ fn sendmmsg_raw(
         let n = unsafe {
             libc::sendmmsg(
                 fd,
-                hdrs.as_mut_ptr(),
+                scratch.hdrs.as_mut_ptr(),
                 count as libc::c_uint,
                 libc::MSG_DONTWAIT as _,
             )
@@ -2558,7 +2663,7 @@ async fn send_batch_on_socket(
     sock: &UdpSocket,
     bufs: &[Vec<u8>],
     addrs: &[SocketAddr],
-    scratch_addrs: &mut [libc::sockaddr_storage; WG_BATCH_SIZE],
+    scratch: &mut TxMmsgScratch,
 ) {
     let total = bufs.len().min(addrs.len()).min(WG_BATCH_SIZE);
     let mut offset = 0;
@@ -2569,7 +2674,7 @@ async fn send_batch_on_socket(
                 sock.as_raw_fd(),
                 &bufs[offset..offset + remaining],
                 &addrs[offset..offset + remaining],
-                &mut scratch_addrs[..remaining],
+                scratch,
             )
         }) {
             Ok(0) => break,
@@ -2591,7 +2696,7 @@ async fn send_udp_batch(
     udp: &UdpPair,
     bufs: &[Vec<u8>],
     addrs: &[SocketAddr],
-    scratch_addrs: &mut [libc::sockaddr_storage; WG_BATCH_SIZE],
+    scratch: &mut TxMmsgScratch,
 ) {
     let total = bufs.len().min(addrs.len());
     let mut i = 0;
@@ -2607,7 +2712,7 @@ async fn send_udp_batch(
             udp.v4.as_deref()
         };
         if let Some(s) = sock {
-            send_batch_on_socket(s, &bufs[i..end], &addrs[i..end], scratch_addrs).await;
+            send_batch_on_socket(s, &bufs[i..end], &addrs[i..end], scratch).await;
         }
         i = end;
     }
@@ -2621,25 +2726,20 @@ async fn send_udp_batch(udp: &UdpPair, bufs: &[Vec<u8>], addrs: &[SocketAddr]) {
 }
 
 #[cfg(target_os = "linux")]
-fn alloc_zeroed_sockaddr_batch() -> Box<[libc::sockaddr_storage; WG_BATCH_SIZE]> {
-    // Allocate directly on the heap via Vec to avoid materializing an 8 KiB temporary
-    // `[sockaddr_storage; 64]` on 128 KiB MIPS32 stacks.
-    let mut v: Vec<libc::sockaddr_storage> = Vec::with_capacity(WG_BATCH_SIZE);
-    for _ in 0..WG_BATCH_SIZE {
-        v.push(unsafe { std::mem::zeroed() });
-    }
-    v.into_boxed_slice()
-        .try_into()
-        .unwrap_or_else(|_| unreachable!())
-}
-
-#[cfg(target_os = "linux")]
 struct RxBatchBuffers {
     pkts: Vec<Vec<u8>>,
     lens: [usize; WG_BATCH_SIZE],
     src_addrs: [Option<SocketAddr>; WG_BATCH_SIZE],
     raw_addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>,
+    iovs: Box<[libc::iovec; WG_BATCH_SIZE]>,
+    hdrs: Box<[libc::mmsghdr; WG_BATCH_SIZE]>,
 }
+
+// SAFETY: `RxBatchBuffers` is exclusively owned by a single RX task; raw pointers stored inside
+// `iovs`/`hdrs` are rewritten synchronously inside `recvmmsg_raw` before each `libc::recvmmsg`
+// call and are never dereferenced across `.await` points.
+#[cfg(target_os = "linux")]
+unsafe impl Send for RxBatchBuffers {}
 
 #[cfg(target_os = "linux")]
 impl RxBatchBuffers {
@@ -2648,12 +2748,15 @@ impl RxBatchBuffers {
         for _ in 0..WG_BATCH_SIZE {
             pkts.push(vec![0u8; pkt_cap]);
         }
-        let raw_addrs = alloc_zeroed_sockaddr_batch();
         Self {
             pkts,
             lens: [0; WG_BATCH_SIZE],
             src_addrs: [None; WG_BATCH_SIZE],
-            raw_addrs,
+            // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `libc::mmsghdr` are C POD
+            // structs whose all-zero bit pattern is valid.
+            raw_addrs: unsafe { alloc_zeroed_batch() },
+            iovs: unsafe { alloc_zeroed_batch() },
+            hdrs: unsafe { alloc_zeroed_batch() },
         }
     }
 }
@@ -2661,18 +2764,16 @@ impl RxBatchBuffers {
 #[cfg(target_os = "linux")]
 fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usize> {
     let count = rx.pkts.len().min(WG_BATCH_SIZE);
-    let mut iovs: [libc::iovec; WG_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-    let mut hdrs: [libc::mmsghdr; WG_BATCH_SIZE] = unsafe { std::mem::zeroed() };
     let storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    for (iov, pkt) in iovs[..count].iter_mut().zip(rx.pkts[..count].iter_mut()) {
+    for (iov, pkt) in rx.iovs[..count].iter_mut().zip(rx.pkts[..count].iter_mut()) {
         iov.iov_base = pkt.as_mut_ptr().cast();
         iov.iov_len = pkt.len();
     }
     // Derive base raw pointers once so `hdrs[0..count]` share one provenance without
     // per-iteration `&mut` reborrows invalidating earlier pointers.
     let addrs_ptr = rx.raw_addrs.as_mut_ptr();
-    let iovs_ptr = iovs.as_mut_ptr();
-    for (i, hdr) in hdrs.iter_mut().enumerate().take(count) {
+    let iovs_ptr = rx.iovs.as_mut_ptr();
+    for (i, hdr) in rx.hdrs.iter_mut().enumerate().take(count) {
         hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast();
         hdr.msg_hdr.msg_namelen = storage_len;
         hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
@@ -2686,7 +2787,7 @@ fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usi
         let n = unsafe {
             libc::recvmmsg(
                 fd,
-                hdrs.as_mut_ptr(),
+                rx.hdrs.as_mut_ptr(),
                 count as libc::c_uint,
                 libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
@@ -2694,7 +2795,7 @@ fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usi
         };
         if n >= 0 {
             let got = (n as usize).min(count);
-            for (i, hdr) in hdrs.iter().enumerate().take(got) {
+            for (i, hdr) in rx.hdrs.iter().enumerate().take(got) {
                 if (hdr.msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 {
                     rx.lens[i] = 0;
                     rx.src_addrs[i] = None;
@@ -2930,11 +3031,11 @@ async fn send_transport_batch(
     transport: &WgTransport,
     bufs: &[Vec<u8>],
     addrs: &[SocketAddr],
-    scratch_addrs: &mut Option<Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>>,
+    scratch_tx: &mut Option<TxMmsgScratch>,
 ) -> Option<u64> {
     match transport {
         WgTransport::Direct(udp) => {
-            let scratch = scratch_addrs.get_or_insert_with(alloc_zeroed_sockaddr_batch);
+            let scratch = scratch_tx.get_or_insert_with(TxMmsgScratch::new);
             send_udp_batch(udp, bufs, addrs, scratch).await;
             None
         }
@@ -2973,7 +3074,11 @@ async fn send_detour_batch(
             continue;
         }
         let target = TargetAddr::Ip(addr);
-        if let Err(e) = stream.send_to(buf, &target).await
+        let res = match stream.try_send_to(buf, &target) {
+            Some(r) => r,
+            None => stream.send_to(buf, &target).await,
+        };
+        if let Err(e) = res
             && is_fatal_detour_io_err(&e)
         {
             return Some(det.stream_id);
@@ -3240,21 +3345,25 @@ fn crypto_encrypt_tx_chunk(jobs: Vec<TxCryptoJob>, obf: &AwgObfConfig) -> Vec<Tx
             let padded_plain_len = job.plaintext.len() + job.pad_len;
             let total_len = obf.s4 + MSG_TRANSPORT_HEADER_SIZE + padded_plain_len + AEAD_TAG_SIZE;
             job.wire.clear();
-            job.wire.resize(total_len, 0);
+            job.wire.reserve(total_len);
             if obf.s4 > 0 {
+                job.wire.resize(obf.s4, 0);
                 rng.fill_bytes(&mut job.wire[..obf.s4]);
             }
             let hdr_start = obf.s4;
-            let hdr_end = hdr_start + MSG_TRANSPORT_HEADER_SIZE;
-            job.wire[hdr_start..hdr_start + 4].copy_from_slice(&job.msg_type.to_le_bytes());
-            job.wire[hdr_start + 4..hdr_start + 8]
-                .copy_from_slice(&job.kp.remote_index.to_le_bytes());
-            job.wire[hdr_start + 8..hdr_start + 16].copy_from_slice(&job.nonce_val.to_le_bytes());
+            job.wire.extend_from_slice(&job.msg_type.to_le_bytes());
+            job.wire
+                .extend_from_slice(&job.kp.remote_index.to_le_bytes());
+            job.wire.extend_from_slice(&job.nonce_val.to_le_bytes());
+            let hdr_end = job.wire.len();
 
             let content_start = hdr_end;
-            let content_end = content_start + padded_plain_len;
-            job.wire[content_start..content_start + job.plaintext.len()]
-                .copy_from_slice(&job.plaintext);
+            job.wire.extend_from_slice(&job.plaintext);
+            awgm_proto::recycle_l3_pkt_buf(job.plaintext);
+            if job.pad_len > 0 {
+                job.wire.resize(content_start + padded_plain_len, 0);
+            }
+            let content_end = job.wire.len();
 
             let mut aead_nonce = [0u8; 12];
             aead_nonce[4..12].copy_from_slice(&job.nonce_val.to_le_bytes());
@@ -3264,9 +3373,13 @@ fn crypto_encrypt_tx_chunk(jobs: Vec<TxCryptoJob>, obf: &AwgObfConfig) -> Vec<Tx
                 &mut job.wire[content_start..content_end],
             ) {
                 Ok(tag) => {
-                    job.wire[content_end..content_end + AEAD_TAG_SIZE].copy_from_slice(&tag);
-                    if let Some(mut cip) = obf.init_header_cipher(&job.wire) {
-                        cip.apply_keystream(&mut job.wire[hdr_start..hdr_end]);
+                    job.wire.extend_from_slice(&tag);
+                    if obf.header_protection_key.is_some()
+                        && job.wire.len() >= HEADER_CIPHER_NONCE_SIZE
+                    {
+                        let mut nonce = [0u8; HEADER_CIPHER_NONCE_SIZE];
+                        nonce.copy_from_slice(&job.wire[..HEADER_CIPHER_NONCE_SIZE]);
+                        obf.apply_header_mask(&nonce, &mut job.wire[hdr_start..hdr_end]);
                     }
                     true
                 }
@@ -3316,6 +3429,7 @@ fn crypto_decrypt_rx_chunk(
 ) -> Vec<RxCryptoDone> {
     let has_hpk = obf.header_protection_key.is_some();
     let padding = obf.s4;
+    let batch_now = Instant::now();
     let mut out = Vec::with_capacity(jobs.len());
 
     for mut job in jobs {
@@ -3325,8 +3439,8 @@ fn crypto_decrypt_rx_chunk(
 
         if raw.len() >= MSG_TRANSPORT_MIN_SIZE {
             let mut hdr_mask = [0u8; MSG_TRANSPORT_HEADER_SIZE];
-            if has_hpk && let Some(mut c) = obf.init_header_cipher(raw) {
-                c.apply_keystream(&mut hdr_mask);
+            if has_hpk {
+                obf.apply_header_mask(raw, &mut hdr_mask);
             }
             let type_hash = [hdr_mask[0], hdr_mask[1], hdr_mask[2], hdr_mask[3]];
 
@@ -3373,7 +3487,7 @@ fn crypto_decrypt_rx_chunk(
                         }) else {
                             continue;
                         };
-                        if kp.created.elapsed() >= kp.reject_after {
+                        if batch_now.saturating_duration_since(kp.created) >= kp.reject_after {
                             continue;
                         }
                         if kp
@@ -3414,6 +3528,7 @@ fn crypto_decrypt_rx_chunk(
 /// Completes replay-window validation, AllowedIPs/RPF enforcement, rekey signaling,
 /// and L3 dispatch strictly in original packet order after parallel AEAD decryption.
 #[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
 fn finalize_decrypted_rx(
     meta: DecryptedRxMeta,
     buf: &[u8],
@@ -3422,6 +3537,30 @@ fn finalize_decrypted_rx(
     padding: usize,
     inbound_disp: &L3Dispatcher,
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
+) {
+    finalize_decrypted_rx_at(
+        meta,
+        buf,
+        src_addr,
+        snap,
+        padding,
+        inbound_disp,
+        ctrl_tx,
+        Instant::now(),
+    );
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn finalize_decrypted_rx_at(
+    meta: DecryptedRxMeta,
+    buf: &[u8],
+    src_addr: SocketAddr,
+    snap: &DataPlaneSnapshot,
+    padding: usize,
+    inbound_disp: &L3Dispatcher,
+    ctrl_tx: &mpsc::Sender<CtrlEvent>,
+    now: Instant,
 ) {
     let Some(peer) = snap.peers.get(meta.peer_idx) else {
         return;
@@ -3445,7 +3584,7 @@ fn finalize_decrypted_rx(
     let obs_window = padding + MSG_TRANSPORT_MIN_SIZE + plain.len();
     peer.activity.observe_udp_window(obs_window);
 
-    let need_rekey = if meta.is_current && kp.should_rekey() {
+    let need_rekey = if meta.is_current && kp.should_rekey_at(now) {
         kp.rekey_needed.store(true, Ordering::Relaxed);
         !kp.rekey_notified.swap(true, Ordering::Relaxed)
     } else {
@@ -3503,9 +3642,8 @@ fn finalize_decrypted_rx(
             && peer.matches_allowed_ip(src_ip).is_some()
         {
             peer.activity.note_recv(true);
-            let ip_pkt = trimmed.to_vec();
-            if route_src_ip_to_peer_fast(&snap.peers, &ip_pkt) == Some(meta.peer_idx) {
-                inbound_disp.dispatch(ip_pkt);
+            if route_src_ip_to_peer_fast(&snap.peers, trimmed) == Some(meta.peer_idx) {
+                inbound_disp.dispatch(awgm_proto::take_l3_pkt_buf(trimmed));
             }
         } else {
             peer.activity.note_recv(false);
@@ -3534,19 +3672,21 @@ fn process_rx_batch(
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
 ) {
     let pool = WgCryptoPool::global();
+    let batch_now = Instant::now();
     if n < WG_PARALLEL_MIN_BATCH || pool.total_workers <= 1 {
         for i in 0..n {
             let len = rx_bufs.lens[i];
             if let Some(src_addr) = rx_bufs.src_addrs[i]
                 && len >= MSG_TRANSPORT_MIN_SIZE
             {
-                handle_rx_datagram(
+                handle_rx_datagram_at(
                     &mut rx_bufs.pkts[i][..len],
                     src_addr,
                     snap,
                     obf,
                     inbound_disp,
                     ctrl_tx,
+                    batch_now,
                 );
             }
         }
@@ -3565,13 +3705,14 @@ fn process_rx_batch(
             if let Some(src_addr) = rx_bufs.src_addrs[i]
                 && len >= MSG_TRANSPORT_MIN_SIZE
             {
-                handle_rx_datagram(
+                handle_rx_datagram_at(
                     &mut rx_bufs.pkts[i][..len],
                     src_addr,
                     snap,
                     obf,
                     inbound_disp,
                     ctrl_tx,
+                    batch_now,
                 );
             }
         }
@@ -3624,7 +3765,7 @@ fn process_rx_batch(
                 });
             }
             if let Some(meta) = item.decrypted {
-                finalize_decrypted_rx(
+                finalize_decrypted_rx_at(
                     meta,
                     &item.buf,
                     item.src_addr,
@@ -3632,6 +3773,7 @@ fn process_rx_batch(
                     padding,
                     inbound_disp,
                     ctrl_tx,
+                    batch_now,
                 );
             }
             rx_bufs.pkts[item.slot] = item.buf;
@@ -3667,7 +3809,7 @@ async fn run_tx_worker(
         .collect();
     let mut wire_addrs: Vec<SocketAddr> = Vec::with_capacity(WG_BATCH_SIZE);
     #[cfg(target_os = "linux")]
-    let mut scratch_addrs: Option<Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>> = None;
+    let mut scratch_tx: Option<TxMmsgScratch> = None;
     let pool = WgCryptoPool::global();
 
     loop {
@@ -3698,7 +3840,11 @@ async fn run_tx_worker(
             snap = snap_rx.borrow_and_update().clone();
         }
 
-        let now_sec = elapsed_sec_nonzero(start_instant);
+        let batch_now = Instant::now();
+        let now_sec = batch_now
+            .saturating_duration_since(start_instant)
+            .as_secs()
+            .max(1) as u32;
         wire_addrs.clear();
         let mut wire_count = 0usize;
 
@@ -3710,11 +3856,11 @@ async fn run_tx_worker(
                 };
                 let peer = &snap.peers[peer_idx];
                 if let Some(kp) = peer.current.as_ref()
-                    && !kp.is_expired()
+                    && !kp.is_expired_at(batch_now)
                     && let Some(addr) = peer.active_addr
                     && snap.transport.is_ready_for(addr)
                 {
-                    let Some(nonce_val) = kp.next_send_nonce() else {
+                    let Some(nonce_val) = kp.next_send_nonce_at(batch_now) else {
                         let _ = stage_tx.try_send((peer_idx, pkt));
                         continue;
                     };
@@ -3729,7 +3875,7 @@ async fn run_tx_worker(
                         &mut rng,
                     );
                     peer.activity.note_sent(now_sec);
-                    if kp.should_rekey() {
+                    if kp.should_rekey_at(batch_now) {
                         kp.rekey_needed.store(true, Ordering::Relaxed);
                         if !kp.rekey_notified.swap(true, Ordering::Relaxed)
                             && ctrl_tx.try_send(CtrlEvent::NeedRekey(peer_idx)).is_err()
@@ -3790,11 +3936,11 @@ async fn run_tx_worker(
                 };
                 let peer = &snap.peers[peer_idx];
                 if let Some(kp) = peer.current.as_ref()
-                    && !kp.is_expired()
+                    && !kp.is_expired_at(batch_now)
                     && let Some(addr) = peer.active_addr
                     && snap.transport.is_ready_for(addr)
                 {
-                    match encrypt_transport_into(
+                    match encrypt_transport_into_at(
                         kp,
                         &pkt,
                         peer.reserved,
@@ -3803,12 +3949,14 @@ async fn run_tx_worker(
                         &obf,
                         &mut rng,
                         &mut wire_bufs[wire_count],
+                        batch_now,
                     ) {
                         Ok(true) => {
+                            awgm_proto::recycle_l3_pkt_buf(pkt);
                             wire_addrs.push(addr);
                             wire_count += 1;
                             peer.activity.note_sent(now_sec);
-                            if kp.should_rekey() {
+                            if kp.should_rekey_at(batch_now) {
                                 kp.rekey_needed.store(true, Ordering::Relaxed);
                                 if !kp.rekey_notified.swap(true, Ordering::Relaxed)
                                     && ctrl_tx.try_send(CtrlEvent::NeedRekey(peer_idx)).is_err()
@@ -3834,7 +3982,7 @@ async fn run_tx_worker(
                 &snap.transport,
                 &wire_bufs[..wire_count],
                 &wire_addrs[..wire_count],
-                &mut scratch_addrs,
+                &mut scratch_tx,
             )
             .await;
             #[cfg(not(target_os = "linux"))]
@@ -3856,6 +4004,7 @@ async fn run_tx_worker(
 /// - Forwards candidate Response/Cookie packets to Control when `any_pending_hs` is active
 ///   without blocking Transport fallthrough (preserving `random_trailers = true` collision safety).
 /// - Decrypts Transport in-place, enforces RFC 6479 replay + global RPF, and dispatches to L3/stack.
+#[cfg(any(not(target_os = "linux"), test))]
 fn handle_rx_datagram(
     raw: &mut [u8],
     src_addr: SocketAddr,
@@ -3864,14 +4013,34 @@ fn handle_rx_datagram(
     inbound_disp: &L3Dispatcher,
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
 ) {
+    handle_rx_datagram_at(
+        raw,
+        src_addr,
+        snap,
+        obf,
+        inbound_disp,
+        ctrl_tx,
+        Instant::now(),
+    );
+}
+
+fn handle_rx_datagram_at(
+    raw: &mut [u8],
+    src_addr: SocketAddr,
+    snap: &DataPlaneSnapshot,
+    obf: &AwgObfConfig,
+    inbound_disp: &L3Dispatcher,
+    ctrl_tx: &mpsc::Sender<CtrlEvent>,
+    now: Instant,
+) {
     if raw.len() < MSG_TRANSPORT_MIN_SIZE {
         return;
     }
 
     let mut hdr_mask = [0u8; MSG_TRANSPORT_HEADER_SIZE];
     let has_hpk = obf.header_protection_key.is_some();
-    if has_hpk && let Some(mut c) = obf.init_header_cipher(raw) {
-        c.apply_keystream(&mut hdr_mask);
+    if has_hpk {
+        obf.apply_header_mask(raw, &mut hdr_mask);
     }
     let type_hash = [hdr_mask[0], hdr_mask[1], hdr_mask[2], hdr_mask[3]];
 
@@ -3902,7 +4071,7 @@ fn handle_rx_datagram(
 
     for (peer_idx, peer) in snap.peers.iter().enumerate() {
         if let Some((maybe_ip, need_rekey, local_index)) =
-            decrypt_transport_with_entry(peer, msg, padding)
+            decrypt_transport_with_entry_at(peer, msg, padding, now)
         {
             if peer.active_addr != Some(src_addr)
                 && !peer.roam_notified.swap(true, Ordering::Relaxed)
@@ -3945,13 +4114,15 @@ async fn run_rx_worker(
     let obf = Arc::new(obf);
     let mut snap = snap_rx.borrow_and_update().clone();
     let max_pad = obf.s4.max(obf.s2).max(obf.s3);
-    let detour_pkt_cap = (mtu + max_pad + 512).clamp(4096, 65_536);
+    #[cfg(target_pointer_width = "64")]
+    let rx_pkt_cap = (mtu + max_pad + 512).clamp(4096, 65_536);
+    #[cfg(not(target_pointer_width = "64"))]
+    let rx_pkt_cap = (mtu + max_pad + 512).clamp(2560, 65_536);
+    #[cfg(not(target_os = "linux"))]
     let mut detour_buf: Option<Vec<u8>> = None;
     let mut closed_stream_id: Option<u64> = None;
     #[cfg(target_os = "linux")]
     let mut rx_bufs: Option<RxBatchBuffers> = None;
-    #[cfg(target_os = "linux")]
-    let linux_pkt_cap = (mtu + max_pad + 512).clamp(2560, 65_536);
     #[cfg(not(target_os = "linux"))]
     let mut udp_buf_v4: Option<Vec<u8>> = None;
     #[cfg(not(target_os = "linux"))]
@@ -3967,64 +4138,130 @@ async fn run_rx_worker(
                     .cloned();
                 if let Some(stream) = active_stream {
                     let sid = det.stream_id;
-                    let buf = detour_buf.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
-                    tokio::select! {
-                        changed = snap_rx.changed() => {
-                            if changed.is_err() {
-                                break;
+                    #[cfg(target_os = "linux")]
+                    let rx_res = {
+                        let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                        tokio::select! {
+                            changed = snap_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                snap = snap_rx.borrow_and_update().clone();
+                                continue;
                             }
+                            recv_res = stream.recv_from(&mut bufs.pkts[0]) => recv_res,
+                        }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let rx_res = {
+                        let buf = detour_buf.get_or_insert_with(|| vec![0u8; rx_pkt_cap]);
+                        tokio::select! {
+                            changed = snap_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                snap = snap_rx.borrow_and_update().clone();
+                                continue;
+                            }
+                            recv_res = stream.recv_from(buf) => recv_res,
+                        }
+                    };
+                    let mut detour_err: Option<std::io::Error> = None;
+                    match rx_res {
+                        Ok((n, src_target)) => {
+                            if snap_rx.has_changed().unwrap_or(false) {
+                                snap = snap_rx.borrow_and_update().clone();
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                let bufs =
+                                    rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
+                                bufs.lens[0] = n;
+                                bufs.src_addrs[0] = resolve_detour_src_addr(src_target, &snap);
+                                let mut batch_n = 1usize;
+                                while batch_n < WG_BATCH_SIZE {
+                                    match stream.try_recv_from(&mut bufs.pkts[batch_n]) {
+                                        Ok(Some((m, st))) => {
+                                            bufs.lens[batch_n] = m;
+                                            bufs.src_addrs[batch_n] =
+                                                resolve_detour_src_addr(st, &snap);
+                                            batch_n += 1;
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            detour_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                process_rx_batch(
+                                    bufs,
+                                    batch_n,
+                                    &snap,
+                                    &obf,
+                                    &inbound_disp,
+                                    &ctrl_tx,
+                                );
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let buf = detour_buf.get_or_insert_with(|| vec![0u8; rx_pkt_cap]);
+                                if let Some(src_addr) = resolve_detour_src_addr(src_target, &snap) {
+                                    handle_rx_datagram(
+                                        &mut buf[..n],
+                                        src_addr,
+                                        &snap,
+                                        &obf,
+                                        &inbound_disp,
+                                        &ctrl_tx,
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            detour_err = Some(e);
+                        }
+                    }
+                    if let Some(e) = detour_err {
+                        if snap_rx.has_changed().unwrap_or(false) {
                             snap = snap_rx.borrow_and_update().clone();
                         }
-                        recv_res = stream.recv_from(buf) => {
-                            match recv_res {
-                                Ok((n, src_target)) => {
-                                    if snap_rx.has_changed().unwrap_or(false) {
-                                        snap = snap_rx.borrow_and_update().clone();
-                                    }
-                                    if let Some(src_addr) = resolve_detour_src_addr(src_target, &snap) {
-                                        handle_rx_datagram(
-                                            &mut buf[..n],
-                                            src_addr,
-                                            &snap,
-                                            &obf,
-                                            &inbound_disp,
-                                            &ctrl_tx,
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    if is_fatal_detour_io_err(&e) {
-                                        let mut notify_sent = false;
-                                        loop {
-                                            tokio::select! {
-                                                res = ctrl_tx.send(CtrlEvent::DetourClosed { stream_id: sid }) => {
-                                                    let _ = res;
-                                                    notify_sent = true;
-                                                    break;
-                                                }
-                                                changed = snap_rx.changed() => {
-                                                    if changed.is_err() {
-                                                        return;
-                                                    }
-                                                    snap = snap_rx.borrow_and_update().clone();
-                                                    let still_same_stream = matches!(
-                                                        &snap.transport,
-                                                        WgTransport::Detour(d)
-                                                            if d.stream_id == sid && d.stream.is_some()
-                                                    );
-                                                    if !still_same_stream {
-                                                        break;
-                                                    }
-                                                }
+                        let still_same_stream = matches!(
+                            &snap.transport,
+                            WgTransport::Detour(d)
+                                if d.stream_id == sid && d.stream.is_some()
+                        );
+                        if still_same_stream {
+                            if is_fatal_detour_io_err(&e) {
+                                let mut notify_sent = false;
+                                loop {
+                                    tokio::select! {
+                                        res = ctrl_tx.send(CtrlEvent::DetourClosed { stream_id: sid }) => {
+                                            let _ = res;
+                                            notify_sent = true;
+                                            break;
+                                        }
+                                        changed = snap_rx.changed() => {
+                                            if changed.is_err() {
+                                                return;
+                                            }
+                                            snap = snap_rx.borrow_and_update().clone();
+                                            let still_same = matches!(
+                                                &snap.transport,
+                                                WgTransport::Detour(d)
+                                                    if d.stream_id == sid && d.stream.is_some()
+                                            );
+                                            if !still_same {
+                                                break;
                                             }
                                         }
-                                        if notify_sent {
-                                            closed_stream_id = Some(sid);
-                                        }
-                                    } else {
-                                        tokio::time::sleep(Duration::from_millis(10)).await;
                                     }
                                 }
+                                if notify_sent {
+                                    closed_stream_id = Some(sid);
+                                }
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         }
                     }
@@ -4058,7 +4295,7 @@ async fn run_rx_worker(
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v4.clone()
                             {
-                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(linux_pkt_cap));
+                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
                                         Ok(0) => break,
@@ -4102,7 +4339,7 @@ async fn run_rx_worker(
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v6.clone()
                             {
-                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(linux_pkt_cap));
+                                let bufs = rx_bufs.get_or_insert_with(|| RxBatchBuffers::new(rx_pkt_cap));
                                 for _ in 0..8 {
                                     match sock.try_io(Interest::READABLE, || recvmmsg_raw(sock.as_raw_fd(), bufs)) {
                                         Ok(0) => break,
@@ -4141,8 +4378,8 @@ async fn run_rx_worker(
                 {
                     let v4 = udp.v4.clone();
                     let v6 = udp.v6.clone();
-                    let buf_v4 = udp_buf_v4.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
-                    let buf_v6 = udp_buf_v6.get_or_insert_with(|| vec![0u8; detour_pkt_cap]);
+                    let buf_v4 = udp_buf_v4.get_or_insert_with(|| vec![0u8; rx_pkt_cap]);
+                    let buf_v6 = udp_buf_v6.get_or_insert_with(|| vec![0u8; rx_pkt_cap]);
                     tokio::select! {
                         changed = snap_rx.changed() => {
                             if changed.is_err() {
@@ -11640,5 +11877,224 @@ mod tests {
             .expect("aborted emitter on detour close must complete immediately")
             .unwrap();
         assert!(join2.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn send_detour_batch_uses_try_send_to_fallback_and_reports_fatal_errors() {
+        struct MockBatchStream {
+            try_calls: AtomicUsize,
+            async_calls: AtomicUsize,
+            mode: StdMutex<VecDeque<Option<std::io::Result<usize>>>>,
+        }
+        impl PacketStream for MockBatchStream {
+            fn try_send_to(
+                &self,
+                data: &[u8],
+                _target: &TargetAddr,
+            ) -> Option<std::io::Result<usize>> {
+                self.try_calls.fetch_add(1, Ordering::Relaxed);
+                let mut q = self.mode.lock().unwrap();
+                match q.pop_front() {
+                    Some(Some(res)) => Some(res),
+                    Some(None) => None,
+                    None => Some(Ok(data.len())),
+                }
+            }
+            fn send_to<'a>(
+                &'a self,
+                data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, std::io::Result<usize>> {
+                self.async_calls.fetch_add(1, Ordering::Relaxed);
+                let n = data.len();
+                Box::pin(async move { Ok(n) })
+            }
+            fn recv_from<'a>(
+                &'a self,
+                _buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+                Box::pin(async {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unused",
+                    ))
+                })
+            }
+        }
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51820);
+        // 1. Fast path (Ok), fallback (None -> async send_to), non-fatal error (WouldBlock -> continues).
+        let stream1 = Arc::new(MockBatchStream {
+            try_calls: AtomicUsize::new(0),
+            async_calls: AtomicUsize::new(0),
+            mode: StdMutex::new(VecDeque::from([
+                Some(Ok(4)),
+                None,
+                Some(Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))),
+            ])),
+        });
+        let det1 = DetourUdpState {
+            stream: Some(stream1.clone()),
+            stream_id: 11,
+            multiplexes: true,
+            allow_v4: true,
+            allow_v6: false,
+            bound_target: None,
+        };
+        let bufs = vec![vec![1; 4], vec![2; 4], vec![3; 4]];
+        let addrs = vec![peer_addr, peer_addr, peer_addr];
+        assert_eq!(send_detour_batch(&det1, &bufs, &addrs).await, None);
+        assert_eq!(stream1.try_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(stream1.async_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Fatal error from try_send_to (BrokenPipe) returns Some(stream_id) immediately.
+        let stream2 = Arc::new(MockBatchStream {
+            try_calls: AtomicUsize::new(0),
+            async_calls: AtomicUsize::new(0),
+            mode: StdMutex::new(VecDeque::from([Some(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            )))])),
+        });
+        let det2 = DetourUdpState {
+            stream: Some(stream2.clone()),
+            stream_id: 42,
+            multiplexes: true,
+            allow_v4: true,
+            allow_v6: false,
+            bound_target: None,
+        };
+        assert_eq!(send_detour_batch(&det2, &bufs, &addrs).await, Some(42));
+        assert_eq!(stream2.try_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(stream2.async_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detour_rx_batch_processes_buffered_packets_and_propagates_try_recv_error() {
+        struct BurstThenEofStream {
+            src: SocketAddr,
+            queued: StdMutex<VecDeque<std::io::Result<Vec<u8>>>>,
+        }
+        impl PacketStream for BurstThenEofStream {
+            fn send_to<'a>(
+                &'a self,
+                data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> BoxFuture<'a, std::io::Result<usize>> {
+                let n = data.len();
+                Box::pin(async move { Ok(n) })
+            }
+            fn try_recv_from(
+                &self,
+                buf: &mut [u8],
+            ) -> std::io::Result<Option<(usize, TargetAddr)>> {
+                let mut q = self.queued.lock().unwrap();
+                match q.pop_front() {
+                    Some(Ok(pkt)) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok(Some((n, TargetAddr::Ip(self.src))))
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Ok(None),
+                }
+            }
+            fn recv_from<'a>(
+                &'a self,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+                let next = self.queued.lock().unwrap().pop_front();
+                let src = self.src;
+                Box::pin(async move {
+                    match next {
+                        Some(Ok(pkt)) => {
+                            let n = pkt.len().min(buf.len());
+                            buf[..n].copy_from_slice(&pkt[..n]);
+                            Ok((n, TargetAddr::Ip(src)))
+                        }
+                        Some(Err(e)) => Err(e),
+                        None => std::future::pending().await,
+                    }
+                })
+            }
+        }
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 51820);
+        // Queue 2 valid-sized WG handshake responses (92 bytes, type 2) followed by a non-sticky
+        // BrokenPipe error returned from `try_recv_from` (simulating EOF mid-batch).
+        let mut resp1 = vec![0u8; MSG_RESPONSE_SIZE];
+        resp1[0] = MSG_RESPONSE_TYPE as u8;
+        let mut resp2 = vec![0u8; MSG_RESPONSE_SIZE];
+        resp2[0] = MSG_RESPONSE_TYPE as u8;
+        resp2[4] = 9;
+        let stream: Arc<dyn PacketStream> = Arc::new(BurstThenEofStream {
+            src: peer_addr,
+            queued: StdMutex::new(VecDeque::from([
+                Ok(resp1),
+                Ok(resp2),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mid-batch close",
+                )),
+            ])),
+        });
+
+        let (snap_tx, snap_rx) = watch::channel(Arc::new(DataPlaneSnapshot {
+            transport: WgTransport::Detour(DetourUdpState {
+                stream: Some(stream),
+                stream_id: 77,
+                multiplexes: true,
+                allow_v4: true,
+                allow_v6: false,
+                bound_target: None,
+            }),
+            has_reserved: false,
+            any_pending_hs: true,
+            peers: Vec::new(),
+        }));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let (tx_to_tun, _rx_from_tun) = mpsc::channel(4);
+        let (tx_to_stack, _rx_to_stack) = mpsc::channel(4);
+        let l3_hub = L3Hub::new(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 2, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1220,
+            },
+            tx_to_tun,
+        );
+        let disp = L3Dispatcher::new(tx_to_stack, l3_hub);
+        let worker = tokio::spawn(run_rx_worker(
+            snap_rx,
+            ctrl_tx,
+            disp,
+            AwgObfConfig::default(),
+            1220,
+        ));
+
+        let mut hs_count = 0usize;
+        let mut saw_closed = false;
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(1), ctrl_rx.recv())
+                .await
+                .expect("expected CtrlEvent from detour batch worker")
+                .unwrap();
+            match ev {
+                CtrlEvent::HandshakePacket { .. } => hs_count += 1,
+                CtrlEvent::DetourClosed { stream_id: 77 } => saw_closed = true,
+                other => panic!("unexpected CtrlEvent: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+        assert_eq!(
+            hs_count, 2,
+            "both buffered packets in batch must be processed before EOF"
+        );
+        assert!(
+            saw_closed,
+            "fatal error from try_recv_from must emit DetourClosed"
+        );
+        drop(snap_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), worker).await;
     }
 }

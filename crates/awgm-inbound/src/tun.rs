@@ -4,12 +4,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use portable_atomic::AtomicU64;
 #[cfg(any(target_os = "linux", test))]
 use smoltcp::iface::PollResult;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
@@ -33,7 +34,7 @@ use crate::relay::{InboundRuntime, relay_tcp, relay_tcp_forced};
 #[cfg(target_pointer_width = "64")]
 const MAX_TUN_TCP_FLOWS: usize = 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MAX_TUN_TCP_FLOWS: usize = 512;
+const MAX_TUN_TCP_FLOWS: usize = 256;
 #[cfg(target_os = "linux")]
 const MAX_TUN_SYN_HALF_OPEN: usize = 64;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -58,9 +59,11 @@ const TUN_CHAN_CHUNK_BYTES: usize = 32 * 1024;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const TUN_CHAN_SLOTS: usize = 16;
 #[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
-const TUN_CHAN_SLOTS: usize = 8;
-// Per-flow smoltcp buffers are allocated eagerly, so the worst case is
-// `MAX_TUN_TCP_FLOWS * (RX + TX)`: ~192 MiB on 64-bit, ~24 MiB on 32-bit MIPS.
+const TUN_CHAN_SLOTS: usize = 4;
+// Per-flow smoltcp buffers are allocated per active flow (worst case `MAX_TUN_TCP_FLOWS * (RX + TX)`:
+// ~192 MiB on 64-bit, ~20 MiB on 32-bit MIPS; adding `2 * 32 KiB` DirCopy buffers, `pending_down`
+// up to `32 KiB`, and `TUN_CHAN_SLOTS = 4` `from_relay` (`4 * 32 KiB`) / `to_relay` (`4 * 16 KiB`)
+// channels bounds 32-bit download backpressure to ~76 MiB and bidirectional peak to ~92 MiB at 256 flows).
 // RX (client upload) is smaller than TX (download to client) since LAN RTT is tiny.
 #[cfg(target_pointer_width = "64")]
 const TUN_TCP_RX_BUF_BYTES: usize = 64 * 1024;
@@ -69,7 +72,7 @@ const TUN_TCP_TX_BUF_BYTES: usize = 128 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const TUN_TCP_RX_BUF_BYTES: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const TUN_TCP_TX_BUF_BYTES: usize = 32 * 1024;
+const TUN_TCP_TX_BUF_BYTES: usize = 64 * 1024;
 /// Upper bound on establishing an upstream UDP session (blackholed servers must not pin flows).
 const TUN_UDP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on sending a single UDP datagram over a potentially stalled TCP-tunneled outbound.
@@ -86,10 +89,208 @@ const TUNSETIFF: libc::c_ulong = 0x8004_54ca;
 ))]
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 
+/// Cross-architecture `TUNSETOFFLOAD` ioctl constant (`_IOW('T', 208, unsigned int)`).
+#[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+const TUNSETOFFLOAD: libc::c_ulong = 0x8004_54d0;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "mips", target_arch = "mips64"))
+))]
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+
 #[cfg(target_os = "linux")]
 const IFF_TUN: libc::c_short = 0x0001;
 #[cfg(target_os = "linux")]
 const IFF_NO_PI: libc::c_short = 0x1000;
+#[cfg(target_os = "linux")]
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+
+#[cfg(target_os = "linux")]
+const TUN_F_CSUM: libc::c_ulong = 0x01;
+#[cfg(target_os = "linux")]
+const TUN_F_TSO4: libc::c_ulong = 0x02;
+#[cfg(target_os = "linux")]
+const TUN_F_TSO6: libc::c_ulong = 0x04;
+
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_LEN: usize = 10;
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+#[cfg(any(target_os = "linux", test))]
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
+#[cfg(all(any(target_os = "linux", test), target_pointer_width = "64"))]
+const MAX_TX_GSO_BYTES: usize = 60 * 1024;
+#[cfg(all(any(target_os = "linux", test), not(target_pointer_width = "64")))]
+const MAX_TX_GSO_BYTES: usize = 32 * 1024;
+
+#[cfg(target_pointer_width = "64")]
+const TUN_CHAN_BUF_POOL_MAX: usize = 32;
+#[cfg(not(target_pointer_width = "64"))]
+const TUN_CHAN_BUF_POOL_MAX: usize = 16;
+
+static TUN_CHAN_BUF_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+#[inline]
+fn tun_chan_buf_take_copy(src: &[u8]) -> Vec<u8> {
+    let pooled = if src.len() <= TUN_CHAN_CHUNK_BYTES {
+        TUN_CHAN_BUF_POOL.lock().ok().and_then(|mut pool| pool.pop())
+    } else {
+        None
+    };
+    let mut v = match pooled {
+        Some(mut v) => {
+            v.clear();
+            if v.capacity() < src.len() {
+                v.reserve_exact(src.len());
+            }
+            v
+        }
+        None => Vec::with_capacity(src.len().max(4096)),
+    };
+    v.extend_from_slice(src);
+    v
+}
+
+#[inline]
+fn tun_chan_buf_recycle(mut buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if (4096..=TUN_CHAN_CHUNK_BYTES).contains(&cap)
+        && let Ok(mut pool) = TUN_CHAN_BUF_POOL.lock()
+        && pool.len() < TUN_CHAN_BUF_POOL_MAX
+    {
+        buf.clear();
+        pool.push(buf);
+    }
+}
+
+#[cfg(target_os = "linux")]
+const ZERO_VNET_HDR: [u8; VIRTIO_NET_HDR_LEN] = [0u8; VIRTIO_NET_HDR_LEN];
+
+/// Linux `struct virtio_net_hdr` (10 bytes, host-endian fields when `IFF_VNET_HDR` is active).
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VirtioNetHdr {
+    flags: u8,
+    gso_type: u8,
+    hdr_len: u16,
+    gso_size: u16,
+    csum_start: u16,
+    csum_offset: u16,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl VirtioNetHdr {
+    #[inline]
+    fn from_bytes(buf: &[u8]) -> Self {
+        Self {
+            flags: buf[0],
+            gso_type: buf[1],
+            hdr_len: u16::from_ne_bytes([buf[2], buf[3]]),
+            gso_size: u16::from_ne_bytes([buf[4], buf[5]]),
+            csum_start: u16::from_ne_bytes([buf[6], buf[7]]),
+            csum_offset: u16::from_ne_bytes([buf[8], buf[9]]),
+        }
+    }
+
+    #[inline]
+    fn to_bytes(self) -> [u8; VIRTIO_NET_HDR_LEN] {
+        let mut out = [0u8; VIRTIO_NET_HDR_LEN];
+        out[0] = self.flags;
+        out[1] = self.gso_type;
+        out[2..4].copy_from_slice(&self.hdr_len.to_ne_bytes());
+        out[4..6].copy_from_slice(&self.gso_size.to_ne_bytes());
+        out[6..8].copy_from_slice(&self.csum_start.to_ne_bytes());
+        out[8..10].copy_from_slice(&self.csum_offset.to_ne_bytes());
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+struct TunOffloadCaps {
+    vnet_hdr: bool,
+    rx_gso: bool,
+    tx_gso: bool,
+}
+
+/// Type-safe Linux `/dev/net/tun` writer that enforces 10-byte `VirtioNetHdr` framing on every
+/// `write`/`writev` when `IFF_VNET_HDR` is active.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct TunSink {
+    fd: libc::c_int,
+    vnet_hdr: bool,
+    tx_gso: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl TunSink {
+    #[cfg(test)]
+    const fn plain(fd: libc::c_int) -> Self {
+        Self {
+            fd,
+            vnet_hdr: false,
+            tx_gso: false,
+        }
+    }
+
+    const fn with_caps(fd: libc::c_int, caps: TunOffloadCaps) -> Self {
+        Self {
+            fd,
+            vnet_hdr: caps.vnet_hdr,
+            tx_gso: caps.tx_gso,
+        }
+    }
+
+    #[inline]
+    fn write_plain(self, pkt: &[u8]) -> io::Result<usize> {
+        if !self.vnet_hdr {
+            return write_fd_nonblock(self.fd, pkt);
+        }
+        writev_fd_nonblock(self.fd, &ZERO_VNET_HDR, pkt)
+    }
+
+    #[inline]
+    fn write_framed(self, framed: &[u8]) -> io::Result<usize> {
+        write_fd_nonblock(self.fd, framed)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RxCsumMode {
+    /// Packet already carries a valid L4 checksum.
+    Valid,
+    /// Single packet received with `VIRTIO_NET_HDR_F_NEEDS_CSUM`.
+    Partial { csum_start: u16, csum_offset: u16 },
+    /// TCP segment produced by splitting an RX GSO super-packet (TCP checksum uncomputed).
+    NeedsFullTcp,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl RxCsumMode {
+    /// Completes any deferred L4 checksum before forwarding raw IP packets across L3-bypass
+    /// tunnels (`WireGuard` / `AWG` / `MASQUE`).
+    #[inline]
+    fn complete_for_l3(self, pkt: &mut [u8]) {
+        match self {
+            Self::Valid => {}
+            Self::Partial {
+                csum_start,
+                csum_offset,
+            } => complete_partial_csum(pkt, csum_start as usize, csum_offset as usize),
+            Self::NeedsFullTcp => fill_tcp_checksum(pkt),
+        }
+    }
+}
 
 /// Default interface name for `sing-box` `"type": "tun"` inbounds when `interface_name` is omitted.
 pub const DEFAULT_TUN_INTERFACE_NAME: &str = "awgm0";
@@ -259,7 +460,7 @@ async fn run_tun_loop(
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
-    let (raw_fd, actual_name) =
+    let (raw_fd, actual_name, offload_caps) =
         match open_linux_tun(&iface_name, mtu, &addrs, external_configuration) {
             Ok(v) => v,
             Err(e) => {
@@ -281,10 +482,13 @@ async fn run_tun_loop(
         }
     };
     log::info!(
-        "TUN '{}' ready on interface '{}' (mtu={})",
+        "TUN '{}' ready on interface '{}' (mtu={}, vnet_hdr={}, rx_gso={}, tx_gso={})",
         tag,
         actual_name,
-        mtu
+        mtu,
+        offload_caps.vnet_hdr,
+        offload_caps.rx_gso,
+        offload_caps.tx_gso
     );
 
     if let Some(emit) = &emit_firc {
@@ -297,7 +501,8 @@ async fn run_tun_loop(
         let _ = tx.send(Ok(actual_name.clone()));
     }
 
-    let mut device = VirtualTunDevice::new_direct(mtu, async_fd.as_raw_fd());
+    let tun_sink = TunSink::with_caps(async_fd.as_raw_fd(), offload_caps);
+    let mut device = VirtualTunDevice::new_direct_with_sink(mtu, tun_sink);
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     iface_cfg.random_seed = random_smoltcp_seed();
     let start_instant = Instant::now();
@@ -317,17 +522,27 @@ async fn run_tun_loop(
     let mut sockets = SocketSet::new(vec![]);
     let mut tcp_flows: HashMap<FlowKey, TcpFlowEntry> = HashMap::new();
     let mut udp_flows: HashMap<FlowKey, UdpFlowEntry> = HashMap::new();
-    let mut l3_mgr = L3BypassManager::new();
+    let mut l3_mgr = L3BypassManager::new(offload_caps.tx_gso);
 
     let wake_notify = Arc::new(Notify::new());
     let tcp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_TCP_FLOWS));
     let udp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_UDP_FLOWS));
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
 
-    let tx_bytes = Arc::new(AtomicU64::new(0));
-    let rx_bytes = Arc::new(AtomicU64::new(0));
+    let mut tx_bytes: u64 = 0;
+    let mut rx_bytes: u64 = 0;
     let mut last_firc_report = Instant::now();
-    let mut pkt_buf = vec![0u8; mtu + 128];
+    let pkt_buf_len = if offload_caps.vnet_hdr {
+        65_535 + VIRTIO_NET_HDR_LEN + 64
+    } else {
+        mtu + 128
+    };
+    let mut pkt_buf = vec![0u8; pkt_buf_len];
+    let mut gso_seg_buf = if offload_caps.rx_gso {
+        Vec::with_capacity(mtu + 128)
+    } else {
+        Vec::new()
+    };
     let mut need_rx_poll = true;
     let mut next_smol_poll: Option<SmolInstant> = Some(SmolInstant::ZERO);
     let mut next_sleep_at = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -388,22 +603,21 @@ async fn run_tun_loop(
 
             // C4 + M2: Drain all immediately available slices while channel has capacity
             // (reserving BEFORE dequeuing so backpressure shrinks TCP receive window losslessly).
+            // Use `sock.recv` closure so bytes copy directly out of smoltcp's ring buffer without
+            // zero-filling a fresh Vec first.
             let mut sender_closed = false;
             while sock.can_recv() {
-                let want = sock.recv_queue().min(TUN_CHAN_CHUNK_BYTES);
-                if want == 0 {
-                    break;
-                }
                 let Some(sender) = &flow.to_relay else {
                     break;
                 };
                 match sender.try_reserve() {
                     Ok(permit) => {
-                        let mut tmp = vec![0u8; want];
-                        match sock.recv_slice(&mut tmp) {
-                            Ok(n) if n > 0 => {
-                                tmp.truncate(n);
-                                tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        match sock.recv(|data| {
+                            let take = data.len().min(TUN_CHAN_CHUNK_BYTES);
+                            (take, tun_chan_buf_take_copy(&data[..take]))
+                        }) {
+                            Ok(tmp) if !tmp.is_empty() => {
+                                tx_bytes = tx_bytes.wrapping_add(tmp.len() as u64);
                                 permit.send(tmp);
                                 any_tcp_activity = true;
                             }
@@ -430,12 +644,13 @@ async fn run_tun_loop(
                 if flow.pending_down_pos < flow.pending_down.len() {
                     if let Ok(sent) = sock.send_slice(&flow.pending_down[flow.pending_down_pos..]) {
                         if sent > 0 {
-                            rx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                            rx_bytes = rx_bytes.wrapping_add(sent as u64);
                             flow.pending_down_pos += sent;
                             any_tcp_activity = true;
                             down_pushed = true;
                             if flow.pending_down_pos >= flow.pending_down.len() {
-                                flow.pending_down.clear();
+                                let done = std::mem::take(&mut flow.pending_down);
+                                tun_chan_buf_recycle(done);
                                 flow.pending_down_pos = 0;
                             } else {
                                 break;
@@ -449,6 +664,7 @@ async fn run_tun_loop(
                 }
                 match flow.from_relay.try_recv() {
                     Ok(chunk) if chunk.is_empty() => {
+                        tun_chan_buf_recycle(chunk);
                         flow.down_eof = true;
                         sock.close();
                         any_tcp_activity = true;
@@ -457,16 +673,19 @@ async fn run_tun_loop(
                     Ok(chunk) => {
                         if let Ok(sent) = sock.send_slice(&chunk) {
                             if sent > 0 {
-                                rx_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                rx_bytes = rx_bytes.wrapping_add(sent as u64);
                                 any_tcp_activity = true;
                                 down_pushed = true;
                             }
                             if sent < chunk.len() {
-                                flow.pending_down.clear();
-                                flow.pending_down.extend_from_slice(&chunk[sent..]);
-                                flow.pending_down_pos = 0;
+                                let old = std::mem::replace(&mut flow.pending_down, chunk);
+                                tun_chan_buf_recycle(old);
+                                flow.pending_down_pos = sent;
                                 break;
                             }
+                            tun_chan_buf_recycle(chunk);
+                        } else {
+                            tun_chan_buf_recycle(chunk);
                         }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -571,22 +790,25 @@ async fn run_tun_loop(
             let Ok(udp_reply) = udp_rx_pkt.try_recv() else {
                 break;
             };
-            rx_bytes.fetch_add(udp_reply.len() as u64, Ordering::Relaxed);
-            let _ = write_fd_nonblock(async_fd.as_raw_fd(), &udp_reply);
+            rx_bytes = rx_bytes.wrapping_add(udp_reply.len() as u64);
+            let _ = tun_sink.write_plain(&udp_reply);
         }
-        l3_mgr.drain_ready(async_fd.as_raw_fd(), &tx_bytes);
-        l3_mgr.drain_inbound(async_fd.as_raw_fd(), &rx_bytes, 128);
+        l3_mgr.drain_ready(tun_sink, &mut tx_bytes);
+        l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128);
 
         if last_firc_report.elapsed() >= Duration::from_secs(2) {
             if let Some(emit) = &emit_firc {
-                let tx_delta = tx_bytes.swap(0, Ordering::Relaxed).min(u32::MAX as u64) as u32;
-                let rx_delta = rx_bytes.swap(0, Ordering::Relaxed).min(u32::MAX as u64) as u32;
+                let tx_delta = std::mem::take(&mut tx_bytes).min(u32::MAX as u64) as u32;
+                let rx_delta = std::mem::take(&mut rx_bytes).min(u32::MAX as u64) as u32;
                 if rx_delta > 0 || tx_delta > 0 {
                     emit(&FircEvent::Bytes {
                         rx: rx_delta,
                         tx: tx_delta,
                     });
                 }
+            } else {
+                tx_bytes = 0;
+                rx_bytes = 0;
             }
             // H1: Use `.elapsed()` instead of `Instant::now() - Duration` to prevent boot-time
             // underflow panics on Linux routers when `CLOCK_MONOTONIC` uptime < 60s.
@@ -601,17 +823,15 @@ async fn run_tun_loop(
         } else {
             iface.poll_at(poll_now, &sockets)
         };
-        let wait_dur = if !device.tx_queue.is_empty() {
-            Duration::from_millis(2)
-        } else if tcp_flows.is_empty() {
+        let wait_dur = if tcp_flows.is_empty() {
             Duration::from_secs(2)
         } else {
             match next_smol_poll {
                 Some(at) if at <= poll_now => Duration::from_millis(1),
                 Some(at) => {
-                    Duration::from_micros((at - poll_now).total_micros().clamp(1000, 50_000))
+                    Duration::from_micros((at - poll_now).total_micros().clamp(1_000, 1_000_000))
                 }
-                None => Duration::from_millis(50),
+                None => Duration::from_secs(1),
             }
         };
 
@@ -628,59 +848,189 @@ async fn run_tun_loop(
                 loop_sleep.as_mut().reset(next_sleep_at);
             }
             _ = wake_notify.notified() => {}
+            writable = async_fd.writable(), if !device.tx_queue.is_empty() => {
+                let mut guard = writable?;
+                let was_full = device.tx_queue.len() >= MAX_TUN_TX_BACKLOG;
+                if device.flush_tx_queue() {
+                    guard.clear_ready();
+                }
+                if was_full && device.tx_queue.len() < MAX_TUN_TX_BACKLOG {
+                    need_rx_poll = true;
+                }
+            }
             Some((leaf_tag, open_res)) = l3_mgr.ready_rx.recv() => {
-                l3_mgr.handle_open_result(leaf_tag, open_res, async_fd.as_raw_fd(), &tx_bytes);
-                l3_mgr.drain_ready(async_fd.as_raw_fd(), &tx_bytes);
+                l3_mgr.handle_open_result(leaf_tag, open_res, tun_sink, &mut tx_bytes);
+                l3_mgr.drain_ready(tun_sink, &mut tx_bytes);
             }
             Some((leaf_tag, pkts)) = l3_mgr.in_rx.recv() => {
                 let first_n = pkts.len();
-                l3_mgr.handle_inbound_batch(&leaf_tag, pkts, async_fd.as_raw_fd(), &rx_bytes);
+                l3_mgr.handle_inbound_batch(&leaf_tag, pkts, tun_sink, &mut rx_bytes);
                 if first_n < 128 {
-                    l3_mgr.drain_inbound(async_fd.as_raw_fd(), &rx_bytes, 128 - first_n);
+                    l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128 - first_n);
                 }
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
-                rx_bytes.fetch_add(udp_reply.len() as u64, Ordering::Relaxed);
-                let _ = write_fd_nonblock(async_fd.as_raw_fd(), &udp_reply);
+                rx_bytes = rx_bytes.wrapping_add(udp_reply.len() as u64);
+                let _ = tun_sink.write_plain(&udp_reply);
                 for _ in 0..63 {
                     let Ok(more) = udp_rx_pkt.try_recv() else { break; };
-                    rx_bytes.fetch_add(more.len() as u64, Ordering::Relaxed);
-                    let _ = write_fd_nonblock(async_fd.as_raw_fd(), &more);
+                    rx_bytes = rx_bytes.wrapping_add(more.len() as u64);
+                    let _ = tun_sink.write_plain(&more);
                 }
             }
             readable = async_fd.readable() => {
                 let mut guard = readable?;
                 let batch_now = Instant::now();
-                for _ in 0..128 {
+                let mut rx_budget: usize = 128;
+                while rx_budget > 0 && device.rx_queue.len() < 64 {
                     match read_fd_nonblock(async_fd.as_raw_fd(), &mut pkt_buf) {
-                        Ok(n) if n >= 20 => {
-                            let pkt = &pkt_buf[..n];
-                            handle_incoming_ip_packet(
-                                pkt,
-                                batch_now,
-                                async_fd.as_raw_fd(),
-                                mtu,
-                                &tag,
-                                sniff,
-                                sniff_override,
-                                udp_idle_timeout,
-                                forced_outbound.as_deref(),
-                                &rt,
-                                start_instant,
-                                &mut iface,
-                                &mut device,
-                                &mut sockets,
-                                &mut tcp_flows,
-                                &mut udp_flows,
-                                &mut l3_mgr,
-                                &wake_notify,
-                                &tcp_relay_sem,
-                                &udp_relay_sem,
-                                &udp_tx_pkt,
-                                &tx_bytes,
-                            );
+                        Ok(n) => {
+                            if offload_caps.vnet_hdr {
+                                if n < VIRTIO_NET_HDR_LEN + 20 {
+                                    break;
+                                }
+                                let vh = VirtioNetHdr::from_bytes(&pkt_buf[..VIRTIO_NET_HDR_LEN]);
+                                let ip_raw = &pkt_buf[VIRTIO_NET_HDR_LEN..n];
+                                let gso_base = vh.gso_type & !VIRTIO_NET_HDR_GSO_ECN;
+                                if gso_base == VIRTIO_NET_HDR_GSO_NONE {
+                                    let rx_csum = if (vh.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
+                                        RxCsumMode::Partial {
+                                            csum_start: vh.csum_start,
+                                            csum_offset: vh.csum_offset,
+                                        }
+                                    } else {
+                                        RxCsumMode::Valid
+                                    };
+                                    rx_budget = rx_budget.saturating_sub(1);
+                                    handle_incoming_ip_packet(
+                                        ip_raw,
+                                        rx_csum,
+                                        batch_now,
+                                        tun_sink,
+                                        mtu,
+                                        &tag,
+                                        sniff,
+                                        sniff_override,
+                                        udp_idle_timeout,
+                                        forced_outbound.as_deref(),
+                                        &rt,
+                                        start_instant,
+                                        &mut iface,
+                                        &mut device,
+                                        &mut sockets,
+                                        &mut tcp_flows,
+                                        &mut udp_flows,
+                                        &mut l3_mgr,
+                                        &wake_notify,
+                                        &tcp_relay_sem,
+                                        &udp_relay_sem,
+                                        &udp_tx_pkt,
+                                        &mut tx_bytes,
+                                    );
+                                } else if gso_base == VIRTIO_NET_HDR_GSO_TCPV4 && vh.gso_size > 0 {
+                                    let segs = split_rx_gso_tcpv4(
+                                        ip_raw,
+                                        vh,
+                                        &mut gso_seg_buf,
+                                        |seg| {
+                                            handle_incoming_ip_packet(
+                                                seg,
+                                                RxCsumMode::NeedsFullTcp,
+                                                batch_now,
+                                                tun_sink,
+                                                mtu,
+                                                &tag,
+                                                sniff,
+                                                sniff_override,
+                                                udp_idle_timeout,
+                                                forced_outbound.as_deref(),
+                                                &rt,
+                                                start_instant,
+                                                &mut iface,
+                                                &mut device,
+                                                &mut sockets,
+                                                &mut tcp_flows,
+                                                &mut udp_flows,
+                                                &mut l3_mgr,
+                                                &wake_notify,
+                                                &tcp_relay_sem,
+                                                &udp_relay_sem,
+                                                &udp_tx_pkt,
+                                                &mut tx_bytes,
+                                            );
+                                        },
+                                    );
+                                    rx_budget = rx_budget.saturating_sub(segs.max(1));
+                                } else if gso_base == VIRTIO_NET_HDR_GSO_TCPV6 && vh.gso_size > 0 {
+                                    let segs = split_rx_gso_tcpv6(
+                                        ip_raw,
+                                        vh,
+                                        &mut gso_seg_buf,
+                                        |seg| {
+                                            handle_incoming_ip_packet(
+                                                seg,
+                                                RxCsumMode::NeedsFullTcp,
+                                                batch_now,
+                                                tun_sink,
+                                                mtu,
+                                                &tag,
+                                                sniff,
+                                                sniff_override,
+                                                udp_idle_timeout,
+                                                forced_outbound.as_deref(),
+                                                &rt,
+                                                start_instant,
+                                                &mut iface,
+                                                &mut device,
+                                                &mut sockets,
+                                                &mut tcp_flows,
+                                                &mut udp_flows,
+                                                &mut l3_mgr,
+                                                &wake_notify,
+                                                &tcp_relay_sem,
+                                                &udp_relay_sem,
+                                                &udp_tx_pkt,
+                                                &mut tx_bytes,
+                                            );
+                                        },
+                                    );
+                                    rx_budget = rx_budget.saturating_sub(segs.max(1));
+                                } else {
+                                    rx_budget = rx_budget.saturating_sub(1);
+                                }
+                            } else {
+                                if n < 20 {
+                                    break;
+                                }
+                                let pkt = &pkt_buf[..n];
+                                rx_budget = rx_budget.saturating_sub(1);
+                                handle_incoming_ip_packet(
+                                    pkt,
+                                    RxCsumMode::Valid,
+                                    batch_now,
+                                    tun_sink,
+                                    mtu,
+                                    &tag,
+                                    sniff,
+                                    sniff_override,
+                                    udp_idle_timeout,
+                                    forced_outbound.as_deref(),
+                                    &rt,
+                                    start_instant,
+                                    &mut iface,
+                                    &mut device,
+                                    &mut sockets,
+                                    &mut tcp_flows,
+                                    &mut udp_flows,
+                                    &mut l3_mgr,
+                                    &wake_notify,
+                                    &tcp_relay_sem,
+                                    &udp_relay_sem,
+                                    &udp_tx_pkt,
+                                    &mut tx_bytes,
+                                );
+                            }
                         }
-                        Ok(_) => break,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             guard.clear_ready();
                             break;
@@ -815,7 +1165,7 @@ fn spawn_tun_tcp_relay(
 #[cfg(target_os = "linux")]
 struct UdpFlowEntry {
     tx: mpsc::Sender<Vec<u8>>,
-    last_active_secs: Arc<AtomicU64>,
+    last_active_secs: Arc<AtomicU32>,
     _task: PumpAbortGuard,
 }
 
@@ -871,6 +1221,7 @@ struct L3BypassManager {
     ready_rx: mpsc::Receiver<(Arc<str>, Result<L3Channel>)>,
     open_tasks: Vec<tokio::task::JoinHandle<()>>,
     last_prune: Option<Instant>,
+    tx_coalescer: TunTxCoalescer,
 }
 
 #[cfg(target_os = "linux")]
@@ -884,7 +1235,7 @@ impl Drop for L3BypassManager {
 
 #[cfg(target_os = "linux")]
 impl L3BypassManager {
-    fn new() -> Self {
+    fn new(tx_gso: bool) -> Self {
         let (in_tx, in_rx) = mpsc::channel(L3_INBOUND_CHANNEL_SLOTS);
         let (ready_tx, ready_rx) = mpsc::channel(16);
         Self {
@@ -898,7 +1249,50 @@ impl L3BypassManager {
             ready_rx,
             open_tasks: Vec::new(),
             last_prune: None,
+            tx_coalescer: TunTxCoalescer::new(tx_gso, false),
         }
+    }
+
+    /// Fast path for steady-state pinned L3-bypass TCP/UDP packets:
+    /// avoids `OutboundRegistry` RwLock read, `Arc::clone`, and redundant map lookups
+    /// whenever the leaf attachment is already live and supports this IP family.
+    /// Returns `Ok(true)` if forwarded, `Ok(false)` if not pinned, or `Err(leaf_tag)`
+    /// when slow-path handling is required (pending attach, closed channel, or family mismatch).
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_pinned_fast(
+        &mut self,
+        proto: u8,
+        key: FlowKey,
+        is_v6: bool,
+        is_closing: bool,
+        ip_pkt: &[u8],
+        rx_csum: RxCsumMode,
+        now: Instant,
+        tun_sink: TunSink,
+        tx_bytes: &mut u64,
+    ) -> std::result::Result<bool, Arc<str>> {
+        let Some(pinned) = self.pinned_flows.get_mut(&(proto, key)) else {
+            return Ok(false);
+        };
+        if let Some(att) = self.attached.get_mut(pinned.leaf_tag.as_ref()) {
+            let family_ok = if is_v6 {
+                att.nat.info().local_v6.is_some()
+            } else {
+                att.nat.info().local_v4.is_some()
+            };
+            if !att.tx.is_closed() && family_ok {
+                pinned.last_active = now;
+                if is_closing {
+                    pinned.closing = true;
+                }
+                att.last_active = now;
+                let mut pkt_vec = awgm_proto::take_l3_pkt_buf(ip_pkt);
+                rx_csum.complete_for_l3(&mut pkt_vec);
+                forward_l3_outbound(att, &mut pkt_vec, now, tun_sink, tx_bytes);
+                return Ok(true);
+            }
+        }
+        Err(Arc::clone(&pinned.leaf_tag))
     }
 
     fn can_use_l3(&self, leaf_ob: &dyn awgm_proto::Outbound, is_v6: bool, now: Instant) -> bool {
@@ -924,15 +1318,18 @@ impl L3BypassManager {
         if is_v6 { has_v6 } else { has_v4 }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_outbound(
         &mut self,
         leaf_tag: &str,
         leaf_ob: OutboundRef,
         mut pkt: Vec<u8>,
+        rx_csum: RxCsumMode,
         now: Instant,
-        tun_fd: libc::c_int,
-        tx_bytes: &Arc<AtomicU64>,
+        tun_sink: TunSink,
+        tx_bytes: &mut u64,
     ) {
+        rx_csum.complete_for_l3(&mut pkt);
         if let Some(att) = self.attached.get_mut(leaf_tag) {
             if att.tx.is_closed() {
                 // Dropping L3Attachment aborts its pump task and frees its L3Hub NAT slot.
@@ -945,7 +1342,7 @@ impl L3BypassManager {
                 return;
             } else {
                 att.last_active = now;
-                forward_l3_outbound(att, &mut pkt, now, tun_fd, tx_bytes);
+                forward_l3_outbound(att, &mut pkt, now, tun_sink, tx_bytes);
                 return;
             }
         }
@@ -970,9 +1367,9 @@ impl L3BypassManager {
         queue.push_back(pkt);
     }
 
-    fn drain_ready(&mut self, tun_fd: libc::c_int, tx_bytes: &Arc<AtomicU64>) {
+    fn drain_ready(&mut self, tun_sink: TunSink, tx_bytes: &mut u64) {
         while let Ok((leaf_tag, res)) = self.ready_rx.try_recv() {
-            self.handle_open_result(leaf_tag, res, tun_fd, tx_bytes);
+            self.handle_open_result(leaf_tag, res, tun_sink, tx_bytes);
         }
     }
 
@@ -980,8 +1377,8 @@ impl L3BypassManager {
         &mut self,
         leaf_tag: Arc<str>,
         res: Result<L3Channel>,
-        tun_fd: libc::c_int,
-        tx_bytes: &Arc<AtomicU64>,
+        tun_sink: TunSink,
+        tx_bytes: &mut u64,
     ) {
         let staged = self.pending.remove(leaf_tag.as_ref()).unwrap_or_default();
         let now = Instant::now();
@@ -1056,7 +1453,7 @@ impl L3BypassManager {
                             continue;
                         }
                     }
-                    forward_l3_outbound(&mut att, &mut pkt, now, tun_fd, tx_bytes);
+                    forward_l3_outbound(&mut att, &mut pkt, now, tun_sink, tx_bytes);
                 }
                 self.attached.insert(leaf_tag, att);
             }
@@ -1072,14 +1469,14 @@ impl L3BypassManager {
         }
     }
 
-    fn drain_inbound(&mut self, tun_fd: libc::c_int, rx_bytes: &Arc<AtomicU64>, limit: usize) {
+    fn drain_inbound(&mut self, tun_sink: TunSink, rx_bytes: &mut u64, limit: usize) {
         let mut processed = 0usize;
         while processed < limit {
             let Ok((leaf_tag, pkts)) = self.in_rx.try_recv() else {
                 break;
             };
             processed += pkts.len();
-            self.handle_inbound_batch(&leaf_tag, pkts, tun_fd, rx_bytes);
+            self.handle_inbound_batch(&leaf_tag, pkts, tun_sink, rx_bytes);
         }
     }
 
@@ -1087,40 +1484,59 @@ impl L3BypassManager {
         &mut self,
         leaf_tag: &str,
         pkts: Vec<Vec<u8>>,
-        tun_fd: libc::c_int,
-        rx_bytes: &Arc<AtomicU64>,
+        tun_sink: TunSink,
+        rx_bytes: &mut u64,
     ) {
         let Some(att) = self.attached.get_mut(leaf_tag) else {
             return;
         };
         let now = Instant::now();
         let mut batch_bytes = 0u64;
+        let mut last_synced: Option<(u8, FlowKey)> = None;
         for mut pkt in pkts {
             if att.nat.translate_inbound(&mut pkt, now) {
                 att.last_active = now;
-                Self::sync_inbound_pin_map(&mut self.pinned_flows, leaf_tag, &pkt, now);
+                Self::sync_inbound_pin_map_cached(
+                    &mut self.pinned_flows,
+                    leaf_tag,
+                    &pkt,
+                    now,
+                    &mut last_synced,
+                );
                 batch_bytes += pkt.len() as u64;
-                let _ = write_fd_nonblock(tun_fd, &pkt);
+                if !self.tx_coalescer.push(&pkt, &mut |framed| {
+                    let _ = tun_sink.write_framed(framed);
+                }) {
+                    let _ = tun_sink.write_plain(&pkt);
+                }
             }
+            awgm_proto::recycle_l3_pkt_buf(pkt);
         }
+        self.tx_coalescer.flush(|framed| {
+            let _ = tun_sink.write_framed(framed);
+        });
         if batch_bytes > 0 {
-            rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+            *rx_bytes = rx_bytes.wrapping_add(batch_bytes);
         }
     }
 
     #[cfg(test)]
     fn sync_inbound_pin(&mut self, leaf_tag: &str, pkt: &[u8], now: Instant) {
-        Self::sync_inbound_pin_map(&mut self.pinned_flows, leaf_tag, pkt, now);
+        let mut cache = None;
+        Self::sync_inbound_pin_map_cached(&mut self.pinned_flows, leaf_tag, pkt, now, &mut cache);
     }
 
     /// Keeps `pinned_flows` synchronized with inbound translated TCP/UDP packets:
     /// refreshes `last_active` (preventing UDP split-brain on >60s inbound-active streams)
     /// and marks TCP `closing = true` on remote FIN/RST so stale pins expire in 15s.
-    fn sync_inbound_pin_map(
+    /// Deduplicates repeated non-closing packets of the same 5-tuple within a single batch
+    /// to avoid redundant `HashMap` lookups on bulk downloads.
+    fn sync_inbound_pin_map_cached(
         pinned_flows: &mut HashMap<(u8, FlowKey), L3PinnedFlow>,
         leaf_tag: &str,
         pkt: &[u8],
         now: Instant,
+        last_synced: &mut Option<(u8, FlowKey)>,
     ) {
         let Some(parsed) = parse_ip_packet(pkt) else {
             return;
@@ -1143,7 +1559,12 @@ impl L3BypassManager {
             src: SocketAddr::new(parsed.dst_ip, client_port),
             dst: SocketAddr::new(parsed.src_ip, remote_port),
         };
-        if let Some(pinned) = pinned_flows.get_mut(&(parsed.proto, key))
+        let tuple = (parsed.proto, key);
+        if !is_closing && *last_synced == Some(tuple) {
+            return;
+        }
+        *last_synced = Some(tuple);
+        if let Some(pinned) = pinned_flows.get_mut(&tuple)
             && pinned.leaf_tag.as_ref() == leaf_tag
         {
             pinned.last_active = now;
@@ -1249,18 +1670,18 @@ fn forward_l3_outbound(
     att: &mut L3Attachment,
     pkt: &mut Vec<u8>,
     now: Instant,
-    tun_fd: libc::c_int,
-    tx_bytes: &Arc<AtomicU64>,
+    tun_sink: TunSink,
+    tx_bytes: &mut u64,
 ) {
     match att.nat.translate_outbound(pkt, now) {
         OutboundNatAction::Forward => {
             let len = pkt.len() as u64;
             if att.tx.try_send(std::mem::take(pkt)).is_ok() {
-                tx_bytes.fetch_add(len, Ordering::Relaxed);
+                *tx_bytes = tx_bytes.wrapping_add(len);
             }
         }
         OutboundNatAction::SendIcmpBack(icmp) => {
-            let _ = write_fd_nonblock(tun_fd, &icmp);
+            let _ = tun_sink.write_plain(&icmp);
         }
         OutboundNatAction::Drop => {}
     }
@@ -1538,8 +1959,9 @@ fn record_committed_l3_route(
 #[allow(clippy::too_many_arguments)]
 fn handle_incoming_ip_packet(
     pkt: &[u8],
+    rx_csum: RxCsumMode,
     now: Instant,
-    tun_fd: libc::c_int,
+    tun_sink: TunSink,
     mtu: usize,
     tag: &str,
     sniff: bool,
@@ -1558,7 +1980,7 @@ fn handle_incoming_ip_packet(
     tcp_relay_sem: &Arc<Semaphore>,
     udp_relay_sem: &Arc<Semaphore>,
     udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
-    tx_bytes: &Arc<AtomicU64>,
+    tx_bytes: &mut u64,
 ) {
     let Some(parsed) = parse_ip_packet(pkt) else {
         return;
@@ -1592,6 +2014,7 @@ fn handle_incoming_ip_packet(
             if is_syn && tcp_flows.contains_key(&key) {
                 if !device.rx_queue.is_empty() {
                     iface.poll(smol_now(start_instant), device, sockets);
+                    device.flush_tx_coalescer();
                 }
                 reap_dead_tcp_flows(tcp_flows, sockets);
             }
@@ -1607,35 +2030,49 @@ fn handle_incoming_ip_packet(
             //    and if the outbound changed (or fell back to L4), the stale NAT entry on the old
             //    attachment is evicted so late packets from the old tunnel cannot collide.
             let mut prev_l3_tag: Option<Arc<str>> = None;
-            if let Some(leaf_tag) = l3_mgr
-                .pinned_flows
-                .get(&(6, key))
-                .map(|p| Arc::clone(&p.leaf_tag))
-            {
-                if is_syn {
-                    l3_mgr.pinned_flows.remove(&(6, key));
-                    prev_l3_tag = Some(leaf_tag);
-                } else if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
-                    && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
-                {
-                    if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(6, key)) {
-                        pinned.last_active = now;
-                        if is_closing {
-                            pinned.closing = true;
+            if is_syn {
+                if let Some(pinned) = l3_mgr.pinned_flows.remove(&(6, key)) {
+                    prev_l3_tag = Some(pinned.leaf_tag);
+                }
+            } else {
+                match l3_mgr.try_forward_pinned_fast(
+                    6,
+                    key,
+                    parsed.is_v6,
+                    is_closing,
+                    ip_pkt,
+                    rx_csum,
+                    now,
+                    tun_sink,
+                    tx_bytes,
+                ) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(leaf_tag) => {
+                        if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
+                            && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+                        {
+                            if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(6, key)) {
+                                pinned.last_active = now;
+                                if is_closing {
+                                    pinned.closing = true;
+                                }
+                            }
+                            l3_mgr.send_outbound(
+                                &leaf_tag,
+                                leaf_ob,
+                                ip_pkt.to_vec(),
+                                rx_csum,
+                                now,
+                                tun_sink,
+                                tx_bytes,
+                            );
+                            return;
+                        } else {
+                            l3_mgr.pinned_flows.remove(&(6, key));
+                            l3_mgr.remove_nat_flow(&leaf_tag, 6, key);
                         }
                     }
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
-                    return;
-                } else {
-                    l3_mgr.pinned_flows.remove(&(6, key));
-                    l3_mgr.remove_nat_flow(&leaf_tag, 6, key);
                 }
             }
 
@@ -1692,8 +2129,9 @@ fn handle_incoming_ip_packet(
                                 &leaf_tag,
                                 leaf_ob,
                                 ip_pkt.to_vec(),
+                                rx_csum,
                                 now,
-                                tun_fd,
+                                tun_sink,
                                 tx_bytes,
                             );
                             return;
@@ -1706,12 +2144,13 @@ fn handle_incoming_ip_packet(
                 }
 
                 // Fallback: L4 userspace TCP termination in smoltcp (for VLESS/Trojan/Hy2/FakeIP/SNI sniff)
-                // Flush any queued packets from earlier in the current 128-packet batch and reap
+                // Flush any queued packets from earlier in the current batch and reap
                 // any sockets reverted to Listen (by a peer RST in SynReceived) or Closed BEFORE
                 // checking MAX_TUN_TCP_FLOWS and BEFORE inserting a new Listen socket, so zombie
                 // Listen sockets cannot hijack the incoming SYN.
                 if !device.rx_queue.is_empty() {
                     iface.poll(smol_now(start_instant), device, sockets);
+                    device.flush_tx_coalescer();
                 }
                 reap_dead_tcp_flows(tcp_flows, sockets);
                 if tcp_flows.len() >= MAX_TUN_TCP_FLOWS {
@@ -1740,6 +2179,7 @@ fn handle_incoming_ip_packet(
                 let handle = sockets.add(sock);
                 device.push_rx(ip_pkt);
                 iface.poll(smol_now(start_instant), device, sockets);
+                device.flush_tx_coalescer();
 
                 let expected_remote = IpEndpoint::new(to_smol_ip(src_ip), src_port);
                 let sock_state = {
@@ -1785,6 +2225,7 @@ fn handle_incoming_ip_packet(
                 } else {
                     sockets.get_mut::<tcp::Socket>(handle).abort();
                     iface.poll(smol_now(start_instant), device, sockets);
+                    device.flush_tx_coalescer();
                     sockets.remove(handle);
                     return;
                 };
@@ -1823,39 +2264,49 @@ fn handle_incoming_ip_packet(
             };
 
             // 1. Existing pinned L3-bypass UDP flow
-            if let Some(leaf_tag) = l3_mgr
-                .pinned_flows
-                .get(&(17, key))
-                .map(|p| Arc::clone(&p.leaf_tag))
-            {
-                if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
-                    && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
-                {
-                    if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(17, key)) {
-                        pinned.last_active = now;
+            match l3_mgr.try_forward_pinned_fast(
+                17,
+                key,
+                parsed.is_v6,
+                false,
+                ip_pkt,
+                rx_csum,
+                now,
+                tun_sink,
+                tx_bytes,
+            ) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(leaf_tag) => {
+                    if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
+                        && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+                    {
+                        if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(17, key)) {
+                            pinned.last_active = now;
+                        }
+                        l3_mgr.send_outbound(
+                            &leaf_tag,
+                            leaf_ob,
+                            ip_pkt.to_vec(),
+                            rx_csum,
+                            now,
+                            tun_sink,
+                            tx_bytes,
+                        );
+                        return;
                     }
-                    l3_mgr.send_outbound(
-                        &leaf_tag,
-                        leaf_ob,
-                        ip_pkt.to_vec(),
-                        now,
-                        tun_fd,
-                        tx_bytes,
-                    );
-                    return;
+                    l3_mgr.pinned_flows.remove(&(17, key));
+                    l3_mgr.remove_nat_flow(&leaf_tag, 17, key);
                 }
-                l3_mgr.pinned_flows.remove(&(17, key));
-                l3_mgr.remove_nat_flow(&leaf_tag, 17, key);
             }
 
             // 2. Existing L4 UDP flow
             let payload = &ip_pkt[l4 + 8..l4 + udp_len];
             if let Some(entry) = udp_flows.get_mut(&key) {
                 if !entry.tx.is_closed() {
-                    tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                    entry
-                        .last_active_secs
-                        .store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                    *tx_bytes = tx_bytes.wrapping_add(payload.len() as u64);
+                    let elapsed_s = now.saturating_duration_since(start_instant).as_secs() as u32;
+                    entry.last_active_secs.store(elapsed_s, Ordering::Relaxed);
                     let _ = entry.tx.try_send(payload.to_vec());
                     return;
                 }
@@ -1904,8 +2355,9 @@ fn handle_incoming_ip_packet(
                             &leaf_tag,
                             leaf_ob,
                             ip_pkt.to_vec(),
+                            rx_csum,
                             now,
-                            tun_fd,
+                            tun_sink,
                             tx_bytes,
                         );
                         return;
@@ -1951,11 +2403,12 @@ fn handle_incoming_ip_packet(
                     udp_flows.remove(&oldest);
                 }
             }
-            tx_bytes.fetch_add(payload.len() as u64, Ordering::Relaxed);
+            *tx_bytes = tx_bytes.wrapping_add(payload.len() as u64);
 
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TUN_UDP_CHAN_CAP);
             let _ = tx.try_send(payload.to_vec());
-            let last_active_secs = Arc::new(AtomicU64::new(start_instant.elapsed().as_secs()));
+            let init_secs = now.saturating_duration_since(start_instant).as_secs() as u32;
+            let last_active_secs = Arc::new(AtomicU32::new(init_secs));
             let last_active_bg = Arc::clone(&last_active_secs);
             let udp_permit = Arc::new(udp_permit);
 
@@ -2011,7 +2464,7 @@ fn handle_incoming_ip_packet(
                                         break;
                                     }
                                     last_active_bg.store(
-                                        start_instant.elapsed().as_secs(),
+                                        start_instant.elapsed().as_secs() as u32,
                                         Ordering::Relaxed,
                                     );
                                 }
@@ -2047,19 +2500,40 @@ fn handle_incoming_ip_packet(
                     // (rn > max_udp_payload) and dropped instead of costing 64 KiB per flow.
                     let mut rbuf = vec![0u8; max_udp_payload + 1];
                     while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-                        // M8: Reject off-path spoofed UDP packets whose sender does not match the
-                        // flow destination before forging `(dst_ip, dst_port)` into the TUN.
-                        let sender_ok =
-                            crate::tproxy::sender_matches_expected(&expected_target, &from_addr);
-                        if !sender_ok || rn > max_udp_payload {
-                            continue;
-                        }
-                        let _ = down_act_tx.try_send(());
-                        if let Some(ip_pkt) =
-                            build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..rn])
-                            && reply_tx.send(ip_pkt).await.is_err()
-                        {
-                            break;
+                        let mut notified_act = false;
+                        // Process first packet + drain up to 15 immediately-queued packets via
+                        // non-blocking `try_recv_from` to amortize async task polls on QUIC/gaming.
+                        let mut cur = Some((rn, from_addr));
+                        for i in 0..16 {
+                            let (n, from) = match cur.take() {
+                                Some(v) => v,
+                                None => match pkt_rx.try_recv_from(&mut rbuf) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => break,
+                                    Err(e) if crate::is_retryable_try_io_err(&e) => break,
+                                    Err(_) => return,
+                                },
+                            };
+                            // M8: Reject off-path spoofed UDP packets whose sender does not match the
+                            // flow destination before forging `(dst_ip, dst_port)` into the TUN.
+                            let sender_ok =
+                                crate::tproxy::sender_matches_expected(&expected_target, &from);
+                            if !sender_ok || n > max_udp_payload {
+                                continue;
+                            }
+                            if !notified_act {
+                                let _ = down_act_tx.try_send(());
+                                notified_act = true;
+                            }
+                            if let Some(ip_pkt) =
+                                build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..n])
+                                && reply_tx.send(ip_pkt).await.is_err()
+                            {
+                                return;
+                            }
+                            if i == 15 {
+                                break;
+                            }
                         }
                     }
                 }));
@@ -2078,27 +2552,59 @@ fn handle_incoming_ip_packet(
                                 break;
                             }
                             last_active_bg
-                                .store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
+                                .store(start_instant.elapsed().as_secs() as u32, Ordering::Relaxed);
                             deadline.as_mut().reset(tokio::time::Instant::now() + idle);
                         }
                         res = rx.recv() => {
-                            let Some(data) = res else {
+                            let Some(first) = res else {
                                 break;
                             };
                             deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                            match tokio::time::timeout(
-                                TUN_UDP_SEND_TIMEOUT,
-                                pkt_arc.send_to(&data, &dial_target),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
-                                    log::debug!(
-                                        "tun udp dropped oversize datagram to {dial_target}: {e}"
-                                    );
+                            let mut cur = Some(first);
+                            let mut fatal_tx = false;
+                            for _ in 0..16 {
+                                let data = match cur.take() {
+                                    Some(d) => d,
+                                    None => match rx.try_recv() {
+                                        Ok(d) => d,
+                                        Err(_) => break,
+                                    },
+                                };
+                                match pkt_arc.try_send_to(&data, &dial_target) {
+                                    Some(Ok(_)) => continue,
+                                    None => {}
+                                    Some(Err(e)) if crate::is_retryable_try_io_err(&e) => {}
+                                    Some(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                        log::debug!(
+                                            "tun udp dropped oversize datagram to {dial_target}: {e}"
+                                        );
+                                        continue;
+                                    }
+                                    Some(Err(_)) => {
+                                        fatal_tx = true;
+                                        break;
+                                    }
                                 }
-                                _ => break,
+                                match tokio::time::timeout(
+                                    TUN_UDP_SEND_TIMEOUT,
+                                    pkt_arc.send_to(&data, &dial_target),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) if crate::is_oversize_udp_err(&e) => {
+                                        log::debug!(
+                                            "tun udp dropped oversize datagram to {dial_target}: {e}"
+                                        );
+                                    }
+                                    _ => {
+                                        fatal_tx = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if fatal_tx {
+                                break;
                             }
                         }
                     }
@@ -2129,7 +2635,15 @@ fn handle_incoming_ip_packet(
             {
                 record_committed_l3_route(rt, tag, forced_outbound, Network::Udp, src_ip, icmp_dst);
                 let leaf_tag = leaf_ob.tag().to_string();
-                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
+                l3_mgr.send_outbound(
+                    &leaf_tag,
+                    leaf_ob,
+                    ip_pkt.to_vec(),
+                    rx_csum,
+                    now,
+                    tun_sink,
+                    tx_bytes,
+                );
             }
         }
         58 if parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 128 => {
@@ -2147,7 +2661,15 @@ fn handle_incoming_ip_packet(
             {
                 record_committed_l3_route(rt, tag, forced_outbound, Network::Udp, src_ip, icmp_dst);
                 let leaf_tag = leaf_ob.tag().to_string();
-                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd, tx_bytes);
+                l3_mgr.send_outbound(
+                    &leaf_tag,
+                    leaf_ob,
+                    ip_pkt.to_vec(),
+                    rx_csum,
+                    now,
+                    tun_sink,
+                    tx_bytes,
+                );
             }
         }
         _ => {}
@@ -2196,7 +2718,8 @@ impl AsyncRead for ChannelStream {
             buf.put_slice(&avail[..n]);
             this.rx_pos += n;
             if this.rx_pos == this.rx_buf.len() {
-                this.rx_buf.clear();
+                let done = std::mem::take(&mut this.rx_buf);
+                tun_chan_buf_recycle(done);
                 this.rx_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -2210,8 +2733,11 @@ impl AsyncRead for ChannelStream {
                 let n = chunk.len().min(buf.remaining());
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
-                    this.rx_buf = chunk;
+                    let old = std::mem::replace(&mut this.rx_buf, chunk);
+                    tun_chan_buf_recycle(old);
                     this.rx_pos = n;
+                } else {
+                    tun_chan_buf_recycle(chunk);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -2241,7 +2767,7 @@ impl AsyncWrite for ChannelStream {
             match tx.try_reserve() {
                 Ok(permit) => {
                     let take = buf.len().min(TUN_CHAN_CHUNK_BYTES);
-                    permit.send(buf[..take].to_vec());
+                    permit.send(tun_chan_buf_take_copy(&buf[..take]));
                     this.wake.notify_one();
                     return Poll::Ready(Ok(take));
                 }
@@ -2274,7 +2800,7 @@ impl AsyncWrite for ChannelStream {
             Poll::Ready(Ok(permit)) => {
                 this.reserve_fut = None;
                 let take = buf.len().min(TUN_CHAN_CHUNK_BYTES);
-                permit.send(buf[..take].to_vec());
+                permit.send(tun_chan_buf_take_copy(&buf[..take]));
                 this.wake.notify_one();
                 Poll::Ready(Ok(take))
             }
@@ -2282,7 +2808,7 @@ impl AsyncWrite for ChannelStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.wake.notify_one();
+        // `poll_write` already notifies `wake` whenever a chunk is enqueued; avoid double wakeups.
         Poll::Ready(Ok(()))
     }
 
@@ -2313,9 +2839,11 @@ struct VirtualTunDevice {
     rx_pool: Vec<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
     #[cfg(target_os = "linux")]
-    tun_fd: Option<libc::c_int>,
+    tun_sink: Option<TunSink>,
     #[cfg(target_os = "linux")]
     tx_scratch: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    tx_coalescer: TunTxCoalescer,
 }
 
 impl VirtualTunDevice {
@@ -2327,40 +2855,69 @@ impl VirtualTunDevice {
             rx_pool: Vec::with_capacity(MAX_RX_POOL),
             tx_queue: VecDeque::with_capacity(64),
             #[cfg(target_os = "linux")]
-            tun_fd: None,
+            tun_sink: None,
             #[cfg(target_os = "linux")]
             tx_scratch: Vec::new(),
+            #[cfg(target_os = "linux")]
+            tx_coalescer: TunTxCoalescer::new(false, true),
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     fn new_direct(mtu: usize, tun_fd: libc::c_int) -> Self {
+        Self::new_direct_with_sink(mtu, TunSink::plain(tun_fd))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_direct_with_sink(mtu: usize, tun_sink: TunSink) -> Self {
+        let scratch_len = mtu
+            + 128
+            + if tun_sink.vnet_hdr {
+                VIRTIO_NET_HDR_LEN
+            } else {
+                0
+            };
         Self {
             mtu,
             rx_queue: VecDeque::with_capacity(128),
             rx_pool: Vec::with_capacity(MAX_RX_POOL),
             tx_queue: VecDeque::with_capacity(64),
-            tun_fd: Some(tun_fd),
-            tx_scratch: vec![0u8; mtu + 128],
+            tun_sink: Some(tun_sink),
+            tx_scratch: vec![0u8; scratch_len],
+            tx_coalescer: TunTxCoalescer::new(tun_sink.tx_gso, true),
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn flush_tx_queue(&mut self) {
-        let Some(fd) = self.tun_fd else {
+    fn flush_tx_coalescer(&mut self) {
+        let Some(sink) = self.tun_sink else {
             return;
         };
+        let tx_queue = &mut self.tx_queue;
+        self.tx_coalescer.flush(|framed| {
+            emit_to_sink_or_queue(sink, tx_queue, framed);
+        });
+    }
+
+    /// Flushes queued TX packets to the TUN fd. Returns `true` if kernel reported `WouldBlock`.
+    #[cfg(target_os = "linux")]
+    fn flush_tx_queue(&mut self) -> bool {
+        self.flush_tx_coalescer();
+        let Some(sink) = self.tun_sink else {
+            return false;
+        };
         while let Some(out_pkt) = self.tx_queue.front() {
-            match write_fd_nonblock(fd, out_pkt) {
+            match sink.write_framed(out_pkt) {
                 Ok(_) => {
                     self.tx_queue.pop_front();
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
                 Err(_) => {
                     self.tx_queue.pop_front();
                 }
             }
         }
+        false
     }
 
     fn push_rx(&mut self, pkt: &[u8]) {
@@ -2371,6 +2928,21 @@ impl VirtualTunDevice {
         buf.clear();
         buf.extend_from_slice(pkt);
         self.rx_queue.push_back(buf);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn emit_to_sink_or_queue(sink: TunSink, tx_queue: &mut VecDeque<Vec<u8>>, framed: &[u8]) {
+    if tx_queue.is_empty() {
+        match sink.write_framed(framed) {
+            Ok(_) => return,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
+        }
+    }
+    if tx_queue.len() < MAX_TUN_TX_BACKLOG {
+        tx_queue.push_back(framed.to_vec());
     }
 }
 
@@ -2405,9 +2977,11 @@ impl RxToken for BufRxToken<'_> {
 struct BufTxToken<'a> {
     tx_queue: &'a mut VecDeque<Vec<u8>>,
     #[cfg(target_os = "linux")]
-    tun_fd: Option<libc::c_int>,
+    tun_sink: Option<TunSink>,
     #[cfg(target_os = "linux")]
     tx_scratch: &'a mut Vec<u8>,
+    #[cfg(target_os = "linux")]
+    tx_coalescer: &'a mut TunTxCoalescer,
 }
 
 impl<'a> TxToken for BufTxToken<'a> {
@@ -2416,26 +2990,60 @@ impl<'a> TxToken for BufTxToken<'a> {
         F: FnOnce(&mut [u8]) -> R,
     {
         #[cfg(target_os = "linux")]
-        if let Some(fd) = self.tun_fd
-            && self.tx_queue.is_empty()
-            && len <= self.tx_scratch.len()
-        {
-            let slice = &mut self.tx_scratch[..len];
-            let res = f(slice);
-            if let Err(e) = write_fd_nonblock(fd, slice)
-                && e.kind() == io::ErrorKind::WouldBlock
-                && self.tx_queue.len() < MAX_TUN_TX_BACKLOG
-            {
-                self.tx_queue.push_back(slice.to_vec());
+        if let Some(sink) = self.tun_sink {
+            if !sink.vnet_hdr {
+                if self.tx_queue.is_empty() && len <= self.tx_scratch.len() {
+                    let slice = &mut self.tx_scratch[..len];
+                    let res = f(slice);
+                    emit_to_sink_or_queue(sink, self.tx_queue, slice);
+                    return res;
+                }
+                let mut buf = vec![0u8; len];
+                let res = f(&mut buf);
+                if self.tx_queue.len() < MAX_TUN_TX_BACKLOG {
+                    self.tx_queue.push_back(buf);
+                }
+                return res;
+            }
+
+            if self.tx_queue.is_empty() && VIRTIO_NET_HDR_LEN + len <= self.tx_scratch.len() {
+                let pkt_slice = &mut self.tx_scratch[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + len];
+                let res = f(pkt_slice);
+                let consumed = if sink.tx_gso {
+                    let tx_queue = &mut *self.tx_queue;
+                    self.tx_coalescer.push(pkt_slice, &mut |framed| {
+                        emit_to_sink_or_queue(sink, tx_queue, framed);
+                    })
+                } else {
+                    false
+                };
+                if !consumed {
+                    let hdr = prepare_smoltcp_vnet_hdr(pkt_slice);
+                    self.tx_scratch[..VIRTIO_NET_HDR_LEN].copy_from_slice(&hdr.to_bytes());
+                    emit_to_sink_or_queue(
+                        sink,
+                        self.tx_queue,
+                        &self.tx_scratch[..VIRTIO_NET_HDR_LEN + len],
+                    );
+                }
+                return res;
+            }
+
+            let tx_queue = &mut *self.tx_queue;
+            self.tx_coalescer.flush(|framed| {
+                emit_to_sink_or_queue(sink, tx_queue, framed);
+            });
+            let mut framed = vec![0u8; VIRTIO_NET_HDR_LEN + len];
+            let res = f(&mut framed[VIRTIO_NET_HDR_LEN..]);
+            if self.tx_queue.len() < MAX_TUN_TX_BACKLOG {
+                let hdr = prepare_smoltcp_vnet_hdr(&mut framed[VIRTIO_NET_HDR_LEN..]);
+                framed[..VIRTIO_NET_HDR_LEN].copy_from_slice(&hdr.to_bytes());
+                self.tx_queue.push_back(framed);
             }
             return res;
         }
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
-        #[cfg(target_os = "linux")]
-        if self.tun_fd.is_some() && self.tx_queue.len() >= MAX_TUN_TX_BACKLOG {
-            return res;
-        }
         self.tx_queue.push_back(buf);
         res
     }
@@ -2459,24 +3067,28 @@ impl Device for VirtualTunDevice {
             BufTxToken {
                 tx_queue: &mut self.tx_queue,
                 #[cfg(target_os = "linux")]
-                tun_fd: self.tun_fd,
+                tun_sink: self.tun_sink,
                 #[cfg(target_os = "linux")]
                 tx_scratch: &mut self.tx_scratch,
+                #[cfg(target_os = "linux")]
+                tx_coalescer: &mut self.tx_coalescer,
             },
         ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
         #[cfg(target_os = "linux")]
-        if self.tun_fd.is_some() && self.tx_queue.len() >= MAX_TUN_TX_BACKLOG {
+        if self.tun_sink.is_some() && self.tx_queue.len() >= MAX_TUN_TX_BACKLOG {
             return None;
         }
         Some(BufTxToken {
             tx_queue: &mut self.tx_queue,
             #[cfg(target_os = "linux")]
-            tun_fd: self.tun_fd,
+            tun_sink: self.tun_sink,
             #[cfg(target_os = "linux")]
             tx_scratch: &mut self.tx_scratch,
+            #[cfg(target_os = "linux")]
+            tx_coalescer: &mut self.tx_coalescer,
         })
     }
 
@@ -2485,8 +3097,13 @@ impl Device for VirtualTunDevice {
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
         // Linux kernel already validates IPv4 header checksums before delivering packets to TUN;
-        // keep Tx checksums enabled and keep L4 (TCP/UDP/ICMP) Rx+Tx checksums intact.
+        // when `IFF_VNET_HDR` + `TUN_F_CSUM` is active, TCP checksums are offloaded in both
+        // directions (kernel validates/offloads RX; `VirtioNetHdr::F_NEEDS_CSUM` offloads TX).
         caps.checksum.ipv4 = Checksum::Tx;
+        #[cfg(target_os = "linux")]
+        if self.tun_sink.is_some_and(|s| s.vnet_hdr) {
+            caps.checksum.tcp = Checksum::None;
+        }
         caps
     }
 }
@@ -2511,7 +3128,8 @@ fn should_poll_smoltcp(
 }
 
 /// Polls `smoltcp` ingress and drains up to `MAX_SMOLTCP_EGRESS_ROUNDS` TCP egress segments
-/// per wakeup (`Interface::poll()` emits at most 1 MSS segment per socket per call).
+/// per wakeup (`Interface::poll()` emits at most 1 MSS segment per socket per call), then flushes
+/// any coalesced TX GSO super-packet to `/dev/net/tun`.
 #[cfg(any(target_os = "linux", test))]
 fn poll_smoltcp_burst(
     iface: &mut Interface,
@@ -2522,13 +3140,15 @@ fn poll_smoltcp_burst(
     iface.poll(now, device, sockets);
     for _ in 1..MAX_SMOLTCP_EGRESS_ROUNDS {
         #[cfg(target_os = "linux")]
-        if device.tun_fd.is_some() && device.tx_queue.len() >= MAX_TUN_TX_BACKLOG {
+        if device.tun_sink.is_some() && device.tx_queue.len() >= MAX_TUN_TX_BACKLOG {
             break;
         }
         if iface.poll_egress(now, device, sockets) == PollResult::None {
             break;
         }
     }
+    #[cfg(target_os = "linux")]
+    device.flush_tx_coalescer();
 }
 
 fn build_ip_udp_packet(
@@ -2616,38 +3236,607 @@ fn build_ipv6_udp_packet(
     Some(pkt)
 }
 
+/// Accumulates a big-endian 16-bit one's-complement checksum sum over `data` using native
+/// 32-bit word loads (zero per-word byte swaps on both little-endian and big-endian CPUs).
+#[inline]
 fn checksum_part(data: &[u8]) -> u32 {
-    let mut sum: u32 = 0;
-    let (chunks, rem) = data.as_chunks::<2>();
-    for c in chunks {
-        sum += u16::from_be_bytes(*c) as u32;
+    let mut sum: u64 = 0;
+    let (chunks4, rem4) = data.as_chunks::<4>();
+    for c in chunks4 {
+        sum += u32::from_ne_bytes(*c) as u64;
     }
-    if let Some(&b) = rem.first() {
-        sum += (b as u32) << 8;
+    let (chunks2, rem1) = rem4.as_chunks::<2>();
+    for c in chunks2 {
+        sum += u16::from_ne_bytes(*c) as u64;
     }
-    sum
+    if let Some(&b) = rem1.first() {
+        sum += u16::from_ne_bytes([b, 0]) as u64;
+    }
+    while (sum >> 32) != 0 {
+        sum = (sum & 0xffff_ffff) + (sum >> 32);
+    }
+    let mut s = sum as u32;
+    while (s >> 16) != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    u16::from_be(s as u16) as u32
 }
 
-fn fold_checksum_sum(mut sum: u32) -> u16 {
+#[inline]
+fn fold_no_complement(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    sum as u16
 }
 
+#[inline]
+fn fold_checksum_sum(sum: u32) -> u16 {
+    !fold_no_complement(sum)
+}
+
+#[inline]
 fn internet_checksum(data: &[u8]) -> u16 {
     fold_checksum_sum(checksum_part(data))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn tcp4_pseudo_sum(src: &[u8], dst: &[u8], tcp_len: usize) -> u32 {
+    checksum_part(src) + checksum_part(dst) + 6u32 + (tcp_len as u32)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn tcp6_pseudo_sum(src: &[u8], dst: &[u8], tcp_len: usize) -> u32 {
+    checksum_part(src) + checksum_part(dst) + (tcp_len as u32) + 6u32
+}
+
+/// Uncomplemented folded 16-bit pseudo-header checksum expected by Linux `VIRTIO_NET_HDR_F_NEEDS_CSUM`.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn tcp4_pseudo_partial(src: &[u8], dst: &[u8], tcp_len: usize) -> u16 {
+    fold_no_complement(tcp4_pseudo_sum(src, dst, tcp_len))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn tcp6_pseudo_partial(src: &[u8], dst: &[u8], tcp_len: usize) -> u16 {
+    fold_no_complement(tcp6_pseudo_sum(src, dst, tcp_len))
+}
+
+/// Completes a Linux `CHECKSUM_PARTIAL` (`VIRTIO_NET_HDR_F_NEEDS_CSUM`) L4 checksum in place.
+#[cfg(any(target_os = "linux", test))]
+fn complete_partial_csum(ip_pkt: &mut [u8], csum_start: usize, csum_offset: usize) {
+    let Some(csum_pos) = csum_start.checked_add(csum_offset) else {
+        return;
+    };
+    if csum_start >= ip_pkt.len() || csum_pos + 2 > ip_pkt.len() {
+        return;
+    }
+    let mut csum = fold_checksum_sum(checksum_part(&ip_pkt[csum_start..]));
+    // RFC 768: UDP checksum 0x0000 is transmitted as 0xffff.
+    if csum == 0 && csum_offset == 6 && is_udp_ip_packet(ip_pkt) {
+        csum = 0xffff;
+    }
+    ip_pkt[csum_pos..csum_pos + 2].copy_from_slice(&csum.to_be_bytes());
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn is_udp_ip_packet(pkt: &[u8]) -> bool {
+    if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
+        pkt[9] == 17
+    } else if pkt.len() >= 40 && (pkt[0] >> 4) == 6 {
+        pkt[6] == 17
+    } else {
+        false
+    }
+}
+
+/// Computes and writes the full TCP checksum for an IPv4 or IPv6 TCP packet (used when an RX GSO
+/// segment is forwarded onto an L3-bypass tunnel instead of `smoltcp`).
+#[cfg(any(target_os = "linux", test))]
+fn fill_tcp_checksum(ip_pkt: &mut [u8]) {
+    if ip_pkt.len() >= 40 && (ip_pkt[0] >> 4) == 4 {
+        let ihl = ((ip_pkt[0] & 0x0f) as usize) * 4;
+        if ihl >= 20 && ip_pkt[9] == 6 && ip_pkt.len() >= ihl + 20 {
+            ip_pkt[ihl + 16] = 0;
+            ip_pkt[ihl + 17] = 0;
+            let sum = tcp4_pseudo_sum(&ip_pkt[12..16], &ip_pkt[16..20], ip_pkt.len() - ihl)
+                + checksum_part(&ip_pkt[ihl..]);
+            let csum = fold_checksum_sum(sum);
+            ip_pkt[ihl + 16..ihl + 18].copy_from_slice(&csum.to_be_bytes());
+        }
+    } else if ip_pkt.len() >= 60 && (ip_pkt[0] >> 4) == 6 && ip_pkt[6] == 6 {
+        ip_pkt[40 + 16] = 0;
+        ip_pkt[40 + 17] = 0;
+        let sum = tcp6_pseudo_sum(&ip_pkt[8..24], &ip_pkt[24..40], ip_pkt.len() - 40)
+            + checksum_part(&ip_pkt[40..]);
+        let csum = fold_checksum_sum(sum);
+        ip_pkt[40 + 16..40 + 18].copy_from_slice(&csum.to_be_bytes());
+    }
+}
+
+/// Prepares the 10-byte `VirtioNetHdr` (and partial pseudo-header TCP checksum) for a single
+/// IP packet emitted by `smoltcp` when `caps.checksum.tcp == Checksum::None`.
+#[cfg(any(target_os = "linux", test))]
+fn prepare_smoltcp_vnet_hdr(pkt: &mut [u8]) -> VirtioNetHdr {
+    if pkt.len() >= 40 && (pkt[0] >> 4) == 4 {
+        let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+        if ihl >= 20 && pkt[9] == 6 && pkt.len() >= ihl + 20 {
+            let partial = tcp4_pseudo_partial(&pkt[12..16], &pkt[16..20], pkt.len() - ihl);
+            pkt[ihl + 16..ihl + 18].copy_from_slice(&partial.to_be_bytes());
+            return VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start: ihl as u16,
+                csum_offset: 16,
+            };
+        }
+    } else if pkt.len() >= 60 && (pkt[0] >> 4) == 6 && pkt[6] == 6 {
+        let partial = tcp6_pseudo_partial(&pkt[8..24], &pkt[24..40], pkt.len() - 40);
+        pkt[40 + 16..40 + 18].copy_from_slice(&partial.to_be_bytes());
+        return VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_NONE,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 40,
+            csum_offset: 16,
+        };
+    }
+    VirtioNetHdr::default()
+}
+
+/// Splits an RX `VIRTIO_NET_HDR_GSO_TCPV4` super-packet into MSS segments in `seg_buf`.
+/// Returns the number of segments emitted.
+#[cfg(any(target_os = "linux", test))]
+fn split_rx_gso_tcpv4(
+    ip_raw: &[u8],
+    vh: VirtioNetHdr,
+    seg_buf: &mut Vec<u8>,
+    mut on_seg: impl FnMut(&[u8]),
+) -> usize {
+    if ip_raw.len() < 40 || (ip_raw[0] >> 4) != 4 || ip_raw[9] != 6 || vh.gso_size == 0 {
+        return 0;
+    }
+    let ihl = ((ip_raw[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || ip_raw.len() < ihl + 20 {
+        return 0;
+    }
+    let tcp_hdr_len = ((ip_raw[ihl + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len < 20 {
+        return 0;
+    }
+    let seg_hdr = ihl + tcp_hdr_len;
+    if seg_hdr > ip_raw.len() {
+        return 0;
+    }
+    // Note: Linux `virtio_net_hdr_from_skb()` sets `vh.hdr_len = skb_headlen(skb)` purely as a
+    // linearization hint, which can be smaller than `ihl + tcp_hdr_len` on `napi_gro_frags()`
+    // paged skbs with TCP options (e.g. 20 or 40 vs 52) even though `tun_put_user()` already
+    // linearized the full packet into `ip_raw`. Rely on `seg_hdr <= ip_raw.len()` instead.
+    let ip_tot_len = u16::from_be_bytes([ip_raw[2], ip_raw[3]]) as usize;
+    let pkt_len = if ip_tot_len >= seg_hdr && ip_tot_len <= ip_raw.len() {
+        ip_tot_len
+    } else {
+        ip_raw.len()
+    };
+    let payload_len = pkt_len - seg_hdr;
+    let mss = vh.gso_size as usize;
+    if seg_hdr + mss > u16::MAX as usize {
+        return 0;
+    }
+    let base_id = u16::from_be_bytes([ip_raw[4], ip_raw[5]]);
+    let base_seq = u32::from_be_bytes([
+        ip_raw[ihl + 4],
+        ip_raw[ihl + 5],
+        ip_raw[ihl + 6],
+        ip_raw[ihl + 7],
+    ]);
+    let base_flags = ip_raw[ihl + 13];
+
+    let mut off = 0usize;
+    let mut seg_idx = 0usize;
+    loop {
+        let chunk = (payload_len - off).min(mss);
+        let is_first = off == 0;
+        let is_last = off + chunk >= payload_len;
+        let seg_len = seg_hdr + chunk;
+
+        seg_buf.clear();
+        seg_buf.extend_from_slice(&ip_raw[..seg_hdr]);
+        seg_buf.extend_from_slice(&ip_raw[seg_hdr + off..seg_hdr + off + chunk]);
+
+        seg_buf[2..4].copy_from_slice(&(seg_len as u16).to_be_bytes());
+        seg_buf[4..6].copy_from_slice(&base_id.wrapping_add(seg_idx as u16).to_be_bytes());
+        seg_buf[10] = 0;
+        seg_buf[11] = 0;
+        let ip_csum = internet_checksum(&seg_buf[..ihl]);
+        seg_buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        let seq = base_seq.wrapping_add(off as u32);
+        seg_buf[ihl + 4..ihl + 8].copy_from_slice(&seq.to_be_bytes());
+        let mut flags = base_flags;
+        if !is_first {
+            flags &= !0x80; // clear CWR on non-first segments
+        }
+        if !is_last {
+            flags &= !(0x01 | 0x08); // clear FIN and PSH on non-last segments
+        }
+        seg_buf[ihl + 13] = flags;
+        seg_buf[ihl + 16] = 0;
+        seg_buf[ihl + 17] = 0;
+
+        on_seg(seg_buf.as_slice());
+        seg_idx += 1;
+        off += chunk;
+        if is_last {
+            break;
+        }
+    }
+    seg_idx
+}
+
+/// Splits an RX `VIRTIO_NET_HDR_GSO_TCPV6` super-packet into MSS segments in `seg_buf`.
+/// Returns the number of segments emitted.
+#[cfg(any(target_os = "linux", test))]
+fn split_rx_gso_tcpv6(
+    ip_raw: &[u8],
+    vh: VirtioNetHdr,
+    seg_buf: &mut Vec<u8>,
+    mut on_seg: impl FnMut(&[u8]),
+) -> usize {
+    if ip_raw.len() < 60 || (ip_raw[0] >> 4) != 6 || ip_raw[6] != 6 || vh.gso_size == 0 {
+        return 0;
+    }
+    let tcp_hdr_len = ((ip_raw[40 + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len < 20 {
+        return 0;
+    }
+    let seg_hdr = 40 + tcp_hdr_len;
+    if seg_hdr > ip_raw.len() {
+        return 0;
+    }
+    // See IPv4 note: `vh.hdr_len` is `skb_headlen(skb)` (can be < 40 + tcp_hdr_len on paged
+    // `napi_gro_frags()` skbs with TCP options); `seg_hdr <= ip_raw.len()` is the exact bound.
+    let ipv6_plen = u16::from_be_bytes([ip_raw[4], ip_raw[5]]) as usize;
+    let pkt_len = if ipv6_plen >= tcp_hdr_len && 40 + ipv6_plen <= ip_raw.len() {
+        40 + ipv6_plen
+    } else {
+        ip_raw.len()
+    };
+    let payload_len = pkt_len - seg_hdr;
+    let mss = vh.gso_size as usize;
+    if tcp_hdr_len + mss > u16::MAX as usize {
+        return 0;
+    }
+    let base_seq = u32::from_be_bytes([
+        ip_raw[40 + 4],
+        ip_raw[40 + 5],
+        ip_raw[40 + 6],
+        ip_raw[40 + 7],
+    ]);
+    let base_flags = ip_raw[40 + 13];
+
+    let mut off = 0usize;
+    let mut seg_idx = 0usize;
+    loop {
+        let chunk = (payload_len - off).min(mss);
+        let is_first = off == 0;
+        let is_last = off + chunk >= payload_len;
+
+        seg_buf.clear();
+        seg_buf.extend_from_slice(&ip_raw[..seg_hdr]);
+        seg_buf.extend_from_slice(&ip_raw[seg_hdr + off..seg_hdr + off + chunk]);
+
+        seg_buf[4..6].copy_from_slice(&((tcp_hdr_len + chunk) as u16).to_be_bytes());
+        let seq = base_seq.wrapping_add(off as u32);
+        seg_buf[40 + 4..40 + 8].copy_from_slice(&seq.to_be_bytes());
+        let mut flags = base_flags;
+        if !is_first {
+            flags &= !0x80;
+        }
+        if !is_last {
+            flags &= !(0x01 | 0x08);
+        }
+        seg_buf[40 + 13] = flags;
+        seg_buf[40 + 16] = 0;
+        seg_buf[40 + 17] = 0;
+
+        on_seg(seg_buf.as_slice());
+        seg_idx += 1;
+        off += chunk;
+        if is_last {
+            break;
+        }
+    }
+    seg_idx
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct CoalesceTcpInfo {
+    is_v6: bool,
+    ip_hdr_len: usize,
+    tcp_hdr_len: usize,
+    seq: u32,
+    flags: u8,
+    payload_len: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_coalesceable_tcp(pkt: &[u8]) -> Option<CoalesceTcpInfo> {
+    if pkt.len() < 40 {
+        return None;
+    }
+    let (is_v6, ip_hdr_len) = match pkt[0] >> 4 {
+        4 => {
+            if (pkt[0] & 0x0f) != 5 || pkt[9] != 6 {
+                return None;
+            }
+            let tot_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            if tot_len != pkt.len() || (frag & 0x3fff) != 0 {
+                return None;
+            }
+            (false, 20usize)
+        }
+        6 => {
+            if pkt.len() < 60 || pkt[6] != 6 {
+                return None;
+            }
+            let plen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            if 40 + plen != pkt.len() {
+                return None;
+            }
+            (true, 40usize)
+        }
+        _ => return None,
+    };
+    let l4 = ip_hdr_len;
+    let tcp_hdr_len = ((pkt[l4 + 12] >> 4) as usize) * 4;
+    if tcp_hdr_len < 20 || l4 + tcp_hdr_len >= pkt.len() {
+        return None;
+    }
+    let flags = pkt[l4 + 13];
+    // Disallow SYN (0x02), RST (0x04), URG (0x20), ECE (0x40), CWR (0x80).
+    if (flags & 0xe6) != 0 {
+        return None;
+    }
+    let seq = u32::from_be_bytes([pkt[l4 + 4], pkt[l4 + 5], pkt[l4 + 6], pkt[l4 + 7]]);
+    let payload_len = pkt.len() - (l4 + tcp_hdr_len);
+    Some(CoalesceTcpInfo {
+        is_v6,
+        ip_hdr_len,
+        tcp_hdr_len,
+        seq,
+        flags,
+        payload_len,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn verify_l3_tcp_checksums(pkt: &[u8], info: &CoalesceTcpInfo) -> bool {
+    if !info.is_v6 {
+        if internet_checksum(&pkt[..20]) != 0 {
+            return false;
+        }
+        let sum =
+            tcp4_pseudo_sum(&pkt[12..16], &pkt[16..20], pkt.len() - 20) + checksum_part(&pkt[20..]);
+        fold_checksum_sum(sum) == 0
+    } else {
+        let sum =
+            tcp6_pseudo_sum(&pkt[8..24], &pkt[24..40], pkt.len() - 40) + checksum_part(&pkt[40..]);
+        fold_checksum_sum(sum) == 0
+    }
+}
+
+/// Coalesces consecutive same-flow TCP segments into a single `VIRTIO_NET_HDR_GSO_TCPV4/6`
+/// super-packet before writing to `/dev/net/tun`, cutting TUN `write()` syscalls and kernel
+/// `skb` allocations by 8-20x during bulk downloads.
+#[cfg(any(target_os = "linux", test))]
+struct TunTxCoalescer {
+    enabled: bool,
+    needs_csum_single: bool,
+    active: bool,
+    is_v6: bool,
+    ip_hdr_len: usize,
+    tcp_hdr_len: usize,
+    gso_size: usize,
+    seg_count: u16,
+    next_seq: u32,
+    buf: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl TunTxCoalescer {
+    fn new(enabled: bool, needs_csum_single: bool) -> Self {
+        Self {
+            enabled,
+            needs_csum_single,
+            active: false,
+            is_v6: false,
+            ip_hdr_len: 0,
+            tcp_hdr_len: 0,
+            gso_size: 0,
+            seg_count: 0,
+            next_seq: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn headers_match(&self, pkt: &[u8]) -> bool {
+        let base = &self.buf[VIRTIO_NET_HDR_LEN..];
+        if !self.is_v6 {
+            if pkt[0] != base[0]
+                || pkt[1] != base[1]
+                || (pkt[6] & 0x40) != (base[6] & 0x40)
+                || pkt[8] != base[8]
+                || pkt[12..20] != base[12..20]
+            {
+                return false;
+            }
+            if (base[6] & 0x40) == 0 {
+                let base_id = u16::from_be_bytes([base[4], base[5]]);
+                let pkt_id = u16::from_be_bytes([pkt[4], pkt[5]]);
+                if pkt_id != base_id.wrapping_add(self.seg_count) {
+                    return false;
+                }
+            }
+        } else if pkt[0..4] != base[0..4] || pkt[7] != base[7] || pkt[8..40] != base[8..40] {
+            return false;
+        }
+        let l4 = self.ip_hdr_len;
+        // Ports, ack number, data offset, ACK bit, window, urgent pointer, and TCP options must match.
+        pkt[l4..l4 + 4] == base[l4..l4 + 4]
+            && pkt[l4 + 8..l4 + 12] == base[l4 + 8..l4 + 12]
+            && pkt[l4 + 12] == base[l4 + 12]
+            && (pkt[l4 + 13] & 0x10) == (base[l4 + 13] & 0x10)
+            && pkt[l4 + 14..l4 + 16] == base[l4 + 14..l4 + 16]
+            && pkt[l4 + 18..l4 + 20] == base[l4 + 18..l4 + 20]
+            && (self.tcp_hdr_len == 20
+                || pkt[l4 + 20..l4 + self.tcp_hdr_len] == base[l4 + 20..l4 + self.tcp_hdr_len])
+    }
+
+    /// Attempts to coalesce `pkt`. Returns `true` if `pkt` was consumed (or emitted via `emit`),
+    /// or `false` if the coalescer is empty and the caller should emit `pkt` directly zero-copy.
+    fn push(&mut self, pkt: &[u8], emit: &mut impl FnMut(&[u8])) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(info) = parse_coalesceable_tcp(pkt) else {
+            if self.active {
+                self.flush(emit);
+            }
+            return false;
+        };
+        // For untrusted remote wire segments (L3 bypass, `needs_csum_single == false`), verify
+        // IPv4/TCP checksums BEFORE coalescing so corrupted packets are never laundered into
+        // valid-checksum GSO super-packets.
+        if !self.needs_csum_single && !verify_l3_tcp_checksums(pkt, &info) {
+            if self.active {
+                self.flush(emit);
+            }
+            return false;
+        }
+        let hdr_len = info.ip_hdr_len + info.tcp_hdr_len;
+        let has_end_flag = (info.flags & 0x09) != 0; // FIN | PSH
+
+        if self.active {
+            let cur_ip_len = self.buf.len() - VIRTIO_NET_HDR_LEN;
+            let can_append = info.is_v6 == self.is_v6
+                && info.ip_hdr_len == self.ip_hdr_len
+                && info.tcp_hdr_len == self.tcp_hdr_len
+                && info.seq == self.next_seq
+                && info.payload_len <= self.gso_size
+                && cur_ip_len + info.payload_len <= MAX_TX_GSO_BYTES
+                && self.headers_match(pkt);
+            if can_append {
+                self.buf.extend_from_slice(&pkt[hdr_len..]);
+                self.next_seq = self.next_seq.wrapping_add(info.payload_len as u32);
+                self.seg_count = self.seg_count.saturating_add(1);
+                if has_end_flag {
+                    self.buf[VIRTIO_NET_HDR_LEN + self.ip_hdr_len + 13] |= info.flags & 0x09;
+                }
+                let new_ip_len = self.buf.len() - VIRTIO_NET_HDR_LEN;
+                if has_end_flag
+                    || info.payload_len < self.gso_size
+                    || new_ip_len + self.gso_size > MAX_TX_GSO_BYTES
+                {
+                    self.flush(emit);
+                }
+                return true;
+            }
+            self.flush(emit);
+        }
+
+        // Cannot coalesce further segments after FIN/PSH or if even 2 segments exceed max GSO size.
+        if has_end_flag || hdr_len + info.payload_len.saturating_mul(2) > MAX_TX_GSO_BYTES {
+            return false;
+        }
+
+        let target_cap = VIRTIO_NET_HDR_LEN + MAX_TX_GSO_BYTES;
+        if self.buf.capacity() < target_cap {
+            self.buf.reserve(target_cap - self.buf.len());
+        }
+        self.buf.clear();
+        self.buf.extend_from_slice(&[0u8; VIRTIO_NET_HDR_LEN]);
+        self.buf.extend_from_slice(pkt);
+        self.active = true;
+        self.is_v6 = info.is_v6;
+        self.ip_hdr_len = info.ip_hdr_len;
+        self.tcp_hdr_len = info.tcp_hdr_len;
+        self.gso_size = info.payload_len;
+        self.seg_count = 1;
+        self.next_seq = info.seq.wrapping_add(info.payload_len as u32);
+        true
+    }
+
+    fn flush(&mut self, mut emit: impl FnMut(&[u8])) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let ip_len = self.buf.len() - VIRTIO_NET_HDR_LEN;
+        let pkt = &mut self.buf[VIRTIO_NET_HDR_LEN..];
+        if self.seg_count == 1 {
+            if self.needs_csum_single {
+                let hdr = prepare_smoltcp_vnet_hdr(pkt);
+                self.buf[..VIRTIO_NET_HDR_LEN].copy_from_slice(&hdr.to_bytes());
+            } else {
+                self.buf[..VIRTIO_NET_HDR_LEN].fill(0);
+            }
+            emit(&self.buf);
+            return;
+        }
+
+        if !self.is_v6 {
+            pkt[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            pkt[10] = 0;
+            pkt[11] = 0;
+            let ip_csum = internet_checksum(&pkt[..20]);
+            pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            let tcp_len = ip_len - 20;
+            let partial = tcp4_pseudo_partial(&pkt[12..16], &pkt[16..20], tcp_len);
+            pkt[20 + 16..20 + 18].copy_from_slice(&partial.to_be_bytes());
+            let hdr = VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+                hdr_len: (20 + self.tcp_hdr_len) as u16,
+                gso_size: self.gso_size as u16,
+                csum_start: 20,
+                csum_offset: 16,
+            };
+            self.buf[..VIRTIO_NET_HDR_LEN].copy_from_slice(&hdr.to_bytes());
+        } else {
+            let tcp_len = ip_len - 40;
+            pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            let partial = tcp6_pseudo_partial(&pkt[8..24], &pkt[24..40], tcp_len);
+            pkt[40 + 16..40 + 18].copy_from_slice(&partial.to_be_bytes());
+            let hdr = VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+                hdr_len: (40 + self.tcp_hdr_len) as u16,
+                gso_size: self.gso_size as u16,
+                csum_start: 40,
+                csum_offset: 16,
+            };
+            self.buf[..VIRTIO_NET_HDR_LEN].copy_from_slice(&hdr.to_bytes());
+        }
+        emit(&self.buf);
+    }
 }
 
 // ---- Linux /dev/net/tun ioctl setup ----
 
 #[cfg(target_os = "linux")]
-fn open_linux_tun(
-    name: &str,
-    mtu: usize,
-    addrs: &[String],
-    external_configuration: bool,
-) -> Result<(libc::c_int, String)> {
+fn open_tun_dev_fd() -> Result<libc::c_int> {
     use std::ffi::CString;
 
     let path = CString::new("/dev/net/tun").unwrap();
@@ -2660,7 +3849,11 @@ fn open_linux_tun(
     if fd < 0 {
         return Err(io::Error::last_os_error()).context("open /dev/net/tun failed");
     }
+    Ok(fd)
+}
 
+#[cfg(target_os = "linux")]
+fn attach_tun_iff(fd: libc::c_int, name: &str, flags: libc::c_short) -> io::Result<String> {
     #[repr(C)]
     struct IfReqFlags {
         ifr_name: [libc::c_char; libc::IFNAMSIZ],
@@ -2672,28 +3865,94 @@ fn open_linux_tun(
     for (i, &b) in name.as_bytes().iter().take(libc::IFNAMSIZ - 1).enumerate() {
         req.ifr_name[i] = b as libc::c_char;
     }
-    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    req.ifr_flags = flags;
 
     let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req) };
     if rc < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(err).with_context(|| format!("TUNSETIFF failed for '{name}'"));
+        return Err(io::Error::last_os_error());
     }
-
     let actual_bytes: Vec<u8> = req
         .ifr_name
         .iter()
         .take_while(|&&c| c != 0)
         .map(|&c| c as u8)
         .collect();
-    let actual_name = String::from_utf8_lossy(&actual_bytes).into_owned();
+    Ok(String::from_utf8_lossy(&actual_bytes).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_tun(
+    name: &str,
+    mtu: usize,
+    addrs: &[String],
+    external_configuration: bool,
+) -> Result<(libc::c_int, String, TunOffloadCaps)> {
+    let disable_vnet = std::env::var_os("AWGM_TUN_NO_VNET").is_some_and(|v| v == "1");
+    let disable_rx_gso = std::env::var_os("AWGM_TUN_NO_RX_GSO").is_some_and(|v| v == "1");
+
+    let mut fd = open_tun_dev_fd()?;
+    let mut caps = TunOffloadCaps::default();
+    let actual_name = if !disable_vnet {
+        match attach_tun_iff(fd, name, IFF_TUN | IFF_NO_PI | IFF_VNET_HDR) {
+            Ok(actual) => {
+                let offload_ok = if !disable_rx_gso
+                    && (unsafe {
+                        libc::ioctl(fd, TUNSETOFFLOAD as _, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)
+                    } == 0
+                        || unsafe { libc::ioctl(fd, TUNSETOFFLOAD as _, TUN_F_CSUM | TUN_F_TSO4) }
+                            == 0)
+                {
+                    caps = TunOffloadCaps {
+                        vnet_hdr: true,
+                        rx_gso: true,
+                        tx_gso: true,
+                    };
+                    true
+                } else if unsafe { libc::ioctl(fd, TUNSETOFFLOAD as _, TUN_F_CSUM) } == 0 {
+                    caps = TunOffloadCaps {
+                        vnet_hdr: true,
+                        rx_gso: false,
+                        tx_gso: true,
+                    };
+                    true
+                } else {
+                    false
+                };
+                if offload_ok {
+                    actual
+                } else {
+                    unsafe { libc::close(fd) };
+                    fd = open_tun_dev_fd()?;
+                    attach_tun_iff(fd, name, IFF_TUN | IFF_NO_PI)
+                        .inspect_err(|_| unsafe {
+                            libc::close(fd);
+                        })
+                        .with_context(|| format!("TUNSETIFF fallback failed for '{name}'"))?
+                }
+            }
+            Err(_) => {
+                unsafe { libc::close(fd) };
+                fd = open_tun_dev_fd()?;
+                attach_tun_iff(fd, name, IFF_TUN | IFF_NO_PI)
+                    .inspect_err(|_| unsafe {
+                        libc::close(fd);
+                    })
+                    .with_context(|| format!("TUNSETIFF failed for '{name}'"))?
+            }
+        }
+    } else {
+        attach_tun_iff(fd, name, IFF_TUN | IFF_NO_PI)
+            .inspect_err(|_| unsafe {
+                libc::close(fd);
+            })
+            .with_context(|| format!("TUNSETIFF failed for '{name}'"))?
+    };
 
     if !external_configuration && let Err(e) = configure_tun_interface(&actual_name, mtu, addrs) {
         unsafe { libc::close(fd) };
         return Err(e).with_context(|| format!("configure TUN interface '{actual_name}'"));
     }
-    Ok((fd, actual_name))
+    Ok((fd, actual_name, caps))
 }
 
 #[cfg(target_os = "linux")]
@@ -2831,6 +4090,31 @@ fn read_fd_nonblock(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
 fn write_fd_nonblock(fd: libc::c_int, buf: &[u8]) -> io::Result<usize> {
     loop {
         let rc = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn writev_fd_nonblock(fd: libc::c_int, head: &[u8], body: &[u8]) -> io::Result<usize> {
+    let iov = [
+        libc::iovec {
+            iov_base: head.as_ptr().cast_mut().cast(),
+            iov_len: head.len(),
+        },
+        libc::iovec {
+            iov_base: body.as_ptr().cast_mut().cast(),
+            iov_len: body.len(),
+        },
+    ];
+    loop {
+        let rc = unsafe { libc::writev(fd, iov.as_ptr(), 2) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -3108,7 +4392,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn l3_bypass_sync_inbound_pin_tracks_tcp_rst_and_refreshes_udp() {
-        let mut mgr = L3BypassManager::new();
+        let mut mgr = L3BypassManager::new(false);
         let t0 = Instant::now();
         let client = IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5));
         let remote = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
@@ -3148,8 +4432,28 @@ mod tests {
         rst[16..20].copy_from_slice(&[192, 168, 90, 5]);
         rst[20..22].copy_from_slice(&443u16.to_be_bytes());
         rst[22..24].copy_from_slice(&50000u16.to_be_bytes());
+        // Warm the per-batch last_synced cache with a non-closing ACK, then verify RST bypasses it.
+        let mut ack = rst.clone();
+        ack[33] = 0x10; // ACK
+        let mut last_synced = None;
+        L3BypassManager::sync_inbound_pin_map_cached(
+            &mut mgr.pinned_flows,
+            "wg0",
+            &ack,
+            t0 + Duration::from_secs(2),
+            &mut last_synced,
+        );
+        assert_eq!(last_synced, Some((6, tcp_key)));
+        assert!(!mgr.pinned_flows.get(&(6, tcp_key)).unwrap().closing);
+
         rst[33] = 0x04; // RST
-        mgr.sync_inbound_pin("wg0", &rst, t0 + Duration::from_secs(5));
+        L3BypassManager::sync_inbound_pin_map_cached(
+            &mut mgr.pinned_flows,
+            "wg0",
+            &rst,
+            t0 + Duration::from_secs(5),
+            &mut last_synced,
+        );
         assert!(mgr.pinned_flows.get(&(6, tcp_key)).unwrap().closing);
 
         // Inbound UDP reply at t0+40s refreshes UDP last_active so it stays alive at t0+70s
@@ -3179,7 +4483,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn l3_bypass_pending_eviction_and_closed_channel_cooldown() {
-        let mut mgr = L3BypassManager::new();
+        let mut mgr = L3BypassManager::new(false);
         let t0 = Instant::now();
         let client = IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5));
         let remote = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
@@ -3228,7 +4532,7 @@ mod tests {
             nat_port_min: 40_000,
             nat_port_max: 45_999,
         };
-        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let mut tx_bytes: u64 = 0;
         mgr.handle_open_result(
             Arc::from("wg0"),
             Ok(L3Channel {
@@ -3236,8 +4540,8 @@ mod tests {
                 tx: tx_out,
                 rx: rx_in,
             }),
-            -1,
-            &tx_bytes,
+            TunSink::plain(-1),
+            &mut tx_bytes,
         );
         assert!(
             rx_out.try_recv().is_err(),
@@ -3285,8 +4589,8 @@ mod tests {
                 tx: dead_tx,
                 rx: rx_in2,
             }),
-            -1,
-            &tx_bytes,
+            TunSink::plain(-1),
+            &mut tx_bytes,
         );
         assert!(!mgr.attached.contains_key("wg2"));
         assert!(mgr.failed_until.contains_key("wg2"));
@@ -4385,5 +5689,456 @@ mod tests {
             ),
             L3Probe::Reject
         ));
+    }
+
+    fn reference_checksum_part(data: &[u8]) -> u32 {
+        let mut sum: u32 = 0;
+        let (chunks, rem) = data.as_chunks::<2>();
+        for c in chunks {
+            sum += u16::from_be_bytes(*c) as u32;
+        }
+        if let Some(&b) = rem.first() {
+            sum += (b as u32) << 8;
+        }
+        sum
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ipv4_tcp_seg(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tot_len = 40 + payload.len();
+        let mut pkt = vec![0u8; tot_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(tot_len as u16).to_be_bytes());
+        pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+        pkt[6] = 0x40; // DF
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&dst);
+        let ip_csum = internet_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+        pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+        pkt[32] = 0x50; // 20-byte TCP header
+        pkt[33] = flags;
+        pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        pkt[40..].copy_from_slice(payload);
+        fill_tcp_checksum(&mut pkt);
+        pkt
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ipv6_tcp_seg(
+        src: [u8; 16],
+        dst: [u8; 16],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_len = 20 + payload.len();
+        let mut pkt = vec![0u8; 40 + tcp_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src);
+        pkt[24..40].copy_from_slice(&dst);
+
+        pkt[40..42].copy_from_slice(&sport.to_be_bytes());
+        pkt[42..44].copy_from_slice(&dport.to_be_bytes());
+        pkt[44..48].copy_from_slice(&seq.to_be_bytes());
+        pkt[48..52].copy_from_slice(&ack.to_be_bytes());
+        pkt[52] = 0x50;
+        pkt[53] = flags;
+        pkt[54..56].copy_from_slice(&65535u16.to_be_bytes());
+        pkt[60..].copy_from_slice(payload);
+        fill_tcp_checksum(&mut pkt);
+        pkt
+    }
+
+    #[test]
+    fn virtio_net_hdr_layout_and_host_endian_roundtrip() {
+        assert_eq!(std::mem::size_of::<VirtioNetHdr>(), VIRTIO_NET_HDR_LEN);
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 52,
+            gso_size: 1360,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let raw = hdr.to_bytes();
+        assert_eq!(VirtioNetHdr::from_bytes(&raw), hdr);
+    }
+
+    #[test]
+    fn fast_word_checksum_matches_reference_and_completes_partial_offload() {
+        let mut sample = Vec::with_capacity(257);
+        for i in 0..257u32 {
+            sample.push(((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8);
+        }
+        for len in 0..=sample.len() {
+            let slice = &sample[..len];
+            let fast = fold_checksum_sum(checksum_part(slice));
+            let ref_csum = fold_checksum_sum(reference_checksum_part(slice));
+            assert_eq!(fast, ref_csum, "checksum mismatch at len={len}");
+        }
+        // Carry across byte boundary inside 16-bit lane
+        for edge in [
+            &[0xff, 0x80, 0x00, 0x80][..],
+            &[0x80, 0xff, 0x80, 0x00][..],
+            &[0xff, 0xff, 0xff, 0xff, 0xff][..],
+        ] {
+            assert_eq!(
+                fold_checksum_sum(checksum_part(edge)),
+                fold_checksum_sum(reference_checksum_part(edge))
+            );
+        }
+
+        // Verify `prepare_smoltcp_vnet_hdr` + `complete_partial_csum` == `fill_tcp_checksum`
+        let payload = b"hello-partial-checksum-odd-length!";
+        let mut pkt_partial = make_ipv4_tcp_seg(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            443,
+            51000,
+            1000,
+            2000,
+            0x18,
+            payload,
+        );
+        let mut pkt_full = pkt_partial.clone();
+        let vh = prepare_smoltcp_vnet_hdr(&mut pkt_partial);
+        assert_eq!(vh.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(vh.csum_start, 20);
+        assert_eq!(vh.csum_offset, 16);
+        complete_partial_csum(
+            &mut pkt_partial,
+            vh.csum_start as usize,
+            vh.csum_offset as usize,
+        );
+        fill_tcp_checksum(&mut pkt_full);
+        assert_eq!(pkt_partial[36..38], pkt_full[36..38]);
+        // Full TCP checksum verification (pseudo + TCP header + payload must fold to 0)
+        let verify = fold_checksum_sum(
+            tcp4_pseudo_sum(
+                &pkt_partial[12..16],
+                &pkt_partial[16..20],
+                pkt_partial.len() - 20,
+            ) + checksum_part(&pkt_partial[20..]),
+        );
+        assert_eq!(verify, 0);
+
+        // Same verification for IPv6 TCP
+        let src6 = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let dst6 = [
+            0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ];
+        let mut pkt6_partial = make_ipv6_tcp_seg(src6, dst6, 443, 51001, 500, 600, 0x18, payload);
+        let mut pkt6_full = pkt6_partial.clone();
+        let vh6 = prepare_smoltcp_vnet_hdr(&mut pkt6_partial);
+        assert_eq!(vh6.csum_start, 40);
+        complete_partial_csum(
+            &mut pkt6_partial,
+            vh6.csum_start as usize,
+            vh6.csum_offset as usize,
+        );
+        fill_tcp_checksum(&mut pkt6_full);
+        assert_eq!(pkt6_partial[56..58], pkt6_full[56..58]);
+    }
+
+    #[test]
+    fn rx_gso_tcpv4_and_tcpv6_split_handles_forwarded_hdr_len_and_flags() {
+        // IPv4: 2500 bytes payload with MSS=1000 -> 3 segments (1000, 1000, 500)
+        // Set `vh.hdr_len = 64 > seg_hdr (40)` to simulate LAN-forwarded skb_headlen.
+        let payload: Vec<u8> = (0..2500).map(|i| (i & 0xff) as u8).collect();
+        let gso_v4 = make_ipv4_tcp_seg(
+            [192, 168, 90, 5],
+            [1, 1, 1, 1],
+            50000,
+            443,
+            10_000,
+            20_000,
+            0x99, // CWR | ACK | PSH | FIN
+            &payload,
+        );
+        let vh4 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 64,
+            gso_size: 1000,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let mut scratch = Vec::new();
+        let mut segs: Vec<Vec<u8>> = Vec::new();
+        let n = split_rx_gso_tcpv4(&gso_v4, vh4, &mut scratch, |s| segs.push(s.to_vec()));
+        assert_eq!(n, 3);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].len(), 1040);
+        assert_eq!(segs[1].len(), 1040);
+        assert_eq!(segs[2].len(), 540);
+        // Valid IPv4 header checksums and incrementing IP ID
+        for (idx, s) in segs.iter().enumerate() {
+            assert_eq!(internet_checksum(&s[..20]), 0);
+            assert_eq!(
+                u16::from_be_bytes([s[4], s[5]]),
+                0x1234u16.wrapping_add(idx as u16)
+            );
+        }
+        // Sequence numbers & TCP flags (CWR only on first; FIN|PSH only on last)
+        assert_eq!(
+            u32::from_be_bytes(segs[0][24..28].try_into().unwrap()),
+            10_000
+        );
+        assert_eq!(
+            u32::from_be_bytes(segs[1][24..28].try_into().unwrap()),
+            11_000
+        );
+        assert_eq!(
+            u32::from_be_bytes(segs[2][24..28].try_into().unwrap()),
+            12_000
+        );
+        assert_eq!(segs[0][33], 0x90); // CWR | ACK
+        assert_eq!(segs[1][33], 0x10); // ACK only
+        assert_eq!(segs[2][33], 0x19); // ACK | PSH | FIN
+        assert_eq!(&segs[0][40..], &payload[..1000]);
+        assert_eq!(&segs[1][40..], &payload[1000..2000]);
+        assert_eq!(&segs[2][40..], &payload[2000..]);
+
+        // IPv6 GSO split
+        let src6 = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let dst6 = [
+            0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ];
+        let gso_v6 = make_ipv6_tcp_seg(src6, dst6, 50001, 443, 30_000, 40_000, 0x18, &payload);
+        let vh6 = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV6,
+            hdr_len: 60,
+            gso_size: 1000,
+            csum_start: 40,
+            csum_offset: 16,
+        };
+        let mut segs6: Vec<Vec<u8>> = Vec::new();
+        let n6 = split_rx_gso_tcpv6(&gso_v6, vh6, &mut scratch, |s| segs6.push(s.to_vec()));
+        assert_eq!(n6, 3);
+        assert_eq!(segs6[0][53], 0x10);
+        assert_eq!(segs6[2][53], 0x18);
+        assert_eq!(u16::from_be_bytes([segs6[2][4], segs6[2][5]]), 520);
+
+        // Regression: Linux `napi_gro_frags()` paged skbs set `vh.hdr_len = skb_headlen(skb)`,
+        // which can be smaller than `ihl + tcp_hdr_len` when TCP options (e.g. 12B Timestamps)
+        // are present (IPv4 seg_hdr=52 with hdr_len=20; IPv6 seg_hdr=72 with hdr_len=40).
+        let tcp_opts = [0x01u8, 0x01, 0x08, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut gso_v4_opts = Vec::with_capacity(52 + payload.len());
+        gso_v4_opts.extend_from_slice(&gso_v4[..40]);
+        gso_v4_opts.extend_from_slice(&tcp_opts);
+        gso_v4_opts.extend_from_slice(&payload);
+        let v4_opt_tot = gso_v4_opts.len() as u16;
+        gso_v4_opts[2..4].copy_from_slice(&v4_opt_tot.to_be_bytes());
+        gso_v4_opts[32] = 0x80; // data offset = 8 * 4 = 32 bytes (seg_hdr = 52)
+        let vh4_paged = VirtioNetHdr {
+            hdr_len: 20, // skb_headlen < seg_hdr (52)
+            ..vh4
+        };
+        let mut segs4_opts: Vec<Vec<u8>> = Vec::new();
+        let n4_opts = split_rx_gso_tcpv4(&gso_v4_opts, vh4_paged, &mut scratch, |s| {
+            segs4_opts.push(s.to_vec())
+        });
+        assert_eq!(n4_opts, 3);
+        assert_eq!(segs4_opts[0].len(), 1052);
+        assert_eq!(&segs4_opts[0][40..52], &tcp_opts);
+        assert_eq!(&segs4_opts[2][52..], &payload[2000..]);
+        assert_eq!(internet_checksum(&segs4_opts[0][..20]), 0);
+
+        let mut gso_v6_opts = Vec::with_capacity(72 + payload.len());
+        gso_v6_opts.extend_from_slice(&gso_v6[..60]);
+        gso_v6_opts.extend_from_slice(&tcp_opts);
+        gso_v6_opts.extend_from_slice(&payload);
+        let v6_opt_plen = (gso_v6_opts.len() - 40) as u16;
+        gso_v6_opts[4..6].copy_from_slice(&v6_opt_plen.to_be_bytes());
+        gso_v6_opts[52] = 0x80; // data offset = 32 bytes (seg_hdr = 72)
+        let vh6_paged = VirtioNetHdr {
+            hdr_len: 40, // skb_headlen < seg_hdr (72)
+            ..vh6
+        };
+        let mut segs6_opts: Vec<Vec<u8>> = Vec::new();
+        let n6_opts = split_rx_gso_tcpv6(&gso_v6_opts, vh6_paged, &mut scratch, |s| {
+            segs6_opts.push(s.to_vec())
+        });
+        assert_eq!(n6_opts, 3);
+        assert_eq!(segs6_opts[0].len(), 1072);
+        assert_eq!(&segs6_opts[0][60..72], &tcp_opts);
+        assert_eq!(&segs6_opts[2][72..], &payload[2000..]);
+        assert_eq!(
+            u16::from_be_bytes([segs6_opts[2][4], segs6_opts[2][5]]),
+            532
+        );
+    }
+
+    #[test]
+    fn tx_coalescer_merges_contiguous_segments_and_flushes_on_psh_and_mismatch() {
+        let mut coalescer = TunTxCoalescer::new(true, true);
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+        let p1 = vec![0xAAu8; 1000];
+        let p2 = vec![0xBBu8; 1000];
+        let p3 = vec![0xCCu8; 400];
+
+        let s1 = make_ipv4_tcp_seg([1, 1, 1, 1], [10, 0, 0, 2], 443, 50000, 100, 50, 0x10, &p1);
+        let s2 = make_ipv4_tcp_seg([1, 1, 1, 1], [10, 0, 0, 2], 443, 50000, 1100, 50, 0x10, &p2);
+        let s3 = make_ipv4_tcp_seg([1, 1, 1, 1], [10, 0, 0, 2], 443, 50000, 2100, 50, 0x18, &p3);
+
+        assert!(coalescer.push(&s1, &mut |f| emitted.push(f.to_vec())));
+        assert!(emitted.is_empty());
+        assert!(coalescer.push(&s2, &mut |f| emitted.push(f.to_vec())));
+        assert!(emitted.is_empty());
+        // s3 has PSH + short payload -> appends and immediately flushes ONE GSO super-packet!
+        assert!(coalescer.push(&s3, &mut |f| emitted.push(f.to_vec())));
+        assert_eq!(emitted.len(), 1);
+
+        let frame = &emitted[0];
+        let vh = VirtioNetHdr::from_bytes(&frame[..VIRTIO_NET_HDR_LEN]);
+        assert_eq!(vh.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(vh.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+        assert_eq!(vh.hdr_len, 40);
+        assert_eq!(vh.gso_size, 1000);
+        assert_eq!(vh.csum_start, 20);
+        assert_eq!(vh.csum_offset, 16);
+
+        let ip = &frame[VIRTIO_NET_HDR_LEN..];
+        assert_eq!(ip.len(), 40 + 2400);
+        assert_eq!(u16::from_be_bytes([ip[2], ip[3]]), 2440);
+        assert_eq!(internet_checksum(&ip[..20]), 0);
+        assert_eq!(ip[33], 0x18); // ACK | PSH propagated to coalesced header
+        assert_eq!(&ip[40..1040], p1.as_slice());
+        assert_eq!(&ip[1040..2040], p2.as_slice());
+        assert_eq!(&ip[2040..2440], p3.as_slice());
+
+        // Single PSH segment when coalescer is idle returns `false` (zero-copy direct emit)
+        assert!(!coalescer.push(&s3, &mut |f| emitted.push(f.to_vec())));
+        assert_eq!(emitted.len(), 1);
+
+        // Non-matching flow flushes prior single-segment run with NEEDS_CSUM (since needs_csum_single=true)
+        assert!(coalescer.push(&s1, &mut |f| emitted.push(f.to_vec())));
+        let other = make_ipv4_tcp_seg([8, 8, 8, 8], [10, 0, 0, 2], 443, 50001, 1, 1, 0x18, &p3);
+        assert!(!coalescer.push(&other, &mut |f| emitted.push(f.to_vec())));
+        assert_eq!(emitted.len(), 2);
+        let vh_single = VirtioNetHdr::from_bytes(&emitted[1][..VIRTIO_NET_HDR_LEN]);
+        assert_eq!(vh_single.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(vh_single.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+
+        // L3-bypass coalescer (`needs_csum_single=false`) leaves single packet with zero VirtioNetHdr
+        let mut l3_coal = TunTxCoalescer::new(true, false);
+        let mut l3_out: Vec<Vec<u8>> = Vec::new();
+        assert!(l3_coal.push(&s1, &mut |f| l3_out.push(f.to_vec())));
+        l3_coal.flush(|f| l3_out.push(f.to_vec()));
+        assert_eq!(l3_out.len(), 1);
+        assert_eq!(
+            VirtioNetHdr::from_bytes(&l3_out[0][..VIRTIO_NET_HDR_LEN]),
+            VirtioNetHdr::default()
+        );
+
+        // Corrupted TCP or IPv4 checksum MUST NOT be coalesced by L3-bypass coalescer
+        let mut bad_tcp = s2.clone();
+        bad_tcp[45] ^= 0xff; // corrupt payload without updating TCP checksum
+        assert!(l3_coal.push(&s1, &mut |f| l3_out.push(f.to_vec())));
+        assert!(!l3_coal.push(&bad_tcp, &mut |f| l3_out.push(f.to_vec())));
+        assert_eq!(l3_out.len(), 2); // flushed valid s1 alone, declined bad_tcp
+
+        let mut bad_ip = s1.clone();
+        bad_ip[10] ^= 0xff; // corrupt IPv4 header checksum
+        assert!(!l3_coal.push(&bad_ip, &mut |f| l3_out.push(f.to_vec())));
+
+        // Non-DF IPv4 packets require contiguous IP IDs (+1 per segment) to coalesce
+        let mut df0_a = s1.clone();
+        df0_a[6] = 0x00;
+        df0_a[4..6].copy_from_slice(&100u16.to_be_bytes());
+        df0_a[10..12].fill(0);
+        let c_a = internet_checksum(&df0_a[..20]);
+        df0_a[10..12].copy_from_slice(&c_a.to_be_bytes());
+        let mut df0_b_bad_id = s2.clone();
+        df0_b_bad_id[6] = 0x00;
+        df0_b_bad_id[4..6].copy_from_slice(&105u16.to_be_bytes());
+        df0_b_bad_id[10..12].fill(0);
+        let c_b = internet_checksum(&df0_b_bad_id[..20]);
+        df0_b_bad_id[10..12].copy_from_slice(&c_b.to_be_bytes());
+        let mut df0_out: Vec<Vec<u8>> = Vec::new();
+        assert!(l3_coal.push(&df0_a, &mut |f| df0_out.push(f.to_vec())));
+        assert!(l3_coal.push(&df0_b_bad_id, &mut |f| df0_out.push(f.to_vec())));
+        l3_coal.flush(|f| df0_out.push(f.to_vec()));
+        assert_eq!(
+            df0_out.len(),
+            2,
+            "non-contiguous DF=0 IP IDs must not coalesce"
+        );
+
+        // Oversized gso_size exceeding u16 IP length is rejected cleanly without wraparound
+        let mut big_seg = Vec::new();
+        let big_vh = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 65_520,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        assert_eq!(split_rx_gso_tcpv4(&s1, big_vh, &mut big_seg, |_| {}), 0);
+        let s6 = make_ipv6_tcp_seg([0x20; 16], [0x21; 16], 443, 50000, 1, 1, 0x10, &p1);
+        assert_eq!(split_rx_gso_tcpv6(&s6, big_vh, &mut big_seg, |_| {}), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn virtual_tun_device_with_vnet_hdr_offloads_tcp_checksums() {
+        let dev = VirtualTunDevice::new_direct_with_sink(
+            1400,
+            TunSink::with_caps(
+                -1,
+                TunOffloadCaps {
+                    vnet_hdr: true,
+                    rx_gso: true,
+                    tx_gso: true,
+                },
+            ),
+        );
+        let caps = dev.capabilities();
+        assert!(matches!(caps.checksum.ipv4, Checksum::Tx));
+        assert!(matches!(caps.checksum.tcp, Checksum::None));
+    }
+
+    #[test]
+    fn tun_chan_buf_pool_mixed_sizes_stay_recyclable() {
+        let small = tun_chan_buf_take_copy(&[1u8; 256]);
+        assert!(small.capacity() >= 4096);
+        tun_chan_buf_recycle(small);
+
+        // Growing a pooled 4 KiB buffer up to TUN_CHAN_CHUNK_BYTES must not overshoot capacity.
+        let full = tun_chan_buf_take_copy(&vec![2u8; TUN_CHAN_CHUNK_BYTES]);
+        assert_eq!(full.len(), TUN_CHAN_CHUNK_BYTES);
+        assert!(full.capacity() <= TUN_CHAN_CHUNK_BYTES);
+        tun_chan_buf_recycle(full);
+
+        // Oversized buffer (> TUN_CHAN_CHUNK_BYTES) must be rejected by recycle.
+        let huge = Vec::with_capacity(TUN_CHAN_CHUNK_BYTES + 4096);
+        tun_chan_buf_recycle(huge);
+        let next = tun_chan_buf_take_copy(&[3u8; 64]);
+        assert!(next.capacity() <= TUN_CHAN_CHUNK_BYTES);
+        tun_chan_buf_recycle(next);
     }
 }

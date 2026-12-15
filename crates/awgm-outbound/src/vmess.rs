@@ -73,8 +73,9 @@ impl VmessSecurity {
             .as_deref()
         {
             None | Some("auto") => {
-                // Match sing-box auto heuristic: AES-128-GCM on HW-AES/64-bit targets, ChaCha20 on SW-only 32-bit MIPS.
-                if awgm_crypto::has_hw_asm_crypto() || cfg!(target_pointer_width = "64") {
+                // Match Chrome/BoringSSL & sing-box: AES-128-GCM only when runtime CPU has
+                // hardware AES+PMULL/PCLMUL, otherwise ChaCha20-Poly1305 (MIPS32 & non-AES ARM64).
+                if !awgm_crypto::tls::prefer_chacha20_cipher() {
                     Ok(Self::Aes128Gcm)
                 } else {
                     Ok(Self::ChaCha20Poly1305)
@@ -843,6 +844,7 @@ struct VmessTcpStream {
     encoder: ChunkEncoder,
     write_buf: Vec<u8>,
     write_pos: usize,
+    pending_req_coalesce: bool,
     eof_sent: bool,
     write_failed: bool,
 }
@@ -886,6 +888,7 @@ impl VmessTcpStream {
             plain_read_pos: 0,
             pending_err: None,
             encoder,
+            pending_req_coalesce: !req_prefix.is_empty(),
             write_buf: req_prefix,
             write_pos: 0,
             eof_sent: false,
@@ -895,6 +898,7 @@ impl VmessTcpStream {
 
     fn mark_write_failed(&mut self) {
         self.write_failed = true;
+        self.pending_req_coalesce = false;
         self.write_buf = Vec::new();
         self.write_pos = 0;
     }
@@ -1235,6 +1239,49 @@ impl AsyncWrite for VmessTcpStream {
                 "VMess TCP write stream closed after fatal error",
             )));
         }
+        if this.pending_req_coalesce && this.write_pos == 0 && !buf.is_empty() {
+            this.pending_req_coalesce = false;
+            let n = if this.security == VmessSecurity::Zero {
+                let take = buf.len().min(VMESS_MAX_CHUNK_PLAINTEXT);
+                this.write_buf.extend_from_slice(&buf[..take]);
+                take
+            } else {
+                let take = buf.len().min(VMESS_MAX_CHUNK_PLAINTEXT);
+                if let Err(e) = this.encoder.encode_chunk(&buf[..take], &mut this.write_buf) {
+                    this.mark_write_failed();
+                    return Poll::Ready(Err(io::Error::other(e.to_string())));
+                }
+                take
+            };
+            while this.write_pos < this.write_buf.len() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => break,
+                    Poll::Ready(Err(e)) => {
+                        this.mark_write_failed();
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        this.mark_write_failed();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "VMess write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(w)) => this.write_pos += w,
+                }
+            }
+            if this.write_pos == this.write_buf.len() {
+                if this.security == VmessSecurity::Zero {
+                    this.write_buf = Vec::new();
+                } else {
+                    this.write_buf.clear();
+                }
+                this.write_pos = 0;
+            }
+            return Poll::Ready(Ok(n));
+        }
+
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => return Poll::Pending,
@@ -1255,7 +1302,12 @@ impl AsyncWrite for VmessTcpStream {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        this.write_buf.clear();
+        this.pending_req_coalesce = false;
+        if this.security == VmessSecurity::Zero {
+            this.write_buf = Vec::new();
+        } else {
+            this.write_buf.clear();
+        }
         this.write_pos = 0;
 
         if buf.is_empty() {
@@ -1299,12 +1351,14 @@ impl AsyncWrite for VmessTcpStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        this.pending_req_coalesce = false;
         if this.write_failed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "VMess TCP write stream closed after fatal error",
             )));
         }
+
         while this.write_pos < this.write_buf.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => return Poll::Pending,
@@ -1325,7 +1379,11 @@ impl AsyncWrite for VmessTcpStream {
                 Poll::Ready(Ok(n)) => this.write_pos += n,
             }
         }
-        this.write_buf.clear();
+        if this.security == VmessSecurity::Zero {
+            this.write_buf = Vec::new();
+        } else {
+            this.write_buf.clear();
+        }
         this.write_pos = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
@@ -1694,9 +1752,10 @@ impl PacketStream for VmessXudpStream {
                 match status {
                     VMESS_XUDP_STATUS_KEEP => {
                         if meta_len > 4 {
-                            let mut meta = vec![0u8; meta_len - 4];
-                            read_xudp_exact(&mut st, &mut meta).await?;
-                            if meta.len() < 4 {
+                            let mlen = meta_len - 4;
+                            let mut meta_buf = [0u8; MAX_XUDP_META_LEN];
+                            read_xudp_exact(&mut st, &mut meta_buf[..mlen]).await?;
+                            if mlen < 4 {
                                 st.failed = true;
                                 st.rd.commit();
                                 return Err(io::Error::new(
@@ -1704,11 +1763,12 @@ impl PacketStream for VmessXudpStream {
                                     "truncated VMess XUDP address metadata",
                                 ));
                             }
-                            let (addr, _) = decode_vmess_addr_slice(&meta[1..]).map_err(|e| {
-                                st.failed = true;
-                                st.rd.commit();
-                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                            })?;
+                            let (addr, _) =
+                                decode_vmess_addr_slice(&meta_buf[1..mlen]).map_err(|e| {
+                                    st.failed = true;
+                                    st.rd.commit();
+                                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                                })?;
                             dst = addr;
                         }
                     }
@@ -1722,8 +1782,9 @@ impl PacketStream for VmessXudpStream {
                     }
                     VMESS_XUDP_STATUS_KEEPALIVE => {
                         if meta_len > 4 {
-                            let mut skip = vec![0u8; meta_len - 4];
-                            read_xudp_exact(&mut st, &mut skip).await?;
+                            let mlen = meta_len - 4;
+                            let mut skip_buf = [0u8; MAX_XUDP_META_LEN];
+                            read_xudp_exact(&mut st, &mut skip_buf[..mlen]).await?;
                         }
                     }
                     other => {
@@ -1747,6 +1808,13 @@ impl PacketStream for VmessXudpStream {
                     let mut dlen_b = [0u8; 2];
                     read_xudp_exact(&mut st, &mut dlen_b).await?;
                     let dlen = u16::from_be_bytes(dlen_b) as usize;
+                    if status != VMESS_XUDP_STATUS_KEEPALIVE && dlen <= buf.len() {
+                        if dlen > 0 {
+                            read_xudp_exact(&mut st, &mut buf[..dlen]).await?;
+                        }
+                        st.rd.commit();
+                        return Ok((dlen, dst));
+                    }
                     let mut payload = vec![0u8; dlen];
                     if dlen > 0 {
                         read_xudp_exact(&mut st, &mut payload).await?;
@@ -1941,16 +2009,14 @@ impl VmessOutbound {
     async fn dial_underlay(&self, early_hdr: &[u8]) -> Result<(ProxyStream, usize)> {
         let hs_timeout = self.dial_opts.connect_timeout;
         let label = format!("vmess '{}'", self.tag);
-        let secured = self
-            .stream_security
-            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
-            .await?;
         self.transport
-            .wrap(
-                secured,
-                self.stream_security.is_reality(),
+            .dial_and_wrap(
+                &self.stream_security,
+                &self.server,
+                &self.dial_opts,
                 Some(early_hdr),
                 hs_timeout,
+                &label,
             )
             .await
             .with_context(|| format!("vmess '{}' transport handshake failed", self.tag))
@@ -2051,6 +2117,7 @@ impl Outbound for VmessOutbound {
     }
 
     fn on_network_change(&self) {
+        self.transport.on_network_change();
         if let Some(mux) = &self.mux {
             mux.on_network_change();
         }
@@ -2526,5 +2593,69 @@ mod tests {
         );
         let mut dummy = vec![0u8; AEAD_TAG_LEN + 4];
         assert!(dec.decrypt_body(&mut dummy, 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn vmess_zero_security_releases_write_buf_after_initial_coalesce_and_empty_write() {
+        let target = TargetAddr::Ip("1.1.1.1:443".parse().unwrap());
+        let cmd_key = vmess_cmd_key(&[0x33u8; 16]);
+        let (req_hdr, secrets) = build_vmess_aead_request(
+            &cmd_key,
+            VMESS_CMD_TCP,
+            &target,
+            VmessSecurity::Zero,
+            false,
+            false,
+        )
+        .unwrap();
+        let (cli_io, mut srv_io) = tokio::io::duplex(64 * 1024);
+        let mut cli = VmessTcpStream::new(
+            Box::new(cli_io),
+            VmessSecurity::Zero,
+            req_hdr.clone(),
+            secrets,
+        );
+
+        // Case 1: first coalesced 16 KiB write on Zero security releases `write_buf` capacity.
+        let payload = vec![0x5Au8; 16 * 1024];
+        cli.write_all(&payload).await.unwrap();
+        assert!(!cli.pending_req_coalesce);
+        assert_eq!(
+            cli.write_buf.capacity(),
+            0,
+            "Zero-security stream must release coalesced write_buf instead of pinning 16 KiB"
+        );
+        let mut got = vec![0u8; req_hdr.len() + payload.len()];
+        srv_io.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..req_hdr.len()], req_hdr.as_slice());
+        assert_eq!(&got[req_hdr.len()..], payload.as_slice());
+
+        // Case 2: empty initial `write(&[])` drains request prefix, clears `pending_req_coalesce`,
+        // and frees `write_buf` so subsequent writes bypass `write_buf` completely.
+        let (req_hdr2, secrets2) = build_vmess_aead_request(
+            &cmd_key,
+            VMESS_CMD_TCP,
+            &target,
+            VmessSecurity::Zero,
+            false,
+            false,
+        )
+        .unwrap();
+        let (cli_io2, mut srv_io2) = tokio::io::duplex(4096);
+        let mut cli2 = VmessTcpStream::new(
+            Box::new(cli_io2),
+            VmessSecurity::Zero,
+            req_hdr2.clone(),
+            secrets2,
+        );
+        assert_eq!(cli2.write(&[]).await.unwrap(), 0);
+        assert!(!cli2.pending_req_coalesce);
+        assert_eq!(cli2.write_buf.capacity(), 0);
+        cli2.write_all(b"direct-zero").await.unwrap();
+        assert_eq!(cli2.write_buf.capacity(), 0);
+        let mut got2 = vec![0u8; req_hdr2.len() + b"direct-zero".len()];
+        srv_io2.read_exact(&mut got2).await.unwrap();
+        assert_eq!(&got2[..req_hdr2.len()], req_hdr2.as_slice());
+        assert_eq!(&got2[req_hdr2.len()..], b"direct-zero");
     }
 }

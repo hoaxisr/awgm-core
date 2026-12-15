@@ -374,36 +374,64 @@ fn derive_traffic_keys(
 }
 
 #[derive(Clone)]
-struct DualTranscript {
-    sha256: Sha256,
-    sha384: Sha384,
+enum DualTranscript {
+    Dual { sha256: Sha256, sha384: Sha384 },
+    Single256(Sha256),
+    Single384(Sha384),
 }
 
 impl DualTranscript {
     fn new() -> Self {
-        Self {
+        Self::Dual {
             sha256: Sha256::new(),
             sha384: Sha384::new(),
         }
     }
 
+    fn lock_suite(&mut self, suite: Tls13CipherSuite) {
+        let prev = std::mem::replace(self, Self::Single256(Sha256::new()));
+        *self = match (prev, suite.is_sha384()) {
+            (Self::Dual { sha384, .. }, true) | (Self::Single384(sha384), true) => {
+                Self::Single384(sha384)
+            }
+            (Self::Dual { sha256, .. }, false) | (Self::Single256(sha256), false) => {
+                Self::Single256(sha256)
+            }
+            (other, _) => other,
+        };
+    }
+
     fn update(&mut self, data: &[u8]) {
-        self.sha256.update(data);
-        self.sha384.update(data);
+        match self {
+            Self::Dual { sha256, sha384 } => {
+                sha256.update(data);
+                sha384.update(data);
+            }
+            Self::Single256(sha256) => sha256.update(data),
+            Self::Single384(sha384) => sha384.update(data),
+        }
     }
 
     fn hash(&self, suite: Tls13CipherSuite) -> Vec<u8> {
-        if suite.is_sha384() {
-            self.sha384.clone().finalize().to_vec()
-        } else {
-            self.sha256.clone().finalize().to_vec()
+        match (self, suite.is_sha384()) {
+            (Self::Dual { sha384, .. }, true) | (Self::Single384(sha384), true) => {
+                sha384.clone().finalize().to_vec()
+            }
+            (Self::Dual { sha256, .. }, false) | (Self::Single256(sha256), false) => {
+                sha256.clone().finalize().to_vec()
+            }
+            _ => unreachable!("DualTranscript locked to mismatched hash suite"),
         }
     }
 
     /// Replaces the running transcript with RFC 8446 §4.4.1 `message_hash(CH1)` for HRR.
     fn replace_with_hrr_message_hash(&mut self, suite: Tls13CipherSuite) {
         let ch1_hash = self.hash(suite);
-        let mut next = Self::new();
+        let mut next = if suite.is_sha384() {
+            Self::Single384(Sha384::new())
+        } else {
+            Self::Single256(Sha256::new())
+        };
         let hdr = [0xfe, 0x00, 0x00, ch1_hash.len() as u8];
         next.update(&hdr);
         next.update(&ch1_hash);
@@ -416,8 +444,9 @@ impl DualTranscript {
 struct EphemeralKeyShares {
     x25519_priv: X25519StaticSecret,
     x25519_pub: [u8; 32],
-    p256_priv: p256::SecretKey,
-    p256_pub: [u8; 65],
+    /// Generated lazily only when `GROUP_SECP256R1` is actually sent (Firefox / HRR),
+    /// avoiding pure-Rust P-256 scalar multiplication on every Chrome/Safari/Edge dial.
+    p256: Option<(p256::SecretKey, [u8; 65])>,
     p384_kx: Option<Box<dyn rustls::crypto::ActiveKeyExchange>>,
     /// Separate X25519 key + FIPS 203 ML-KEM-768 keypair for `X25519MLKEM768` (`0x11ec`).
     pq_x25519_priv: Option<X25519StaticSecret>,
@@ -432,11 +461,6 @@ impl EphemeralKeyShares {
         random_bytes(&mut *x_priv)?;
         let x25519_priv = X25519StaticSecret::from(*x_priv);
         let x25519_pub = X25519PublicKey::from(&x25519_priv).to_bytes();
-
-        let p256_priv = p256::SecretKey::random(&mut OsRng);
-        let p256_ep = p256_priv.public_key().to_encoded_point(false);
-        let mut p256_pub = [0u8; 65];
-        p256_pub.copy_from_slice(p256_ep.as_bytes());
 
         let (pq_x25519_priv, pq_x25519_pub, pq_mlkem_dk, pq_mlkem_ek) = if enable_pq {
             let mut pq_x = Zeroizing::new([0u8; 32]);
@@ -453,8 +477,7 @@ impl EphemeralKeyShares {
         Ok(Self {
             x25519_priv,
             x25519_pub,
-            p256_priv,
-            p256_pub,
+            p256: None,
             p384_kx: None,
             pq_x25519_priv,
             pq_x25519_pub,
@@ -466,7 +489,16 @@ impl EphemeralKeyShares {
     fn key_share_bytes_for_group(&mut self, group: u16) -> Result<Vec<u8>> {
         match group {
             GROUP_X25519 => Ok(self.x25519_pub.to_vec()),
-            GROUP_SECP256R1 => Ok(self.p256_pub.to_vec()),
+            GROUP_SECP256R1 => {
+                let (_, pub_bytes) = self.p256.get_or_insert_with(|| {
+                    let priv_key = p256::SecretKey::random(&mut OsRng);
+                    let ep = priv_key.public_key().to_encoded_point(false);
+                    let mut pub_b = [0u8; 65];
+                    pub_b.copy_from_slice(ep.as_bytes());
+                    (priv_key, pub_b)
+                });
+                Ok(pub_bytes.to_vec())
+            }
             GROUP_SECP384R1 => {
                 if self.p384_kx.is_none() {
                     let prov = crate::tls::crypto_provider();
@@ -532,10 +564,11 @@ impl EphemeralKeyShares {
                 }
                 let srv_pk = p256::PublicKey::from_sec1_bytes(server_share)
                     .map_err(|_| anyhow::anyhow!("invalid secp256r1 server key_share"))?;
-                let ss = p256::ecdh::diffie_hellman(
-                    self.p256_priv.to_nonzero_scalar(),
-                    srv_pk.as_affine(),
-                );
+                let (p256_priv, _) = self.p256.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("server selected secp256r1 without client key_share")
+                })?;
+                let ss =
+                    p256::ecdh::diffie_hellman(p256_priv.to_nonzero_scalar(), srv_pk.as_affine());
                 Ok(Zeroizing::new(ss.raw_secret_bytes().to_vec()))
             }
             GROUP_SECP384R1 => {
@@ -1855,6 +1888,7 @@ impl UtlsTls13Engine {
             }
         }
 
+        self.transcript.lock_suite(suite);
         self.transcript.update(full_msg);
         let th_sh = self.transcript.hash(suite);
 
@@ -2435,12 +2469,21 @@ impl UtlsTls13Engine {
         self.transcript.update(&cfin_hs);
         self.pending_hs_out.extend_from_slice(&cfin_hs);
 
-        // Scrub handshake-only secrets and ECH HPKE state now that 1-RTT keys are derived.
+        // Scrub handshake-only secrets, ECH HPKE state, and temporary vectors now that 1-RTT keys are derived.
         self.ech_accepted = self.ech.as_ref().and_then(|e| e.accepted).unwrap_or(false);
         self.ech = None;
         self.handshake_secret = Zeroizing::new(Vec::new());
         self.client_hs_secret = Zeroizing::new(Vec::new());
         self.server_hs_secret = Zeroizing::new(Vec::new());
+        self.session_id = Vec::new();
+        self.quic_tp = None;
+        self.offered_groups = Vec::new();
+        self.sent_key_share_groups = Vec::new();
+        self.ch1_ext_order = Vec::new();
+        self.ch1_grease_ech = None;
+        self.ech_retry_configs = None;
+        self.cert_req_sig_algs = Vec::new();
+        self.peer_ocsp = Vec::new();
 
         self.exporter_master_secret = exporter_master_secret;
         self.pending_app_keys = Some(HandshakeKeyUpdate {
@@ -2897,6 +2940,9 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         write_iv: w_iv,
         write_seq: 0,
         client_app_secret: app_keys.client_secret,
+        #[cfg(target_pointer_width = "32")]
+        raw_read_buf: Vec::with_capacity(MAX_TLS_RECORD_LEN + 5),
+        #[cfg(not(target_pointer_width = "32"))]
         raw_read_buf: Vec::with_capacity(MAX_TLS_RECORD_LEN + 5 + 16_384),
         raw_read_pos: 0,
         post_hs_buf: Vec::new(),
@@ -4314,8 +4360,13 @@ mod tests {
         );
 
         let mut ks = EphemeralKeyShares::generate(false).unwrap();
+        assert!(ks.p256.is_none(), "P-256 keypair must be generated lazily");
+        let _ = ks.key_share_bytes_for_group(GROUP_SECP256R1).unwrap();
         let compressed_p256 = ks
-            .p256_priv
+            .p256
+            .as_ref()
+            .unwrap()
+            .0
             .public_key()
             .to_encoded_point(true)
             .as_bytes()

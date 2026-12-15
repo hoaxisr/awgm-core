@@ -17,7 +17,7 @@ use awgm_crypto::utls::UtlsClientConfig;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts, tune_udp_sockbuf};
 use crate::hysteria2::QuinnBiStream;
 use crate::transport::{
     ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry,
@@ -78,7 +78,7 @@ const TUIC_SEND_WINDOW: u64 = 1024 * 1024;
 
 struct TuicUdpSlot {
     gen_id: u64,
-    tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    tx: mpsc::Sender<(Bytes, TargetAddr)>,
     queued_bytes: Arc<AtomicUsize>,
 }
 
@@ -261,6 +261,7 @@ impl TuicOutbound {
         epoch: u32,
     ) -> Result<TuicSession> {
         let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.max_concurrent_bidi_streams(0u32.into());
@@ -291,10 +292,12 @@ impl TuicOutbound {
             let step_timeout = self.dial_opts.connect_timeout.min(remaining);
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
+                let std_udp = tokio_udp.into_std()?;
+                tune_udp_sockbuf(&std_udp);
                 let endpoint = Endpoint::new(
                     new_pure_endpoint_config()?,
                     None,
-                    tokio_udp.into_std()?,
+                    std_udp,
                     Arc::new(quinn::TokioRuntime),
                 )?;
                 let conn = connect_quic_with_ech_retry(
@@ -373,7 +376,7 @@ struct TuicRasmEntry {
 }
 
 fn dispatch_tuic_packet(
-    raw: &[u8],
+    raw: Bytes,
     rasm: &mut HashMap<(u16, u16), TuicRasmEntry>,
     demux: &TuicDemuxMap,
 ) {
@@ -397,14 +400,17 @@ fn dispatch_tuic_packet(
     if pend > raw.len() {
         return;
     }
-    let payload = &raw[pstart..pend];
 
     // L3: Reject invalid frag_total == 0 or frag_id >= frag_total
-    let complete = if frag_total == 0 || frag_id >= frag_total || frag_total > 64 {
+    let complete: Option<(Bytes, TargetAddr)> = if frag_total == 0
+        || frag_id >= frag_total
+        || frag_total > 64
+    {
         None
     } else if frag_total == 1 {
-        addr_opt.map(|a| (payload.to_vec(), a))
+        addr_opt.map(|a| (raw.slice(pstart..pend), a))
     } else {
+        let payload = &raw[pstart..pend];
         let now = Instant::now();
         let replace_stale = rasm.get(&(assoc, pkt_id)).is_some_and(|e| {
             now.saturating_duration_since(e.created) >= Duration::from_secs(5)
@@ -451,7 +457,7 @@ fn dispatch_tuic_packet(
                 for p in done.parts.into_iter().flatten() {
                     assembled.extend_from_slice(&p);
                 }
-                (assembled, a)
+                (Bytes::from(assembled), a)
             })
         } else {
             None
@@ -486,7 +492,7 @@ fn spawn_tuic_datagram_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::ta
     tokio::spawn(async move {
         let mut rasm = HashMap::new();
         while let Ok(dg) = conn.read_datagram().await {
-            dispatch_tuic_packet(&dg, &mut rasm, &demux);
+            dispatch_tuic_packet(dg, &mut rasm, &demux);
         }
         // H4: Mark closed and clear demux map when QUIC connection ends so blocked recv_from()
         // wakes immediately and concurrent dial_udp() registrations fail cleanly.
@@ -513,7 +519,7 @@ fn spawn_tuic_uni_demux(conn: Connection, demux: TuicDemuxMap) -> tokio::task::J
                 .await
                 {
                     let mut g = rasm_c.lock().await;
-                    dispatch_tuic_packet(&bytes, &mut g, &demux_c);
+                    dispatch_tuic_packet(Bytes::from(bytes), &mut g, &demux_c);
                 }
             });
         }
@@ -722,7 +728,7 @@ struct TuicUdpStream {
     next_pkt_id: AtomicU16,
     udp_over_stream: bool,
     queued_bytes: Arc<AtomicUsize>,
-    rx: Mutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
+    rx: Mutex<mpsc::Receiver<(Bytes, TargetAddr)>>,
 }
 
 impl Drop for TuicUdpStream {
@@ -762,14 +768,123 @@ impl Drop for TuicUdpStream {
     }
 }
 
+impl TuicUdpStream {
+    fn send_datagram_sync(&self, data: &[u8], target: &TargetAddr) -> io::Result<usize> {
+        if data.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUIC UDP payload exceeds 65535 bytes",
+            ));
+        }
+        let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        let mut addr_bytes = Vec::with_capacity(64);
+        encode_tuic_addr(target, &mut addr_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+        let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
+        let max_first_payload = max_dgram.saturating_sub(10 + addr_bytes.len());
+        let max_next_payload = max_dgram.saturating_sub(11); // 10B hdr + 1B AddrType::None(0xFF)
+        if max_first_payload == 0 || max_next_payload == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUIC QUIC datagram MTU too small",
+            ));
+        }
+
+        if data.len() <= max_first_payload {
+            let mut pkt = Vec::with_capacity(10 + addr_bytes.len() + data.len());
+            pkt.push(TUIC_VERSION);
+            pkt.push(TUIC_CMD_PACKET);
+            pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
+            pkt.extend_from_slice(&pkt_id.to_be_bytes());
+            pkt.push(1);
+            pkt.push(0);
+            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(&addr_bytes);
+            pkt.extend_from_slice(data);
+            self.sess
+                .conn
+                .send_datagram(Bytes::from(pkt))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        } else {
+            let mut slices: Vec<&[u8]> = Vec::new();
+            slices.push(&data[..max_first_payload]);
+            let mut off = max_first_payload;
+            while off < data.len() {
+                let end = (off + max_next_payload).min(data.len());
+                slices.push(&data[off..end]);
+                off = end;
+            }
+            if slices.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TUIC UDP payload requires >255 fragments",
+                ));
+            }
+            let total = slices.len() as u8;
+            for (i, ch) in slices.iter().enumerate() {
+                let extra_addr = if i == 0 {
+                    addr_bytes.as_slice()
+                } else {
+                    &[0xFFu8]
+                };
+                let mut pkt = Vec::with_capacity(10 + extra_addr.len() + ch.len());
+                pkt.push(TUIC_VERSION);
+                pkt.push(TUIC_CMD_PACKET);
+                pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
+                pkt.extend_from_slice(&pkt_id.to_be_bytes());
+                pkt.push(total);
+                pkt.push(i as u8);
+                pkt.extend_from_slice(&(ch.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(extra_addr);
+                pkt.extend_from_slice(ch);
+                self.sess
+                    .conn
+                    .send_datagram(Bytes::from(pkt))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+        Ok(data.len())
+    }
+}
+
 impl PacketStream for TuicUdpStream {
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> Option<io::Result<usize>> {
+        if self.udp_over_stream {
+            return None;
+        }
+        Some(self.send_datagram_sync(data, target))
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        let Ok(mut rx) = self.rx.try_lock() else {
+            return Ok(None);
+        };
+        match rx.try_recv() {
+            Ok((data, addr)) => {
+                self.queued_bytes.fetch_sub(data.len(), Ordering::AcqRel);
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(Some((n, addr)))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "TUIC UDP closed",
+            )),
+        }
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            // M5: Validate u16 max UDP payload size and fragment native QUIC datagrams > MTU.
+            if !self.udp_over_stream {
+                return self.send_datagram_sync(data, target);
+            }
+            // M5: Validate u16 max UDP payload size.
             if data.len() > u16::MAX as usize {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -781,102 +896,38 @@ impl PacketStream for TuicUdpStream {
             encode_tuic_addr(target, &mut addr_bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
-            if self.udp_over_stream {
-                let mut pkt = Vec::with_capacity(10 + addr_bytes.len() + data.len());
-                pkt.push(TUIC_VERSION);
-                pkt.push(TUIC_CMD_PACKET);
-                pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
-                pkt.extend_from_slice(&pkt_id.to_be_bytes());
-                pkt.push(1);
-                pkt.push(0);
-                pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                pkt.extend_from_slice(&addr_bytes);
-                pkt.extend_from_slice(data);
+            let mut pkt = Vec::with_capacity(10 + addr_bytes.len() + data.len());
+            pkt.push(TUIC_VERSION);
+            pkt.push(TUIC_CMD_PACKET);
+            pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
+            pkt.extend_from_slice(&pkt_id.to_be_bytes());
+            pkt.push(1);
+            pkt.push(0);
+            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(&addr_bytes);
+            pkt.extend_from_slice(data);
 
-                const TUIC_UDP_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-                tokio::time::timeout(TUIC_UDP_STREAM_SEND_TIMEOUT, async {
-                    let mut uni =
-                        self.sess.conn.open_uni().await.map_err(|e| {
-                            io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
-                        })?;
-                    uni.write_all(&pkt)
-                        .await
-                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                    let _ = uni.finish();
-                    Ok::<(), io::Error>(())
-                })
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TUIC UDP-over-stream send timed out",
-                    )
-                })??;
-            } else {
-                let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
-                let max_first_payload = max_dgram.saturating_sub(10 + addr_bytes.len());
-                let max_next_payload = max_dgram.saturating_sub(11); // 10B hdr + 1B AddrType::None(0xFF)
-                if max_first_payload == 0 || max_next_payload == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "TUIC QUIC datagram MTU too small",
-                    ));
-                }
-
-                if data.len() <= max_first_payload {
-                    let mut pkt = Vec::with_capacity(10 + addr_bytes.len() + data.len());
-                    pkt.push(TUIC_VERSION);
-                    pkt.push(TUIC_CMD_PACKET);
-                    pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
-                    pkt.extend_from_slice(&pkt_id.to_be_bytes());
-                    pkt.push(1);
-                    pkt.push(0);
-                    pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                    pkt.extend_from_slice(&addr_bytes);
-                    pkt.extend_from_slice(data);
-                    self.sess
-                        .conn
-                        .send_datagram(Bytes::from(pkt))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                } else {
-                    let mut slices: Vec<&[u8]> = Vec::new();
-                    slices.push(&data[..max_first_payload]);
-                    let mut off = max_first_payload;
-                    while off < data.len() {
-                        let end = (off + max_next_payload).min(data.len());
-                        slices.push(&data[off..end]);
-                        off = end;
-                    }
-                    if slices.len() > 255 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "TUIC UDP payload requires >255 fragments",
-                        ));
-                    }
-                    let total = slices.len() as u8;
-                    for (i, ch) in slices.iter().enumerate() {
-                        let extra_addr = if i == 0 {
-                            addr_bytes.as_slice()
-                        } else {
-                            &[0xFFu8]
-                        };
-                        let mut pkt = Vec::with_capacity(10 + extra_addr.len() + ch.len());
-                        pkt.push(TUIC_VERSION);
-                        pkt.push(TUIC_CMD_PACKET);
-                        pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
-                        pkt.extend_from_slice(&pkt_id.to_be_bytes());
-                        pkt.push(total);
-                        pkt.push(i as u8);
-                        pkt.extend_from_slice(&(ch.len() as u16).to_be_bytes());
-                        pkt.extend_from_slice(extra_addr);
-                        pkt.extend_from_slice(ch);
-                        self.sess
-                            .conn
-                            .send_datagram(Bytes::from(pkt))
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                    }
-                }
-            }
+            const TUIC_UDP_STREAM_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+            tokio::time::timeout(TUIC_UDP_STREAM_SEND_TIMEOUT, async {
+                let mut uni = self
+                    .sess
+                    .conn
+                    .open_uni()
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                uni.write_all(&pkt)
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                let _ = uni.finish();
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TUIC UDP-over-stream send timed out",
+                )
+            })??;
             Ok(data.len())
         })
     }

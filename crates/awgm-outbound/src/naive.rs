@@ -27,7 +27,7 @@ use awgm_crypto::utls::UtlsClientConfig;
 use awgm_proto::config::{OutboundConfig, validate_http_extra_headers};
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts, tune_udp_sockbuf};
 use crate::transport::{
     ResolvedQuicCrypto, StreamSecurity, build_outbound_quic_crypto, connect_quic_with_ech_retry,
     resolve_dynamic_quic_crypto,
@@ -49,8 +49,8 @@ pub struct NaiveOutbound {
     tag: String,
     server: TargetAddr,
     sni: String,
-    h2_security: StreamSecurity,
-    h3_quic_crypto: ResolvedQuicCrypto,
+    h2_security: Option<StreamSecurity>,
+    h3_quic_crypto: Option<ResolvedQuicCrypto>,
     h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
     quic: bool,
     quic_congestion_control: Option<String>,
@@ -109,15 +109,25 @@ impl NaiveOutbound {
             .and_then(|t| t.server_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| host.to_string());
-        let h2_security = StreamSecurity::from_mandatory_tls(
-            cfg.tls.as_ref(),
-            &sni,
-            vec!["h2".to_string()],
-            None,
-            None,
-        )?;
-        let (h3_quic_crypto, h3_dynamic_ech) =
-            build_outbound_quic_crypto(cfg.tls.as_ref(), &sni, &["h3".to_string()], None, None)?;
+        let (h2_security, h3_quic_crypto, h3_dynamic_ech) = if cfg.quic {
+            let (qc, ech) = build_outbound_quic_crypto(
+                cfg.tls.as_ref(),
+                &sni,
+                &["h3".to_string()],
+                None,
+                None,
+            )?;
+            (None, Some(qc), ech)
+        } else {
+            let sec = StreamSecurity::from_mandatory_tls(
+                cfg.tls.as_ref(),
+                &sni,
+                vec!["h2".to_string()],
+                None,
+                None,
+            )?;
+            (Some(sec), None, None)
+        };
 
         let user = cfg.username.as_deref().unwrap_or("");
         let pass = cfg.password.as_deref().unwrap_or("");
@@ -158,11 +168,17 @@ impl NaiveOutbound {
             .clamp(1, MAX_NAIVE_CONCURRENCY) as usize;
         let udp_over_tcp = parse_uot_enabled(&cfg.udp_over_tcp);
 
-        let mut h2_pool = Vec::with_capacity(concurrency);
-        let mut h3_pool = Vec::with_capacity(concurrency);
+        let (mut h2_pool, mut h3_pool) = if cfg.quic {
+            (Vec::new(), Vec::with_capacity(concurrency))
+        } else {
+            (Vec::with_capacity(concurrency), Vec::new())
+        };
         for _ in 0..concurrency {
-            h2_pool.push(Mutex::new(None));
-            h3_pool.push(Mutex::new(None));
+            if cfg.quic {
+                h3_pool.push(Mutex::new(None));
+            } else {
+                h2_pool.push(Mutex::new(None));
+            }
         }
 
         Ok(Self {
@@ -199,8 +215,10 @@ impl NaiveOutbound {
         }
         // Dial + TLS/ECH outside pool mutex so DNS domain_resolver detours cannot self-deadlock `h2_pool`.
         let label = format!("naive '{}'", self.tag);
-        let tls_stream = self
-            .h2_security
+        let h2_security = self.h2_security.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("naive '{}' H2 security unavailable in QUIC mode", self.tag)
+        })?;
+        let tls_stream = h2_security
             .dial_and_wrap_with_resolver(
                 &self.server,
                 &self.dial_opts,
@@ -232,6 +250,7 @@ impl NaiveOutbound {
             h2::client::Builder::new()
                 .initial_window_size(NAIVE_H2_STREAM_WINDOW)
                 .initial_connection_window_size(NAIVE_H2_CONN_WINDOW)
+                .max_frame_size(32_768)
                 .enable_push(false)
                 .handshake(tls_stream),
         )
@@ -398,6 +417,8 @@ impl NaiveOutbound {
             recv: recv_stream,
             rx_chunk: Bytes::new(),
             rx_pos: 0,
+            read_eof: false,
+            pending_err: None,
         };
         Ok(Box::new(NaivePaddedStream::new(inner, padding_enabled)) as ProxyStream)
     }
@@ -430,8 +451,11 @@ impl NaiveOutbound {
         }
         // Resolve outside pool mutex so DNS domain_resolver detours cannot self-deadlock `h3_pool`.
         let addrs = resolve_target_with_opts(&self.server, &self.dial_opts).await?;
+        let base_quic_crypto = self.h3_quic_crypto.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("naive '{}' H3 QUIC crypto unavailable in H2 mode", self.tag)
+        })?;
         let quic_crypto = resolve_dynamic_quic_crypto(
-            &self.h3_quic_crypto,
+            base_quic_crypto,
             self.h3_dynamic_ech.as_ref(),
             &self.dial_opts,
         )
@@ -452,23 +476,26 @@ impl NaiveOutbound {
         transport.stream_receive_window(NAIVE_H3_STREAM_RECV_WINDOW.into());
         transport.receive_window(NAIVE_H3_CONN_RECV_WINDOW.into());
         transport.send_window(NAIVE_H3_SEND_WINDOW);
-        if let Some(cc) = self.quic_congestion_control.as_deref() {
-            match cc.trim().to_ascii_lowercase().as_str() {
-                "bbr" => {
-                    transport.congestion_controller_factory(Arc::new(
-                        quinn::congestion::BbrConfig::default(),
-                    ));
-                }
-                "new_reno" | "newreno" | "reno" => {
-                    transport.congestion_controller_factory(Arc::new(
-                        quinn::congestion::NewRenoConfig::default(),
-                    ));
-                }
-                _ => {
-                    transport.congestion_controller_factory(Arc::new(
-                        quinn::congestion::CubicConfig::default(),
-                    ));
-                }
+        match self
+            .quic_congestion_control
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("bbr") => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::BbrConfig::default(),
+                ));
+            }
+            Some("new_reno") | Some("newreno") | Some("reno") => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::NewRenoConfig::default(),
+                ));
+            }
+            Some(_) => {
+                transport.congestion_controller_factory(Arc::new(
+                    quinn::congestion::CubicConfig::default(),
+                ));
             }
         }
         let transport = Arc::new(transport);
@@ -493,6 +520,7 @@ impl NaiveOutbound {
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
                 let std_udp = tokio_udp.into_std()?;
+                tune_udp_sockbuf(&std_udp);
                 let ep_cfg = new_pure_endpoint_config()?;
                 let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
                 let conn = connect_quic_with_ech_retry(
@@ -919,6 +947,8 @@ struct NaiveH2Stream {
     recv: H2RecvStream,
     rx_chunk: Bytes,
     rx_pos: usize,
+    read_eof: bool,
+    pending_err: Option<io::Error>,
 }
 
 impl AsyncRead for NaiveH2Stream {
@@ -931,6 +961,7 @@ impl AsyncRead for NaiveH2Stream {
             return Poll::Ready(Ok(()));
         }
         let this = self.as_mut().get_mut();
+        let start_filled = buf.filled().len();
         if this.rx_pos < this.rx_chunk.len() {
             let avail = &this.rx_chunk[this.rx_pos..];
             let n = avail.len().min(buf.remaining());
@@ -940,20 +971,45 @@ impl AsyncRead for NaiveH2Stream {
                 this.rx_chunk = Bytes::new();
                 this.rx_pos = 0;
             }
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+        }
+
+        if this.pending_err.is_some() {
+            if buf.filled().len() > start_filled {
+                return Poll::Ready(Ok(()));
+            }
+            return Poll::Ready(Err(this.pending_err.take().unwrap()));
+        }
+        if this.read_eof {
             return Poll::Ready(Ok(()));
         }
 
-        loop {
+        let mut frames = 0usize;
+        while buf.remaining() > 0 && frames < 32 {
             match this.recv.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    if buf.filled().len() > start_filled {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(None) => {
+                    this.read_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        e.to_string(),
-                    )));
+                    this.read_eof = true;
+                    let err = io::Error::new(io::ErrorKind::BrokenPipe, e.to_string());
+                    if buf.filled().len() > start_filled {
+                        this.pending_err = Some(err);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
+                    frames += 1;
                     if chunk.is_empty() {
                         continue;
                     }
@@ -963,10 +1019,16 @@ impl AsyncRead for NaiveH2Stream {
                     if n < chunk.len() {
                         this.rx_chunk = chunk;
                         this.rx_pos = n;
+                        break;
                     }
-                    return Poll::Ready(Ok(()));
                 }
             }
+        }
+        if buf.filled().len() > start_filled {
+            Poll::Ready(Ok(()))
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
         }
     }
 }
@@ -981,7 +1043,7 @@ impl AsyncWrite for NaiveH2Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk_len = buf.len().min(16_384);
+        let chunk_len = buf.len().min(32_768);
         loop {
             this.send.reserve_capacity(chunk_len);
             match this.send.poll_capacity(cx) {

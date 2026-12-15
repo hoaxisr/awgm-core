@@ -4,7 +4,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ipnet::IpNet;
 use regex_lite::{Regex, RegexBuilder};
 use serde::Serialize;
 
@@ -14,8 +13,8 @@ use awgm_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, AutolistRouteCheck, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, RuleSetMap, matches_strict_subdomain_set, matches_suffix_set, normalize_host,
-    normalize_suffix, parse_ip_or_cidr, parse_port_range,
+    IpRangeSet, RuleSetData, RuleSetMap, matches_strict_subdomain_set, matches_suffix_set,
+    normalize_host, normalize_suffix, parse_ip_or_cidr, parse_port_range,
 };
 
 #[derive(Debug, Clone)]
@@ -84,8 +83,8 @@ struct SimplePredicate {
     domain_subdomains: HashSet<String>,
     domain_keywords: Vec<String>,
     domain_regexes: Vec<Regex>,
-    ip_cidrs: Vec<IpNet>,
-    source_ip_cidrs: Vec<IpNet>,
+    ip_cidrs: IpRangeSet,
+    source_ip_cidrs: IpRangeSet,
     ip_is_private: bool,
     ip_version: Option<u8>,
     ports: HashSet<u16>,
@@ -256,8 +255,7 @@ impl SimplePredicate {
             return false;
         }
         if !self.ip_cidrs.is_empty() {
-            let ip_ok =
-                route_ip.is_some_and(|addr| self.ip_cidrs.iter().any(|n| n.contains(&addr)));
+            let ip_ok = route_ip.is_some_and(|addr| self.ip_cidrs.contains(addr));
             if !ip_ok {
                 return false;
             }
@@ -277,8 +275,7 @@ impl SimplePredicate {
         if !self.source_ip_cidrs.is_empty() {
             let src_ok = ctx
                 .source_ip
-                .map(unwrap_v4_mapped)
-                .is_some_and(|addr| self.source_ip_cidrs.iter().any(|n| n.contains(&addr)));
+                .is_some_and(|addr| self.source_ip_cidrs.contains(addr));
             if !src_ok {
                 return false;
             }
@@ -519,14 +516,16 @@ impl CompiledRule {
                 domain_regexes.push(re);
             }
 
-            let mut ip_cidrs = Vec::new();
+            let mut ip_cidrs = IpRangeSet::default();
             for c in &r.ip_cidr.0 {
-                ip_cidrs.push(parse_ip_or_cidr(c)?);
+                ip_cidrs.push_net(parse_ip_or_cidr(c)?);
             }
-            let mut source_ip_cidrs = Vec::new();
+            ip_cidrs.finalize();
+            let mut source_ip_cidrs = IpRangeSet::default();
             for c in &r.source_ip_cidr.0 {
-                source_ip_cidrs.push(parse_ip_or_cidr(c)?);
+                source_ip_cidrs.push_net(parse_ip_or_cidr(c)?);
             }
+            source_ip_cidrs.finalize();
             if let Some(ver) = r.ip_version
                 && ver != 4
                 && ver != 6
@@ -688,7 +687,7 @@ impl CompiledRule {
 
                 if ok && !p.ip_cidrs.is_empty() {
                     let ip_ok = match route_ip {
-                        Some(addr) => p.ip_cidrs.iter().any(|net| net.contains(&addr)),
+                        Some(addr) => p.ip_cidrs.contains(addr),
                         None => false,
                     };
                     if !ip_ok {
@@ -714,8 +713,8 @@ impl CompiledRule {
                 }
 
                 if ok && !p.source_ip_cidrs.is_empty() {
-                    let src_ok = match ctx.source_ip.map(unwrap_v4_mapped) {
-                        Some(addr) => p.source_ip_cidrs.iter().any(|net| net.contains(&addr)),
+                    let src_ok = match ctx.source_ip {
+                        Some(addr) => p.source_ip_cidrs.contains(addr),
                         None => false,
                     };
                     if !src_ok {
@@ -1022,16 +1021,16 @@ impl Router {
         let mut skipped_sniff_rule = false;
         let mut static_decision: Option<RouteDecision> = None;
         for rule in &self.rules {
-            let could_flip = rule.could_match_after_sniff(
-                ctx,
-                domain_owned.as_deref(),
-                route_ip,
-                socket_ip,
-                &rs_guard,
-            );
             if rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &rs_guard) {
                 let needs_sniff = skipped_sniff_rule
-                    || (could_flip && rule.has_inverted_sniff_predicate(&rs_guard));
+                    || (rule.has_inverted_sniff_predicate(&rs_guard)
+                        && rule.could_match_after_sniff(
+                            ctx,
+                            domain_owned.as_deref(),
+                            route_ip,
+                            socket_ip,
+                            &rs_guard,
+                        ));
                 if matches!(rule.action, RouteAction::HijackDns | RouteAction::Reject)
                     || self.block_outbounds.contains(&rule.outbound)
                 {
@@ -1054,7 +1053,15 @@ impl Router {
                 });
                 break;
             }
-            if could_flip {
+            if !skipped_sniff_rule
+                && rule.could_match_after_sniff(
+                    ctx,
+                    domain_owned.as_deref(),
+                    route_ip,
+                    socket_ip,
+                    &rs_guard,
+                )
+            {
                 skipped_sniff_rule = true;
             }
         }

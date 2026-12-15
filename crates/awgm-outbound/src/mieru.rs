@@ -16,9 +16,11 @@ use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::sync::{Mutex, Notify, oneshot, watch};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+use awgm_crypto::mieru_crypto::try_decrypt_stateless;
 use awgm_crypto::mieru_crypto::{
-    MIERU_NONCE_LEN, MIERU_TAG_LEN, MieruCipher, derive_time_keys, hash_password, round_time_2min,
-    try_decrypt_stateful_init, try_decrypt_stateless,
+    MIERU_NONCE_LEN, MIERU_TAG_LEN, MieruCipher, MieruWindowCiphers, derive_time_keys,
+    hash_password, round_time_2min, try_decrypt_stateful_init,
 };
 use awgm_crypto::random_bytes;
 use awgm_proto::config::{OutboundConfig, parse_port_range, parse_port_spec_item};
@@ -1395,22 +1397,47 @@ fn decode_low_entropy_encrypted_payload(wire: &[u8], das: &DataAckMeta) -> Resul
     Ok(out)
 }
 
-fn gen_ascii_padding(max_len: usize) -> Vec<u8> {
-    if max_len == 0 {
-        return Vec::new();
+thread_local! {
+    /// Batched random pool for Mieru printable ASCII padding (amortizes `getrandom` syscalls).
+    static MIERU_PAD_RAND: std::cell::RefCell<([u8; 256], usize)> =
+        const { std::cell::RefCell::new(([0u8; 256], 256)) };
+}
+
+fn fill_mieru_pad_rand(dst: &mut [u8]) {
+    MIERU_PAD_RAND.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let mut off = 0usize;
+        while off < dst.len() {
+            if g.1 >= g.0.len() {
+                let _ = random_bytes(&mut g.0);
+                g.1 = 0;
+            }
+            let avail = g.0.len() - g.1;
+            let take = avail.min(dst.len() - off);
+            dst[off..off + take].copy_from_slice(&g.0[g.1..g.1 + take]);
+            g.1 += take;
+            off += take;
+        }
+    });
+}
+
+/// Generates printable ASCII padding directly into a stack buffer (zero heap alloc).
+fn gen_ascii_padding_into(max_len: usize, out: &mut [u8; 48]) -> usize {
+    let cap = max_len.min(out.len());
+    if cap == 0 {
+        return 0;
     }
     let mut r = [0u8; 1];
-    let _ = random_bytes(&mut r);
-    let len = (r[0] as usize) % (max_len.min(255) + 1);
+    fill_mieru_pad_rand(&mut r);
+    let len = (r[0] as usize) % (cap + 1);
     if len == 0 {
-        return Vec::new();
+        return 0;
     }
-    let mut buf = vec![0u8; len];
-    let _ = random_bytes(&mut buf);
-    for b in &mut buf {
+    fill_mieru_pad_rand(&mut out[..len]);
+    for b in &mut out[..len] {
         *b = 0x20 + (*b % 95); // printable ASCII 0x20..=0x7e
     }
-    buf
+    len
 }
 
 // ---- TCP Stream Underlay & Multiplexed Sessions ----
@@ -1549,57 +1576,69 @@ enum TcpOutFrame {
 struct TcpUnderlayWriter<W = WriteHalf<tokio::net::TcpStream>> {
     tx: W,
     cipher: MieruCipher,
+    wire: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> TcpUnderlayWriter<W> {
-    async fn write_session_seg(&mut self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
-        let pad = gen_ascii_padding(48);
+    fn encode_session_seg(&mut self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
+        let mut pad_buf = [0u8; 48];
+        let pad_len = gen_ascii_padding_into(48, &mut pad_buf);
         meta.payload_len = payload.len() as u16;
-        meta.suffix_len = pad.len() as u8;
+        meta.suffix_len = pad_len as u8;
         let plain_meta = meta.marshal();
 
-        let mut wire = Vec::with_capacity(
+        self.wire.reserve(
             MIERU_NONCE_LEN
                 + METADATA_LEN
                 + MIERU_TAG_LEN
                 + payload.len()
                 + MIERU_TAG_LEN
-                + pad.len(),
+                + pad_len,
         );
-        self.cipher.encrypt(&plain_meta, &mut wire)?;
+        self.cipher.encrypt(&plain_meta, &mut self.wire)?;
         if !payload.is_empty() {
-            self.cipher.encrypt(payload, &mut wire)?;
+            self.cipher.encrypt(payload, &mut self.wire)?;
         }
-        wire.extend_from_slice(&pad);
-        self.tx.write_all(&wire).await?;
-        self.tx.flush().await?;
+        self.wire.extend_from_slice(&pad_buf[..pad_len]);
         Ok(())
     }
 
-    async fn write_data_seg(&mut self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
-        let pad1 = gen_ascii_padding(24);
-        let pad2 = gen_ascii_padding(24);
-        meta.prefix_len = pad1.len() as u8;
+    fn encode_data_seg(&mut self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
+        let mut pad1_buf = [0u8; 48];
+        let mut pad2_buf = [0u8; 48];
+        let pad1_len = gen_ascii_padding_into(24, &mut pad1_buf);
+        let pad2_len = gen_ascii_padding_into(24, &mut pad2_buf);
+        meta.prefix_len = pad1_len as u8;
         meta.payload_len = payload.len() as u16;
-        meta.suffix_len = pad2.len() as u8;
+        meta.suffix_len = pad2_len as u8;
         let plain_meta = meta.marshal();
 
-        let mut wire = Vec::with_capacity(
+        self.wire.reserve(
             MIERU_NONCE_LEN
                 + METADATA_LEN
                 + MIERU_TAG_LEN
-                + pad1.len()
+                + pad1_len
                 + payload.len()
                 + MIERU_TAG_LEN
-                + pad2.len(),
+                + pad2_len,
         );
-        self.cipher.encrypt(&plain_meta, &mut wire)?;
-        wire.extend_from_slice(&pad1);
+        self.cipher.encrypt(&plain_meta, &mut self.wire)?;
+        self.wire.extend_from_slice(&pad1_buf[..pad1_len]);
         if !payload.is_empty() {
-            self.cipher.encrypt(payload, &mut wire)?;
+            self.cipher.encrypt(payload, &mut self.wire)?;
         }
-        wire.extend_from_slice(&pad2);
-        self.tx.write_all(&wire).await?;
+        self.wire.extend_from_slice(&pad2_buf[..pad2_len]);
+        Ok(())
+    }
+
+    async fn flush_wire(&mut self) -> Result<()> {
+        if !self.wire.is_empty() {
+            self.tx.write_all(&self.wire).await?;
+            self.wire.clear();
+            if self.wire.capacity() > 64 * 1024 {
+                self.wire.shrink_to(16 * 1024);
+            }
+        }
         self.tx.flush().await?;
         Ok(())
     }
@@ -1618,12 +1657,13 @@ async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
 ) {
     const MIERU_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
     const MIERU_TCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+    let mut flush_dones: Vec<oneshot::Sender<()>> = Vec::new();
 
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        let frame = tokio::select! {
+        let first_frame = tokio::select! {
             biased;
             _ = stop_rx.wait_for(|&v| v) => break,
             f = rx.recv() => match f {
@@ -1631,30 +1671,48 @@ async fn run_tcp_writer_loop<W: AsyncWrite + Unpin>(
                 None => break,
             }
         };
-        let mut flush_done = None;
-        let write_op = async {
+        writer.wire.clear();
+        flush_dones.clear();
+        let mut encode_ok = true;
+        let mut batched = 0usize;
+        let mut cur = Some(first_frame);
+        while let Some(frame) = cur.take() {
             match frame {
                 TcpOutFrame::Session(meta, payload) => {
-                    writer.write_session_seg(meta, &payload).await
+                    if writer.encode_session_seg(meta, &payload).is_err() {
+                        encode_ok = false;
+                        break;
+                    }
                 }
-                TcpOutFrame::Data(meta, payload) => writer.write_data_seg(meta, &payload).await,
+                TcpOutFrame::Data(meta, payload) => {
+                    if writer.encode_data_seg(meta, &payload).is_err() {
+                        encode_ok = false;
+                        break;
+                    }
+                }
                 TcpOutFrame::Flush(done) => {
-                    flush_done = Some(done);
-                    writer.tx.flush().await.map_err(anyhow::Error::from)
+                    flush_dones.push(done);
                 }
             }
-        };
+            batched += 1;
+            if batched < 16 && writer.wire.len() < 48 * 1024 {
+                cur = rx.try_recv().ok();
+            }
+        }
+        if !encode_ok {
+            break;
+        }
         let ok = tokio::select! {
             biased;
             _ = stop_rx.wait_for(|&v| v) => false,
-            timed = tokio::time::timeout(MIERU_TCP_WRITE_TIMEOUT, write_op) => {
+            timed = tokio::time::timeout(MIERU_TCP_WRITE_TIMEOUT, writer.flush_wire()) => {
                 matches!(timed, Ok(Ok(())))
             }
         };
         if !ok {
             break;
         }
-        if let Some(done) = flush_done {
+        for done in flush_dones.drain(..) {
             let _ = done.send(());
         }
     }
@@ -1761,6 +1819,7 @@ impl TcpUnderlay {
             TcpUnderlayWriter {
                 tx,
                 cipher: tx_cipher,
+                wire: Vec::with_capacity(4096),
             },
             writer_rx,
             Arc::clone(&sessions),
@@ -1990,41 +2049,45 @@ async fn run_tcp_reader<R: AsyncRead + Unpin>(
             );
         }
 
+        let mut pad_scratch = [0u8; 256];
         let (sid, payload) = match &meta {
             SegmentMeta::Session(ss) => {
                 let payload = if ss.payload_len > 0 {
                     let mut enc_p = vec![0u8; ss.payload_len as usize + MIERU_TAG_LEN];
                     rx.read_exact(&mut enc_p).await?;
-                    cipher.decrypt(&enc_p)?
+                    cipher.decrypt_in_place(&mut enc_p)?;
+                    enc_p
                 } else {
                     Vec::new()
                 };
                 if ss.suffix_len > 0 {
-                    let mut pad = vec![0u8; ss.suffix_len as usize];
-                    rx.read_exact(&mut pad).await?;
+                    rx.read_exact(&mut pad_scratch[..ss.suffix_len as usize])
+                        .await?;
                 }
                 (ss.session_id, payload)
             }
             SegmentMeta::DataAck(das) => {
                 if das.prefix_len > 0 {
-                    let mut pad1 = vec![0u8; das.prefix_len as usize];
-                    rx.read_exact(&mut pad1).await?;
+                    rx.read_exact(&mut pad_scratch[..das.prefix_len as usize])
+                        .await?;
                 }
                 let payload = if das.payload_len > 0 {
                     let mut enc_p = vec![0u8; das.payload_len as usize + MIERU_TAG_LEN];
                     rx.read_exact(&mut enc_p).await?;
                     if is_low_entropy_proto(das.protocol) {
-                        let decoded = decode_low_entropy_encrypted_payload(&enc_p, das)?;
-                        cipher.decrypt(&decoded)?
+                        let mut decoded = decode_low_entropy_encrypted_payload(&enc_p, das)?;
+                        cipher.decrypt_in_place(&mut decoded)?;
+                        decoded
                     } else {
-                        cipher.decrypt(&enc_p)?
+                        cipher.decrypt_in_place(&mut enc_p)?;
+                        enc_p
                     }
                 } else {
                     Vec::new()
                 };
                 if das.suffix_len > 0 {
-                    let mut pad2 = vec![0u8; das.suffix_len as usize];
-                    rx.read_exact(&mut pad2).await?;
+                    rx.read_exact(&mut pad_scratch[..das.suffix_len as usize])
+                        .await?;
                 }
                 (das.session_id, payload)
             }
@@ -2330,8 +2393,45 @@ impl AsyncWrite for MieruTcpSession {
             return Poll::Ready(Ok(0));
         }
         if this.reserve_fut.is_none() {
-            let tx = this.underlay.writer_tx.clone();
-            this.reserve_fut = Some(Box::pin(async move { tx.reserve_owned().await }));
+            match this.underlay.writer_tx.try_reserve() {
+                Ok(permit) => {
+                    this.flush_reserve_fut = None;
+                    this.flush_rx = None;
+                    let take = buf.len().min(MAX_TCP_PDU);
+                    let seq = this.next_seq;
+                    this.next_seq = this.next_seq.wrapping_add(1);
+                    permit.send(TcpOutFrame::Data(
+                        DataAckMeta {
+                            protocol: PROTO_DATA_C2S,
+                            low_entropy_mode: 0,
+                            timestamp: 0,
+                            session_id: this.session_id,
+                            seq,
+                            unack_seq: 0,
+                            window_size: MAX_UDP_WINDOW,
+                            fragment: 0,
+                            prefix_len: 0,
+                            payload_len: take as u16,
+                            suffix_len: 0,
+                            low_entropy_mask: 0,
+                            extracted_payload_len: 0,
+                            low_entropy_mask_rotation: 0,
+                        },
+                        buf[..take].to_vec(),
+                    ));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "mieru TCP underlay writer closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    let tx = this.underlay.writer_tx.clone();
+                    this.reserve_fut = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
         }
         let fut = this.reserve_fut.as_mut().unwrap();
         match fut.as_mut().poll(cx) {
@@ -2441,9 +2541,9 @@ impl AsyncWrite for MieruTcpSession {
 
 // ---- UDP Packet Underlay & Reliable Session Engine ----
 
-struct CachedEpochKeys {
+struct CachedEpochCiphers {
     epoch: u64,
-    keys: Zeroizing<[[u8; 32]; 3]>,
+    ciphers: Arc<MieruWindowCiphers>,
 }
 
 struct UdpUnderlay {
@@ -2452,7 +2552,7 @@ struct UdpUnderlay {
     username: String,
     hashed_password: Zeroizing<[u8; 32]>,
     mtu: usize,
-    key_cache: std::sync::Mutex<CachedEpochKeys>,
+    cipher_cache: std::sync::Mutex<CachedEpochCiphers>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
     evicted: Arc<AtomicBool>,
@@ -2511,9 +2611,13 @@ impl UdpUnderlay {
     ) -> Arc<Self> {
         let sock = Arc::new(sock);
         let now = unix_now_secs();
-        let key_cache = std::sync::Mutex::new(CachedEpochKeys {
+        let init_ciphers = Arc::new(MieruWindowCiphers::new(derive_time_keys(
+            &hashed_password,
+            now,
+        )));
+        let cipher_cache = std::sync::Mutex::new(CachedEpochCiphers {
             epoch: round_time_2min(now),
-            keys: Zeroizing::new(derive_time_keys(&hashed_password, now)),
+            ciphers: Arc::clone(&init_ciphers),
         });
         let sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -2533,9 +2637,9 @@ impl UdpUnderlay {
         let hashed_pw_bg = hashed_password.clone();
         let reader_task = tokio::spawn(async move {
             let mut buf = vec![0u8; UDP_RECV_SCRATCH_LEN];
-            let init_now = unix_now_secs();
-            let mut rx_epoch = round_time_2min(init_now);
-            let mut rx_keys = Zeroizing::new(derive_time_keys(&hashed_pw_bg, init_now));
+            let mut rx_epoch = round_time_2min(now);
+            let mut rx_ciphers = init_ciphers;
+            let mut meta_plain = [0u8; METADATA_LEN];
             loop {
                 if *stop_rx.borrow() {
                     break;
@@ -2557,15 +2661,17 @@ impl UdpUnderlay {
                 let cur_epoch = round_time_2min(rx_now);
                 if cur_epoch != rx_epoch {
                     rx_epoch = cur_epoch;
-                    rx_keys = Zeroizing::new(derive_time_keys(&hashed_pw_bg, rx_now));
+                    rx_ciphers = Arc::new(MieruWindowCiphers::new(derive_time_keys(
+                        &hashed_pw_bg,
+                        rx_now,
+                    )));
                 }
                 let meta_end = MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN;
-                let Ok((win_key_raw, nonce, meta_plain)) =
-                    try_decrypt_stateless(&rx_keys, &buf[..meta_end])
+                let Ok((win_idx, nonce)) =
+                    rx_ciphers.try_decrypt_stateless_into(&buf[..meta_end], &mut meta_plain)
                 else {
                     continue;
                 };
-                let win_key = Zeroizing::new(win_key_raw);
                 let Ok(meta) = decode_metadata(&meta_plain) else {
                     continue;
                 };
@@ -2573,7 +2679,6 @@ impl UdpUnderlay {
                     continue;
                 }
                 let rem = &buf[meta_end..n];
-                let dec_cipher = MieruCipher::new(*win_key, String::new(), false);
 
                 let parsed = match &meta {
                     SegmentMeta::Session(ss) => {
@@ -2586,7 +2691,9 @@ impl UdpUnderlay {
                             continue;
                         }
                         let payload = if ss.payload_len > 0 {
-                            let Ok(p) = dec_cipher.decrypt_with_nonce(&nonce, &rem[..need]) else {
+                            let Ok(p) =
+                                rx_ciphers.decrypt_with_nonce(win_idx, &nonce, &rem[..need])
+                            else {
                                 continue;
                             };
                             p
@@ -2615,12 +2722,15 @@ impl UdpUnderlay {
                                 else {
                                     continue;
                                 };
-                                let Ok(p) = dec_cipher.decrypt_with_nonce(&nonce, &decoded) else {
+                                let Ok(p) =
+                                    rx_ciphers.decrypt_with_nonce(win_idx, &nonce, &decoded)
+                                else {
                                     continue;
                                 };
                                 p
                             } else {
-                                let Ok(p) = dec_cipher.decrypt_with_nonce(&nonce, wire_p) else {
+                                let Ok(p) = rx_ciphers.decrypt_with_nonce(win_idx, &nonce, wire_p)
+                                else {
                                     continue;
                                 };
                                 p
@@ -2667,10 +2777,11 @@ impl UdpUnderlay {
                             suffix_len: 0,
                         };
                         let plain_reply = reply_meta.marshal();
-                        let mut reply_cipher =
-                            MieruCipher::new(*win_key, username_bg.clone(), false);
                         let mut wire = Vec::with_capacity(PACKET_OVERHEAD);
-                        if reply_cipher.encrypt(&plain_reply, &mut wire).is_ok() {
+                        if rx_ciphers
+                            .encrypt_stateless(win_idx, &username_bg, &plain_reply, &mut wire)
+                            .is_ok()
+                        {
                             let _ = sock_bg.try_send(&wire);
                         }
                     }
@@ -2688,7 +2799,7 @@ impl UdpUnderlay {
             username,
             hashed_password,
             mtu,
-            key_cache,
+            cipher_cache,
             sessions,
             alive,
             evicted,
@@ -2742,15 +2853,18 @@ impl UdpUnderlay {
         self.sessions.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    fn current_tx_key(&self) -> Zeroizing<[u8; 32]> {
+    fn current_tx_ciphers(&self) -> Arc<MieruWindowCiphers> {
         let now = unix_now_secs();
         let epoch = round_time_2min(now);
-        let mut guard = self.key_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cipher_cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.epoch != epoch {
             guard.epoch = epoch;
-            guard.keys = Zeroizing::new(derive_time_keys(&self.hashed_password, now));
+            guard.ciphers = Arc::new(MieruWindowCiphers::new(derive_time_keys(
+                &self.hashed_password,
+                now,
+            )));
         }
-        Zeroizing::new(guard.keys[1])
+        Arc::clone(&guard.ciphers)
     }
 
     async fn send_session_seg(&self, mut meta: SessionMeta, payload: &[u8]) -> Result<()> {
@@ -2758,43 +2872,44 @@ impl UdpUnderlay {
             .mtu
             .saturating_sub(PACKET_OVERHEAD + payload.len())
             .min(48);
-        let pad = gen_ascii_padding(max_pad);
+        let mut pad_buf = [0u8; 48];
+        let pad_len = gen_ascii_padding_into(max_pad, &mut pad_buf);
         meta.payload_len = payload.len() as u16;
-        meta.suffix_len = pad.len() as u8;
+        meta.suffix_len = pad_len as u8;
         let plain_meta = meta.marshal();
 
-        let tx_key = self.current_tx_key();
-        let mut cipher = MieruCipher::new(*tx_key, self.username.clone(), false);
-        let mut wire = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad.len());
-        let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
+        let ciphers = self.current_tx_ciphers();
+        let mut wire = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad_len);
+        let nonce = ciphers.encrypt_stateless(1, &self.username, &plain_meta, &mut wire)?;
         if !payload.is_empty() {
             // Mieru UDP packet spec: payload shares the exact same nonce as metadata!
-            cipher.encrypt_with_nonce(&nonce, payload, &mut wire)?;
+            ciphers.encrypt_with_nonce(1, &nonce, payload, &mut wire)?;
         }
-        wire.extend_from_slice(&pad);
+        wire.extend_from_slice(&pad_buf[..pad_len]);
         self.sock.send(&wire).await?;
         Ok(())
     }
 
     async fn send_data_ack_seg(&self, mut meta: DataAckMeta, payload: &[u8]) -> Result<()> {
         let budget = self.mtu.saturating_sub(PACKET_OVERHEAD + payload.len());
-        let pad1 = gen_ascii_padding((budget / 2).min(24));
-        let pad2 = gen_ascii_padding(budget.saturating_sub(pad1.len()).min(24));
-        meta.prefix_len = pad1.len() as u8;
+        let mut pad1_buf = [0u8; 48];
+        let mut pad2_buf = [0u8; 48];
+        let pad1_len = gen_ascii_padding_into((budget / 2).min(24), &mut pad1_buf);
+        let pad2_len =
+            gen_ascii_padding_into(budget.saturating_sub(pad1_len).min(24), &mut pad2_buf);
+        meta.prefix_len = pad1_len as u8;
         meta.payload_len = payload.len() as u16;
-        meta.suffix_len = pad2.len() as u8;
+        meta.suffix_len = pad2_len as u8;
         let plain_meta = meta.marshal();
 
-        let tx_key = self.current_tx_key();
-        let mut cipher = MieruCipher::new(*tx_key, self.username.clone(), false);
-        let mut wire =
-            Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad1.len() + pad2.len());
-        let nonce = cipher.encrypt(&plain_meta, &mut wire)?;
-        wire.extend_from_slice(&pad1);
+        let ciphers = self.current_tx_ciphers();
+        let mut wire = Vec::with_capacity(PACKET_OVERHEAD + payload.len() + pad1_len + pad2_len);
+        let nonce = ciphers.encrypt_stateless(1, &self.username, &plain_meta, &mut wire)?;
+        wire.extend_from_slice(&pad1_buf[..pad1_len]);
         if !payload.is_empty() {
-            cipher.encrypt_with_nonce(&nonce, payload, &mut wire)?;
+            ciphers.encrypt_with_nonce(1, &nonce, payload, &mut wire)?;
         }
-        wire.extend_from_slice(&pad2);
+        wire.extend_from_slice(&pad2_buf[..pad2_len]);
         self.sock.send(&wire).await?;
         Ok(())
     }
@@ -3706,13 +3821,31 @@ impl AsyncWrite for MieruUdpSession {
             return Poll::Ready(Ok(0));
         }
         if this.reserve_fut.is_none() {
-            let Some(tx) = this.tx.clone() else {
+            let Some(tx) = this.tx.as_ref() else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "mieru UDP session closed",
                 )));
             };
-            this.reserve_fut = Some(Box::pin(async move { tx.reserve_owned().await }));
+            match tx.try_reserve() {
+                Ok(permit) => {
+                    this.flush_reserve_fut = None;
+                    this.flush_rx = None;
+                    let take = buf.len().min(8192);
+                    permit.send(UdpAppMsg::Data(buf[..take].to_vec()));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "mieru UDP engine closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    let tx = tx.clone();
+                    this.reserve_fut = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
         }
         let fut = this.reserve_fut.as_mut().unwrap();
         match fut.as_mut().poll(cx) {

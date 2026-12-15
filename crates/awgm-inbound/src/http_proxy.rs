@@ -75,7 +75,7 @@ pub async fn serve_http_or_mixed_listener(
             continue;
         };
         let peer = normalize_sockaddr(peer);
-        let _ = stream.set_nodelay(true);
+        crate::tune_accepted_tcp(&stream);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {

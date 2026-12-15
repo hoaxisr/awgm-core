@@ -1,34 +1,42 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use h2::client::SendRequest;
 use h2::{RecvStream, SendStream};
 use http::{Method, Request};
+use portable_atomic::AtomicU64;
 use rustls::pki_types::ServerName;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::TlsConnector;
 
 use awgm_crypto::random_bytes;
-use awgm_crypto::reality::{Fingerprint, RealityClientConfig, Tls13Stream};
+use awgm_crypto::reality::{Fingerprint, RealityCertAuthFailed, RealityClientConfig, Tls13Stream};
 use awgm_crypto::tls::{
     FragmentedTlsStream, build_masque_quic_client_config, build_masque_tls_client_config,
     build_p256_client_cert_resolver, build_quic_client_config_with_ca, build_server_cert_verifier,
     build_tls_client_config_with_ca, build_utls_quic_client_config, load_ech_config_list,
+    prefer_chacha20_cipher,
 };
 use awgm_crypto::utls::{UtlsClientConfig, UtlsFingerprint, connect_utls};
 use awgm_crypto::{decode_reality_key, decode_short_id};
-use awgm_proto::ProxyStream;
 use awgm_proto::config::{TlsConfig, TransportConfig};
+use awgm_proto::{ProxyStream, TargetAddr};
 
-use crate::xhttp::{XhttpConfig, connect_xhttp};
+use crate::xhttp::{
+    XHTTP_H2_CONN_WINDOW, XHTTP_H2_STREAM_WINDOW, XhttpConfig, connect_xhttp, open_xhttp_stream,
+};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_UPGRADE_HDR: usize = 16_384;
@@ -116,13 +124,262 @@ pub struct GrpcConfig {
     pub service_name: String,
 }
 
+#[cfg(target_pointer_width = "64")]
+const H2_POOL_MAX_CONNS: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const H2_POOL_MAX_CONNS: usize = 4;
+/// Conservative per-connection stream cap for 1-stream-per-flow transports (`gRPC`, `XHTTP stream-one`),
+/// keeping safely below standard server `SETTINGS_MAX_CONCURRENT_STREAMS` (100–128).
+const H2_POOL_MAX_STREAMS_SINGLE: usize = 64;
+/// Per-connection logical flow cap for `XHTTP packet-up` (each flow holds 1 GET + up to 16 POST
+/// streams: `5 * 17 = 85 < 100`), guaranteeing POST uploaders always have stream-slot headroom.
+const H2_POOL_MAX_FLOWS_PACKET_UP: usize = 5;
+
+struct H2StreamGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for H2StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct GuardedH2Stream {
+    inner: ProxyStream,
+    _guard: H2StreamGuard,
+}
+
+impl AsyncRead for GuardedH2Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GuardedH2Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct PooledH2Conn {
+    gen_id: u64,
+    epoch: u32,
+    active_streams: Arc<std::sync::atomic::AtomicUsize>,
+    send: SendRequest<Bytes>,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+/// Shared bounded HTTP/2 connection pool used by gRPC and XHTTP transports so concurrent proxied
+/// flows multiplex onto pooled TLS/REALITY + H2 connections (saving 1 RTT + TLS handshake CPU +
+/// ~80 KiB per flow on MIPS routers) while bounding concurrent streams per connection to prevent
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` stalls and `XHTTP packet-up` GET/POST deadlocks.
+pub struct H2TransportPool {
+    conns: AsyncMutex<Vec<PooledH2Conn>>,
+    conn_gen: AtomicU64,
+    net_epoch: AtomicU32,
+}
+
+impl fmt::Debug for H2TransportPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("H2TransportPool").finish()
+    }
+}
+
+impl H2TransportPool {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            conns: AsyncMutex::new(Vec::new()),
+            conn_gen: AtomicU64::new(1),
+            net_epoch: AtomicU32::new(0),
+        })
+    }
+
+    pub fn on_network_change(&self) {
+        self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.conns.try_lock() {
+            // Drop stale pre-change idle handles immediately without wiping any freshly dialed
+            // current-epoch connections inserted concurrently after the epoch bump.
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            guard.retain(|c| c.epoch == cur_epoch && !c.driver.is_finished());
+        }
+    }
+
+    async fn evict(&self, gen_id: u64) {
+        let mut guard = self.conns.lock().await;
+        // Removing a `PooledH2Conn` drops the `JoinHandle` without aborting `driver`,
+        // so existing healthy streams finish cleanly.
+        guard.retain(|c| c.gen_id != gen_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn get_sender(
+        &self,
+        security: &StreamSecurity,
+        server: &TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        hs_timeout: Duration,
+        label: &str,
+        stream_window: u32,
+        conn_window: u32,
+        max_streams_per_conn: usize,
+        min_gen_id: u64,
+    ) -> Result<(SendRequest<Bytes>, u64, bool, H2StreamGuard)> {
+        let cap = max_streams_per_conn.max(1);
+        for attempt in 0..2 {
+            let dial_epoch = if min_gen_id != u64::MAX {
+                let mut guard = self.conns.lock().await;
+                let epoch = self.net_epoch.load(Ordering::Acquire);
+                guard.retain(|c| c.epoch == epoch && !c.driver.is_finished());
+                if let Some(existing) = guard.iter().find(|c| {
+                    c.gen_id >= min_gen_id && c.active_streams.load(Ordering::Acquire) < cap
+                }) {
+                    existing.active_streams.fetch_add(1, Ordering::AcqRel);
+                    return Ok((
+                        existing.send.clone(),
+                        existing.gen_id,
+                        true,
+                        H2StreamGuard(Arc::clone(&existing.active_streams)),
+                    ));
+                }
+                epoch
+            } else {
+                self.net_epoch.load(Ordering::Acquire)
+            };
+            // Dial + TLS/REALITY + H2 handshake outside the pool mutex so DNS resolver detours
+            // can never self-deadlock on the pool lock.
+            let secured = security
+                .dial_and_wrap_with_resolver(server, dial_opts, hs_timeout, label)
+                .await?;
+            let (send, mut h2_conn) = tokio::time::timeout(
+                hs_timeout,
+                h2::client::Builder::new()
+                    .initial_window_size(stream_window)
+                    .initial_connection_window_size(conn_window)
+                    .max_frame_size(H2_POOL_MAX_FRAME_SIZE)
+                    .enable_push(false)
+                    .handshake::<_, Bytes>(secured),
+            )
+            .await
+            .with_context(|| format!("{label} H2 handshake timeout"))?
+            .with_context(|| format!("{label} H2 handshake failed"))?;
+
+            let mut guard = self.conns.lock().await;
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            guard.retain(|c| c.epoch == cur_epoch && !c.driver.is_finished());
+            if cur_epoch != dial_epoch {
+                // Network changed mid-dial: drop stale pre-change H2 connection before spawning
+                // any driver task and re-dial once on the current epoch.
+                drop(guard);
+                drop(send);
+                drop(h2_conn);
+                if attempt == 0 {
+                    continue;
+                }
+                bail!("{label} H2 dial aborted by repeated network changes");
+            }
+            // If a concurrent dialer just populated a fresh connection (`gen_id >= min_gen_id`)
+            // with free capacity, reuse it and drop the redundant connection before spawning a
+            // driver — bypassing any pre-existing draining entries while coalescing concurrent
+            // retries onto a single fresh connection.
+            if min_gen_id != u64::MAX
+                && let Some(existing) = guard.iter().find(|c| {
+                    c.gen_id >= min_gen_id && c.active_streams.load(Ordering::Acquire) < cap
+                })
+            {
+                existing.active_streams.fetch_add(1, Ordering::AcqRel);
+                let res = (
+                    existing.send.clone(),
+                    existing.gen_id,
+                    true,
+                    H2StreamGuard(Arc::clone(&existing.active_streams)),
+                );
+                drop(guard);
+                drop(send);
+                drop(h2_conn);
+                return Ok(res);
+            }
+
+            let ping_pong = h2_conn.ping_pong();
+            let driver = tokio::spawn(async move {
+                let Some(mut pp) = ping_pong else {
+                    let _ = h2_conn.await;
+                    return;
+                };
+                let ping_fut = async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(10),
+                                pp.ping(h2::Ping::opaque())
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = h2_conn => {}
+                    _ = ping_fut => {}
+                }
+            });
+
+            let gen_id = self.conn_gen.fetch_add(1, Ordering::AcqRel);
+            let active_streams = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let cloned = send.clone();
+            if guard.len() >= H2_POOL_MAX_CONNS {
+                // Evict the fullest (breaking ties by oldest) pooled handle without aborting its
+                // driver so active streams complete normally while new dials use the fresh
+                // connection.
+                if let Some((idx, _)) = guard.iter().enumerate().max_by_key(|(idx, c)| {
+                    (
+                        c.active_streams.load(Ordering::Relaxed),
+                        std::cmp::Reverse(*idx),
+                    )
+                }) {
+                    guard.remove(idx);
+                }
+            }
+            guard.push(PooledH2Conn {
+                gen_id,
+                epoch: dial_epoch,
+                active_streams: Arc::clone(&active_streams),
+                send,
+                driver,
+            });
+            return Ok((cloned, gen_id, false, H2StreamGuard(active_streams)));
+        }
+        unreachable!()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamTransport {
     None,
-    Xhttp(XhttpConfig),
+    Xhttp(XhttpConfig, Arc<H2TransportPool>),
     Ws(WsConfig),
     HttpUpgrade(HttpUpgradeConfig),
-    Grpc(GrpcConfig),
+    Grpc(GrpcConfig, Arc<H2TransportPool>),
 }
 
 impl StreamTransport {
@@ -132,9 +389,18 @@ impl StreamTransport {
 
     pub fn preferred_alpn(&self) -> Option<&'static str> {
         match self {
-            StreamTransport::Xhttp(_) | StreamTransport::Grpc(_) => Some("h2"),
+            StreamTransport::Xhttp(_, _) | StreamTransport::Grpc(_, _) => Some("h2"),
             StreamTransport::Ws(_) | StreamTransport::HttpUpgrade(_) => Some("http/1.1"),
             StreamTransport::None => None,
+        }
+    }
+
+    pub fn on_network_change(&self) {
+        match self {
+            StreamTransport::Xhttp(_, pool) | StreamTransport::Grpc(_, pool) => {
+                pool.on_network_change();
+            }
+            _ => {}
         }
     }
 
@@ -208,12 +474,15 @@ impl StreamTransport {
                     .and_then(|v| v.get("noGRPCHeader"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                Ok(StreamTransport::Xhttp(XhttpConfig {
-                    host: xhost,
-                    path: xpath,
-                    mode: xmode,
-                    no_grpc,
-                }))
+                Ok(StreamTransport::Xhttp(
+                    XhttpConfig {
+                        host: xhost,
+                        path: xpath,
+                        mode: xmode,
+                        no_grpc,
+                    },
+                    H2TransportPool::new(),
+                ))
             }
             "ws" | "websocket" => {
                 let (hdr_host, custom_headers) = extract_headers(&tr.headers)?;
@@ -333,12 +602,149 @@ impl StreamTransport {
                 {
                     bail!("invalid gRPC service_name '{service_name}'");
                 }
-                Ok(StreamTransport::Grpc(GrpcConfig {
-                    authority,
-                    service_name,
-                }))
+                Ok(StreamTransport::Grpc(
+                    GrpcConfig {
+                        authority,
+                        service_name,
+                    },
+                    H2TransportPool::new(),
+                ))
             }
             other => bail!("unsupported transport type '{other}'"),
+        }
+    }
+
+    /// Dials the underlying security layer and wraps it with the configured transport,
+    /// pooling HTTP/2 connections automatically for `gRPC` and `XHTTP` transports.
+    /// Returns `(stream, early_data_bytes_consumed)`.
+    pub async fn dial_and_wrap(
+        &self,
+        security: &StreamSecurity,
+        server: &TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        early_data: Option<&[u8]>,
+        hs_timeout: Duration,
+        label: &str,
+    ) -> Result<(ProxyStream, usize)> {
+        match self {
+            StreamTransport::Grpc(cfg, pool) => {
+                let retry_min_gen = pool.conn_gen.load(Ordering::Acquire);
+                let mut min_gen_id = 0u64;
+                for attempt in 0..2 {
+                    let (sender, gen_id, reused, stream_guard) = pool
+                        .get_sender(
+                            security,
+                            server,
+                            dial_opts,
+                            hs_timeout,
+                            label,
+                            GRPC_H2_STREAM_WINDOW,
+                            GRPC_H2_CONN_WINDOW,
+                            H2_POOL_MAX_STREAMS_SINGLE,
+                            min_gen_id,
+                        )
+                        .await?;
+                    match tokio::time::timeout(hs_timeout, open_grpc_stream(sender, cfg)).await {
+                        Ok(Ok(stream)) => {
+                            return Ok((
+                                Box::new(GuardedH2Stream {
+                                    inner: stream,
+                                    _guard: stream_guard,
+                                }) as ProxyStream,
+                                0,
+                            ));
+                        }
+                        Ok(Err(e)) => {
+                            drop(stream_guard);
+                            pool.evict(gen_id).await;
+                            if attempt == 0 && reused {
+                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            drop(stream_guard);
+                            pool.evict(gen_id).await;
+                            if attempt == 0 && reused {
+                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
+                                continue;
+                            }
+                            bail!("{label} gRPC stream open timeout");
+                        }
+                    }
+                }
+                unreachable!()
+            }
+            StreamTransport::Xhttp(cfg, pool) => {
+                let is_reality = security.is_reality();
+                let is_stream_one =
+                    cfg.mode == "stream-one" || (cfg.mode != "packet-up" && is_reality);
+                let max_streams = if is_stream_one {
+                    H2_POOL_MAX_STREAMS_SINGLE
+                } else {
+                    H2_POOL_MAX_FLOWS_PACKET_UP
+                };
+                let retry_min_gen = pool.conn_gen.load(Ordering::Acquire);
+                let mut min_gen_id = 0u64;
+                for attempt in 0..2 {
+                    let (sender, gen_id, reused, stream_guard) = pool
+                        .get_sender(
+                            security,
+                            server,
+                            dial_opts,
+                            hs_timeout,
+                            label,
+                            XHTTP_H2_STREAM_WINDOW,
+                            XHTTP_H2_CONN_WINDOW,
+                            max_streams,
+                            min_gen_id,
+                        )
+                        .await?;
+                    match tokio::time::timeout(
+                        hs_timeout,
+                        open_xhttp_stream(sender, cfg, is_reality),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
+                            return Ok((
+                                Box::new(GuardedH2Stream {
+                                    inner: stream,
+                                    _guard: stream_guard,
+                                }) as ProxyStream,
+                                0,
+                            ));
+                        }
+                        Ok(Err(e)) => {
+                            drop(stream_guard);
+                            pool.evict(gen_id).await;
+                            if attempt == 0 && reused {
+                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            drop(stream_guard);
+                            pool.evict(gen_id).await;
+                            if attempt == 0 && reused {
+                                min_gen_id = retry_min_gen.max(gen_id.saturating_add(1));
+                                continue;
+                            }
+                            bail!("{label} XHTTP stream open timeout");
+                        }
+                    }
+                }
+                unreachable!()
+            }
+            _ => {
+                let secured = security
+                    .dial_and_wrap_with_resolver(server, dial_opts, hs_timeout, label)
+                    .await?;
+                self.wrap(secured, security.is_reality(), early_data, hs_timeout)
+                    .await
+            }
         }
     }
 
@@ -353,7 +759,7 @@ impl StreamTransport {
     ) -> Result<(ProxyStream, usize)> {
         match self {
             StreamTransport::None => Ok((stream, 0)),
-            StreamTransport::Xhttp(cfg) => {
+            StreamTransport::Xhttp(cfg, _) => {
                 let s = tokio::time::timeout(timeout, connect_xhttp(stream, cfg, is_reality))
                     .await
                     .context("XHTTP handshake timeout")??;
@@ -370,7 +776,7 @@ impl StreamTransport {
                     .context("HTTPUpgrade handshake timeout")??;
                 Ok((s, 0))
             }
-            StreamTransport::Grpc(cfg) => {
+            StreamTransport::Grpc(cfg, _) => {
                 let s = tokio::time::timeout(timeout, connect_grpc(stream, cfg))
                     .await
                     .context("gRPC handshake timeout")??;
@@ -395,6 +801,10 @@ pub enum StreamSecurity {
     Reality {
         cfg: RealityClientConfig,
         fragment: bool,
+        /// Latched to `true` after a legacy pre-25.5.16 Xray / pre-1.14 sing-box server rejects
+        /// a `0x1303`-first ClientHello (`aesgcmPreferred == false`) and succeeds with `0x1301`
+        /// first, avoiding extra fallback RTTs on subsequent dials.
+        force_aes_first: Arc<std::sync::atomic::AtomicBool>,
     },
 }
 
@@ -697,6 +1107,7 @@ impl StreamSecurity {
                     alpn,
                 },
                 fragment: tls.fragment || tls.record_fragment,
+                force_aes_first: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
         } else if tls_uses_utls(tls) {
             let (ucfg, ech_query_domain) =
@@ -777,9 +1188,97 @@ impl StreamSecurity {
             .await
     }
 
+    /// Dials TCP + REALITY handshake directly returning the concrete `Tls13Stream<ProxyStream>`
+    /// (used by both `StreamSecurity::dial_and_wrap_with_resolver` and VLESS Vision).
+    ///
+    /// On CPUs without hardware AES, offers `0x1303` first for 4–6× faster ChaCha20 with modern
+    /// servers (Xray >= 25.5.16, sing-box >= 1.14, `awgm-servers`); if a legacy `aesgcmPreferred`
+    /// server rejects auth and falls back to its camouflage cert (`RealityCertAuthFailed`),
+    /// retries once with `0x1301` first and latches `force_aes_first` on success.
+    pub async fn dial_reality_stream(
+        server: &awgm_proto::TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        rc: &RealityClientConfig,
+        fragment: bool,
+        force_aes_first: &std::sync::atomic::AtomicBool,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Tls13Stream<ProxyStream>> {
+        Self::dial_reality_stream_with_pref(
+            server,
+            dial_opts,
+            rc,
+            fragment,
+            force_aes_first,
+            timeout,
+            label,
+            prefer_chacha20_cipher(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_reality_stream_with_pref(
+        server: &awgm_proto::TargetAddr,
+        dial_opts: &crate::direct::DialOptions,
+        rc: &RealityClientConfig,
+        fragment: bool,
+        force_aes_first: &std::sync::atomic::AtomicBool,
+        timeout: Duration,
+        label: &str,
+        prefer_chacha_default: bool,
+    ) -> Result<Tls13Stream<ProxyStream>> {
+        let prefer_chacha = prefer_chacha_default && !force_aes_first.load(Ordering::Relaxed);
+        let tcp = crate::direct::dial_tcp_stream(server, dial_opts)
+            .await
+            .with_context(|| format!("{label} dial server {server}"))?;
+        let wire: ProxyStream = if fragment {
+            Box::new(FragmentedTlsStream::new(tcp))
+        } else {
+            tcp
+        };
+        match tokio::time::timeout(
+            timeout,
+            Tls13Stream::connect_reality_with_cipher_order(wire, rc, prefer_chacha),
+        )
+        .await
+        .with_context(|| format!("{label} REALITY handshake timeout"))?
+        .with_context(|| format!("{label} REALITY handshake failed"))
+        {
+            Ok(s) => Ok(s),
+            Err(first_err)
+                if prefer_chacha && first_err.chain().any(|e| e.is::<RealityCertAuthFailed>()) =>
+            {
+                log::debug!(
+                    "{label}: REALITY cert auth failed with ChaCha20-first on {server}; retrying once with AES-GCM-first for legacy server compatibility"
+                );
+                let tcp2 = crate::direct::dial_tcp_stream(server, dial_opts)
+                    .await
+                    .with_context(|| {
+                        format!("{label} REALITY legacy-AES retry dial server {server}")
+                    })?;
+                let wire2: ProxyStream = if fragment {
+                    Box::new(FragmentedTlsStream::new(tcp2))
+                } else {
+                    tcp2
+                };
+                let s = tokio::time::timeout(
+                    timeout,
+                    Tls13Stream::connect_reality_with_cipher_order(wire2, rc, false),
+                )
+                .await
+                .with_context(|| format!("{label} REALITY legacy-AES handshake timeout"))?
+                .with_context(|| format!("{label} REALITY legacy-AES handshake failed"))?;
+                force_aes_first.store(true, Ordering::Relaxed);
+                Ok(s)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Dials TCP to `server` and wraps the connection with TLS/uTLS/REALITY, automatically
     /// performing an RFC 9849 §6.1.6 single-shot re-dial if the server rejects ECH with
-    /// updated `retry_configs`.
+    /// updated `retry_configs`, or a single-shot AES-first fallback for legacy REALITY servers.
     pub async fn dial_and_wrap_with_resolver(
         &self,
         server: &awgm_proto::TargetAddr,
@@ -787,6 +1286,24 @@ impl StreamSecurity {
         timeout: Duration,
         label: &str,
     ) -> Result<ProxyStream> {
+        if let StreamSecurity::Reality {
+            cfg: rc,
+            fragment,
+            force_aes_first,
+        } = self
+        {
+            let tls_stream = Self::dial_reality_stream(
+                server,
+                dial_opts,
+                rc,
+                *fragment,
+                force_aes_first,
+                timeout,
+                label,
+            )
+            .await?;
+            return Ok(Box::new(tls_stream) as ProxyStream);
+        }
         let tcp = crate::direct::dial_tcp_stream(server, dial_opts)
             .await
             .with_context(|| format!("{label} dial server {server}"))?;
@@ -839,17 +1356,25 @@ impl StreamSecurity {
     ) -> Result<ProxyStream> {
         match self {
             StreamSecurity::None => Ok(tcp),
-            StreamSecurity::Reality { cfg: rc, fragment } => {
+            StreamSecurity::Reality {
+                cfg: rc,
+                fragment,
+                force_aes_first,
+            } => {
                 let wire: ProxyStream = if *fragment {
                     Box::new(FragmentedTlsStream::new(tcp))
                 } else {
                     tcp
                 };
-                let tls_stream =
-                    tokio::time::timeout(timeout, Tls13Stream::connect_reality(wire, rc))
-                        .await
-                        .with_context(|| format!("{label} REALITY handshake timeout"))?
-                        .with_context(|| format!("{label} REALITY handshake failed"))?;
+                let prefer_chacha =
+                    prefer_chacha20_cipher() && !force_aes_first.load(Ordering::Relaxed);
+                let tls_stream = tokio::time::timeout(
+                    timeout,
+                    Tls13Stream::connect_reality_with_cipher_order(wire, rc, prefer_chacha),
+                )
+                .await
+                .with_context(|| format!("{label} REALITY handshake timeout"))?
+                .with_context(|| format!("{label} REALITY handshake failed"))?;
                 Ok(Box::new(tls_stream) as ProxyStream)
             }
             StreamSecurity::Utls {
@@ -1141,6 +1666,49 @@ struct WsStream<S> {
     shutdown_started: bool,
 }
 
+thread_local! {
+    /// Batched 4-byte RFC 6455 masking-key pool (64 masks per OS `getrandom` call).
+    static WS_MASK_POOL: std::cell::RefCell<([u8; 256], usize)> =
+        const { std::cell::RefCell::new(([0u8; 256], 256)) };
+}
+
+#[inline]
+fn next_ws_mask() -> io::Result<[u8; 4]> {
+    WS_MASK_POOL.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if g.1 + 4 > g.0.len() {
+            random_bytes(&mut g.0).map_err(|e| io::Error::other(e.to_string()))?;
+            g.1 = 0;
+        }
+        let mask = [g.0[g.1], g.0[g.1 + 1], g.0[g.1 + 2], g.0[g.1 + 3]];
+        g.1 += 4;
+        Ok(mask)
+    })
+}
+
+/// Endian-agnostic word-at-a-time RFC 6455 WebSocket payload masking (`u64`/`u32` chunks).
+#[inline]
+fn apply_ws_mask(data: &mut [u8], mask: [u8; 4]) {
+    let m64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, rem) = data.as_chunks_mut::<8>();
+    for ch in chunks {
+        let w = u64::from_ne_bytes(*ch) ^ m64;
+        *ch = w.to_ne_bytes();
+    }
+    let mut off = 0usize;
+    if rem.len() >= 4 {
+        let m32 = u32::from_ne_bytes(mask);
+        let w = u32::from_ne_bytes(rem[..4].try_into().unwrap()) ^ m32;
+        rem[..4].copy_from_slice(&w.to_ne_bytes());
+        off = 4;
+    }
+    for (i, b) in rem[off..].iter_mut().enumerate() {
+        *b ^= mask[(off + i) & 3];
+    }
+}
+
 impl<S> WsStream<S> {
     fn new(inner: S, leftover: Vec<u8>) -> Self {
         Self {
@@ -1160,8 +1728,7 @@ impl<S> WsStream<S> {
     }
 
     fn encode_client_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mut mask = [0u8; 4];
-        random_bytes(&mut mask).map_err(|e| io::Error::other(e.to_string()))?;
+        let mask = next_ws_mask()?;
 
         self.tx_buf.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
@@ -1177,9 +1744,7 @@ impl<S> WsStream<S> {
         self.tx_buf.extend_from_slice(&mask);
         let start = self.tx_buf.len();
         self.tx_buf.extend_from_slice(payload);
-        for (i, b) in self.tx_buf[start..].iter_mut().enumerate() {
-            *b ^= mask[i & 3];
-        }
+        apply_ws_mask(&mut self.tx_buf[start..], mask);
         Ok(())
     }
 
@@ -1226,6 +1791,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         }
         self.tx_buf.clear();
         self.tx_pos = 0;
+        if self.tx_buf.capacity() > WS_RETAIN_RAW_BUF_CAP {
+            self.tx_buf.shrink_to(32 * 1024);
+        }
         self.pong_pending = false;
         Poll::Ready(Ok(()))
     }
@@ -1379,9 +1947,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     0x00..=0x02 => {
                         if payload_len > 0 {
                             if let Some(mk) = mask_key {
-                                for (i, b) in this.raw_in[pstart..pend].iter_mut().enumerate() {
-                                    *b ^= mk[i & 3];
-                                }
+                                apply_ws_mask(&mut this.raw_in[pstart..pend], mk);
                             }
                             let n = payload_len.min(buf.remaining());
                             buf.put_slice(&this.raw_in[pstart..pstart + n]);
@@ -1404,9 +1970,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         let mut ping_buf = [0u8; 125];
                         ping_buf[..payload_len].copy_from_slice(&this.raw_in[pstart..pend]);
                         if let Some(mk) = mask_key {
-                            for (i, b) in ping_buf[..payload_len].iter_mut().enumerate() {
-                                *b ^= mk[i & 3];
-                            }
+                            apply_ws_mask(&mut ping_buf[..payload_len], mk);
                         }
                         this.consume_raw_in(total_len);
                         // Ping -> queue masked Pong unless shutdown already started
@@ -1631,6 +2195,11 @@ pub(crate) fn format_uri_host(host: &str) -> String {
 }
 
 #[cfg(target_pointer_width = "64")]
+const H2_POOL_MAX_FRAME_SIZE: u32 = 65_536;
+#[cfg(not(target_pointer_width = "64"))]
+const H2_POOL_MAX_FRAME_SIZE: u32 = 32_768;
+
+#[cfg(target_pointer_width = "64")]
 const GRPC_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
 const GRPC_H2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
@@ -1667,7 +2236,7 @@ fn decode_proto_varint_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Encodes raw bytes into a single gRPC Gun `Hunk` frame:
 /// `[0x00 (uncompressed)][u32 BE proto_len][0x0A][varint(data.len())][data]`
-fn encode_grpc_hunk_frame(data: &[u8], out: &mut Vec<u8>) {
+fn encode_grpc_hunk_frame<B: BufMut>(data: &[u8], out: &mut B) {
     let mut varint_buf = [0u8; 10];
     let mut varint_len = 0usize;
     let mut v = data.len();
@@ -1679,12 +2248,11 @@ fn encode_grpc_hunk_frame(data: &[u8], out: &mut Vec<u8>) {
     varint_buf[varint_len] = v as u8;
     varint_len += 1;
     let proto_len = 1 + varint_len + data.len();
-    out.reserve(5 + proto_len);
-    out.push(0x00);
-    out.extend_from_slice(&(proto_len as u32).to_be_bytes());
-    out.push(0x0A);
-    out.extend_from_slice(&varint_buf[..varint_len]);
-    out.extend_from_slice(data);
+    out.put_u8(0x00);
+    out.put_slice(&(proto_len as u32).to_be_bytes());
+    out.put_u8(0x0A);
+    out.put_slice(&varint_buf[..varint_len]);
+    out.put_slice(data);
 }
 
 /// Zero-copy fast path for standard single-field protobuf `Hunk { bytes data = 1; }`
@@ -1774,6 +2342,7 @@ pub async fn connect_grpc(transport: ProxyStream, cfg: &GrpcConfig) -> Result<Pr
     let (h2_send, conn) = h2::client::Builder::new()
         .initial_window_size(GRPC_H2_STREAM_WINDOW)
         .initial_connection_window_size(GRPC_H2_CONN_WINDOW)
+        .max_frame_size(H2_POOL_MAX_FRAME_SIZE)
         .enable_push(false)
         .handshake(transport)
         .await
@@ -1785,6 +2354,10 @@ pub async fn connect_grpc(transport: ProxyStream, cfg: &GrpcConfig) -> Result<Pr
         }
     });
 
+    open_grpc_stream(h2_send, cfg).await
+}
+
+async fn open_grpc_stream(h2_send: SendRequest<Bytes>, cfg: &GrpcConfig) -> Result<ProxyStream> {
     let mut ready = h2_send.ready().await.context("gRPC H2 not ready")?;
     let uri_host = format_uri_host(&cfg.authority);
     let uri = format!("https://{uri_host}/{}/Tun", cfg.service_name);
@@ -1802,8 +2375,7 @@ pub async fn connect_grpc(transport: ProxyStream, cfg: &GrpcConfig) -> Result<Pr
 
     Ok(Box::new(GrpcStream {
         send: send_stream,
-        tx_buf: Vec::new(),
-        tx_pos: 0,
+        tx_buf: BytesMut::new(),
         shutdown_sent: false,
         resp_fut: Some(Box::pin(resp_fut)),
         recv: None,
@@ -1818,8 +2390,7 @@ pub async fn connect_grpc(transport: ProxyStream, cfg: &GrpcConfig) -> Result<Pr
 
 struct GrpcStream {
     send: SendStream<Bytes>,
-    tx_buf: Vec<u8>,
-    tx_pos: usize,
+    tx_buf: BytesMut,
     shutdown_sent: bool,
     resp_fut: Option<Pin<Box<h2::client::ResponseFuture>>>,
     recv: Option<RecvStream>,
@@ -1833,8 +2404,8 @@ struct GrpcStream {
 
 impl GrpcStream {
     fn drain_tx(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        while self.tx_pos < self.tx_buf.len() {
-            let rem = self.tx_buf.len() - self.tx_pos;
+        while !self.tx_buf.is_empty() {
+            let rem = self.tx_buf.len();
             self.send.reserve_capacity(rem);
             match self.send.poll_capacity(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -1850,17 +2421,13 @@ impl GrpcStream {
                 Poll::Ready(Some(Ok(0))) => continue,
                 Poll::Ready(Some(Ok(cap))) => {
                     let take = cap.min(rem);
-                    let chunk =
-                        Bytes::copy_from_slice(&self.tx_buf[self.tx_pos..self.tx_pos + take]);
+                    let chunk = self.tx_buf.split_to(take).freeze();
                     self.send
                         .send_data(chunk, false)
                         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-                    self.tx_pos += take;
                 }
             }
         }
-        self.tx_buf.clear();
-        self.tx_pos = 0;
         Poll::Ready(Ok(()))
     }
 
@@ -2096,6 +2663,7 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let take = buf.len().min(MAX_GRPC_WRITE_CHUNK);
+        this.tx_buf.reserve(take + 16);
         encode_grpc_hunk_frame(&buf[..take], &mut this.tx_buf);
         if let Poll::Ready(Err(e)) = this.drain_tx(cx) {
             return Poll::Ready(Err(e));
@@ -2352,7 +2920,7 @@ mod tests {
         };
         let st = StreamTransport::from_config(Some(&tr), None, "example.com").unwrap();
         assert_eq!(st.preferred_alpn(), Some("h2"));
-        if let StreamTransport::Grpc(gc) = st {
+        if let StreamTransport::Grpc(gc, _) = st {
             assert_eq!(gc.service_name, "svc");
         } else {
             panic!("expected grpc transport");
@@ -2549,7 +3117,7 @@ mod tests {
             ..Default::default()
         };
         match StreamTransport::from_config(Some(&ok_tr), None, "fallback.com").unwrap() {
-            StreamTransport::Xhttp(cfg) => {
+            StreamTransport::Xhttp(cfg, _) => {
                 assert_eq!(cfg.host, "example.com");
                 assert_eq!(cfg.path, "/abc");
             }
@@ -2630,7 +3198,7 @@ mod tests {
         match StreamTransport::from_config(Some(&ipv6_tr), Some(&ws_sni_tls), "[2001:db8::1]:8443")
             .unwrap()
         {
-            StreamTransport::Xhttp(cfg) => assert_eq!(cfg.host, "[2001:db8::1]:8443"),
+            StreamTransport::Xhttp(cfg, _) => assert_eq!(cfg.host, "[2001:db8::1]:8443"),
             other => panic!("expected Xhttp, got {other:?}"),
         }
     }
@@ -2812,5 +3380,624 @@ mod tests {
         // Unrelated timeout error must NOT trigger retry.
         let unrelated = anyhow::anyhow!("uTLS handshake timeout");
         assert!(extract_valid_ech_retry_configs(&unrelated).is_none());
+    }
+
+    #[test]
+    fn ws_word_mask_matches_reference_all_lengths() {
+        let mask = [0xA5, 0x3C, 0x71, 0xE2];
+        for len in 0..=129 {
+            let orig: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(11))
+                .collect();
+            let expected: Vec<u8> = orig
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ mask[i & 3])
+                .collect();
+            let mut actual = orig.clone();
+            apply_ws_mask(&mut actual, mask);
+            assert_eq!(actual, expected, "WS mask mismatch at len={len}");
+            // Roundtrip restores original bytes
+            apply_ws_mask(&mut actual, mask);
+            assert_eq!(actual, orig, "WS unmask mismatch at len={len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_transport_pool_reuses_rotates_at_cap_and_handles_mid_dial_epoch_change() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateResolver {
+            port_ip: IpAddr,
+            calls: Arc<AtomicUsize>,
+            gate_on_call: usize,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl awgm_proto::DomainResolver for GateResolver {
+            fn resolve_host<'a>(
+                &'a self,
+                _domain: &'a str,
+                _server_tag: Option<&'a str>,
+                _strategy: Option<&'a str>,
+            ) -> awgm_proto::BoxFuture<'a, Result<Vec<IpAddr>>> {
+                Box::pin(async move {
+                    let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == self.gate_on_call {
+                        self.started.notify_one();
+                        self.release.notified().await;
+                    }
+                    Ok(vec![self.port_ip])
+                })
+            }
+        }
+
+        async fn ping_h2(sender: &SendRequest<Bytes>) {
+            let mut ready = sender.clone().ready().await.unwrap();
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri("http://127.0.0.1/")
+                .body(())
+                .unwrap();
+            let (resp_fut, _) = ready.send_request(req, true).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert!(resp.status().is_success());
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_c.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(sock).await else {
+                        return;
+                    };
+                    while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        let _ = respond.send_response(http::Response::new(()), true);
+                    }
+                });
+            }
+        });
+
+        let pool = H2TransportPool::new();
+        let sec = StreamSecurity::None;
+        let server = TargetAddr::Ip(addr);
+        let opts = crate::direct::DialOptions::default();
+        let to = Duration::from_secs(3);
+
+        // 1. First two streams share conn #1 when cap == 2.
+        let (s1, g1, reused1, guard1) = pool
+            .get_sender(&sec, &server, &opts, to, "test", 65_536, 131_072, 2, 0)
+            .await
+            .unwrap();
+        assert!(!reused1);
+        ping_h2(&s1).await;
+        let (s2, g2, reused2, guard2) = pool
+            .get_sender(&sec, &server, &opts, to, "test", 65_536, 131_072, 2, 0)
+            .await
+            .unwrap();
+        assert!(reused2);
+        assert_eq!(g1, g2);
+        ping_h2(&s2).await;
+        assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+        // 2. Third concurrent stream hits cap (2) -> rotates to fresh conn #2 immediately.
+        let (s3, g3, reused3, guard3) = pool
+            .get_sender(&sec, &server, &opts, to, "test", 65_536, 131_072, 2, 0)
+            .await
+            .unwrap();
+        assert!(!reused3);
+        assert_ne!(g3, g1);
+        ping_h2(&s3).await;
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+
+        // Dropping `guard1` frees a slot on conn #1 -> next dial reuses without opening conn #3.
+        drop(guard1);
+        let (s4, g4, reused4, guard4) = pool
+            .get_sender(&sec, &server, &opts, to, "test", 65_536, 131_072, 2, 0)
+            .await
+            .unwrap();
+        assert!(reused4);
+        assert!(g4 == g1 || g4 == g3);
+        ping_h2(&s4).await;
+        assert_eq!(accepted.load(Ordering::Acquire), 2);
+        drop((guard2, guard3, guard4));
+
+        // 2b. `on_network_change()` immediately clears idle handles when pool lock is uncontended.
+        assert_eq!(pool.conns.lock().await.len(), 2);
+        pool.on_network_change();
+        assert_eq!(pool.conns.lock().await.len(), 0);
+
+        // 3. Mid-dial `on_network_change()` pauses during DNS resolve, bumps epoch, drops stale
+        //    pre-change conn #3 without spawning an orphaned driver, and re-dials conn #4.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolver_slot = Arc::new(std::sync::RwLock::new(Some(Arc::new(GateResolver {
+            port_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            calls: Arc::clone(&resolve_calls),
+            gate_on_call: 1,
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        })
+            as Arc<dyn awgm_proto::DomainResolver>)));
+        let dom_opts = crate::direct::DialOptions {
+            domain_resolver: Some(resolver_slot),
+            ..crate::direct::DialOptions::default()
+        };
+        let dom_server = TargetAddr::Domain("h2pool.test".to_string(), addr.port());
+        let pool_c = Arc::clone(&pool);
+        let sec_c = sec.clone();
+        let dial_task = tokio::spawn(async move {
+            pool_c
+                .get_sender(
+                    &sec_c,
+                    &dom_server,
+                    &dom_opts,
+                    to,
+                    "test",
+                    65_536,
+                    131_072,
+                    2,
+                    0,
+                )
+                .await
+        });
+        started.notified().await;
+        pool.on_network_change();
+        release.notify_one();
+        let (s5, _g5, reused5, _guard5) = dial_task.await.unwrap().unwrap();
+        assert!(!reused5);
+        ping_h2(&s5).await;
+        assert_eq!(resolve_calls.load(Ordering::Acquire), 2);
+        assert_eq!(accepted.load(Ordering::Acquire), 4);
+
+        // 4. Contended lock waiter must read `net_epoch` AFTER acquiring `self.conns.lock().await`
+        //    so a `on_network_change()` whose `try_lock()` contended cannot leak a stale conn.
+        let held_lock = pool.conns.lock().await;
+        assert_eq!(held_lock.len(), 1);
+        let pool_wait = Arc::clone(&pool);
+        let sec_w = sec.clone();
+        let server_w = server.clone();
+        let opts_w = opts.clone();
+        let waiter = tokio::spawn(async move {
+            pool_wait
+                .get_sender(
+                    &sec_w, &server_w, &opts_w, to, "test", 65_536, 131_072, 2, 0,
+                )
+                .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        pool.on_network_change();
+        drop(held_lock);
+        let (s6, _g6, reused6, _guard6) = waiter.await.unwrap().unwrap();
+        assert!(!reused6, "waiter must not reuse pre-network-change entry");
+        ping_h2(&s6).await;
+
+        // 5. Pool-full eviction breaks equal-load ties by evicting the OLDEST entry, not newest.
+        pool.on_network_change();
+        let mut guards = Vec::new();
+        let mut gens = Vec::new();
+        for _ in 0..=H2_POOL_MAX_CONNS {
+            let (s, g, reused, gd) = pool
+                .get_sender(&sec, &server, &opts, to, "test", 65_536, 131_072, 1, 0)
+                .await
+                .unwrap();
+            assert!(!reused);
+            ping_h2(&s).await;
+            gens.push(g);
+            guards.push(gd);
+        }
+        {
+            let conns = pool.conns.lock().await;
+            let live_gens: Vec<u64> = conns.iter().map(|c| c.gen_id).collect();
+            assert_eq!(live_gens, gens[1..]);
+        }
+        drop(guards);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_dial_and_wrap_retry_forces_fresh_conn_past_multiple_draining_entries() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Connections #1 and #2 keep one stream open and send GOAWAY (`graceful_shutdown`), so
+        // their client H2 driver tasks stay alive (`!driver.is_finished()`) while rejecting any
+        // new stream. Connection #3 accepts gRPC POST streams normally.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        let release_draining = Arc::new(tokio::sync::Notify::new());
+        let release_c = Arc::clone(&release_draining);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = accepted_c.fetch_add(1, Ordering::AcqRel) + 1;
+                let rel = Arc::clone(&release_c);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(sock).await else {
+                        return;
+                    };
+                    if idx <= 2 {
+                        // Hold the initial stream open while initiating graceful GOAWAY so the
+                        // TCP/H2 connection stays up (driver alive) yet refuses all new streams.
+                        if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                            let _keep_open = respond.send_response(http::Response::new(()), false);
+                            conn.graceful_shutdown();
+                            tokio::select! {
+                                _ = async { while conn.accept().await.is_some() {} } => {}
+                                _ = rel.notified() => {}
+                            }
+                        }
+                    } else {
+                        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                            if let Ok(mut send) =
+                                respond.send_response(http::Response::new(()), false)
+                            {
+                                let mut frame = BytesMut::new();
+                                encode_grpc_hunk_frame(b"ok", &mut frame);
+                                let _ = send.send_data(frame.freeze(), true);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = H2TransportPool::new();
+        let sec = StreamSecurity::None;
+        let server = TargetAddr::Ip(addr);
+        let opts = crate::direct::DialOptions::default();
+        let to = Duration::from_secs(3);
+
+        // Seed 2 distinct pooled H2 connections via `min_gen_id = u64::MAX`.
+        let (s1, _g1, reused1, guard1) = pool
+            .get_sender(
+                &sec,
+                &server,
+                &opts,
+                to,
+                "test",
+                65_536,
+                131_072,
+                100,
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        assert!(!reused1);
+        let (s2, _g2, reused2, guard2) = pool
+            .get_sender(
+                &sec,
+                &server,
+                &opts,
+                to,
+                "test",
+                65_536,
+                131_072,
+                100,
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        assert!(!reused2);
+        assert_eq!(pool.conns.lock().await.len(), 2);
+
+        // Open one long-lived request on each so the server sends GOAWAY while keeping drivers up.
+        let mut r1 = s1.clone().ready().await.unwrap();
+        let (resp1, _send1) = r1
+            .send_request(
+                http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("http://127.0.0.1/hold1")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let _ = resp1.await.unwrap();
+
+        let mut r2 = s2.clone().ready().await.unwrap();
+        let (resp2, _send2) = r2
+            .send_request(
+                http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("http://127.0.0.1/hold2")
+                    .body(())
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+        let _ = resp2.await.unwrap();
+
+        // Wait until the client H2 drivers have processed both servers' GOAWAY frames so new
+        // streams on both pooled entries are deterministically refused while drivers stay alive.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while s1.clone().ready().await.is_ok() || s2.clone().ready().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both pooled connections should transition to GOAWAY");
+        {
+            let guard = pool.conns.lock().await;
+            assert_eq!(guard.len(), 2);
+            assert!(guard.iter().all(|c| !c.driver.is_finished()));
+        }
+
+        // `dial_and_wrap` hits draining conn #1 on attempt 0, evicts it, and on attempt 1 uses
+        // `min_gen_id >= retry_min_gen` to bypass draining conn #2 and dial fresh conn #3.
+        let grpc = StreamTransport::Grpc(
+            GrpcConfig {
+                service_name: "TunService".to_string(),
+                authority: "127.0.0.1".to_string(),
+            },
+            Arc::clone(&pool),
+        );
+        let (mut stream, consumed) = grpc
+            .dial_and_wrap(&sec, &server, &opts, None, to, "test-grpc")
+            .await
+            .expect("retry with min_gen_id must bypass second draining entry and dial conn #3");
+        assert_eq!(consumed, 0);
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"ok");
+        assert_eq!(accepted.load(Ordering::Acquire), 3);
+
+        // Also verify concurrent GOAWAY retries coalesce onto a single fresh pooled connection
+        // instead of spawning N separate H2 connections / drivers.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let g = grpc.clone();
+            let s = sec.clone();
+            let sv = server.clone();
+            let o = opts.clone();
+            handles.push(tokio::spawn(async move {
+                let (mut st, _) = g.dial_and_wrap(&s, &sv, &o, None, to, "test-burst").await?;
+                let mut buf = Vec::new();
+                st.read_to_end(&mut buf).await?;
+                Ok::<_, anyhow::Error>(buf)
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap(), b"ok");
+        }
+        // Only conn #3 (plus the still-alive draining conn #2) should be in `pool.conns` — never 8+.
+        {
+            let live = pool.conns.lock().await;
+            assert!(
+                live.len() <= 2,
+                "concurrent retries must coalesce, got {} pooled conns",
+                live.len()
+            );
+        }
+
+        drop((guard1, guard2));
+        release_draining.notify_waiters();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dial_reality_stream_retries_aes_first_on_cert_auth_failure_and_latches() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock server that inspects ClientHello's first cipher suite:
+        // - If `0x1303` is first (simulating legacy pre-25.5.16 server `aesgcmPreferred == false`),
+        //   replies with a TLS 1.3 ServerHello + bogus camouflage Certificate so client sees
+        //   `RealityCertAuthFailed`.
+        // - Records all offered first cipher suites across connections so we verify single-shot
+        //   retry with `0x1301` first AND confirm `force_aes_first` is NOT latched when retry fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_suites = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let first_suites_c = Arc::clone(&first_suites);
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_c = Arc::clone(&conn_count);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                conn_count_c.fetch_add(1, Ordering::AcqRel);
+                let mut hdr = [0u8; 5];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                let mut ch = vec![0u8; len];
+                sock.read_exact(&mut ch).await.unwrap();
+                let sid_len = ch[38] as usize;
+                let sid = &ch[39..39 + sid_len];
+                let cs_off = 39 + sid_len;
+                let cs_len = u16::from_be_bytes([ch[cs_off], ch[cs_off + 1]]) as usize;
+                let first_suite = u16::from_be_bytes([ch[cs_off + 2], ch[cs_off + 3]]);
+                first_suites_c.lock().unwrap().push(first_suite);
+
+                // Extract X25519 share
+                let comp_off = cs_off + 2 + cs_len;
+                let comp_len = ch[comp_off] as usize;
+                let exts_off = comp_off + 1 + comp_len;
+                let exts_len = u16::from_be_bytes([ch[exts_off], ch[exts_off + 1]]) as usize;
+                let mut p = exts_off + 2;
+                let exts_end = p + exts_len;
+                let mut cli_pk = [0u8; 32];
+                while p + 4 <= exts_end {
+                    let et = u16::from_be_bytes([ch[p], ch[p + 1]]);
+                    let el = u16::from_be_bytes([ch[p + 2], ch[p + 3]]) as usize;
+                    p += 4;
+                    if et == 0x0033 {
+                        let mut kp = p + 2;
+                        let kend = p + el;
+                        while kp + 4 <= kend {
+                            let grp = u16::from_be_bytes([ch[kp], ch[kp + 1]]);
+                            let kl = u16::from_be_bytes([ch[kp + 2], ch[kp + 3]]) as usize;
+                            kp += 4;
+                            if grp == 0x001d && kl == 32 {
+                                cli_pk.copy_from_slice(&ch[kp..kp + 32]);
+                            }
+                            kp += kl;
+                        }
+                    }
+                    p += el;
+                }
+
+                // Reply with ServerHello choosing `first_suite` + EncryptedExtensions + bogus cert
+                // so attempt 1 triggers `RealityCertAuthFailed`, forcing retry with `0x1301` first.
+                let srv_eph = x25519_dalek::StaticSecret::from([0x66u8; 32]);
+                let srv_eph_pub = x25519_dalek::PublicKey::from(&srv_eph);
+                let shared = srv_eph.diffie_hellman(&x25519_dalek::PublicKey::from(cli_pk));
+
+                let mut sh_body = Vec::new();
+                sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
+                sh_body.extend_from_slice(&[0x44u8; 32]);
+                sh_body.push(sid.len() as u8);
+                sh_body.extend_from_slice(sid);
+                sh_body.extend_from_slice(&first_suite.to_be_bytes());
+                sh_body.push(0x00);
+                let mut sh_exts = Vec::new();
+                sh_exts.extend_from_slice(&0x002bu16.to_be_bytes());
+                sh_exts.extend_from_slice(&2u16.to_be_bytes());
+                sh_exts.extend_from_slice(&0x0304u16.to_be_bytes());
+                sh_exts.extend_from_slice(&0x0033u16.to_be_bytes());
+                sh_exts.extend_from_slice(&36u16.to_be_bytes());
+                sh_exts.extend_from_slice(&0x001du16.to_be_bytes());
+                sh_exts.extend_from_slice(&32u16.to_be_bytes());
+                sh_exts.extend_from_slice(srv_eph_pub.as_bytes());
+                sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
+                sh_body.extend_from_slice(&sh_exts);
+
+                let mut sh_msg = Vec::with_capacity(4 + sh_body.len());
+                sh_msg.push(0x02);
+                sh_msg.push(((sh_body.len() >> 16) & 0xff) as u8);
+                sh_msg.push(((sh_body.len() >> 8) & 0xff) as u8);
+                sh_msg.push((sh_body.len() & 0xff) as u8);
+                sh_msg.extend_from_slice(&sh_body);
+
+                let mut rec = Vec::new();
+                rec.push(0x16);
+                rec.extend_from_slice(&0x0303u16.to_be_bytes());
+                rec.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
+                rec.extend_from_slice(&sh_msg);
+                sock.write_all(&rec).await.unwrap();
+
+                // Derive handshake key with SHA-256 HKDF for 0x1303 or 0x1301
+                use hkdf::Hkdf;
+                use sha2::{Digest as _, Sha256};
+                let mut th = Sha256::new();
+                th.update(&ch);
+                th.update(&sh_msg);
+                let th_hash = th.finalize();
+                let empty_h = Sha256::digest([]);
+                let zeros = [0u8; 32];
+                let hk_early = Hkdf::<Sha256>::new(Some(&zeros), &zeros);
+                let expand_lbl = |hk: &Hkdf<Sha256>, lbl: &[u8], ctx: &[u8], out_len: usize| {
+                    let mut info = Vec::new();
+                    info.extend_from_slice(&(out_len as u16).to_be_bytes());
+                    let full_lbl_len = 6 + lbl.len();
+                    info.push(full_lbl_len as u8);
+                    info.extend_from_slice(b"tls13 ");
+                    info.extend_from_slice(lbl);
+                    info.push(ctx.len() as u8);
+                    info.extend_from_slice(ctx);
+                    let mut out = vec![0u8; out_len];
+                    hk.expand(&info, &mut out).unwrap();
+                    out
+                };
+                let derived = expand_lbl(&hk_early, b"derived", &empty_h, 32);
+                let (_, hk_hs) = Hkdf::<Sha256>::extract(Some(&derived), shared.as_bytes());
+                let s_hs = expand_lbl(&hk_hs, b"s hs traffic", &th_hash, 32);
+                let hk_s = Hkdf::<Sha256>::from_prk(&s_hs).unwrap();
+                let klen = if first_suite == 0x1303 { 32 } else { 16 };
+                let s_key = expand_lbl(&hk_s, b"key", &[], klen);
+                let s_iv = expand_lbl(&hk_s, b"iv", &[], 12);
+                let aead = if first_suite == 0x1303 {
+                    awgm_crypto::aead::AeadCipher::new_chacha20_poly1305(
+                        s_key.as_slice().try_into().unwrap(),
+                    )
+                } else {
+                    awgm_crypto::aead::AeadCipher::new_aes128_gcm(
+                        s_key.as_slice().try_into().unwrap(),
+                    )
+                };
+
+                let mut flight = vec![0x08, 0x00, 0x00, 0x02, 0x00, 0x00];
+                let bogus_der = [0x30u8, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00];
+                let cert_list_len = 3 + bogus_der.len() + 2;
+                let cert_body_len = 1 + 3 + cert_list_len;
+                flight.push(0x0b);
+                flight.push(((cert_body_len >> 16) & 0xff) as u8);
+                flight.push(((cert_body_len >> 8) & 0xff) as u8);
+                flight.push((cert_body_len & 0xff) as u8);
+                flight.push(0x00);
+                flight.push(((cert_list_len >> 16) & 0xff) as u8);
+                flight.push(((cert_list_len >> 8) & 0xff) as u8);
+                flight.push((cert_list_len & 0xff) as u8);
+                flight.push(((bogus_der.len() >> 16) & 0xff) as u8);
+                flight.push(((bogus_der.len() >> 8) & 0xff) as u8);
+                flight.push((bogus_der.len() & 0xff) as u8);
+                flight.extend_from_slice(&bogus_der);
+                flight.extend_from_slice(&0u16.to_be_bytes());
+                flight.push(0x16); // inner content type: Handshake
+
+                let rec_len = (flight.len() + 16) as u16;
+                let aad = [
+                    0x17,
+                    0x03,
+                    0x03,
+                    (rec_len >> 8) as u8,
+                    (rec_len & 0xff) as u8,
+                ];
+                let nonce: [u8; 12] = s_iv.as_slice().try_into().unwrap();
+                let tag = aead
+                    .seal_in_place_detached(&nonce, &aad, &mut flight)
+                    .unwrap();
+                let mut enc = Vec::with_capacity(5 + flight.len() + 16);
+                enc.extend_from_slice(&aad);
+                enc.extend_from_slice(&flight);
+                enc.extend_from_slice(&tag);
+                sock.write_all(&enc).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+
+        let srv_static = x25519_dalek::StaticSecret::from([0x33u8; 32]);
+        let rc = RealityClientConfig {
+            server_name: "example.com".to_string(),
+            public_key: x25519_dalek::PublicKey::from(&srv_static).to_bytes(),
+            short_id: vec![0x01, 0x02],
+            fingerprint: Fingerprint::Chrome,
+            alpn: vec!["h2".to_string()],
+        };
+        let force_aes_first = AtomicBool::new(false);
+        let res = StreamSecurity::dial_reality_stream_with_pref(
+            &TargetAddr::Ip(addr),
+            &crate::direct::DialOptions::default(),
+            &rc,
+            false,
+            &force_aes_first,
+            Duration::from_secs(3),
+            "test-reality",
+            true,
+        )
+        .await;
+        assert!(res.is_err());
+        srv.await.unwrap();
+        assert_eq!(conn_count.load(Ordering::Acquire), 2);
+        assert_eq!(*first_suites.lock().unwrap(), vec![0x1303, 0x1301]);
+        // Retry also failed auth -> must NOT latch `force_aes_first`.
+        assert!(!force_aes_first.load(Ordering::Acquire));
     }
 }

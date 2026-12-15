@@ -4,7 +4,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+#[cfg(not(target_os = "linux"))]
+use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,10 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{
     AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, UdpPoller,
 };
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 
@@ -25,7 +31,7 @@ use awgm_crypto::utls::UtlsClientConfig;
 use awgm_proto::config::OutboundConfig;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts, tune_udp_sockbuf};
 use crate::transport::{
     ResolvedQuicCrypto, build_outbound_quic_crypto, connect_quic_with_ech_retry,
     resolve_dynamic_quic_crypto,
@@ -46,9 +52,13 @@ const HY2_UDP_CHAN_CAP: usize = 32;
 const HY2_UDP_MAX_QUEUED_BYTES: usize = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
 const HY2_UDP_MAX_QUEUED_BYTES: usize = 256 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MAX_HY2_UDP_SESSIONS: usize = 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_HY2_UDP_SESSIONS: usize = 128;
 
 struct Hy2UdpRxPkt {
-    data: Vec<u8>,
+    data: Bytes,
     addr: TargetAddr,
     reserved: usize,
     queued: Arc<AtomicUsize>,
@@ -265,6 +275,7 @@ impl Hysteria2Outbound {
         const HY2_DGRAM_BUF: usize = 512 * 1024;
 
         let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.max_concurrent_bidi_streams(0u32.into());
@@ -296,6 +307,7 @@ impl Hysteria2Outbound {
             let res = async {
                 let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
                 let std_udp = tokio_udp.into_std()?;
+                tune_udp_sockbuf(&std_udp);
                 let ep_cfg = new_pure_endpoint_config()?;
                 let endpoint = if let Some(psk) = &self.salamander_psk {
                     let obfs_sock = SalamanderUdpSocket::new(std_udp, psk.clone())?;
@@ -447,10 +459,13 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
             let payload = &dg[payload_start..];
 
             // L3: Reject invalid frag_count == 0 or frag_id >= frag_count
-            let complete = if frag_count == 0 || frag_id >= frag_count || frag_count > 64 {
+            let complete: Option<(Bytes, TargetAddr)> = if frag_count == 0
+                || frag_id >= frag_count
+                || frag_count > 64
+            {
                 None
             } else if frag_count == 1 {
-                Some((payload.to_vec(), target))
+                Some((dg.slice(payload_start..), target))
             } else {
                 let now = Instant::now();
                 let replace_stale = rasm.get(&(sid, pkt_id)).is_some_and(|e| {
@@ -497,7 +512,7 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                         for p in done.parts.into_iter().flatten() {
                             assembled.extend_from_slice(&p);
                         }
-                        Some((assembled, done.addr))
+                        Some((Bytes::from(assembled), done.addr))
                     } else {
                         None
                     }
@@ -591,9 +606,9 @@ impl Outbound for Hysteria2Outbound {
                         }
 
                         let mut hdr_buf = Vec::with_capacity(64);
-                        let mut one = [0u8; 1];
+                        let mut chunk = [0u8; 64];
                         loop {
-                            let n = match recv.read(&mut one).await {
+                            let n = match recv.read(&mut chunk).await {
                                 Ok(opt) => opt.unwrap_or(0),
                                 Err(quinn::ReadError::ConnectionLost(e)) => {
                                     return Err(Hy2DialErr::SessionDead(e.into()));
@@ -614,7 +629,7 @@ impl Outbound for Hysteria2Outbound {
                                     Hy2DialErr::StreamOnly(err)
                                 });
                             }
-                            hdr_buf.push(one[0]);
+                            hdr_buf.extend_from_slice(&chunk[..n]);
                             if let Some((ok, msg, used)) =
                                 try_parse_tcp_response(&hdr_buf).map_err(Hy2DialErr::StreamOnly)?
                             {
@@ -691,22 +706,43 @@ impl Outbound for Hysteria2Outbound {
                     tx,
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
                 };
-                let registered = {
+                enum Hy2UdpReg {
+                    Ok,
+                    Closed,
+                    LimitReached,
+                }
+                let reg = {
                     let mut guard = sess.udp_demux.write().unwrap_or_else(|e| e.into_inner());
                     if guard.closed || sess.conn.close_reason().is_some() {
-                        false
+                        Hy2UdpReg::Closed
                     } else {
-                        guard.sessions.insert(sid, session_tx);
-                        true
+                        if guard.sessions.len() >= MAX_HY2_UDP_SESSIONS {
+                            guard.sessions.retain(|_, s| !s.tx.is_closed());
+                        }
+                        if guard.sessions.len() >= MAX_HY2_UDP_SESSIONS {
+                            Hy2UdpReg::LimitReached
+                        } else {
+                            guard.sessions.insert(sid, session_tx);
+                            Hy2UdpReg::Ok
+                        }
                     }
                 };
-                if registered {
-                    return Ok(Box::new(Hy2UdpStream {
-                        sess,
-                        session_id: sid,
-                        next_pkt_id: AtomicU16::new(1),
-                        rx: Mutex::new(rx),
-                    }) as Box<dyn PacketStream>);
+                match reg {
+                    Hy2UdpReg::Ok => {
+                        return Ok(Box::new(Hy2UdpStream {
+                            sess,
+                            session_id: sid,
+                            next_pkt_id: AtomicU16::new(1),
+                            rx: Mutex::new(rx),
+                        }) as Box<dyn PacketStream>);
+                    }
+                    Hy2UdpReg::LimitReached => {
+                        bail!(
+                            "hysteria2 '{}' UDP session limit ({MAX_HY2_UDP_SESSIONS}) reached",
+                            self.tag
+                        );
+                    }
+                    Hy2UdpReg::Closed => {}
                 }
                 self.evict_session(&sess).await;
                 if attempt == 0 && reused {
@@ -828,63 +864,89 @@ impl Drop for Hy2UdpStream {
     }
 }
 
+impl Hy2UdpStream {
+    fn send_sync(&self, data: &[u8], target: &TargetAddr) -> io::Result<usize> {
+        let addr_str = target.to_host_port();
+        let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
+        let mut hdr_prefix = Vec::with_capacity(16 + addr_str.len());
+        hdr_prefix.extend_from_slice(&self.session_id.to_be_bytes());
+        hdr_prefix.extend_from_slice(&pkt_id.to_be_bytes());
+        hdr_prefix.push(0);
+        hdr_prefix.push(1);
+        put_varint(&mut hdr_prefix, addr_str.len() as u64);
+        hdr_prefix.extend_from_slice(addr_str.as_bytes());
+
+        let max_payload = max_dgram.saturating_sub(hdr_prefix.len());
+        if max_payload == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC datagram MTU too small",
+            ));
+        }
+
+        if data.len() <= max_payload {
+            let mut pkt = Vec::with_capacity(hdr_prefix.len() + data.len());
+            pkt.extend_from_slice(&hdr_prefix);
+            pkt.extend_from_slice(data);
+            self.sess
+                .conn
+                .send_datagram(Bytes::from(pkt))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        } else {
+            let chunks: Vec<&[u8]> = data.chunks(max_payload).collect();
+            if chunks.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP datagram too large to fragment",
+                ));
+            }
+            let count = chunks.len() as u8;
+            for (i, ch) in chunks.iter().enumerate() {
+                let mut pkt = Vec::with_capacity(hdr_prefix.len() + ch.len());
+                pkt.extend_from_slice(&hdr_prefix);
+                pkt[6] = i as u8;
+                pkt[7] = count;
+                pkt.extend_from_slice(ch);
+                self.sess
+                    .conn
+                    .send_datagram(Bytes::from(pkt))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+        Ok(data.len())
+    }
+}
+
 impl PacketStream for Hy2UdpStream {
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> Option<io::Result<usize>> {
+        Some(self.send_sync(data, target))
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        let Ok(mut rx) = self.rx.try_lock() else {
+            return Ok(None);
+        };
+        match rx.try_recv() {
+            Ok(pkt) => {
+                let n = pkt.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt.data[..n]);
+                Ok(Some((n, pkt.addr.clone())))
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "HY2 UDP closed",
+            )),
+        }
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(async move {
-            let addr_str = target.to_host_port();
-            let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-            let max_dgram = self.sess.conn.max_datagram_size().unwrap_or(1200);
-            let mut hdr_prefix = Vec::with_capacity(16 + addr_str.len());
-            hdr_prefix.extend_from_slice(&self.session_id.to_be_bytes());
-            hdr_prefix.extend_from_slice(&pkt_id.to_be_bytes());
-            hdr_prefix.push(0);
-            hdr_prefix.push(1);
-            put_varint(&mut hdr_prefix, addr_str.len() as u64);
-            hdr_prefix.extend_from_slice(addr_str.as_bytes());
-
-            let max_payload = max_dgram.saturating_sub(hdr_prefix.len());
-            if max_payload == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "QUIC datagram MTU too small",
-                ));
-            }
-
-            if data.len() <= max_payload {
-                let mut pkt = Vec::with_capacity(hdr_prefix.len() + data.len());
-                pkt.extend_from_slice(&hdr_prefix);
-                pkt.extend_from_slice(data);
-                self.sess
-                    .conn
-                    .send_datagram(Bytes::from(pkt))
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-            } else {
-                let chunks: Vec<&[u8]> = data.chunks(max_payload).collect();
-                if chunks.len() > 255 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "UDP datagram too large to fragment",
-                    ));
-                }
-                let count = chunks.len() as u8;
-                for (i, ch) in chunks.iter().enumerate() {
-                    let mut pkt = Vec::with_capacity(hdr_prefix.len() + ch.len());
-                    pkt.extend_from_slice(&hdr_prefix);
-                    pkt[6] = i as u8;
-                    pkt[7] = count;
-                    pkt.extend_from_slice(ch);
-                    self.sess
-                        .conn
-                        .send_datagram(Bytes::from(pkt))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                }
-            }
-            Ok(data.len())
-        })
+        Box::pin(async move { self.send_sync(data, target) })
     }
 
     fn recv_from<'a>(
@@ -1189,10 +1251,169 @@ fn hpack_huff_decode(src: &[u8]) -> Option<String> {
 
 // ---- Salamander UDP obfuscation socket wrapper for quinn ----
 
+thread_local! {
+    /// Batched 8-byte Salamander salt pool (64 salts per OS `getrandom` call).
+    static SALAMANDER_SALT_POOL: std::cell::RefCell<([u8; 512], usize)> =
+        const { std::cell::RefCell::new(([0u8; 512], 512)) };
+    /// Thread-local TX obfuscation scratch buffer (avoids mutex contention & per-packet alloc).
+    static SALAMANDER_TX_BUF: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn next_salamander_salt() -> io::Result<[u8; 8]> {
+    SALAMANDER_SALT_POOL.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.1 + 8 > guard.0.len() {
+            random_bytes(&mut guard.0).map_err(|e| io::Error::other(e.to_string()))?;
+            guard.1 = 0;
+        }
+        let mut salt = [0u8; 8];
+        salt.copy_from_slice(&guard.0[guard.1..guard.1 + 8]);
+        guard.1 += 8;
+        Ok(salt)
+    })
+}
+
+/// Endian-agnostic word-at-a-time XOR of `src` with repeating 32-byte `key` into `dst`
+/// (`dst.len() == src.len()`). Eliminates per-byte `% 32` modulo & bounds checks on MIPS/ARM64.
+#[inline]
+fn salamander_xor_into(src: &[u8], key: &[u8; 32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
+    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
+    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
+
+    let (s_chunks, s_rem) = src.as_chunks::<32>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<32>();
+    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+        let w0 = u64::from_ne_bytes(sc[0..8].try_into().unwrap()) ^ k0;
+        let w1 = u64::from_ne_bytes(sc[8..16].try_into().unwrap()) ^ k1;
+        let w2 = u64::from_ne_bytes(sc[16..24].try_into().unwrap()) ^ k2;
+        let w3 = u64::from_ne_bytes(sc[24..32].try_into().unwrap()) ^ k3;
+        dc[0..8].copy_from_slice(&w0.to_ne_bytes());
+        dc[8..16].copy_from_slice(&w1.to_ne_bytes());
+        dc[16..24].copy_from_slice(&w2.to_ne_bytes());
+        dc[24..32].copy_from_slice(&w3.to_ne_bytes());
+    }
+    let mut off = 0usize;
+    let kw = [k0, k1, k2, k3];
+    let mut wi = 0usize;
+    while off + 8 <= s_rem.len() {
+        let w = u64::from_ne_bytes(s_rem[off..off + 8].try_into().unwrap()) ^ kw[wi];
+        d_rem[off..off + 8].copy_from_slice(&w.to_ne_bytes());
+        off += 8;
+        wi += 1;
+    }
+    for i in off..s_rem.len() {
+        d_rem[i] = s_rem[i] ^ key[i];
+    }
+}
+
+/// In-place word-at-a-time XOR of `buf` with repeating 32-byte `key` (zero-copy RX path).
+#[cfg(target_os = "linux")]
+#[inline]
+fn salamander_xor_in_place(buf: &mut [u8], key: &[u8; 32]) {
+    let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
+    let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
+    let k3 = u64::from_ne_bytes(key[24..32].try_into().unwrap());
+
+    let (chunks, rem) = buf.as_chunks_mut::<32>();
+    for c in chunks {
+        let w0 = u64::from_ne_bytes(c[0..8].try_into().unwrap()) ^ k0;
+        let w1 = u64::from_ne_bytes(c[8..16].try_into().unwrap()) ^ k1;
+        let w2 = u64::from_ne_bytes(c[16..24].try_into().unwrap()) ^ k2;
+        let w3 = u64::from_ne_bytes(c[24..32].try_into().unwrap()) ^ k3;
+        c[0..8].copy_from_slice(&w0.to_ne_bytes());
+        c[8..16].copy_from_slice(&w1.to_ne_bytes());
+        c[16..24].copy_from_slice(&w2.to_ne_bytes());
+        c[24..32].copy_from_slice(&w3.to_ne_bytes());
+    }
+    let kw = [k0, k1, k2, k3];
+    let mut off = 0usize;
+    let mut wi = 0usize;
+    while off + 8 <= rem.len() {
+        let w = u64::from_ne_bytes(rem[off..off + 8].try_into().unwrap()) ^ kw[wi];
+        rem[off..off + 8].copy_from_slice(&w.to_ne_bytes());
+        off += 8;
+        wi += 1;
+    }
+    for i in off..rem.len() {
+        rem[i] ^= key[i];
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SALAMANDER_RECVMMSG_BATCH: usize = 32;
+
+#[cfg(target_os = "linux")]
+struct SalamanderRxScratch {
+    salts: [[u8; 8]; SALAMANDER_RECVMMSG_BATCH],
+    addrs: [libc::sockaddr_storage; SALAMANDER_RECVMMSG_BATCH],
+    iovs: [[libc::iovec; 2]; SALAMANDER_RECVMMSG_BATCH],
+    hdrs: [libc::mmsghdr; SALAMANDER_RECVMMSG_BATCH],
+}
+
+#[cfg(target_os = "linux")]
+impl SalamanderRxScratch {
+    fn new_boxed() -> Box<Self> {
+        Box::new(unsafe { std::mem::zeroed() })
+    }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Reusable per-thread `recvmmsg` control arrays (avoids zeroing ~7.5 KiB on stack per poll).
+    static SALAMANDER_RX_SCRATCH: std::cell::RefCell<Option<Box<SalamanderRxScratch>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn sockaddr_storage_to_socket_addr(
+    ss: &libc::sockaddr_storage,
+    namelen: libc::socklen_t,
+) -> Option<SocketAddr> {
+    let namelen = namelen as usize;
+    if namelen < std::mem::size_of::<libc::sa_family_t>() {
+        return None;
+    }
+    match ss.ss_family as libc::c_int {
+        libc::AF_INET => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in>() {
+                return None;
+            }
+            let sin: libc::sockaddr_in =
+                unsafe { std::ptr::read_unaligned(ss as *const _ as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::from((ip, port)))
+        }
+        libc::AF_INET6 => {
+            if namelen < std::mem::size_of::<libc::sockaddr_in6>() {
+                return None;
+            }
+            let sin6: libc::sockaddr_in6 =
+                unsafe { std::ptr::read_unaligned(ss as *const _ as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            let flowinfo = u32::from_be(sin6.sin6_flowinfo);
+            let scope_id = sin6.sin6_scope_id;
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip, port, flowinfo, scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
 struct SalamanderUdpSocket {
     inner: Arc<tokio::net::UdpSocket>,
-    psk: Vec<u8>,
-    // H7: heap-allocated scratch buffer (avoids 64 KiB stack allocation on musl/MIPS).
+    /// Pre-absorbed `Blake2b(psk)` state cloned per packet (avoids re-hashing PSK every datagram).
+    psk_hasher: Blake2b<U32>,
+    #[cfg(not(target_os = "linux"))]
     rx_scratch: StdMutex<Vec<u8>>,
 }
 
@@ -1205,16 +1426,19 @@ impl fmt::Debug for SalamanderUdpSocket {
 impl SalamanderUdpSocket {
     fn new(std_sock: std::net::UdpSocket, psk: Vec<u8>) -> Result<Self> {
         std_sock.set_nonblocking(true)?;
+        let mut psk_hasher = Blake2b::<U32>::new();
+        psk_hasher.update(&psk);
         Ok(Self {
             inner: Arc::new(tokio::net::UdpSocket::from_std(std_sock)?),
-            psk,
+            psk_hasher,
+            #[cfg(not(target_os = "linux"))]
             rx_scratch: StdMutex::new(vec![0u8; 65_535]),
         })
     }
 
+    #[inline]
     fn key_for_salt(&self, salt: &[u8]) -> [u8; 32] {
-        let mut h = Blake2b::<U32>::new();
-        h.update(&self.psk);
+        let mut h = self.psk_hasher.clone();
         h.update(salt);
         h.finalize().into()
     }
@@ -1244,30 +1468,170 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
     }
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let mut salt = [0u8; 8];
-        random_bytes(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
+        let salt = next_salamander_salt()?;
         let key = self.key_for_salt(&salt);
-        let mut obfs = Vec::with_capacity(8 + transmit.contents.len());
-        obfs.extend_from_slice(&salt);
-        for (i, &b) in transmit.contents.iter().enumerate() {
-            obfs.push(b ^ key[i % 32]);
-        }
-        self.inner.try_send_to(&obfs, transmit.destination)?;
-        Ok(())
+        let total = 8 + transmit.contents.len();
+        SALAMANDER_TX_BUF.with(|cell| {
+            let mut obfs = cell.borrow_mut();
+            if obfs.len() < total {
+                obfs.resize(total, 0);
+            }
+            obfs[..8].copy_from_slice(&salt);
+            salamander_xor_into(transmit.contents, &key, &mut obfs[8..total]);
+            self.inner
+                .try_send_to(&obfs[..total], transmit.destination)?;
+            Ok(())
+        })
     }
 
+    #[cfg(target_os = "linux")]
     fn poll_recv(
         &self,
         cx: &mut TaskContext<'_>,
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
+        let max_batch = bufs.len().min(meta.len()).min(SALAMANDER_RECVMMSG_BATCH);
+        if max_batch == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let max_runt_rounds = 4usize;
+        for _ in 0..max_runt_rounds {
+            match self.inner.poll_recv_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+
+            let fd = self.inner.as_raw_fd();
+            let recv_outcome = SALAMANDER_RX_SCRATCH.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let scratch = guard.get_or_insert_with(SalamanderRxScratch::new_boxed);
+                let s: &mut SalamanderRxScratch = scratch;
+                // Pass 1: populate iovecs with disjoint element borrows (Stacked Borrows safe).
+                for ((iov, salt), buf) in s.iovs[..max_batch]
+                    .iter_mut()
+                    .zip(s.salts[..max_batch].iter_mut())
+                    .zip(bufs[..max_batch].iter_mut())
+                {
+                    iov[0] = libc::iovec {
+                        iov_base: salt.as_mut_ptr().cast::<libc::c_void>(),
+                        iov_len: 8,
+                    };
+                    iov[1] = libc::iovec {
+                        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+                        iov_len: buf.len(),
+                    };
+                }
+                // Pass 2: derive base raw pointers once so later slots never invalidate earlier provenance.
+                let addrs_ptr = s.addrs.as_mut_ptr();
+                let iovs_ptr = s.iovs.as_mut_ptr();
+                for (i, hdr) in s.hdrs[..max_batch].iter_mut().enumerate() {
+                    hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast::<libc::c_void>();
+                    hdr.msg_hdr.msg_namelen =
+                        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) }.cast::<libc::iovec>();
+                    hdr.msg_hdr.msg_iovlen = 2;
+                    hdr.msg_hdr.msg_control = std::ptr::null_mut();
+                    hdr.msg_hdr.msg_controllen = 0;
+                    hdr.msg_hdr.msg_flags = 0;
+                    hdr.msg_len = 0;
+                }
+
+                let recv_res = self.inner.try_io(Interest::READABLE, || loop {
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            s.hdrs.as_mut_ptr(),
+                            max_batch as libc::c_uint,
+                            libc::MSG_DONTWAIT as _,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n >= 0 {
+                        return Ok((n as usize).min(max_batch));
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                });
+
+                match recv_res {
+                    Err(e) => Err(e),
+                    Ok(0) => Ok(0usize),
+                    Ok(n_msgs) => {
+                        let mut out_idx = 0usize;
+                        for i in 0..n_msgs {
+                            let raw_len = s.hdrs[i].msg_len as usize;
+                            if (s.hdrs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || raw_len < 9 {
+                                continue;
+                            }
+                            let Some(addr) = sockaddr_storage_to_socket_addr(
+                                &s.addrs[i],
+                                s.hdrs[i].msg_hdr.msg_namelen,
+                            ) else {
+                                continue;
+                            };
+                            let plain_len = (raw_len - 8).min(bufs[i].len());
+                            if plain_len == 0 {
+                                continue;
+                            }
+                            let key = self.key_for_salt(&s.salts[i]);
+                            if out_idx == i {
+                                salamander_xor_in_place(&mut bufs[i][..plain_len], &key);
+                            } else {
+                                let (left, right) = bufs.split_at_mut(i);
+                                if plain_len > left[out_idx].len() {
+                                    continue;
+                                }
+                                salamander_xor_into(
+                                    &right[0][..plain_len],
+                                    &key,
+                                    &mut left[out_idx][..plain_len],
+                                );
+                            }
+                            meta[out_idx] = RecvMeta {
+                                addr,
+                                len: plain_len,
+                                stride: plain_len,
+                                ecn: None,
+                                dst_ip: None,
+                            };
+                            out_idx += 1;
+                        }
+                        Ok(out_idx)
+                    }
+                }
+            });
+
+            match recv_outcome {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+                Ok(0) => continue,
+                Ok(out_idx) => return Poll::Ready(Ok(out_idx)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let max_batch = bufs.len().min(meta.len());
+        if max_batch == 0 {
             return Poll::Ready(Ok(0));
         }
         let mut raw = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        // H7: Loop on runt packets (< 9 bytes) so epoll readiness is always re-armed cleanly.
-        loop {
+        let max_attempts = max_batch.saturating_mul(2).max(16);
+        let mut runt_drops = 0usize;
+        let mut count = loop {
             let mut rbuf = ReadBuf::new(&mut raw);
             match self.inner.poll_recv_from(cx, &mut rbuf) {
                 Poll::Pending => return Poll::Pending,
@@ -1275,13 +1639,16 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                 Poll::Ready(Ok(addr)) => {
                     let filled = rbuf.filled();
                     if filled.len() < 9 {
+                        runt_drops += 1;
+                        if runt_drops >= max_attempts {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
                         continue;
                     }
                     let key = self.key_for_salt(&filled[..8]);
                     let plain_len = (filled.len() - 8).min(bufs[0].len());
-                    for i in 0..plain_len {
-                        bufs[0][i] = filled[8 + i] ^ key[i % 32];
-                    }
+                    salamander_xor_into(&filled[8..8 + plain_len], &key, &mut bufs[0][..plain_len]);
                     meta[0] = RecvMeta {
                         addr,
                         len: plain_len,
@@ -1289,10 +1656,38 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
                         ecn: None,
                         dst_ip: None,
                     };
-                    return Poll::Ready(Ok(1));
+                    break 1usize;
                 }
             }
+        };
+        let mut attempts = 0usize;
+        while count < max_batch && attempts < max_attempts {
+            attempts += 1;
+            match self.inner.try_recv_from(&mut raw) {
+                Ok((n, addr)) => {
+                    if n < 9 {
+                        continue;
+                    }
+                    let key = self.key_for_salt(&raw[..8]);
+                    let plain_len = (n - 8).min(bufs[count].len());
+                    salamander_xor_into(
+                        &raw[8..8 + plain_len],
+                        &key,
+                        &mut bufs[count][..plain_len],
+                    );
+                    meta[count] = RecvMeta {
+                        addr,
+                        len: plain_len,
+                        stride: plain_len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    count += 1;
+                }
+                Err(_) => break,
+            }
         }
+        Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1367,5 +1762,101 @@ mod tests {
         assert!(ok);
         assert_eq!(msg, "ok");
         assert_eq!(used, full.len());
+    }
+
+    #[test]
+    fn salamander_word_xor_matches_reference_all_lengths() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        for len in 0..=129 {
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            let expected: Vec<u8> = src
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ key[i % 32])
+                .collect();
+            let mut actual = vec![0u8; len];
+            salamander_xor_into(&src, &key, &mut actual);
+            assert_eq!(actual, expected, "mismatch at len={len}");
+            #[cfg(target_os = "linux")]
+            {
+                let mut in_place = src.clone();
+                salamander_xor_in_place(&mut in_place, &key);
+                assert_eq!(in_place, expected, "in-place mismatch at len={len}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn salamander_recvmmsg_roundtrip_and_runt_skip() {
+        let psk = b"test-salamander-psk".to_vec();
+        let recv_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let recv_addr = recv_std.local_addr().unwrap();
+        let recv_sock = SalamanderUdpSocket::new(recv_std, psk.clone()).unwrap();
+
+        let send_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send_addr = send_std.local_addr().unwrap();
+        let send_sock = SalamanderUdpSocket::new(send_std, psk).unwrap();
+
+        let raw_sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Wait for Tokio's initial epoll writable readiness (mirrors quinn's UdpPoller).
+        send_sock.inner.writable().await.unwrap();
+        // 1. Valid packet at slot 0 (exercises out_idx == i in-place path)
+        let p0 = b"hello salamander packet zero with >32 bytes payload 0123456789abcdef";
+        send_sock
+            .try_send(&Transmit {
+                destination: recv_addr,
+                ecn: None,
+                contents: p0,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        // 2. Runt (< 9 bytes) at slot 1 (must be skipped so slot 2 compacts into out_idx == 1 != 2)
+        raw_sender.send_to(&[1, 2, 3, 4, 5, 6, 7, 8], recv_addr).unwrap();
+        // 3. Valid packet at slot 2 (exercises out_idx != i compaction path)
+        let p2 = b"second packet after runt";
+        send_sock
+            .try_send(&Transmit {
+                destination: recv_addr,
+                ecn: None,
+                contents: p2,
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+
+        // Collect both valid packets across one or more poll_recv calls.
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        while received.len() < 2 {
+            let mut b0 = [0u8; 256];
+            let mut b1 = [0u8; 256];
+            let mut b2 = [0u8; 256];
+            let mut b3 = [0u8; 256];
+            let mut bufs = [
+                io::IoSliceMut::new(&mut b0),
+                io::IoSliceMut::new(&mut b1),
+                io::IoSliceMut::new(&mut b2),
+                io::IoSliceMut::new(&mut b3),
+            ];
+            let mut meta = [RecvMeta::default(); 4];
+            let n = std::future::poll_fn(|cx| recv_sock.poll_recv(cx, &mut bufs, &mut meta))
+                .await
+                .unwrap();
+            assert!(n > 0);
+            for i in 0..n {
+                assert_eq!(meta[i].addr, send_addr);
+                assert_eq!(meta[i].len, meta[i].stride);
+                received.push(bufs[i][..meta[i].len].to_vec());
+            }
+        }
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].as_slice(), p0);
+        assert_eq!(received[1].as_slice(), p2);
     }
 }

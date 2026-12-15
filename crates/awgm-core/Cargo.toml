@@ -9,9 +9,10 @@ name = "awgm-core"
 path = "src/main.rs"
 
 [features]
-default = ["full"]
+default = ["full", "pure-rust-tls"]
 full = ["servers", "scout", "desync", "proton"]
 lite = []
+pure-rust-tls = ["awgm-crypto/pure-rust-tls"]
 servers = ["dep:awgm-servers"]
 scout = ["dep:awgm-scout", "awgm-api/scout"]
 desync = ["dep:awgm-desync", "awgm-outbound/desync", "awgm-api/desync"]

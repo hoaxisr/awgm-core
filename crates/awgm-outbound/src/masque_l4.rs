@@ -529,6 +529,7 @@ async fn connect_masque_h3_l4_once(
     .await?;
 
     let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let idle = cfg.keepalive.saturating_mul(3).max(Duration::from_secs(60));
     transport.max_idle_timeout(Some(idle.try_into()?));
     if !cfg.keepalive.is_zero() {
@@ -553,6 +554,7 @@ async fn connect_masque_h3_l4_once(
 
     let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &cfg.dial_opts)?;
     let std_udp = tokio_udp.into_std()?;
+    crate::direct::tune_udp_sockbuf(&std_udp);
     let ep_cfg = new_pure_endpoint_config_with_cid_len(CF_QUIC_CID_LEN)?;
     let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
 

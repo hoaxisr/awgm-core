@@ -15,7 +15,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use awgm_api::FircEmitter;
 use awgm_inbound::http_proxy::serve_http_or_mixed_listener;
-use awgm_inbound::redirect::get_original_dst;
+use awgm_inbound::redirect::get_original_dst_with_local;
 use awgm_inbound::relay::{InboundRuntime, normalize_sockaddr, relay_tcp_forced};
 use awgm_inbound::run_tun_channel_with_ready;
 use awgm_outbound::block::BlockOutbound;
@@ -565,47 +565,57 @@ impl FircPoolOutbound {
         udp_only: bool,
     ) -> Option<OutboundRef> {
         let g = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let eligible: Vec<usize> = if udp_only {
-            g.active
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    g.candidates
-                        .get(i)
-                        .is_some_and(|n| n.outbound.supports_udp())
-                })
-                .collect()
-        } else {
-            g.active.clone()
+        let is_ok = |&i: &usize| -> bool {
+            !udp_only
+                || g.candidates
+                    .get(i)
+                    .is_some_and(|n| n.outbound.supports_udp())
         };
-        if eligible.is_empty() {
+        let eligible_len = if udp_only {
+            g.active.iter().filter(|i| is_ok(i)).count()
+        } else {
+            g.active.len()
+        };
+        if eligible_len == 0 {
             return None;
         }
-        let slot = if eligible.len() == 1 {
+        let slot = if eligible_len == 1 {
             0
         } else {
             match self.spread {
-                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % eligible.len(),
+                SpreadMode::Connection => self.rr.fetch_add(1, Ordering::Relaxed) % eligible_len,
                 SpreadMode::Site => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     match target {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
-                        TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
+                        TargetAddr::Domain(d, _) => {
+                            for b in d.bytes() {
+                                b.to_ascii_lowercase().hash(&mut h);
+                            }
+                        }
                     }
-                    (h.finish() as usize) % eligible.len()
+                    (h.finish() as usize) % eligible_len
                 }
                 SpreadMode::SiteClient => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     client_ip.hash(&mut h);
                     match target {
                         TargetAddr::Ip(sa) => sa.ip().hash(&mut h),
-                        TargetAddr::Domain(d, _) => d.to_ascii_lowercase().hash(&mut h),
+                        TargetAddr::Domain(d, _) => {
+                            for b in d.bytes() {
+                                b.to_ascii_lowercase().hash(&mut h);
+                            }
+                        }
                     }
-                    (h.finish() as usize) % eligible.len()
+                    (h.finish() as usize) % eligible_len
                 }
             }
         };
-        let idx = eligible[slot];
+        let idx = if udp_only {
+            g.active.iter().copied().filter(|i| is_ok(i)).nth(slot)?
+        } else {
+            g.active[slot]
+        };
         g.candidates.get(idx).map(|n| Arc::clone(&n.outbound))
     }
 }
@@ -738,14 +748,6 @@ impl CtlMap {
         })
     }
 
-    fn in_pool(&self, ip: Ipv4Addr) -> bool {
-        self.state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .pool
-            .is_some_and(|net| net.contains(&ip))
-    }
-
     fn apply_lines(&self, lines: &[String], replace_all: bool) -> usize {
         let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
         if replace_all {
@@ -831,11 +833,22 @@ impl CtlMap {
         let IpAddr::V4(v4) = ip else {
             return Some(ip);
         };
-        if !self.in_pool(v4) {
-            return Some(ip);
+        // Fast path: check both pool membership and cached mapping under a single shared read lock
+        // (avoids taking an exclusive RwLock::write() on every cache hit).
+        {
+            let g = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !g.pool.is_some_and(|net| net.contains(&v4)) {
+                return Some(ip);
+            }
+            if let Some(&real) = g.entries.get(&v4) {
+                return Some(real);
+            }
         }
         let (ask_id, emit_miss) = {
             let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !g.pool.is_some_and(|net| net.contains(&v4)) {
+                return Some(ip);
+            }
             if let Some(&real) = g.entries.get(&v4) {
                 return Some(real);
             }
@@ -2590,7 +2603,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                             continue;
                         };
                         let peer = normalize_sockaddr(peer);
-                        let _ = stream.set_nodelay(true);
+                        awgm_inbound::tune_accepted_tcp(&stream);
                         let rt_t = Arc::clone(&rt_c);
                         let map_t = Arc::clone(&map_c);
                         let flows_t = Arc::clone(&flows_c);
@@ -2600,7 +2613,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                             let Ok(local_raw) = stream.local_addr() else {
                                 return;
                             };
-                            let Ok(orig_raw) = get_original_dst(&stream) else {
+                            let Ok(orig_raw) = get_original_dst_with_local(&stream, local_raw) else {
                                 return;
                             };
                             let orig = normalize_sockaddr(orig_raw);

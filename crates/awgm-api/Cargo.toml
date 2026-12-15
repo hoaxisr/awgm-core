@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["scout", "desync", "proton"]
+default = ["scout", "desync", "proton", "pure-rust-tls"]
+pure-rust-tls = ["awgm-router/pure-rust-tls", "awgm-outbound/pure-rust-tls"]
 scout = ["dep:awgm-scout", "dep:tokio-util"]
 desync = ["awgm-outbound/desync"]
 proton = ["dep:awgm-proton"]

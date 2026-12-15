@@ -77,20 +77,20 @@ webpki-roots = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["bloom"] }
 
-# Userspace TCP/IP stack for TUN / tun-mux
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+# Userspace TCP/IP stack for TUN / tun-mux (UDP handled directly without smoltcp UDP sockets)
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 
 # Internal workspace crates
 awgm-proto = { path = "crates/awgm-proto" }
-awgm-crypto = { path = "crates/awgm-crypto" }
-awgm-router = { path = "crates/awgm-router" }
+awgm-crypto = { path = "crates/awgm-crypto", default-features = false }
+awgm-router = { path = "crates/awgm-router", default-features = false }
 awgm-outbound = { path = "crates/awgm-outbound", default-features = false }
-awgm-inbound = { path = "crates/awgm-inbound" }
+awgm-inbound = { path = "crates/awgm-inbound", default-features = false }
 awgm-api = { path = "crates/awgm-api", default-features = false }
-awgm-servers = { path = "crates/awgm-servers" }
-awgm-scout = { path = "crates/awgm-scout" }
+awgm-servers = { path = "crates/awgm-servers", default-features = false }
+awgm-scout = { path = "crates/awgm-scout", default-features = false }
 awgm-desync = { path = "crates/awgm-desync" }
-awgm-proton = { path = "crates/awgm-proton" }
+awgm-proton = { path = "crates/awgm-proton", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -98,3 +98,55 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# MIPS32 size/I-cache balanced release profile: compiles cold control/API/config code with
+# `opt-level = "s"` to shrink flash footprint and fit hot loops in 32 KiB MIPS I-cache while
+# keeping hot pure-Rust crypto and data-plane/TLS/TCP/H2/QUIC crates at full `opt-level = 3`.
+[profile.release-mips]
+inherits = "release"
+opt-level = "s"
+
+[profile.release-mips.package.chacha20]
+opt-level = 3
+[profile.release-mips.package.chacha20poly1305]
+opt-level = 3
+[profile.release-mips.package.poly1305]
+opt-level = 3
+[profile.release-mips.package.aes]
+opt-level = 3
+[profile.release-mips.package.aes-gcm]
+opt-level = 3
+[profile.release-mips.package.ghash]
+opt-level = 3
+[profile.release-mips.package.polyval]
+opt-level = 3
+[profile.release-mips.package.sha2]
+opt-level = 3
+[profile.release-mips.package.blake2]
+opt-level = 3
+[profile.release-mips.package.blake3]
+opt-level = 3
+[profile.release-mips.package.curve25519-dalek]
+opt-level = 3
+[profile.release-mips.package.x25519-dalek]
+opt-level = 3
+[profile.release-mips.package.ml-kem]
+opt-level = 3
+[profile.release-mips.package.p256]
+opt-level = 3
+[profile.release-mips.package.awgm-crypto]
+opt-level = 3
+[profile.release-mips.package.awgm-inbound]
+opt-level = 3
+[profile.release-mips.package.awgm-outbound]
+opt-level = 3
+[profile.release-mips.package.rustls]
+opt-level = 3
+[profile.release-mips.package.rustls-rustcrypto]
+opt-level = 3
+[profile.release-mips.package.smoltcp]
+opt-level = 3
+[profile.release-mips.package.h2]
+opt-level = 3
+[profile.release-mips.package.quinn-proto]
+opt-level = 3

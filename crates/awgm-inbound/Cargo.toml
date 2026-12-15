@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["pure-rust-tls"]
+pure-rust-tls = ["awgm-router/pure-rust-tls", "awgm-outbound/pure-rust-tls"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
@@ -18,5 +22,9 @@ ipnet.workspace = true
 smoltcp.workspace = true
 log.workspace = true
 awgm-proto.workspace = true
+awgm-crypto.workspace = true
 awgm-router.workspace = true
 awgm-outbound.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -99,16 +99,14 @@ impl TrojanOutbound {
     async fn dial_underlay(&self, early_hdr: &[u8]) -> Result<(ProxyStream, usize)> {
         let hs_timeout = self.dial_opts.connect_timeout;
         let label = format!("trojan '{}'", self.tag);
-        let secured = self
-            .security
-            .dial_and_wrap_with_resolver(&self.server, &self.dial_opts, hs_timeout, &label)
-            .await?;
         self.transport
-            .wrap(
-                secured,
-                self.security.is_reality(),
+            .dial_and_wrap(
+                &self.security,
+                &self.server,
+                &self.dial_opts,
                 Some(early_hdr),
                 hs_timeout,
+                &label,
             )
             .await
             .with_context(|| format!("trojan '{}' transport handshake failed", self.tag))
@@ -143,6 +141,7 @@ impl Outbound for TrojanOutbound {
     }
 
     fn on_network_change(&self) {
+        self.transport.on_network_change();
         if let Some(mux) = &self.mux {
             mux.on_network_change();
         }
@@ -415,11 +414,18 @@ where
                     "malformed Trojan UDP frame (missing CRLF)",
                 ));
             }
-            let mut pkt = vec![0u8; len];
-            r.read_exact(&mut pkt).await?;
-            r.commit();
             let n = len.min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
+            if len <= buf.len() {
+                if len > 0 {
+                    r.read_exact(&mut buf[..len]).await?;
+                }
+                r.commit();
+            } else {
+                let mut pkt = vec![0u8; len];
+                r.read_exact(&mut pkt).await?;
+                r.commit();
+                buf[..n].copy_from_slice(&pkt[..n]);
+            }
             Ok((n, addr))
         })
     }

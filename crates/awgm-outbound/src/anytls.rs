@@ -479,22 +479,31 @@ struct RxChunk {
     stream_queued: Arc<AtomicUsize>,
     session_queued: Arc<AtomicUsize>,
     space_notify: Arc<Notify>,
+    rx_waiters: Arc<AtomicUsize>,
 }
 
 impl Drop for RxChunk {
     fn drop(&mut self) {
         if self.reserved > 0 {
             self.stream_queued
-                .fetch_sub(self.reserved, Ordering::SeqCst);
+                .fetch_sub(self.reserved, Ordering::AcqRel);
             self.session_queued
-                .fetch_sub(self.reserved, Ordering::SeqCst);
-            self.space_notify.notify_waiters();
+                .fetch_sub(self.reserved, Ordering::AcqRel);
+            // Pairs with `notified.enable()` + `RxWaiterGuard::enter` (`fetch_add(Release)` +
+            // `fence(SeqCst)`) before `can_enqueue` in `run_anytls_reader`: skips
+            // `Notify::notify_waiters()` lock overhead on the unthrottled fast path while
+            // guaranteeing strict C++20 sequential consistency (F_A / F_B fence pairing) and
+            // happens-before ordering from `notified.enable()` to `notify_waiters()`.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.rx_waiters.load(Ordering::Acquire) > 0 {
+                self.space_notify.notify_waiters();
+            }
         }
     }
 }
 
 fn try_reserve_rx_pair(stream_q: &AtomicUsize, session_q: &AtomicUsize, len: usize) -> bool {
-    let mut s_cur = stream_q.load(Ordering::SeqCst);
+    let mut s_cur = stream_q.load(Ordering::Acquire);
     loop {
         let Some(s_next) = s_cur.checked_add(len) else {
             return false;
@@ -502,22 +511,22 @@ fn try_reserve_rx_pair(stream_q: &AtomicUsize, session_q: &AtomicUsize, len: usi
         if s_next > MAX_STREAM_RX_BYTES {
             return false;
         }
-        match stream_q.compare_exchange_weak(s_cur, s_next, Ordering::SeqCst, Ordering::SeqCst) {
+        match stream_q.compare_exchange_weak(s_cur, s_next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(actual) => s_cur = actual,
         }
     }
-    let mut g_cur = session_q.load(Ordering::SeqCst);
+    let mut g_cur = session_q.load(Ordering::Acquire);
     loop {
         let Some(g_next) = g_cur.checked_add(len) else {
-            stream_q.fetch_sub(len, Ordering::SeqCst);
+            stream_q.fetch_sub(len, Ordering::AcqRel);
             return false;
         };
         if g_next > MAX_SESSION_RX_BYTES {
-            stream_q.fetch_sub(len, Ordering::SeqCst);
+            stream_q.fetch_sub(len, Ordering::AcqRel);
             return false;
         }
-        match session_q.compare_exchange_weak(g_cur, g_next, Ordering::SeqCst, Ordering::SeqCst) {
+        match session_q.compare_exchange_weak(g_cur, g_next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return true,
             Err(actual) => g_cur = actual,
         }
@@ -738,6 +747,7 @@ impl AnyTlsSession {
         let stop_rx_r = stop_tx.subscribe();
         let session_rx_bytes = Arc::new(AtomicUsize::new(0));
         let rx_space_notify = Arc::new(Notify::new());
+        let rx_waiters = Arc::new(AtomicUsize::new(0));
 
         let writer_task = tokio::spawn(run_anytls_writer(
             tx,
@@ -762,6 +772,7 @@ impl AnyTlsSession {
             stop_rx_r,
             session_rx_bytes,
             Arc::clone(&rx_space_notify),
+            rx_waiters,
         ));
 
         Arc::new(Self {
@@ -1019,29 +1030,53 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
             handshake_sent = true;
         }
 
-        let mut open_ack = None;
-        let mut flush_done = None;
-        match msg {
-            AnyTlsOutMsg::OpenStream {
-                sid,
-                dst_wire,
-                written,
-            } => {
-                encode_frame(&mut wire, CMD_SYN, sid, &[]);
-                encode_frame(&mut wire, CMD_PSH, sid, &dst_wire);
-                open_ack = Some(written);
-            }
-            AnyTlsOutMsg::Frame { cmd, sid, data } => {
-                if data.len() <= u16::MAX as usize {
-                    encode_frame(&mut wire, cmd, sid, &data);
-                } else {
-                    for chunk in data.chunks(MAX_ANYTLS_PSH_CHUNK) {
-                        encode_frame(&mut wire, cmd, sid, chunk);
+        let mut open_acks: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
+        let mut flush_dones: Vec<oneshot::Sender<()>> = Vec::new();
+        let append_msg = |m: AnyTlsOutMsg,
+                          wire: &mut Vec<u8>,
+                          open_acks: &mut Vec<oneshot::Sender<io::Result<()>>>,
+                          flush_dones: &mut Vec<oneshot::Sender<()>>| {
+            match m {
+                AnyTlsOutMsg::OpenStream {
+                    sid,
+                    dst_wire,
+                    written,
+                } => {
+                    encode_frame(wire, CMD_SYN, sid, &[]);
+                    encode_frame(wire, CMD_PSH, sid, &dst_wire);
+                    open_acks.push(written);
+                }
+                AnyTlsOutMsg::Frame { cmd, sid, data } => {
+                    if data.len() <= u16::MAX as usize {
+                        encode_frame(wire, cmd, sid, &data);
+                    } else {
+                        for chunk in data.chunks(MAX_ANYTLS_PSH_CHUNK) {
+                            encode_frame(wire, cmd, sid, chunk);
+                        }
                     }
                 }
+                AnyTlsOutMsg::Flush(done) => {
+                    flush_dones.push(done);
+                }
             }
-            AnyTlsOutMsg::Flush(done) => {
-                flush_done = Some(done);
+        };
+        append_msg(msg, &mut wire, &mut open_acks, &mut flush_dones);
+        // Once initial padding-scheme shaping has finished, coalesce up to 15 already-queued
+        // frames (<= 48 KiB) into a single TLS write+flush to slash syscalls and record overhead.
+        let past_shaping = {
+            let sc = padding_scheme.read().unwrap_or_else(|e| e.into_inner());
+            pkt_counter >= sc.stop
+        };
+        if past_shaping {
+            let mut batched = 1usize;
+            while batched < 16 && wire.len() < 48 * 1024 {
+                match rx.try_recv() {
+                    Ok(more) => {
+                        append_msg(more, &mut wire, &mut open_acks, &mut flush_dones);
+                        batched += 1;
+                    }
+                    Err(_) => break,
+                }
             }
         }
 
@@ -1066,20 +1101,25 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
                 }
             }
         };
+        if wire.capacity() > 64 * 1024 && wire.is_empty() {
+            wire.shrink_to(16 * 1024);
+        }
 
         match res {
             Ok(()) => {
                 last_active.store(monotonic_now_secs(), Ordering::Relaxed);
-                if let Some(ack) = open_ack {
+                for ack in open_acks {
                     let _ = ack.send(Ok(()));
                 }
-                if let Some(done) = flush_done {
+                for done in flush_dones {
                     let _ = done.send(());
                 }
             }
             Err(e) => {
-                if let Some(ack) = open_ack {
-                    let _ = ack.send(Err(e));
+                let kind = e.kind();
+                let msg_s = e.to_string();
+                for ack in open_acks {
+                    let _ = ack.send(Err(io::Error::new(kind, msg_s.clone())));
                 }
                 break;
             }
@@ -1094,6 +1134,24 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     let _ = tokio::time::timeout(Duration::from_secs(2), tx.shutdown()).await;
 }
 
+struct RxWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> RxWaiterGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for RxWaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_anytls_reader<R: AsyncRead + Unpin>(
     mut rx: R,
@@ -1106,6 +1164,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
     mut stop_rx: watch::Receiver<bool>,
     session_rx_bytes: Arc<AtomicUsize>,
     rx_space_notify: Arc<Notify>,
+    rx_waiters: Arc<AtomicUsize>,
 ) {
     let mut hdr = [0u8; 7];
     'reader: loop {
@@ -1170,6 +1229,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                             let notified = rx_space_notify.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
+                            let _wait_guard = RxWaiterGuard::enter(&rx_waiters);
                             if entry.is_closed_or_dropped() {
                                 break;
                             }
@@ -1182,6 +1242,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                                 _ = stop_rx.wait_for(|&v| v) => break 'reader,
                                 t = tokio::time::timeout_at(deadline, &mut notified) => t,
                             };
+                            drop(_wait_guard);
                             if wait_res.is_err() {
                                 reserved = can_enqueue(&entry);
                                 break;
@@ -1274,6 +1335,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
                             stream_queued: Arc::clone(&entry.queued_bytes),
                             session_queued: Arc::clone(&session_rx_bytes),
                             space_notify: Arc::clone(&rx_space_notify),
+                            rx_waiters: Arc::clone(&rx_waiters),
                         };
 
                         if let Err(chunk) = entry.push_chunk(chunk) {
@@ -2050,6 +2112,7 @@ mod tests {
         let stream_q = Arc::new(AtomicUsize::new(0));
         let session_q = Arc::new(AtomicUsize::new(0));
         let notify = Arc::new(Notify::new());
+        let rx_waiters = Arc::new(AtomicUsize::new(0));
         assert!(try_reserve_rx_pair(
             &stream_q,
             &session_q,
@@ -2062,16 +2125,19 @@ mod tests {
             stream_queued: Arc::clone(&stream_q),
             session_queued: Arc::clone(&session_q),
             space_notify: Arc::clone(&notify),
+            rx_waiters: Arc::clone(&rx_waiters),
         };
         let (armed_tx, armed_rx) = oneshot::channel::<()>();
         let waiter = {
             let n = Arc::clone(&notify);
             let sq = Arc::clone(&stream_q);
             let gq = Arc::clone(&session_q);
+            let rw = Arc::clone(&rx_waiters);
             tokio::spawn(async move {
                 let fut = n.notified();
                 tokio::pin!(fut);
                 fut.as_mut().enable();
+                let _guard = RxWaiterGuard::enter(&rw);
                 assert!(!try_reserve_rx_pair(&sq, &gq, 16));
                 let _ = armed_tx.send(());
                 fut.await;

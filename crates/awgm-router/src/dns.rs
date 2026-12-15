@@ -39,8 +39,12 @@ const RCODE_NOTIMP: u8 = 4;
 const RCODE_REFUSED: u8 = 5;
 
 const MAX_CONCURRENT_DNS_FORWARDS: usize = 128;
+#[cfg(target_pointer_width = "64")]
 const DNS_CACHE_CAPACITY: usize = 2048;
-/// Skip caching oversized EDNS0/DNSSEC replies so 2048 entries stay bounded to ~3 MiB on MIPS32.
+#[cfg(not(target_pointer_width = "64"))]
+const DNS_CACHE_CAPACITY: usize = 512;
+/// Skip caching oversized EDNS0/DNSSEC replies so DNS cache RAM stays bounded (~0.75 MiB on
+/// 32-bit MIPS32 routers, ~3 MiB on 64-bit ARM64 routers).
 const DNS_CACHE_MAX_REPLY_BYTES: usize = 1536;
 const DNS_MIN_TTL_SECS: u32 = 5;
 const DNS_MAX_TTL_SECS: u32 = 3600;
@@ -4590,7 +4594,7 @@ pub async fn fetch_https_ech_via_cloudflare_doh(domain: &str) -> Result<Option<V
     let txid = next_dns_txid();
     let query = build_dns_query_packet(txid, domain, 65)?;
     let doh_timeout = Duration::from_secs(3);
-    let tls_cfg = build_tls_client_config(&["http/1.1".to_string()], false)?;
+    let tls_cfg = awgm_crypto::tls::shared_http1_client_config()?;
     let mut last_err: Option<anyhow::Error> = None;
 
     for (addr, host, path) in [

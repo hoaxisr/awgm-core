@@ -139,20 +139,24 @@ pub struct MemoryInfo {
     pub oslimit: u64,
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct CachePadded<T>(T);
+
 #[derive(Debug, Default)]
 pub struct StatsRegistry {
-    next_id: AtomicU64,
-    upload_total: AtomicU64,
-    download_total: AtomicU64,
+    next_id: CachePadded<AtomicU64>,
+    upload_total: CachePadded<AtomicU64>,
+    download_total: CachePadded<AtomicU64>,
     active: RwLock<HashMap<u64, Arc<ActiveConnection>>>,
 }
 
 impl StatsRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            upload_total: AtomicU64::new(0),
-            download_total: AtomicU64::new(0),
+            next_id: CachePadded(AtomicU64::new(1)),
+            upload_total: CachePadded(AtomicU64::new(0)),
+            download_total: CachePadded(AtomicU64::new(0)),
             active: RwLock::new(HashMap::new()),
         })
     }
@@ -164,7 +168,7 @@ impl StatsRegistry {
         rule: String,
         rule_payload: String,
     ) -> Arc<ActiveConnection> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id.0.fetch_add(1, Ordering::Relaxed);
         let conn = Arc::new(ActiveConnection {
             id,
             metadata,
@@ -190,19 +194,25 @@ impl StatsRegistry {
     }
 
     pub fn add_upload(&self, conn: &ActiveConnection, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         conn.upload.fetch_add(bytes, Ordering::Relaxed);
-        self.upload_total.fetch_add(bytes, Ordering::Relaxed);
+        self.upload_total.0.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn add_download(&self, conn: &ActiveConnection, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         conn.download.fetch_add(bytes, Ordering::Relaxed);
-        self.download_total.fetch_add(bytes, Ordering::Relaxed);
+        self.download_total.0.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn totals(&self) -> (u64, u64) {
         (
-            self.upload_total.load(Ordering::Relaxed),
-            self.download_total.load(Ordering::Relaxed),
+            self.upload_total.0.load(Ordering::Relaxed),
+            self.download_total.0.load(Ordering::Relaxed),
         )
     }
 
@@ -233,8 +243,8 @@ impl StatsRegistry {
             .map(|m| m.values().map(|c| c.snapshot()).collect())
             .unwrap_or_default();
         ConnectionsReport {
-            download_total: self.download_total.load(Ordering::Relaxed),
-            upload_total: self.upload_total.load(Ordering::Relaxed),
+            download_total: self.download_total.0.load(Ordering::Relaxed),
+            upload_total: self.upload_total.0.load(Ordering::Relaxed),
             connections: conns,
         }
     }

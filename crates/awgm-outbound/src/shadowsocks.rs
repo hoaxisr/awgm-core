@@ -13,8 +13,7 @@ use tokio::net::UdpSocket;
 use zeroize::Zeroizing;
 
 use awgm_crypto::aead::{
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, SsCipherKind, increment_nonce_le,
-    ss2022_aes_ecb_decrypt_block, ss2022_aes_ecb_encrypt_block,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, Ss2022AesEcb, SsCipherKind, increment_nonce_le,
 };
 use awgm_crypto::random_bytes;
 use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
@@ -31,19 +30,40 @@ const LEGACY_UDP_SALT_RING_CAP: usize = 1024;
 const LEGACY_UDP_SALT_RING_CAP: usize = 256;
 const SS_RETAIN_BUF_CAP: usize = 32 * 1024;
 
+/// Compact inline salt key (Shadowsocks AEAD salts are 16 or 32 bytes; zero heap alloc per salt).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SaltKey {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl SaltKey {
+    #[inline]
+    fn from_slice(salt: &[u8]) -> Self {
+        let mut bytes = [0u8; 32];
+        let len = salt.len().min(32);
+        bytes[..len].copy_from_slice(&salt[..len]);
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+}
+
 #[derive(Default)]
 struct LegacySaltRing {
-    order: VecDeque<Vec<u8>>,
-    set: HashSet<Vec<u8>>,
+    order: VecDeque<SaltKey>,
+    set: HashSet<SaltKey>,
 }
 
 impl LegacySaltRing {
     fn contains(&self, salt: &[u8]) -> bool {
-        self.set.contains(salt)
+        self.set.contains(&SaltKey::from_slice(salt))
     }
 
     fn insert(&mut self, salt: &[u8]) {
-        if self.set.contains(salt) {
+        let key = SaltKey::from_slice(salt);
+        if self.set.contains(&key) {
             return;
         }
         if self.order.len() >= LEGACY_UDP_SALT_RING_CAP
@@ -51,9 +71,8 @@ impl LegacySaltRing {
         {
             self.set.remove(&old);
         }
-        let owned = salt.to_vec();
-        self.order.push_back(owned.clone());
-        self.set.insert(owned);
+        self.order.push_back(key);
+        self.set.insert(key);
     }
 }
 
@@ -281,12 +300,27 @@ impl Outbound for ShadowsocksOutbound {
             };
             let mut session_id = [0u8; 8];
             random_bytes(&mut session_id)?;
+            let (ss2022_ecb, ss2022_tx_cipher) = if self.cipher_kind.is_2022() {
+                let ecb = Ss2022AesEcb::new(&self.master_key)?;
+                let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
+                    &self.master_key,
+                    &session_id,
+                    self.cipher_kind.key_len(),
+                ));
+                let cipher = AeadCipher::new(self.cipher_kind, &subkey)?;
+                (Some(ecb), Some(cipher))
+            } else {
+                (None, None)
+            };
             Ok(Box::new(ShadowsocksUdpStream {
                 backend,
                 cipher_kind: self.cipher_kind,
                 master_key: Arc::clone(&self.master_key),
                 session_id: u64::from_be_bytes(session_id),
                 packet_id: AtomicU64::new(0),
+                ss2022_ecb,
+                ss2022_tx_cipher,
+                ss2022_rx_cache: std::sync::Mutex::new(None),
                 replay: std::sync::Mutex::new(Ss2022ReplayWindow::default()),
                 legacy_salts: std::sync::Mutex::new(LegacyUdpSaltFilter::default()),
             }) as Box<dyn PacketStream>)
@@ -897,6 +931,41 @@ impl AsyncWrite for ShadowsocksTcpStream {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+const SS_RX_SCRATCH_POOL_MAX: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const SS_RX_SCRATCH_POOL_MAX: usize = 4;
+
+static SS_RX_SCRATCH_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+struct SsRxScratchGuard(Vec<u8>);
+
+impl SsRxScratchGuard {
+    fn acquire() -> Self {
+        let mut buf = SS_RX_SCRATCH_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| vec![0u8; 65_535]);
+        if buf.len() != 65_535 {
+            buf.resize(65_535, 0);
+        }
+        Self(buf)
+    }
+}
+
+impl Drop for SsRxScratchGuard {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        if buf.capacity() >= 65_535 {
+            let mut pool = SS_RX_SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < SS_RX_SCRATCH_POOL_MAX {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
 enum SsUdpBackend {
     Direct(UdpSocket),
     Detour(Box<dyn PacketStream>, TargetAddr),
@@ -908,80 +977,278 @@ struct ShadowsocksUdpStream {
     master_key: Arc<Zeroizing<Vec<u8>>>,
     session_id: u64,
     packet_id: AtomicU64,
+    /// Pre-expanded AES-ECB key schedule & TX session cipher for SS-2022 (zero per-packet KDF).
+    ss2022_ecb: Option<Ss2022AesEcb>,
+    ss2022_tx_cipher: Option<AeadCipher>,
+    /// Cached `(server_session_id, rx_cipher)` avoiding per-packet BLAKE3 + AES-GCM init on RX.
+    /// Only updated AFTER AEAD authentication + session_id verification succeed.
+    ss2022_rx_cache: std::sync::Mutex<Option<(u64, Arc<AeadCipher>)>>,
     replay: std::sync::Mutex<Ss2022ReplayWindow>,
     legacy_salts: std::sync::Mutex<LegacyUdpSaltFilter>,
 }
 
+impl ShadowsocksUdpStream {
+    fn encode_udp_packet(&self, data: &[u8], target: &TargetAddr) -> io::Result<Vec<u8>> {
+        let mut pkt = Vec::with_capacity(64 + data.len());
+        if self.cipher_kind.is_2022() {
+            if self.cipher_kind == SsCipherKind::Blake3ChaCha20Poly1305 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "SS-2022 ChaCha20 XChaCha20 UDP not yet enabled; use AES-GCM SS-2022 or legacy ChaCha20",
+                ));
+            }
+            let pkt_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
+            let mut hdr = [0u8; 16];
+            hdr[0..8].copy_from_slice(&self.session_id.to_be_bytes());
+            hdr[8..16].copy_from_slice(&pkt_id.to_be_bytes());
+
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&hdr[4..16]);
+            let cipher = self
+                .ss2022_tx_cipher
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing SS-2022 TX cipher"))?;
+            let ecb = self
+                .ss2022_ecb
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing SS-2022 AES-ECB cipher"))?;
+
+            ecb.encrypt_block(&mut hdr);
+            pkt.extend_from_slice(&hdr);
+
+            let now = unix_now_secs();
+            let body_start = pkt.len();
+            pkt.push(0); // client packet type
+            pkt.extend_from_slice(&now.to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes()); // padding_len
+            target.encode_socks5(&mut pkt)?;
+            pkt.extend_from_slice(data);
+
+            let tag = cipher
+                .seal_in_place_detached(&nonce, &[], &mut pkt[body_start..])
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            pkt.extend_from_slice(&tag);
+        } else {
+            let mut salt = [0u8; 32];
+            let slen = self.cipher_kind.salt_len();
+            random_bytes(&mut salt[..slen]).map_err(|e| io::Error::other(e.to_string()))?;
+            let cipher = self
+                .cipher_kind
+                .derive_session_cipher(&self.master_key, &salt[..slen])
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            {
+                let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                filt.record_sent(&salt[..slen]);
+            }
+            pkt.extend_from_slice(&salt[..slen]);
+            let body_start = pkt.len();
+            target.encode_socks5(&mut pkt)?;
+            pkt.extend_from_slice(data);
+            let tag = cipher
+                .seal_in_place_detached(&[0u8; AEAD_NONCE_LEN], &[], &mut pkt[body_start..])
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            pkt.extend_from_slice(&tag);
+        }
+        Ok(pkt)
+    }
+
+    fn lookup_or_derive_ss2022_rx_cipher(
+        &self,
+        srv_sid: u64,
+        sid_bytes: &[u8],
+    ) -> Option<(Arc<AeadCipher>, bool)> {
+        if let Some((cached_sid, ref c)) = *self
+            .ss2022_rx_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            && cached_sid == srv_sid
+        {
+            return Some((Arc::clone(c), true));
+        }
+        let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
+            &self.master_key,
+            sid_bytes,
+            self.cipher_kind.key_len(),
+        ));
+        let cipher = Arc::new(AeadCipher::new(self.cipher_kind, &subkey).ok()?);
+        Some((cipher, false))
+    }
+
+    fn decode_udp_packet(&self, raw: &mut [u8], buf: &mut [u8]) -> Option<(usize, TargetAddr)> {
+        if self.cipher_kind.is_2022() {
+            if raw.len() < 16 + AEAD_TAG_LEN + 19 {
+                return None;
+            }
+            let ecb = self.ss2022_ecb.as_ref()?;
+            let mut hdr = [0u8; 16];
+            hdr.copy_from_slice(&raw[..16]);
+            ecb.decrypt_block(&mut hdr);
+            let srv_sid = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+            let pkt_id = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&hdr[4..16]);
+            let (cipher, from_cache) =
+                self.lookup_or_derive_ss2022_rx_cipher(srv_sid, &hdr[0..8])?;
+            let tag_start = raw.len() - AEAD_TAG_LEN;
+            let mut tag = [0u8; AEAD_TAG_LEN];
+            tag.copy_from_slice(&raw[tag_start..]);
+            let body = &mut raw[16..tag_start];
+            if cipher
+                .open_in_place_detached(&nonce, &[], body, &tag)
+                .is_err()
+            {
+                return None;
+            }
+            if body.len() < 19 || body[0] != 1 {
+                return None;
+            }
+            let srv_ts = u64::from_be_bytes([
+                body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
+            ]);
+            if unix_now_secs().abs_diff(srv_ts) > SS2022_MAX_TIME_DIFF_SECS {
+                return None;
+            }
+            if body[9..17] != self.session_id.to_be_bytes() {
+                return None;
+            }
+            {
+                let mut win = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+                if !win.check_and_accept(srv_sid, pkt_id) {
+                    return None;
+                }
+            }
+            if !from_cache {
+                *self
+                    .ss2022_rx_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((srv_sid, cipher));
+            }
+            let pad_len = u16::from_be_bytes([body[17], body[18]]) as usize;
+            let addr_start = 19 + pad_len;
+            if addr_start >= body.len() {
+                return None;
+            }
+            let (addr, consumed) = TargetAddr::decode_socks5_slice(&body[addr_start..]).ok()?;
+            let payload = &body[addr_start + consumed..];
+            let copy_n = payload.len().min(buf.len());
+            buf[..copy_n].copy_from_slice(&payload[..copy_n]);
+            Some((copy_n, addr))
+        } else {
+            let slen = self.cipher_kind.salt_len();
+            if raw.len() < slen + AEAD_TAG_LEN + 1 {
+                return None;
+            }
+            let salt = &raw[..slen];
+            {
+                let filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                if filt.is_reflected_or_replayed(salt) {
+                    return None;
+                }
+            }
+            let cipher = self
+                .cipher_kind
+                .derive_session_cipher(&self.master_key, salt)
+                .ok()?;
+            let tag_start = raw.len() - AEAD_TAG_LEN;
+            let mut tag = [0u8; AEAD_TAG_LEN];
+            tag.copy_from_slice(&raw[tag_start..]);
+            let body = &mut raw[slen..tag_start];
+            if cipher
+                .open_in_place_detached(&[0u8; AEAD_NONCE_LEN], &[], body, &tag)
+                .is_err()
+            {
+                return None;
+            }
+            {
+                let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
+                if !filt.check_and_record_verified_rx(&raw[..slen]) {
+                    return None;
+                }
+            }
+            let body = &raw[slen..tag_start];
+            let (addr, consumed) = TargetAddr::decode_socks5_slice(body).ok()?;
+            let payload = &body[consumed..];
+            let copy_n = payload.len().min(buf.len());
+            buf[..copy_n].copy_from_slice(&payload[..copy_n]);
+            Some((copy_n, addr))
+        }
+    }
+}
+
 impl PacketStream for ShadowsocksUdpStream {
+    fn try_send_to(&self, data: &[u8], target: &TargetAddr) -> Option<io::Result<usize>> {
+        // Avoid encrypting before knowing whether a detoured inner PacketStream supports sync send.
+        let SsUdpBackend::Direct(sock) = &self.backend else {
+            return None;
+        };
+        let pkt = match self.encode_udp_packet(data, target) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        match sock.try_send(&pkt) {
+            Ok(_) => Some(Ok(data.len())),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+        if self.cipher_kind == SsCipherKind::Blake3ChaCha20Poly1305 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SS-2022 ChaCha20 UDP is not supported",
+            ));
+        }
+        let mut raw = SsRxScratchGuard::acquire();
+        for _ in 0..8 {
+            let n = match &self.backend {
+                SsUdpBackend::Direct(sock) => match sock.try_recv(&mut raw.0) {
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                },
+                SsUdpBackend::Detour(ps, _) => match ps.try_recv_from(&mut raw.0) {
+                    Ok(Some((n, _))) => n,
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            if let Some(decoded) = self.decode_udp_packet(&mut raw.0[..n], buf) {
+                return Ok(Some(decoded));
+            }
+        }
+        Ok(None)
+    }
+
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            let mut pkt = Vec::with_capacity(64 + data.len());
-            if self.cipher_kind.is_2022() {
-                if self.cipher_kind == SsCipherKind::Blake3ChaCha20Poly1305 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "SS-2022 ChaCha20 XChaCha20 UDP not yet enabled; use AES-GCM SS-2022 or legacy ChaCha20",
-                    ));
-                }
-                let pkt_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
-                let mut hdr = [0u8; 16];
-                hdr[0..8].copy_from_slice(&self.session_id.to_be_bytes());
-                hdr[8..16].copy_from_slice(&pkt_id.to_be_bytes());
-
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&hdr[4..16]);
-                let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
-                    &self.master_key,
-                    &hdr[0..8],
-                    self.cipher_kind.key_len(),
-                ));
-                let cipher = AeadCipher::new(self.cipher_kind, &subkey)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-
-                ss2022_aes_ecb_encrypt_block(&self.master_key, &mut hdr)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                pkt.extend_from_slice(&hdr);
-
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let body_start = pkt.len();
-                pkt.push(0); // client packet type
-                pkt.extend_from_slice(&now.to_be_bytes());
-                pkt.extend_from_slice(&0u16.to_be_bytes()); // padding_len
-                target.encode_socks5(&mut pkt)?;
-                pkt.extend_from_slice(data);
-
-                let tag = cipher
-                    .seal_in_place_detached(&nonce, &[], &mut pkt[body_start..])
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                pkt.extend_from_slice(&tag);
-            } else {
-                let mut salt = vec![0u8; self.cipher_kind.salt_len()];
-                random_bytes(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
-                let cipher = self
-                    .cipher_kind
-                    .derive_session_cipher(&self.master_key, &salt)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                {
-                    let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
-                    filt.record_sent(&salt);
-                }
-                pkt.extend_from_slice(&salt);
-                let body_start = pkt.len();
-                target.encode_socks5(&mut pkt)?;
-                pkt.extend_from_slice(data);
-                let tag = cipher
-                    .seal_in_place_detached(&[0u8; AEAD_NONCE_LEN], &[], &mut pkt[body_start..])
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                pkt.extend_from_slice(&tag);
-            }
-
+            let pkt = self.encode_udp_packet(data, target)?;
             match &self.backend {
                 SsUdpBackend::Direct(sock) => {
                     sock.send(&pkt).await?;
@@ -1005,18 +1272,17 @@ impl PacketStream for ShadowsocksUdpStream {
                     "SS-2022 ChaCha20 UDP is not supported",
                 ));
             }
+            let mut detour_sync_misses: u8 = 0;
             loop {
-                // Allocate the 64 KiB receive scratch ONLY after readiness for direct UDP sockets
-                // so idle UDP flows pin 0 heap bytes on 64 MiB routers.
-                let mut raw = match &self.backend {
+                // Acquire pooled 65 KiB scratch ONLY after readiness for direct sockets so idle
+                // flows pin 0 bytes on 64 MiB routers while full-size UDP datagrams never truncate
+                // before AEAD verification and active flows allocate 0 bytes/pkt.
+                let (mut raw, n) = match &self.backend {
                     SsUdpBackend::Direct(sock) => {
                         sock.readable().await?;
-                        let mut tmp = vec![0u8; 65_535];
-                        match sock.try_recv(&mut tmp) {
-                            Ok(n) => {
-                                tmp.truncate(n);
-                                tmp
-                            }
+                        let mut tmp = SsRxScratchGuard::acquire();
+                        match sock.try_recv(&mut tmp.0) {
+                            Ok(n) => (tmp, n),
                             Err(e)
                                 if matches!(
                                     e.kind(),
@@ -1029,7 +1295,39 @@ impl PacketStream for ShadowsocksUdpStream {
                         }
                     }
                     SsUdpBackend::Detour(ps, _) => {
-                        // SIP022 permits up to 900B padding + 16B hdr + 19B fixed + 259B domain + 16B tag.
+                        // Try a non-blocking full-64 KiB pooled read first (zero bytes pinned across
+                        // `.await`), falling back to a bounded `cap`-sized buffer across `.await` so
+                        // idle detoured TUN flows pin ~2–2.7 KiB instead of 64 KiB on MIPS routers.
+                        let mut sync_hit: Option<(SsRxScratchGuard, usize)> = None;
+                        {
+                            let mut tmp = SsRxScratchGuard::acquire();
+                            match ps.try_recv_from(&mut tmp.0) {
+                                Ok(Some((n, _))) => sync_hit = Some((tmp, n)),
+                                Ok(None) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if let Some((mut raw, n)) = sync_hit {
+                            if let Some(res) = self.decode_udp_packet(&mut raw.0[..n], buf) {
+                                return Ok(res);
+                            }
+                            // Drop pooled 64 KiB scratch BEFORE any cooperative yield so a flood
+                            // of spoofed/replayed UDP datagrams cannot starve the Tokio worker or
+                            // pin a scratch buffer across `.await`.
+                            drop(raw);
+                            detour_sync_misses = detour_sync_misses.saturating_add(1);
+                            if detour_sync_misses >= 8 {
+                                detour_sync_misses = 0;
+                                tokio::task::yield_now().await;
+                            }
+                            continue;
+                        }
+                        detour_sync_misses = 0;
                         let overhead = if self.cipher_kind.is_2022() {
                             1280
                         } else {
@@ -1038,115 +1336,14 @@ impl PacketStream for ShadowsocksUdpStream {
                         let cap = buf.len().saturating_add(overhead).clamp(2048, 65_535);
                         let mut tmp = vec![0u8; cap];
                         let (n, _) = ps.recv_from(&mut tmp).await?;
-                        tmp.truncate(n);
-                        tmp
+                        if let Some(res) = self.decode_udp_packet(&mut tmp[..n], buf) {
+                            return Ok(res);
+                        }
+                        continue;
                     }
                 };
-
-                if self.cipher_kind.is_2022() {
-                    if raw.len() < 16 + AEAD_TAG_LEN + 19 {
-                        continue;
-                    }
-                    let mut hdr = [0u8; 16];
-                    hdr.copy_from_slice(&raw[..16]);
-                    if ss2022_aes_ecb_decrypt_block(&self.master_key, &mut hdr).is_err() {
-                        continue;
-                    }
-                    let srv_sid = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
-                    let pkt_id = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
-                    let mut nonce = [0u8; 12];
-                    nonce.copy_from_slice(&hdr[4..16]);
-                    let subkey = Zeroizing::new(awgm_crypto::aead::ss2022_session_subkey(
-                        &self.master_key,
-                        &hdr[0..8],
-                        self.cipher_kind.key_len(),
-                    ));
-                    let Ok(cipher) = AeadCipher::new(self.cipher_kind, &subkey) else {
-                        continue;
-                    };
-                    let tag_start = raw.len() - AEAD_TAG_LEN;
-                    let mut tag = [0u8; AEAD_TAG_LEN];
-                    tag.copy_from_slice(&raw[tag_start..]);
-                    let body = &mut raw[16..tag_start];
-                    if cipher
-                        .open_in_place_detached(&nonce, &[], body, &tag)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if body.len() < 19 || body[0] != 1 {
-                        continue;
-                    }
-                    let srv_ts = u64::from_be_bytes([
-                        body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
-                    ]);
-                    if unix_now_secs().abs_diff(srv_ts) > SS2022_MAX_TIME_DIFF_SECS {
-                        continue;
-                    }
-                    if body[9..17] != self.session_id.to_be_bytes() {
-                        continue;
-                    }
-                    {
-                        let mut win = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-                        if !win.check_and_accept(srv_sid, pkt_id) {
-                            continue;
-                        }
-                    }
-                    let pad_len = u16::from_be_bytes([body[17], body[18]]) as usize;
-                    let addr_start = 19 + pad_len;
-                    if addr_start >= body.len() {
-                        continue;
-                    }
-                    let Ok((addr, consumed)) = TargetAddr::decode_socks5_slice(&body[addr_start..])
-                    else {
-                        continue;
-                    };
-                    let payload = &body[addr_start + consumed..];
-                    let copy_n = payload.len().min(buf.len());
-                    buf[..copy_n].copy_from_slice(&payload[..copy_n]);
-                    return Ok((copy_n, addr));
-                } else {
-                    let slen = self.cipher_kind.salt_len();
-                    if raw.len() < slen + AEAD_TAG_LEN + 1 {
-                        continue;
-                    }
-                    let salt = &raw[..slen];
-                    {
-                        let filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
-                        if filt.is_reflected_or_replayed(salt) {
-                            continue;
-                        }
-                    }
-                    let Ok(cipher) = self
-                        .cipher_kind
-                        .derive_session_cipher(&self.master_key, salt)
-                    else {
-                        continue;
-                    };
-                    let tag_start = raw.len() - AEAD_TAG_LEN;
-                    let mut tag = [0u8; AEAD_TAG_LEN];
-                    tag.copy_from_slice(&raw[tag_start..]);
-                    let body = &mut raw[slen..tag_start];
-                    if cipher
-                        .open_in_place_detached(&[0u8; AEAD_NONCE_LEN], &[], body, &tag)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    {
-                        let mut filt = self.legacy_salts.lock().unwrap_or_else(|e| e.into_inner());
-                        if !filt.check_and_record_verified_rx(&raw[..slen]) {
-                            continue;
-                        }
-                    }
-                    let body = &raw[slen..tag_start];
-                    let Ok((addr, consumed)) = TargetAddr::decode_socks5_slice(body) else {
-                        continue;
-                    };
-                    let payload = &body[consumed..];
-                    let copy_n = payload.len().min(buf.len());
-                    buf[..copy_n].copy_from_slice(&payload[..copy_n]);
-                    return Ok((copy_n, addr));
+                if let Some(res) = self.decode_udp_packet(&mut raw.0[..n], buf) {
+                    return Ok(res);
                 }
             }
         })
@@ -1206,5 +1403,207 @@ mod tests {
         assert!(!filt.check_and_record_verified_rx(&sent_salt));
         assert!(filt.check_and_record_verified_rx(&rx_salt));
         assert!(!filt.check_and_record_verified_rx(&rx_salt));
+    }
+
+    #[tokio::test]
+    async fn ss2022_rx_cache_ignores_unauthenticated_packets() {
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let master_key = Arc::new(Zeroizing::new(vec![0x33u8; 16]));
+        let ecb = Ss2022AesEcb::new(&master_key).unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stream = ShadowsocksUdpStream {
+            backend: SsUdpBackend::Direct(sock),
+            cipher_kind: kind,
+            master_key: Arc::clone(&master_key),
+            session_id: 0x1122_3344_5566_7788,
+            packet_id: AtomicU64::new(0),
+            ss2022_ecb: Some(ecb),
+            ss2022_tx_cipher: None,
+            ss2022_rx_cache: std::sync::Mutex::new(None),
+            replay: std::sync::Mutex::new(Ss2022ReplayWindow::default()),
+            legacy_salts: std::sync::Mutex::new(LegacyUdpSaltFilter::default()),
+        };
+
+        // Pre-seed a legitimate cached server session cipher.
+        let valid_sid: u64 = 0xAABB_CCDD_EEFF_0011;
+        let subkey =
+            awgm_crypto::aead::ss2022_session_subkey(&master_key, &valid_sid.to_be_bytes(), 16);
+        let valid_cipher = Arc::new(AeadCipher::new(kind, &subkey).unwrap());
+        *stream.ss2022_rx_cache.lock().unwrap() = Some((valid_sid, Arc::clone(&valid_cipher)));
+
+        // Feed a spoofed/corrupted packet decoding to a random server session ID -> must fail
+        // AEAD verification AND leave the legitimate cached session intact.
+        let mut bogus = vec![0x99u8; 64];
+        let mut out = [0u8; 64];
+        assert!(stream.decode_udp_packet(&mut bogus, &mut out).is_none());
+        let cached = stream.ss2022_rx_cache.lock().unwrap();
+        assert_eq!(cached.as_ref().map(|(s, _)| *s), Some(valid_sid));
+        assert!(Arc::ptr_eq(&cached.as_ref().unwrap().1, &valid_cipher));
+        drop(cached);
+
+        // Replay of an old-session authentic packet already recorded in replay window must be
+        // rejected BEFORE touching `ss2022_rx_cache` so active `valid_sid` is never evicted.
+        let old_sid: u64 = 0x1020_3040_5060_7080;
+        let old_pkt_id: u64 = 7;
+        assert!(
+            stream
+                .replay
+                .lock()
+                .unwrap()
+                .check_and_accept(old_sid, old_pkt_id)
+        );
+        let old_subkey =
+            awgm_crypto::aead::ss2022_session_subkey(&master_key, &old_sid.to_be_bytes(), 16);
+        let old_cipher = AeadCipher::new(kind, &old_subkey).unwrap();
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&old_sid.to_be_bytes());
+        hdr[8..16].copy_from_slice(&old_pkt_id.to_be_bytes());
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&hdr[4..16]);
+        let mut body = Vec::new();
+        body.push(1u8);
+        body.extend_from_slice(&unix_now_secs().to_be_bytes());
+        body.extend_from_slice(&stream.session_id.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        TargetAddr::Ip("1.1.1.1:53".parse().unwrap())
+            .encode_socks5(&mut body)
+            .unwrap();
+        body.extend_from_slice(b"replay");
+        let tag = old_cipher
+            .seal_in_place_detached(&nonce, &[], &mut body)
+            .unwrap();
+        stream.ss2022_ecb.as_ref().unwrap().encrypt_block(&mut hdr);
+        let mut replayed = Vec::with_capacity(16 + body.len() + 16);
+        replayed.extend_from_slice(&hdr);
+        replayed.extend_from_slice(&body);
+        replayed.extend_from_slice(&tag);
+        assert!(stream.decode_udp_packet(&mut replayed, &mut out).is_none());
+        let cached2 = stream.ss2022_rx_cache.lock().unwrap();
+        assert_eq!(cached2.as_ref().map(|(s, _)| *s), Some(valid_sid));
+        assert!(Arc::ptr_eq(&cached2.as_ref().unwrap().1, &valid_cipher));
+    }
+
+    #[tokio::test]
+    async fn detour_udp_recv_from_yields_cooperatively_during_invalid_sync_burst() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct BurstPacketStream {
+            pkts: std::sync::Mutex<VecDeque<Vec<u8>>>,
+            src: TargetAddr,
+        }
+        impl PacketStream for BurstPacketStream {
+            fn send_to<'a>(
+                &'a self,
+                _data: &'a [u8],
+                _target: &'a TargetAddr,
+            ) -> awgm_proto::BoxFuture<'a, io::Result<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn recv_from<'a>(
+                &'a self,
+                buf: &'a mut [u8],
+            ) -> awgm_proto::BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
+                Box::pin(async move {
+                    if let Some(p) = self.pkts.lock().unwrap().pop_front() {
+                        let n = p.len().min(buf.len());
+                        buf[..n].copy_from_slice(&p[..n]);
+                        return Ok((n, self.src.clone()));
+                    }
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty"))
+                })
+            }
+            fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<Option<(usize, TargetAddr)>> {
+                if let Some(p) = self.pkts.lock().unwrap().pop_front() {
+                    let n = p.len().min(buf.len());
+                    buf[..n].copy_from_slice(&p[..n]);
+                    return Ok(Some((n, self.src.clone())));
+                }
+                Ok(None)
+            }
+        }
+
+        let kind = SsCipherKind::Blake3Aes128Gcm;
+        let master_key = vec![0x42u8; 16];
+        let ecb = Ss2022AesEcb::new(&master_key).unwrap();
+        let client_sid: u64 = 0x1122_3344_5566_7788;
+        let srv_sid: u64 = 0x8877_6655_4433_2211;
+        let subkey =
+            awgm_crypto::aead::ss2022_session_subkey(&master_key, &srv_sid.to_be_bytes(), 16);
+        let srv_cipher = AeadCipher::new(kind, &subkey).unwrap();
+
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&srv_sid.to_be_bytes());
+        hdr[8..16].copy_from_slice(&1u64.to_be_bytes());
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&hdr[4..16]);
+        let mut body = Vec::new();
+        body.push(1u8);
+        body.extend_from_slice(&unix_now_secs().to_be_bytes());
+        body.extend_from_slice(&client_sid.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        TargetAddr::Ip("8.8.8.8:53".parse().unwrap())
+            .encode_socks5(&mut body)
+            .unwrap();
+        body.extend_from_slice(b"good-pkt");
+        let tag = srv_cipher
+            .seal_in_place_detached(&nonce, &[], &mut body)
+            .unwrap();
+        ecb.encrypt_block(&mut hdr);
+        let mut valid_pkt = Vec::with_capacity(16 + body.len() + 16);
+        valid_pkt.extend_from_slice(&hdr);
+        valid_pkt.extend_from_slice(&body);
+        valid_pkt.extend_from_slice(&tag);
+
+        let mut pkts = VecDeque::new();
+        for _ in 0..24 {
+            pkts.push_back(vec![0xDEu8; 48]); // malformed datagrams
+        }
+        pkts.push_back(valid_pkt);
+
+        let srv_addr = TargetAddr::Ip("127.0.0.1:8388".parse().unwrap());
+        let stream = ShadowsocksUdpStream {
+            backend: SsUdpBackend::Detour(
+                Box::new(BurstPacketStream {
+                    pkts: std::sync::Mutex::new(pkts),
+                    src: srv_addr.clone(),
+                }),
+                srv_addr,
+            ),
+            cipher_kind: kind,
+            master_key: Arc::new(Zeroizing::new(master_key)),
+            ss2022_ecb: Some(ecb),
+            session_id: client_sid,
+            packet_id: AtomicU64::new(1),
+            ss2022_tx_cipher: None,
+            ss2022_rx_cache: std::sync::Mutex::new(None),
+            replay: std::sync::Mutex::new(Ss2022ReplayWindow::default()),
+            legacy_salts: std::sync::Mutex::new(LegacyUdpSaltFilter::default()),
+        };
+
+        // Run sibling task on the same current-thread runtime: `recv_from` MUST yield during the
+        // 24 invalid sync packets so sibling runs before `recv_from` completes.
+        let done = Arc::new(AtomicBool::new(false));
+        let sibling_ticks = Arc::new(AtomicUsize::new(0));
+        let done_c = Arc::clone(&done);
+        let ticks_c = Arc::clone(&sibling_ticks);
+        let sibling = tokio::spawn(async move {
+            while !done_c.load(Ordering::Acquire) {
+                ticks_c.fetch_add(1, Ordering::AcqRel);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut out = [0u8; 128];
+        let (n, target) = stream.recv_from(&mut out).await.unwrap();
+        done.store(true, Ordering::Release);
+        sibling.await.unwrap();
+
+        assert_eq!(&out[..n], b"good-pkt");
+        assert_eq!(target, TargetAddr::Ip("8.8.8.8:53".parse().unwrap()));
+        assert!(
+            sibling_ticks.load(Ordering::Acquire) >= 2,
+            "detour sync decode miss loop must cooperatively yield to sibling tasks"
+        );
     }
 }

@@ -48,6 +48,21 @@ impl Fingerprint {
     }
 }
 
+/// Typed error returned when REALITY server certificate authentication fails (e.g. peer fell
+/// back to its camouflage `dest` host because a legacy pre-25.5.16 Xray / pre-1.14 sing-box
+/// server selected ChaCha20 instead of AES-256-GCM for `SessionId` decryption when `0x1303`
+/// was offered first).
+#[derive(Debug)]
+pub struct RealityCertAuthFailed(pub String);
+
+impl std::fmt::Display for RealityCertAuthFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RealityCertAuthFailed {}
+
 #[derive(Debug, Clone)]
 pub struct RealityClientConfig {
     pub server_name: String,
@@ -116,29 +131,55 @@ impl Tls13Suite {
     }
 }
 
-struct Transcript {
-    sha256: Sha256,
-    sha384: Sha384,
+enum Transcript {
+    Dual { sha256: Sha256, sha384: Sha384 },
+    Single256(Sha256),
+    Single384(Sha384),
 }
 
 impl Transcript {
     fn new() -> Self {
-        Self {
+        Self::Dual {
             sha256: Sha256::new(),
             sha384: Sha384::new(),
         }
     }
 
+    /// Drops the unused hash context once ServerHello fixes the cipher suite, avoiding
+    /// wasted 64-bit SHA-384 hashing over certificate chains on 32-bit MIPS routers.
+    fn lock_suite(&mut self, suite: Tls13Suite) {
+        let prev = std::mem::replace(self, Self::Single256(Sha256::new()));
+        *self = match (prev, suite.is_sha384()) {
+            (Self::Dual { sha384, .. }, true) | (Self::Single384(sha384), true) => {
+                Self::Single384(sha384)
+            }
+            (Self::Dual { sha256, .. }, false) | (Self::Single256(sha256), false) => {
+                Self::Single256(sha256)
+            }
+            (other, _) => other,
+        };
+    }
+
     fn update(&mut self, data: &[u8]) {
-        self.sha256.update(data);
-        self.sha384.update(data);
+        match self {
+            Self::Dual { sha256, sha384 } => {
+                sha256.update(data);
+                sha384.update(data);
+            }
+            Self::Single256(sha256) => sha256.update(data),
+            Self::Single384(sha384) => sha384.update(data),
+        }
     }
 
     fn hash(&self, suite: Tls13Suite) -> Vec<u8> {
-        if suite.is_sha384() {
-            self.sha384.clone().finalize().to_vec()
-        } else {
-            self.sha256.clone().finalize().to_vec()
+        match (self, suite.is_sha384()) {
+            (Self::Dual { sha384, .. }, true) | (Self::Single384(sha384), true) => {
+                sha384.clone().finalize().to_vec()
+            }
+            (Self::Dual { sha256, .. }, false) | (Self::Single256(sha256), false) => {
+                sha256.clone().finalize().to_vec()
+            }
+            _ => unreachable!("Transcript locked to mismatched hash suite"),
         }
     }
 }
@@ -258,7 +299,15 @@ struct ClientHelloOut {
     offered_suites: &'static [u16],
 }
 
+#[cfg(test)]
 fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOut> {
+    build_reality_client_hello_with_cipher_order(cfg, crate::tls::prefer_chacha20_cipher())
+}
+
+fn build_reality_client_hello_with_cipher_order(
+    cfg: &RealityClientConfig,
+    prefer_chacha20: bool,
+) -> Result<ClientHelloOut> {
     let mut priv_bytes = Zeroizing::new([0u8; 32]);
     random_bytes(&mut *priv_bytes)?;
     let ephemeral_secret = StaticSecret::from(*priv_bytes);
@@ -314,7 +363,7 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     let sid_pos = rec.len();
     rec.extend_from_slice(&session_id);
 
-    let suites = reality_cipher_suites(crate::tls::prefer_chacha20_cipher());
+    let suites = reality_cipher_suites(prefer_chacha20);
     rec.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
     for &s in suites {
         rec.extend_from_slice(&s.to_be_bytes());
@@ -459,8 +508,10 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
 
     // Compute REALITY authkey & encrypt session_id[0..16] with AES-256-GCM unconditionally
     // (Xray-core >= v25.5.16, sing-box >= 1.14, and awgm-servers always open session_id with
-    // AES-256-GCM, and `reality_cipher_suites` keeps 0x1301 first so legacy `aesgcmPreferred`
-    // servers also select AES-256-GCM).
+    // AES-256-GCM regardless of ClientHello cipher suite order. If a legacy pre-25.5.16
+    // `aesgcmPreferred` server rejects a `0x1303`-first ClientHello and falls back to its
+    // camouflage cert, `verify_reality_certificate` returns `RealityCertAuthFailed` so callers
+    // like `StreamSecurity::dial_and_wrap_with_resolver` can retry once with `0x1301` first).
     let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), static_shared.as_bytes());
     let mut authkey = Zeroizing::new([0u8; 32]);
     hk.expand(b"REALITY", &mut *authkey)
@@ -1021,9 +1072,22 @@ pub struct Tls13Stream<S = TcpStream> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
-    /// Performs a complete TLS 1.3 + REALITY client handshake over `stream`.
-    pub async fn connect_reality(mut stream: S, cfg: &RealityClientConfig) -> Result<Self> {
-        let ch = build_reality_client_hello(cfg)?;
+    /// Performs a complete TLS 1.3 + REALITY client handshake over `stream` using the platform's
+    /// default cipher-suite preference (`prefer_chacha20_cipher()`).
+    pub async fn connect_reality(stream: S, cfg: &RealityClientConfig) -> Result<Self> {
+        Self::connect_reality_with_cipher_order(stream, cfg, crate::tls::prefer_chacha20_cipher())
+            .await
+    }
+
+    /// Performs a complete TLS 1.3 + REALITY client handshake over `stream` with an explicit
+    /// `prefer_chacha20` ClientHello cipher-suite order (used both by the default fast path and
+    /// by automatic single-shot fallback to `0x1301`-first for legacy pre-25.5.16 servers).
+    pub async fn connect_reality_with_cipher_order(
+        mut stream: S,
+        cfg: &RealityClientConfig,
+        prefer_chacha20: bool,
+    ) -> Result<Self> {
+        let ch = build_reality_client_hello_with_cipher_order(cfg, prefer_chacha20)?;
         let mut transcript = Transcript::new();
         transcript.update(&ch.record[5..]);
 
@@ -1092,6 +1156,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
         };
 
         let suite = sh.suite;
+        transcript.lock_suite(suite);
         let ephem_shared = Zeroizing::new(compute_reality_shared_secret(&ch, &sh.key_share)?);
 
         let zeros = vec![0u8; suite.hash_len()];
@@ -1199,7 +1264,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                     }
                     (EncHsPhase::WaitCert, 0x0b) => {
                         // Certificate
-                        let pubkey = verify_reality_certificate(body, &ch.authkey)?;
+                        let pubkey =
+                            verify_reality_certificate(body, &ch.authkey).map_err(|e| {
+                                anyhow::Error::new(RealityCertAuthFailed(format!("{e:#}")))
+                            })?;
                         ed_pub = Some(pubkey);
                         transcript.update(&msg);
                         enc_phase = EncHsPhase::WaitCertVerify;
@@ -1370,6 +1438,57 @@ impl<S> Tls13Stream<S> {
 
     pub fn is_write_direct(&self) -> bool {
         self.write_direct
+    }
+
+    pub fn inner_ref(&self) -> &S {
+        &self.io
+    }
+
+    /// Returns `true` when both directions are in raw direct pass-through mode with zero
+    /// buffered ciphertext/plaintext/error state, allowing Linux `splice(2)` handoff on `io`.
+    pub fn can_splice_direct(&self) -> bool {
+        self.read_direct
+            && self.write_direct
+            && !self.read_eof
+            && !self.read_fatal
+            && !self.write_shutdown
+            && self.pending_err.is_none()
+            && self.plain_in_pos >= self.plain_in.len()
+            && self.raw_in_pos >= self.raw_in.len()
+            && self.enc_out_pos >= self.enc_out.len()
+            && self.post_hs_buf.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(io: S, key: [u8; 16], iv: [u8; 12]) -> Self {
+        Self {
+            io,
+            suite: Tls13Suite::Aes128GcmSha256,
+            read_cipher: AeadCipher::new_aes128_gcm(&key),
+            read_iv: Zeroizing::new(iv),
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(vec![0x11u8; 32]),
+            write_cipher: AeadCipher::new_aes128_gcm(&key),
+            write_iv: Zeroizing::new(iv),
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(vec![0x22u8; 32]),
+            raw_in: Vec::with_capacity(32 * 1024),
+            raw_in_pos: 0,
+            plain_in: Vec::with_capacity(32 * 1024),
+            plain_in_pos: 0,
+            post_hs_buf: Vec::new(),
+            pending_key_updates: 0,
+            read_eof: false,
+            read_fatal: false,
+            read_direct: false,
+            batch_read: true,
+            pending_err: None,
+            enc_out: Vec::with_capacity(32 * 1024),
+            enc_out_pos: 0,
+            write_direct: false,
+            write_shutdown: false,
+            writer_parked: false,
+        }
     }
 
     fn compact_raw_in(&mut self) {
@@ -1768,7 +1887,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
             }
             let old_len = this.raw_in.len();
             let spare = this.raw_in.spare_capacity_mut();
-            let read_cap = spare.len().min(65_536);
+            #[cfg(target_pointer_width = "32")]
+            const MAX_RAW_READ_CAP: usize = 32_768;
+            #[cfg(not(target_pointer_width = "32"))]
+            const MAX_RAW_READ_CAP: usize = 65_536;
+            let read_cap = spare.len().min(MAX_RAW_READ_CAP);
             let expected_ptr = spare.as_ptr() as *const u8;
             let mut rbuf = ReadBuf::uninit(&mut spare[..read_cap]);
             match Pin::new(&mut this.io).poll_read(cx, &mut rbuf) {
@@ -1961,25 +2084,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
 
 /// Selects the REALITY ClientHello cipher suite list.
 ///
-/// Always keeps `TLS_AES_128_GCM_SHA256` (`0x1301`) first so `aesgcmPreferred(cipherSuites)`
-/// remains `true` for 100% backward compatibility with pre-`25.5.16` Xray-core and older
-/// `sagernet/reality` servers, while matching modern AES-256-GCM-only servers (`Xray >= 25.5.16`,
-/// `sing-box 1.14+`, `awgm-servers`).
-///
-/// On pure-Rust targets without hardware AES acceleration (MIPSEL/MIPS/ARM32/RISC-V), omits
-/// 14-round `TLS_AES_256_GCM_SHA384` (`0x1302`): 256-bit-preferring cover servers select
-/// `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), while client-order servers select 10-round
-/// `TLS_AES_128_GCM_SHA256` (`0x1301`, mandatory per RFC 8446 §9.1).
+/// Mirrors Chrome/BoringSSL (`EVP_has_aes_hardware()`), Go `crypto/tls`, and `tunvless`:
+/// - When `prefer_chacha20 == true` (MIPS/MIPSEL and ARM64 CPUs without hardware AES-CE/PMULL):
+///   places `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) ahead of AES-GCM (`0x1301`, `0x1302`),
+///   matching Chrome's exact suite set and causing Go `crypto/tls` / Xray >= 25.5.16 / sing-box /
+///   `awgm-servers` to pick ChaCha20-Poly1305 (up to 6× faster on MIPS32 software crypto).
+/// - When `prefer_chacha20 == false` (hardware AES-NI / ARMv8 AES-CE + PMULL):
+///   places `TLS_AES_128_GCM_SHA256` (`0x1301`) first.
 const fn reality_cipher_suites(prefer_chacha20: bool) -> &'static [u16] {
     if prefer_chacha20 {
         &[
-            0x1301, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+            0x1303, 0x1301, 0x1302, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc02c, 0xc030,
         ]
     } else {
         &[
             0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
         ]
     }
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_test_record(
+    key: &[u8; 16],
+    iv: &[u8; 12],
+    seq: &mut u64,
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let cipher = AeadCipher::new_aes128_gcm(key);
+    encrypt_tls13_record_into(&cipher, iv, seq, 0x17, plaintext, out).unwrap();
 }
 
 #[cfg(test)]
@@ -2377,42 +2510,55 @@ mod tests {
     }
 
     #[test]
-    fn reality_cipher_suites_keeps_aesgcm_preferred_and_omits_aes256_without_hw_aes() {
+    fn reality_cipher_suites_prefers_chacha20_without_hw_aes_and_aes128_with_hw_aes() {
         let no_hw_aes = reality_cipher_suites(true);
-        assert_eq!(no_hw_aes[0], 0x1301);
-        assert!(no_hw_aes.contains(&0x1303));
-        assert!(!no_hw_aes.contains(&0x1302));
+        assert_eq!(&no_hw_aes[..3], &[0x1303, 0x1301, 0x1302]);
+        assert_eq!(&no_hw_aes[3..5], &[0xcca9, 0xcca8]);
 
         let hw_aes = reality_cipher_suites(false);
-        assert_eq!(hw_aes[0], 0x1301);
-        assert!(hw_aes.contains(&0x1302));
-        assert!(hw_aes.contains(&0x1303));
+        assert_eq!(&hw_aes[..3], &[0x1301, 0x1302, 0x1303]);
+        assert_eq!(&hw_aes[3..5], &[0xc02b, 0xc02f]);
 
-        // RFC 8446 §4.1.3: ServerHello selecting unoffered 0x1302 must be rejected when omitted.
-        let mut exts = Vec::new();
-        push_ext(&mut exts, 0x002b, &[0x03, 0x04]).unwrap();
-        let mut ks = Vec::new();
-        ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        ks.extend_from_slice(&32u16.to_be_bytes());
-        ks.extend_from_slice(&[0x7au8; 32]);
-        push_ext(&mut exts, 0x0033, &ks).unwrap();
+        // RFC 8446 §4.1.3: ServerHello selecting an offered suite is accepted; an unoffered suite is rejected.
+        let make_sh = |suite_u16: u16, expected_sid: &[u8; 32]| {
+            let mut exts = Vec::new();
+            push_ext(&mut exts, 0x002b, &[0x03, 0x04]).unwrap();
+            let mut ks = Vec::new();
+            ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
+            ks.extend_from_slice(&32u16.to_be_bytes());
+            ks.extend_from_slice(&[0x7au8; 32]);
+            push_ext(&mut exts, 0x0033, &ks).unwrap();
+            let mut sh = Vec::new();
+            sh.extend_from_slice(&0x0303u16.to_be_bytes());
+            sh.extend_from_slice(&[0x55u8; 32]);
+            sh.push(32);
+            sh.extend_from_slice(expected_sid);
+            sh.extend_from_slice(&suite_u16.to_be_bytes());
+            sh.push(0);
+            sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            sh.extend_from_slice(&exts);
+            sh
+        };
         let expected_sid = [0x33u8; 32];
-        let mut sh_1302 = Vec::new();
-        sh_1302.extend_from_slice(&0x0303u16.to_be_bytes());
-        sh_1302.extend_from_slice(&[0x55u8; 32]);
-        sh_1302.push(32);
-        sh_1302.extend_from_slice(&expected_sid);
-        sh_1302.extend_from_slice(&0x1302u16.to_be_bytes());
-        sh_1302.push(0);
-        sh_1302.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-        sh_1302.extend_from_slice(&exts);
-
-        assert!(parse_server_hello(&sh_1302, &expected_sid, no_hw_aes).is_err());
         assert_eq!(
-            parse_server_hello(&sh_1302, &expected_sid, hw_aes)
+            parse_server_hello(&make_sh(0x1303, &expected_sid), &expected_sid, no_hw_aes)
+                .unwrap()
+                .suite,
+            Tls13Suite::ChaCha20Poly1305Sha256
+        );
+        assert_eq!(
+            parse_server_hello(&make_sh(0x1302, &expected_sid), &expected_sid, hw_aes)
                 .unwrap()
                 .suite,
             Tls13Suite::Aes256GcmSha384
+        );
+        assert!(
+            parse_server_hello(
+                &make_sh(0x1302, &expected_sid),
+                &expected_sid,
+                &[0x1303, 0x1301]
+            )
+            .is_err()
         );
     }
 
@@ -2623,5 +2769,190 @@ mod tests {
             tls4.read(&mut buf).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[tokio::test]
+    async fn reality_chacha_first_returns_cert_auth_failed_on_camouflage_cert_and_locks_transcript()
+    {
+        // 1. Verify `Transcript::lock_suite` produces identical hashes to a fresh single hash for
+        //    both SHA-256 (ChaCha20-Poly1305) and SHA-384 (AES-256-GCM).
+        let mut tr256 = Transcript::new();
+        tr256.update(b"client-hello");
+        tr256.lock_suite(Tls13Suite::ChaCha20Poly1305Sha256);
+        tr256.update(b"server-flight");
+        let mut ref256 = Sha256::new();
+        ref256.update(b"client-hello");
+        ref256.update(b"server-flight");
+        assert_eq!(
+            tr256.hash(Tls13Suite::ChaCha20Poly1305Sha256),
+            ref256.finalize().as_slice()
+        );
+
+        let mut tr384 = Transcript::new();
+        tr384.update(b"client-hello");
+        tr384.lock_suite(Tls13Suite::Aes256GcmSha384);
+        tr384.update(b"server-flight");
+        let mut ref384 = Sha384::new();
+        ref384.update(b"client-hello");
+        ref384.update(b"server-flight");
+        assert_eq!(
+            tr384.hash(Tls13Suite::Aes256GcmSha384),
+            ref384.finalize().as_slice()
+        );
+
+        // 2. Drive `connect_reality_with_cipher_order(..., true)` against a mock TLS 1.3
+        //    camouflage responder: verify ClientHello offers 0x1303 before 0x1301 on the wire,
+        //    and replying with a non-REALITY cert yields `RealityCertAuthFailed` in the error chain.
+        let srv_static = StaticSecret::from([0x22u8; 32]);
+        let srv_static_pub = PublicKey::from(&srv_static);
+        let cfg = RealityClientConfig {
+            server_name: "example.com".to_string(),
+            public_key: srv_static_pub.to_bytes(),
+            short_id: vec![0x01, 0x02],
+            fingerprint: Fingerprint::Chrome,
+            alpn: vec!["h2".to_string()],
+        };
+        let (cli_io, mut srv_io) = tokio::io::duplex(32 * 1024);
+
+        let srv_task = tokio::spawn(async move {
+            let (rtype, _hdr, ch_payload) = read_tls_record_raw(&mut srv_io).await.unwrap();
+            assert_eq!(rtype, 0x16);
+            assert_eq!(ch_payload[0], 0x01); // ClientHello
+            // Parse ClientHello: [type(1)][len(3)][ver(2)][rand(32)][sid_len(1)][sid(32)][suites_len(2)][suites...]
+            let sid_len = ch_payload[38] as usize;
+            assert_eq!(sid_len, 32);
+            let sid = &ch_payload[39..39 + 32];
+            let cs_off = 39 + sid_len;
+            let cs_len = u16::from_be_bytes([ch_payload[cs_off], ch_payload[cs_off + 1]]) as usize;
+            let first_suite = u16::from_be_bytes([ch_payload[cs_off + 2], ch_payload[cs_off + 3]]);
+            let second_suite = u16::from_be_bytes([ch_payload[cs_off + 4], ch_payload[cs_off + 5]]);
+            assert_eq!(
+                first_suite, 0x1303,
+                "prefer_chacha20=true must put 0x1303 first"
+            );
+            assert_eq!(second_suite, 0x1301);
+
+            // Locate X25519 key_share (group 0x001d, 32 bytes) inside extensions
+            let comp_off = cs_off + 2 + cs_len;
+            let comp_len = ch_payload[comp_off] as usize;
+            let exts_off = comp_off + 1 + comp_len;
+            let exts_len =
+                u16::from_be_bytes([ch_payload[exts_off], ch_payload[exts_off + 1]]) as usize;
+            let mut p = exts_off + 2;
+            let exts_end = p + exts_len;
+            let mut cli_x25519 = None;
+            while p + 4 <= exts_end {
+                let et = u16::from_be_bytes([ch_payload[p], ch_payload[p + 1]]);
+                let el = u16::from_be_bytes([ch_payload[p + 2], ch_payload[p + 3]]) as usize;
+                p += 4;
+                if et == 0x0033 {
+                    let mut kp = p + 2;
+                    let kend = p + el;
+                    while kp + 4 <= kend {
+                        let grp = u16::from_be_bytes([ch_payload[kp], ch_payload[kp + 1]]);
+                        let kl =
+                            u16::from_be_bytes([ch_payload[kp + 2], ch_payload[kp + 3]]) as usize;
+                        kp += 4;
+                        if grp == 0x001d && kl == 32 {
+                            let mut pk = [0u8; 32];
+                            pk.copy_from_slice(&ch_payload[kp..kp + 32]);
+                            cli_x25519 = Some(pk);
+                        }
+                        kp += kl;
+                    }
+                }
+                p += el;
+            }
+            let cli_pub = PublicKey::from(cli_x25519.expect("client x25519 share"));
+
+            // Build ServerHello choosing 0x1303 + X25519 share
+            let srv_eph = StaticSecret::from([0x77u8; 32]);
+            let srv_eph_pub = PublicKey::from(&srv_eph);
+            let shared = srv_eph.diffie_hellman(&cli_pub);
+
+            let mut sh_body = Vec::new();
+            sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
+            sh_body.extend_from_slice(&[0x55u8; 32]); // server_random
+            sh_body.push(32);
+            sh_body.extend_from_slice(sid);
+            sh_body.extend_from_slice(&0x1303u16.to_be_bytes());
+            sh_body.push(0x00); // compression
+            let mut sh_exts = Vec::new();
+            // supported_versions: 0x0304
+            sh_exts.extend_from_slice(&0x002bu16.to_be_bytes());
+            sh_exts.extend_from_slice(&2u16.to_be_bytes());
+            sh_exts.extend_from_slice(&0x0304u16.to_be_bytes());
+            // key_share: X25519
+            sh_exts.extend_from_slice(&0x0033u16.to_be_bytes());
+            sh_exts.extend_from_slice(&36u16.to_be_bytes());
+            sh_exts.extend_from_slice(&0x001du16.to_be_bytes());
+            sh_exts.extend_from_slice(&32u16.to_be_bytes());
+            sh_exts.extend_from_slice(srv_eph_pub.as_bytes());
+            sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
+            sh_body.extend_from_slice(&sh_exts);
+
+            let mut sh_msg = Vec::with_capacity(4 + sh_body.len());
+            sh_msg.push(0x02);
+            sh_msg.push(((sh_body.len() >> 16) & 0xff) as u8);
+            sh_msg.push(((sh_body.len() >> 8) & 0xff) as u8);
+            sh_msg.push((sh_body.len() & 0xff) as u8);
+            sh_msg.extend_from_slice(&sh_body);
+
+            let mut rec = Vec::new();
+            rec.push(0x16);
+            rec.extend_from_slice(&0x0303u16.to_be_bytes());
+            rec.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
+            rec.extend_from_slice(&sh_msg);
+            srv_io.write_all(&rec).await.unwrap();
+
+            // Derive server handshake traffic keys for 0x1303 and send EncryptedExtensions + bogus
+            // camouflage Certificate (non-REALITY DER) so client triggers `RealityCertAuthFailed`.
+            let suite = Tls13Suite::ChaCha20Poly1305Sha256;
+            let mut tr = Transcript::new();
+            tr.update(&ch_payload);
+            tr.update(&sh_msg);
+            tr.lock_suite(suite);
+            let zeros = vec![0u8; 32];
+            let early = hkdf_extract(suite, &zeros, &zeros);
+            let derived = derive_secret(suite, &early, b"derived", &empty_hash(suite)).unwrap();
+            let hs_sec = hkdf_extract(suite, &derived, shared.as_bytes());
+            let s_hs = derive_secret(suite, &hs_sec, b"s hs traffic", &tr.hash(suite)).unwrap();
+            let (s_cip, s_iv) = derive_traffic_keys(suite, &s_hs).unwrap();
+            let mut s_seq = 0u64;
+
+            // EncryptedExtensions (0x08, len 2: [0, 0]) + Certificate (0x0b) with bogus DER cert
+            let mut flight = vec![0x08, 0x00, 0x00, 0x02, 0x00, 0x00];
+            let bogus_der = [0x30u8, 0x06, 0x02, 0x01, 0x01, 0x05, 0x00, 0x00];
+            let cert_list_len = 3 + bogus_der.len() + 2;
+            let cert_body_len = 1 + 3 + cert_list_len;
+            flight.push(0x0b);
+            flight.push(((cert_body_len >> 16) & 0xff) as u8);
+            flight.push(((cert_body_len >> 8) & 0xff) as u8);
+            flight.push((cert_body_len & 0xff) as u8);
+            flight.push(0x00); // request context len
+            flight.push(((cert_list_len >> 16) & 0xff) as u8);
+            flight.push(((cert_list_len >> 8) & 0xff) as u8);
+            flight.push((cert_list_len & 0xff) as u8);
+            flight.push(((bogus_der.len() >> 16) & 0xff) as u8);
+            flight.push(((bogus_der.len() >> 8) & 0xff) as u8);
+            flight.push((bogus_der.len() & 0xff) as u8);
+            flight.extend_from_slice(&bogus_der);
+            flight.extend_from_slice(&0u16.to_be_bytes());
+
+            let mut enc = Vec::new();
+            encrypt_tls13_record_into(&s_cip, &s_iv, &mut s_seq, 0x16, &flight, &mut enc).unwrap();
+            srv_io.write_all(&enc).await.unwrap();
+            srv_io.flush().await.unwrap();
+        });
+
+        let err = Tls13Stream::connect_reality_with_cipher_order(cli_io, &cfg, true)
+            .await
+            .err()
+            .expect("camouflage certificate must fail REALITY auth");
+        assert!(
+            err.chain().any(|e| e.is::<RealityCertAuthFailed>()),
+            "expected RealityCertAuthFailed in error chain, got: {err:#}"
+        );
+        srv_task.await.unwrap();
     }
 }

@@ -49,7 +49,7 @@ const MAX_INBOUND_IP_PACKET_BYTES: usize = 9_216;
 #[cfg(target_pointer_width = "64")]
 const MASQUE_TUNNEL_CHAN_CAP: usize = 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MASQUE_TUNNEL_CHAN_CAP: usize = 256;
+const MASQUE_TUNNEL_CHAN_CAP: usize = 512;
 #[cfg(target_pointer_width = "64")]
 const MASQUE_H3_STREAM_RECV_WINDOW: u32 = 256 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -61,11 +61,17 @@ const MASQUE_H3_CONN_RECV_WINDOW: u32 = 256 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MASQUE_H3_SEND_WINDOW: u64 = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MASQUE_H3_SEND_WINDOW: u64 = 512 * 1024;
+const MASQUE_H3_SEND_WINDOW: u64 = 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MASQUE_H3_DGRAM_BUF_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const MASQUE_H3_DGRAM_BUF_BYTES: usize = 512 * 1024;
+const MASQUE_H3_DGRAM_BUF_BYTES: usize = 1024 * 1024;
+#[cfg(target_pointer_width = "64")]
+const MASQUE_UDP_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MASQUE_UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
+const MASQUE_H3_TX_BATCH: usize = 32;
+const MASQUE_H3_SEND_SLAB_BYTES: usize = 64 * 1024;
 #[cfg(target_pointer_width = "64")]
 const MASQUE_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]
@@ -547,8 +553,9 @@ impl MasqueOutbound {
         let (tx_to_tunnel, rx_from_stack) = mpsc::channel::<Vec<u8>>(MASQUE_TUNNEL_CHAN_CAP);
         let (tx_to_stack, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(MASQUE_TUNNEL_CHAN_CAP);
         let l3_hub = L3Hub::new(self.ip_cfg.clone(), tx_to_tunnel.clone());
-        let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub));
         let stack = VirtualIpStack::spawn(self.ip_cfg.clone(), tx_to_tunnel, rx_from_tunnel)?;
+        let inbound_disp = L3Dispatcher::new(tx_to_stack, Arc::clone(&l3_hub))
+            .with_udp_bypass(stack.udp_bypass_table());
 
         let cfg = Arc::clone(&self.cfg);
         let handle = if cfg.masque_connections <= 1 {
@@ -1617,6 +1624,7 @@ async fn connect_masque_h3_once(
     }
     let (dg_buf, _, _) = h3_connection_memory_budget(cfg.masque_connections);
     let send_win = h3_connection_send_window(cfg.masque_connections);
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport.max_concurrent_bidi_streams(0u32.into());
     transport.max_concurrent_uni_streams(16u32.into());
     transport.stream_receive_window(MASQUE_H3_STREAM_RECV_WINDOW.into());
@@ -1636,6 +1644,9 @@ async fn connect_masque_h3_once(
 
     let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &cfg.dial_opts)?;
     let std_udp = tokio_udp.into_std()?;
+    let sock_ref = socket2::SockRef::from(&std_udp);
+    let _ = sock_ref.set_recv_buffer_size(MASQUE_UDP_SOCKBUF_BYTES);
+    let _ = sock_ref.set_send_buffer_size(MASQUE_UDP_SOCKBUF_BYTES);
     let ep_cfg = new_pure_endpoint_config_with_cid_len(CF_QUIC_CID_LEN)?;
     let endpoint = Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?;
 
@@ -1798,9 +1809,20 @@ async fn run_masque_h3_session(
     let health_guard = HealthGuard::new(member_health);
     health_guard.mark_healthy();
     let qsid = h3.quarter_stream_id;
+    let mut h3_prefix = Vec::with_capacity(9);
+    push_quic_varint(&mut h3_prefix, qsid);
+    h3_prefix.push(0x00); // Context ID = 0 (RFC 9484 §6)
+    let mut send_slab = BytesMut::with_capacity(MASQUE_H3_SEND_SLAB_BYTES);
 
     if let Some(mut first) = pending_first.take() {
-        send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut first, inbound_disp)?;
+        send_h3_ip_datagram_slab(
+            &cfg.tag,
+            &h3.conn,
+            &h3_prefix,
+            &mut first,
+            &mut send_slab,
+            inbound_disp,
+        )?;
     }
 
     // Hoist network-change waiter outside the hot per-packet loop (zero Notify mutex churn per packet).
@@ -1817,7 +1839,32 @@ async fn run_masque_h3_session(
                 let Some(mut pkt) = maybe_pkt else {
                     return Ok(MasqueSessionOutcome::Shutdown);
                 };
-                send_h3_ip_datagram(&cfg.tag, &h3.conn, qsid, &mut pkt, inbound_disp)?;
+                send_h3_ip_datagram_slab(
+                    &cfg.tag,
+                    &h3.conn,
+                    &h3_prefix,
+                    &mut pkt,
+                    &mut send_slab,
+                    inbound_disp,
+                )?;
+                for _ in 1..MASQUE_H3_TX_BATCH {
+                    match rx_from_stack.try_recv() {
+                        Ok(mut more) => {
+                            send_h3_ip_datagram_slab(
+                                &cfg.tag,
+                                &h3.conn,
+                                &h3_prefix,
+                                &mut more,
+                                &mut send_slab,
+                                inbound_disp,
+                            )?;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            return Ok(MasqueSessionOutcome::Shutdown);
+                        }
+                    }
+                }
             }
             dg_res = h3.conn.read_datagram() => {
                 let dg = dg_res.context("masque H3 datagram recv closed")?;
@@ -1923,19 +1970,37 @@ impl H3ReqStreamCapsuleParser {
     }
 }
 
-fn send_h3_ip_datagram(
+fn encode_h3_ip_datagram_slab(h3_prefix: &[u8], pkt: &[u8], send_slab: &mut BytesMut) -> Bytes {
+    let frame_len = h3_prefix.len() + pkt.len();
+    if frame_len <= MASQUE_H3_SEND_SLAB_BYTES {
+        if send_slab.capacity() < frame_len {
+            send_slab.reserve(MASQUE_H3_SEND_SLAB_BYTES);
+        }
+        send_slab.extend_from_slice(h3_prefix);
+        send_slab.extend_from_slice(pkt);
+        send_slab.split().freeze()
+    } else {
+        let mut jumbo = BytesMut::with_capacity(frame_len);
+        jumbo.extend_from_slice(h3_prefix);
+        jumbo.extend_from_slice(pkt);
+        jumbo.freeze()
+    }
+}
+
+fn send_h3_ip_datagram_slab(
     tag: &str,
     conn: &Connection,
-    quarter_stream_id: u64,
+    h3_prefix: &[u8],
     pkt: &mut [u8],
+    send_slab: &mut BytesMut,
     inbound_disp: &L3Dispatcher,
 ) -> Result<()> {
     if decrement_ip_ttl_in_place(pkt).is_err() {
         return Ok(());
     }
-    let frame = encode_h3_ip_datagram(quarter_stream_id, pkt);
-    let h3_overhead = frame.len().saturating_sub(pkt.len());
-    match conn.send_datagram(Bytes::from(frame)) {
+    let h3_overhead = h3_prefix.len();
+    let frame = encode_h3_ip_datagram_slab(h3_prefix, pkt, send_slab);
+    match conn.send_datagram(frame) {
         Ok(()) => Ok(()),
         Err(quinn::SendDatagramError::TooLarge) => {
             let max_dg = conn.max_datagram_size();
@@ -2059,6 +2124,7 @@ fn build_pmtud_icmp_for_oversized(orig_pkt: &[u8], next_hop_mtu: u16) -> Option<
     }
 }
 
+#[cfg(test)]
 fn encode_h3_ip_datagram(quarter_stream_id: u64, ip_pkt: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + ip_pkt.len());
     push_quic_varint(&mut out, quarter_stream_id);
@@ -2132,6 +2198,7 @@ async fn connect_masque_h2(
         h2::client::Builder::new()
             .initial_window_size(h2_stream_win)
             .initial_connection_window_size(h2_conn_win)
+            .max_frame_size(32_768)
             .enable_push(false)
             .handshake(tls_stream),
     )
@@ -4382,6 +4449,52 @@ mod tests {
             router.lookup_frag(key, false, now),
             Some((FRAG_TABLE_MAX_ENTRIES * 5 - 1) % 4)
         );
+    }
+
+    #[test]
+    fn encode_h3_ip_datagram_slab_reclaims_in_place_and_does_not_pin_jumbo_buffers() {
+        let qsid = 0x123u64;
+        let mut prefix = Vec::with_capacity(9);
+        push_quic_varint(&mut prefix, qsid);
+        prefix.push(0x00);
+
+        let mut slab = BytesMut::with_capacity(MASQUE_H3_SEND_SLAB_BYTES);
+        let pkt = vec![0x45u8; 1280];
+
+        // 1. Wire-equivalent to encode_h3_ip_datagram.
+        let f0 = encode_h3_ip_datagram_slab(&prefix, &pkt, &mut slab);
+        assert_eq!(f0.as_ref(), encode_h3_ip_datagram(qsid, &pkt).as_slice());
+
+        // 2. Keeping in-flight slices live while crossing slab boundary must not corrupt earlier slices.
+        let mut live = vec![f0];
+        for i in 1u8..=60u8 {
+            let mut p = vec![0x45u8; 1280];
+            p[1] = i;
+            live.push(encode_h3_ip_datagram_slab(&prefix, &p, &mut slab));
+        }
+        for (idx, b) in live.iter().enumerate().skip(1) {
+            assert_eq!(b[prefix.len() + 1], idx as u8);
+        }
+        drop(live);
+
+        // 3. After dropping all live slices, wrapping past capacity reclaims the slab bounded to MASQUE_H3_SEND_SLAB_BYTES.
+        for _ in 0..80 {
+            let f = encode_h3_ip_datagram_slab(&prefix, &pkt, &mut slab);
+            assert_eq!(f.len(), prefix.len() + pkt.len());
+        }
+        assert!(slab.capacity() <= MASQUE_H3_SEND_SLAB_BYTES);
+
+        // 4. Jumbo frame (> MASQUE_H3_SEND_SLAB_BYTES) uses a one-off allocation and leaves slab untouched & bounded.
+        let cap_before = slab.capacity();
+        let jumbo = vec![0x60u8; MASQUE_H3_SEND_SLAB_BYTES + 1024];
+        let jf = encode_h3_ip_datagram_slab(&prefix, &jumbo, &mut slab);
+        assert_eq!(jf.len(), prefix.len() + jumbo.len());
+        assert_eq!(&jf[..prefix.len()], prefix.as_slice());
+        assert_eq!(slab.capacity(), cap_before);
+        drop(jf);
+        let after = encode_h3_ip_datagram_slab(&prefix, &pkt, &mut slab);
+        assert_eq!(after.len(), prefix.len() + pkt.len());
+        assert!(slab.capacity() <= MASQUE_H3_SEND_SLAB_BYTES);
     }
 
     trait SendDataHelper {

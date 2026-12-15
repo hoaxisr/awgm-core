@@ -129,6 +129,259 @@ fn read_ruleset_file_bounded(path: &str) -> std::io::Result<Vec<u8>> {
 
 pub type RuleSetMap = Arc<RwLock<HashMap<String, RuleSetData>>>;
 
+/// Compact sorted, merged, disjoint IPv4/IPv6 range set.
+///
+/// Stores IPv4 ranges as `(u32, u32)` (8 bytes/entry vs 24–32 bytes for `IpNet`) and IPv6
+/// ranges as `(u128, u128)` with `O(log N)` binary-search lookup and lossless canonical CIDR
+/// decomposition for `rule-set decompile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpRangeSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+    sorted: bool,
+}
+
+impl IpRangeSet {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    pub fn push_net(&mut self, net: IpNet) {
+        match normalize_ip_net(net) {
+            IpNet::V4(v4) => {
+                self.v4
+                    .push((u32::from(v4.network()), u32::from(v4.broadcast())));
+            }
+            IpNet::V6(v6) => {
+                self.v6
+                    .push((u128::from(v6.network()), u128::from(v6.broadcast())));
+            }
+        }
+        self.sorted = false;
+    }
+
+    pub fn push_range(&mut self, from: IpAddr, to: IpAddr) -> Result<()> {
+        const V4_MAPPED_SUPER95_LO: u128 = 0x0000_0000_0000_0000_0000_fffe_0000_0000;
+        const V4_MAPPED_LO: u128 = 0x0000_0000_0000_0000_0000_ffff_0000_0000;
+        const V4_MAPPED_HI: u128 = 0x0000_0000_0000_0000_0000_ffff_ffff_ffff;
+        match (from, to) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let start = u32::from(a);
+                let end = u32::from(b);
+                if start > end {
+                    bail!("invalid SRS IPv4 range: start {a} > end {b}");
+                }
+                self.v4.push((start, end));
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let start = u128::from(a);
+                let end = u128::from(b);
+                if start > end {
+                    bail!("invalid SRS IPv6 range: start {a} > end {b}");
+                }
+                // Any range intersecting `::ffff:0:0/96` without covering its aligned `/95`
+                // supernet (`::fffe:0:0/95`) decomposes into `/96+` sub-CIDRs inside
+                // `::ffff:0:0/96`, which normalize to IPv4 (while `::/0`, `::/64`, and
+                // `::fffe:0:0/95` stay pure IPv6).
+                if start <= V4_MAPPED_HI
+                    && end >= V4_MAPPED_LO
+                    && !(start <= V4_MAPPED_SUPER95_LO && end >= V4_MAPPED_HI)
+                {
+                    if start < V4_MAPPED_LO {
+                        self.v6.push((start, V4_MAPPED_LO - 1));
+                    }
+                    let v4_lo = (start.max(V4_MAPPED_LO) - V4_MAPPED_LO) as u32;
+                    let v4_hi = (end.min(V4_MAPPED_HI) - V4_MAPPED_LO) as u32;
+                    self.v4.push((v4_lo, v4_hi));
+                    if end > V4_MAPPED_HI {
+                        self.v6.push((V4_MAPPED_HI + 1, end));
+                    }
+                } else {
+                    self.v6.push((start, end));
+                }
+            }
+            _ => bail!("mismatched IP address families in SRS range: {from}..={to}"),
+        }
+        self.sorted = false;
+        Ok(())
+    }
+
+    /// Sorts and merges overlapping or adjacent intervals, then releases spare Vec capacity.
+    pub fn finalize(&mut self) {
+        if self.v4.len() > 1 {
+            self.v4.sort_unstable();
+            let mut w = 0usize;
+            for r in 1..self.v4.len() {
+                let (lo, hi) = self.v4[r];
+                let prev_hi = self.v4[w].1;
+                if lo <= prev_hi || (prev_hi != u32::MAX && lo == prev_hi + 1) {
+                    if hi > prev_hi {
+                        self.v4[w].1 = hi;
+                    }
+                } else {
+                    w += 1;
+                    self.v4[w] = (lo, hi);
+                }
+            }
+            self.v4.truncate(w + 1);
+        }
+        if self.v6.len() > 1 {
+            self.v6.sort_unstable();
+            let mut w = 0usize;
+            for r in 1..self.v6.len() {
+                let (lo, hi) = self.v6[r];
+                let prev_hi = self.v6[w].1;
+                if lo <= prev_hi || (prev_hi != u128::MAX && lo == prev_hi + 1) {
+                    if hi > prev_hi {
+                        self.v6[w].1 = hi;
+                    }
+                } else {
+                    w += 1;
+                    self.v6[w] = (lo, hi);
+                }
+            }
+            self.v6.truncate(w + 1);
+        }
+        self.v4.shrink_to_fit();
+        self.v6.shrink_to_fit();
+        self.sorted = true;
+    }
+
+    #[inline]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match crate::autolist::unwrap_v4_mapped(ip) {
+            IpAddr::V4(v4) => {
+                if self.v4.is_empty() {
+                    return false;
+                }
+                let x = u32::from(v4);
+                if self.sorted {
+                    let idx = self.v4.partition_point(|&(lo, _)| lo <= x);
+                    idx > 0 && x <= self.v4[idx - 1].1
+                } else {
+                    self.v4.iter().any(|&(lo, hi)| x >= lo && x <= hi)
+                }
+            }
+            IpAddr::V6(v6) => {
+                if self.v6.is_empty() {
+                    return false;
+                }
+                let x = u128::from(v6);
+                if self.sorted {
+                    let idx = self.v6.partition_point(|&(lo, _)| lo <= x);
+                    idx > 0 && x <= self.v6[idx - 1].1
+                } else {
+                    self.v6.iter().any(|&(lo, hi)| x >= lo && x <= hi)
+                }
+            }
+        }
+    }
+
+    /// Decomposes all stored IPv4 and IPv6 ranges back into minimal canonical `IpNet` CIDRs.
+    pub fn to_cidrs(&self) -> Vec<IpNet> {
+        let scratch;
+        let canonical = if self.sorted || (self.v4.len() <= 1 && self.v6.len() <= 1) {
+            self
+        } else {
+            let mut c = self.clone();
+            c.finalize();
+            scratch = c;
+            &scratch
+        };
+        let mut out = Vec::with_capacity(canonical.len());
+        canonical.emit_cidrs_into(&mut out, None).unwrap();
+        out
+    }
+
+    /// Like [`Self::to_cidrs`], but charges each emitted CIDR against `budget` so decompiling
+    /// a crafted non-aligned range-expansion `.srs` fails closed before exhausting router RAM.
+    fn to_cidrs_bounded(&self, budget: &mut RuleSetBudget) -> Result<Vec<IpNet>> {
+        let scratch;
+        let canonical = if self.sorted || (self.v4.len() <= 1 && self.v6.len() <= 1) {
+            self
+        } else {
+            let mut c = self.clone();
+            c.finalize();
+            scratch = c;
+            &scratch
+        };
+        let mut out = Vec::with_capacity(canonical.len().min(4096));
+        canonical.emit_cidrs_into(&mut out, Some(budget))?;
+        Ok(out)
+    }
+
+    fn emit_cidrs_into(
+        &self,
+        out: &mut Vec<IpNet>,
+        mut budget: Option<&mut RuleSetBudget>,
+    ) -> Result<()> {
+        for &(mut start, end) in &self.v4 {
+            while start <= end {
+                let mut max_bits = start.trailing_zeros().min(32);
+                while max_bits > 0 {
+                    let size = 1u64 << max_bits;
+                    if (start as u64) + size - 1 <= end as u64 {
+                        break;
+                    }
+                    max_bits -= 1;
+                }
+                let prefix = (32 - max_bits) as u8;
+                if let Ok(net) = ipnet::Ipv4Net::new(Ipv4Addr::from(start), prefix) {
+                    if let Some(b) = budget.as_deref_mut() {
+                        b.charge_cidr()?;
+                    }
+                    out.push(IpNet::V4(net));
+                }
+                let step = 1u64 << max_bits;
+                if (start as u64) + step > u32::MAX as u64 {
+                    break;
+                }
+                start = ((start as u64) + step) as u32;
+            }
+        }
+        for &(mut start, end) in &self.v6 {
+            while start <= end {
+                if start == 0 && end == u128::MAX {
+                    if let Ok(net) = ipnet::Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0) {
+                        if let Some(b) = budget.as_deref_mut() {
+                            b.charge_cidr()?;
+                        }
+                        out.push(IpNet::V6(net));
+                    }
+                    break;
+                }
+                let mut max_bits = start.trailing_zeros().min(127);
+                while max_bits > 0 {
+                    let size_minus_1 = (1u128 << max_bits) - 1;
+                    if start.checked_add(size_minus_1).is_some_and(|hi| hi <= end) {
+                        break;
+                    }
+                    max_bits -= 1;
+                }
+                let prefix = (128 - max_bits) as u8;
+                if let Ok(net) = ipnet::Ipv6Net::new(Ipv6Addr::from(start), prefix) {
+                    if let Some(b) = budget.as_deref_mut() {
+                        b.charge_cidr()?;
+                    }
+                    out.push(IpNet::V6(net));
+                }
+                let step = 1u128 << max_bits;
+                let Some(next) = start.checked_add(step) else {
+                    break;
+                };
+                start = next;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DefaultRuleSet {
     pub domains: HashSet<String>,
@@ -139,7 +392,7 @@ pub struct DefaultRuleSet {
     pub domain_keywords: Vec<String>,
     pub domain_regexes: Vec<String>,
     compiled_regexes: Vec<regex_lite::Regex>,
-    pub ip_cidrs: Vec<IpNet>,
+    pub ip_cidrs: IpRangeSet,
     pub ports: HashSet<u16>,
     pub port_ranges: Vec<(u16, u16)>,
     pub invert: bool,
@@ -182,8 +435,7 @@ impl DefaultRuleSet {
     }
 
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
-        let ip = crate::autolist::unwrap_v4_mapped(ip);
-        self.ip_cidrs.iter().any(|net| net.contains(&ip))
+        self.ip_cidrs.contains(ip)
     }
 
     pub fn matches_port(&self, port: u16) -> bool {
@@ -945,8 +1197,9 @@ impl SourceRuleEntry {
         }
         for c in &self.ip_cidr.0 {
             budget.charge_cidr()?;
-            rule.ip_cidrs.push(parse_ip_or_cidr(c)?);
+            rule.ip_cidrs.push_net(parse_ip_or_cidr(c)?);
         }
+        rule.ip_cidrs.finalize();
         for &p in &self.port.0 {
             budget.charge_item(8)?;
             rule.ports.insert(p);
@@ -1261,8 +1514,9 @@ impl RuleSetData {
         for c in &entry.ip_cidr.0 {
             budget.charge_cidr()?;
             let net: IpNet = parse_ip_or_cidr(c)?;
-            rule.ip_cidrs.push(net);
+            rule.ip_cidrs.push_net(net);
         }
+        rule.ip_cidrs.finalize();
         for &p in &entry.port.0 {
             budget.charge_item(8)?;
             rule.ports.insert(p);
@@ -1341,9 +1595,10 @@ impl RuleSetData {
     /// Preserves non-runtime-matched AND-constraints verbatim and fails closed if an
     /// unsatisfiable rule somehow lacks preserved constraints so mixed rules never widen.
     pub fn to_source_json(&self) -> Result<serde_json::Value> {
+        let mut budget = RuleSetBudget::default();
         let mut rules = Vec::with_capacity(self.rules.len());
         for rule in &self.rules {
-            rules.push(rule_to_source_json(rule)?);
+            rules.push(rule_to_source_json(rule, &mut budget)?);
         }
         Ok(serde_json::json!({
             "version": 2,
@@ -1499,6 +1754,7 @@ fn parse_srs_default_rule(
                 if had_skipped_and {
                     rule.unsatisfiable = true;
                 }
+                rule.ip_cidrs.finalize();
                 return Ok((rule, had_skipped_any));
             }
             0x00 => {
@@ -1591,7 +1847,8 @@ fn parse_srs_default_rule(
                     let from = cur.read_ip_bytes()?;
                     let to = cur.read_ip_bytes()?;
                     if item == 0x06 {
-                        push_ip_range_as_cidrs(from, to, &mut rule.ip_cidrs, budget)?;
+                        budget.charge_cidr()?;
+                        rule.ip_cidrs.push_range(from, to)?;
                     } else {
                         tmp_cidrs.clear();
                         push_ip_range_as_cidrs(from, to, &mut tmp_cidrs, budget)?;
@@ -2337,7 +2594,10 @@ pub fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     Ok((lo, hi))
 }
 
-fn rule_to_source_json(rule: &RuleSetRule) -> Result<serde_json::Value> {
+fn rule_to_source_json(
+    rule: &RuleSetRule,
+    budget: &mut RuleSetBudget,
+) -> Result<serde_json::Value> {
     match rule {
         RuleSetRule::Default(d) => {
             if d.unsatisfiable && d.extra_source_fields.is_empty() {
@@ -2390,7 +2650,12 @@ fn rule_to_source_json(rule: &RuleSetRule) -> Result<serde_json::Value> {
                 obj.insert("domain_regex".into(), serde_json::json!(v));
             }
             if !d.ip_cidrs.is_empty() {
-                let v: Vec<String> = d.ip_cidrs.iter().map(ToString::to_string).collect();
+                let v: Vec<String> = d
+                    .ip_cidrs
+                    .to_cidrs_bounded(budget)?
+                    .into_iter()
+                    .map(|net| net.to_string())
+                    .collect();
                 obj.insert("ip_cidr".into(), serde_json::json!(v));
             }
             if !d.ports.is_empty() {
@@ -2424,7 +2689,7 @@ fn rule_to_source_json(rule: &RuleSetRule) -> Result<serde_json::Value> {
             );
             let mut rendered = Vec::with_capacity(rules.len());
             for sub in rules {
-                rendered.push(rule_to_source_json(sub)?);
+                rendered.push(rule_to_source_json(sub, budget)?);
             }
             obj.insert("rules".into(), serde_json::Value::Array(rendered));
             if *invert {
@@ -3828,5 +4093,128 @@ mod tests {
             br#"{"version":2,"rules":[{"bogus_nested":[0,0,0,0,0,0,0,0,0,0]}]}"#;
         let err = RuleSetData::from_bytes(unknown_field_bomb, "source", None, "unk").unwrap_err();
         assert!(format!("{err:#}").contains("unsupported rule-set field 'bogus_nested'"));
+    }
+
+    #[test]
+    fn ip_range_set_coalesces_boundaries_and_roundtrips_cidrs() {
+        let mut set = IpRangeSet::default();
+        // Overlapping + adjacent IPv4 ranges + upper boundary 255.255.255.255/32
+        for c in [
+            "10.0.1.0/24",
+            "10.0.0.0/24",
+            "10.0.0.128/25",
+            "255.255.255.255/32",
+            "255.255.255.254/32",
+            "0.0.0.0/32",
+            "::ffff:192.0.2.0/120",
+            "2001:db8::/33",
+            "2001:db8:8000::/33",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        ] {
+            set.push_net(parse_ip_or_cidr(c).unwrap());
+        }
+        set.finalize();
+
+        // 10.0.0.0/24 + 10.0.1.0/24 coalesced into 10.0.0.0/23; 255.255.255.254..=255 into /31;
+        // ::ffff:192.0.2.0/120 normalized to v4; 0.0.0.0/32 kept separate => 4 v4 intervals.
+        assert_eq!(set.v4.len(), 4);
+        // 2001:db8::/33 + 2001:db8:8000::/33 coalesced into /32; ffff::/128 separate => 2 v6 intervals.
+        assert_eq!(set.v6.len(), 2);
+
+        assert!(set.contains("0.0.0.0".parse().unwrap()));
+        assert!(!set.contains("0.0.0.1".parse().unwrap()));
+        assert!(set.contains("10.0.0.1".parse().unwrap()));
+        assert!(set.contains("10.0.1.254".parse().unwrap()));
+        assert!(!set.contains("10.0.2.0".parse().unwrap()));
+        assert!(set.contains("192.0.2.42".parse().unwrap()));
+        assert!(set.contains("::ffff:192.0.2.42".parse().unwrap()));
+        assert!(set.contains("255.255.255.254".parse().unwrap()));
+        assert!(set.contains("255.255.255.255".parse().unwrap()));
+        assert!(!set.contains("255.255.255.253".parse().unwrap()));
+        assert!(set.contains("2001:db8:ffff::1".parse().unwrap()));
+        assert!(!set.contains("2001:db9::1".parse().unwrap()));
+        assert!(set.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()));
+        assert!(!set.contains("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe".parse().unwrap()));
+
+        // Canonical decompile roundtrip reproduces identical membership.
+        let mut roundtrip = IpRangeSet::default();
+        for net in set.to_cidrs() {
+            roundtrip.push_net(net);
+        }
+        roundtrip.finalize();
+        assert_eq!(roundtrip, set);
+
+        // Full-space 0.0.0.0/0 and ::/0 boundaries never overflow on finalize or to_cidrs.
+        let mut full = IpRangeSet::default();
+        full.push_net(parse_ip_or_cidr("0.0.0.0/0").unwrap());
+        full.push_net(parse_ip_or_cidr("1.2.3.4/32").unwrap());
+        full.push_net(parse_ip_or_cidr("::/0").unwrap());
+        full.push_net(parse_ip_or_cidr("2001:db8::1/128").unwrap());
+        full.finalize();
+        assert_eq!(full.to_cidrs().len(), 2);
+        assert!(full.contains("127.0.0.1".parse().unwrap()));
+        assert!(full.contains("2001:db8::1".parse().unwrap()));
+
+        // Partial IPv6 overlaps with `::ffff:0:0/96` split cleanly into IPv4 + IPv6 and
+        // roundtrip identically through `to_cidrs()`, while `::/0` never matches IPv4.
+        for (from, to, hit_v4, hit_v6) in [
+            (
+                "::fffe:0:0",
+                "::ffff:192.0.2.255",
+                "192.0.2.1",
+                "::fffe:0:5",
+            ),
+            ("::ffff:192.0.2.0", "::1:0:0:0", "192.0.2.1", "::1:0:0:0"),
+            ("::ffff:0:0", "::1:0:0:0", "8.8.8.8", "::1:0:0:0"),
+        ] {
+            let mut partial = IpRangeSet::default();
+            partial
+                .push_range(from.parse().unwrap(), to.parse().unwrap())
+                .unwrap();
+            partial.finalize();
+            assert!(partial.contains(hit_v4.parse().unwrap()));
+            assert!(partial.contains(format!("::ffff:{hit_v4}").parse().unwrap()));
+            assert!(partial.contains(hit_v6.parse().unwrap()));
+
+            let mut rt = IpRangeSet::default();
+            for net in partial.to_cidrs() {
+                rt.push_net(net);
+            }
+            rt.finalize();
+            assert_eq!(rt, partial, "roundtrip failed for {from}..={to}");
+        }
+        let mut v6_all = IpRangeSet::default();
+        v6_all
+            .push_range(
+                "::".parse().unwrap(),
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+            )
+            .unwrap();
+        v6_all.finalize();
+        assert!(!v6_all.contains("192.0.2.1".parse().unwrap()));
+        assert!(v6_all.contains("2001:db8::1".parse().unwrap()));
+
+        // Calling `to_cidrs()` without `finalize()` still emits canonical merged CIDRs.
+        let mut unfinalized = IpRangeSet::default();
+        unfinalized.push_net(parse_ip_or_cidr("10.0.1.0/24").unwrap());
+        unfinalized.push_net(parse_ip_or_cidr("10.0.0.0/24").unwrap());
+        assert_eq!(
+            unfinalized.to_cidrs(),
+            vec![parse_ip_or_cidr("10.0.0.0/23").unwrap()]
+        );
+
+        // `to_cidrs_bounded()` enforces `RuleSetBudget` against non-aligned range-expansion bombs.
+        let mut big = IpRangeSet::default();
+        big.push_range(
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:fffe".parse().unwrap(),
+        )
+        .unwrap();
+        big.finalize();
+        let mut tight_budget = RuleSetBudget {
+            total_cidrs: MAX_SRS_IP_CIDRS - 10,
+            ..RuleSetBudget::default()
+        };
+        assert!(big.to_cidrs_bounded(&mut tight_budget).is_err());
     }
 }

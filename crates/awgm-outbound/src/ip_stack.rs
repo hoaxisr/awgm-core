@@ -34,6 +34,7 @@ const L3_NAT_PORT_BASE: u16 = 40_000;
 const L3_NAT_SLOT_SIZE: u16 = 6_000;
 const L3_NAT_SLOTS: usize = 4;
 const ORPHAN_TIMEOUT: Duration = Duration::from_secs(60);
+const TIME_WAIT_REAP: Duration = Duration::from_millis(100);
 
 /// Configuration for the shared userspace virtual IPv4/IPv6 stack used by L3 tunnel
 /// outbounds (`wireguard`, `awg`, `masque`).
@@ -534,6 +535,7 @@ struct TcpClientFlow {
     up_eof: bool,
     connected_ever: bool,
     orphaned: Option<(Instant, usize)>,
+    time_wait: Option<Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,8 +799,15 @@ async fn run_ip_stack_loop(
         // Reap sockets that transitioned to Closed after smoltcp has emitted any final segments
         let mut idx = 0;
         while idx < tcp_flows.len() {
-            let sock = sockets.get::<tcp::Socket>(tcp_flows[idx].handle);
-            if sock.state() == TcpState::Closed && tcp_flows[idx].connecting.is_none() {
+            let state = sockets.get::<tcp::Socket>(tcp_flows[idx].handle).state();
+            let flow = &mut tcp_flows[idx];
+            let time_wait = match state {
+                TcpState::TimeWait => *flow.time_wait.get_or_insert_with(Instant::now),
+                _ => Instant::now(),
+            };
+            if (state == TcpState::Closed || time_wait.elapsed() >= TIME_WAIT_REAP)
+                && flow.connecting.is_none()
+            {
                 let removed = tcp_flows.swap_remove(idx);
                 sockets.remove(removed.handle);
                 used_tcp_ports.remove(&removed.local_port);
@@ -937,6 +946,7 @@ fn handle_stack_command(
                 up_eof: false,
                 connected_ever: false,
                 orphaned: None,
+                time_wait: None,
             });
         }
         StackCommand::BindUdp { tx, reply } => {
@@ -1975,6 +1985,91 @@ mod tests {
             rst_seen.load(Ordering::Relaxed),
             "peer must receive TCP RST after dropped FinWait2 socket aborts on unread data"
         );
+    }
+
+    #[tokio::test]
+    async fn active_close_frees_the_time_wait_flow_after_the_final_ack() {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(128);
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 23, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+        )
+        .unwrap();
+        let rst_seen = Arc::new(AtomicBool::new(false));
+        let rst_flag = Arc::clone(&rst_seen);
+        let _tunnel_open = s_tx.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0x1234_5678;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 23, 0, 1), 32));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(10, 23, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 8192]),
+                tcp::SocketBuffer::new(vec![0u8; 8192]),
+            );
+            sock.listen(9293).unwrap();
+            let h = sockets.add(sock);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                if s.state() == TcpState::CloseWait {
+                    s.close();
+                }
+                let done = s.state() == TcpState::Closed;
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                if done {
+                    break;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => {
+                        if pkt.len() >= 34 && pkt[9] == 6 && (pkt[33] & 0x04) != 0 {
+                            rst_flag.store(true, Ordering::Relaxed);
+                        }
+                        dev.rx_queue.push_back(pkt);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            sockets.get::<tcp::Socket>(h).state()
+        });
+        let mut stream = stack
+            .dial_tcp(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 23, 0, 1)),
+                    9293,
+                )),
+                &DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        drop(stream);
+        let t = Instant::now();
+        while stack.active_tcp_flows() != 0 && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(srv_task.await.unwrap(), TcpState::Closed);
+        assert!(!rst_seen.load(Ordering::Relaxed));
     }
 
     async fn orphan_peer(

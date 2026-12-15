@@ -35,6 +35,7 @@ const L3_NAT_SLOT_SIZE: u16 = 6_000;
 const L3_NAT_SLOTS: usize = 4;
 const ORPHAN_TIMEOUT: Duration = Duration::from_secs(60);
 const TIME_WAIT_REAP: Duration = Duration::from_millis(100);
+const DEVICE_TX_QUEUE_CAP: usize = 256;
 
 /// Configuration for the shared userspace virtual IPv4/IPv6 stack used by L3 tunnel
 /// outbounds (`wireguard`, `awg`, `masque`).
@@ -793,7 +794,14 @@ async fn run_ip_stack_loop(
         // 3. Re-poll smoltcp to emit outbound SYN/ACK/DATA/FIN packets and forward to tunnel
         iface.poll(smol_now(start_instant), &mut device, &mut sockets);
         while let Some(pkt) = device.tx_queue.pop_front() {
-            let _ = tx_to_tunnel.try_send(pkt);
+            match tx_to_tunnel.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                    device.tx_queue.push_front(pkt);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => device.tx_queue.clear(),
+            }
         }
 
         // Reap sockets that transitioned to Closed after smoltcp has emitted any final segments
@@ -818,7 +826,9 @@ async fn run_ip_stack_loop(
         active_tcp_flows.store(tcp_flows.len(), Ordering::Relaxed);
 
         // 4. Compute exact sleep duration until next smoltcp timer (idle-friendly when no flows)
-        let wait_dur = if tcp_flows.is_empty() {
+        let wait_dur = if !device.tx_queue.is_empty() {
+            Duration::from_millis(1)
+        } else if tcp_flows.is_empty() {
             Duration::from_secs(60)
         } else {
             iface
@@ -1141,7 +1151,7 @@ impl Device for VirtualIpDevice {
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(VirtualTxToken(&mut self.tx_queue))
+        (self.tx_queue.len() < DEVICE_TX_QUEUE_CAP).then_some(VirtualTxToken(&mut self.tx_queue))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -2070,6 +2080,106 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         assert_eq!(srv_task.await.unwrap(), TcpState::Closed);
         assert!(!rst_seen.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_device_refuses_to_queue_past_its_cap() {
+        let mut dev = VirtualIpDevice::new(1408);
+        let now = SmolInstant::from_millis(0);
+        for _ in 0..DEVICE_TX_QUEUE_CAP {
+            dev.transmit(now).unwrap().consume(20, |b| b.fill(0));
+        }
+        assert!(dev.transmit(now).is_none());
+        dev.tx_queue.pop_front();
+        assert!(dev.transmit(now).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_full_tunnel_channel_delays_segments_instead_of_dropping_them() {
+        let (c_tx, mut s_rx) = mpsc::channel::<Vec<u8>>(2);
+        let (s_tx, c_rx) = mpsc::channel::<Vec<u8>>(128);
+        let stack = VirtualIpStack::spawn(
+            VirtualIpConfig {
+                local_v4: Some((Ipv4Addr::new(10, 23, 0, 2), 32)),
+                local_v6: None,
+                mtu: 1408,
+            },
+            c_tx,
+            c_rx,
+        )
+        .unwrap();
+        const TOTAL: usize = 256 * 1024;
+        let srv_task = tokio::spawn(async move {
+            let mut dev = VirtualIpDevice::new(1408);
+            let mut icfg = IfaceConfig::new(HardwareAddress::Ip);
+            icfg.random_seed = 0x0bad_cafe;
+            let t0 = Instant::now();
+            let mut iface = Interface::new(icfg, &mut dev, smol_now(t0));
+            iface.update_ip_addrs(|ips| {
+                let _ = ips.push(IpCidr::new(IpAddress::v4(10, 23, 0, 1), 32));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Addr::new(10, 23, 0, 1));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut sock = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 8192]),
+            );
+            sock.listen(9294).unwrap();
+            let h = sockets.add(sock);
+            let mut seen = HashSet::new();
+            let mut resent = 0usize;
+            let mut got = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while got < TOTAL && Instant::now() < deadline {
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                let s = sockets.get_mut::<tcp::Socket>(h);
+                while s.can_recv() {
+                    let mut tmp = [0u8; 16384];
+                    let n = s.recv_slice(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                iface.poll(smol_now(t0), &mut dev, &mut sockets);
+                while let Some(pkt) = dev.tx_queue.pop_front() {
+                    let _ = s_tx.send(pkt).await;
+                }
+                tokio::select! {
+                    Some(pkt) = s_rx.recv() => {
+                        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+                        let total = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+                        let doff = usize::from(pkt[ihl + 12] >> 4) * 4;
+                        if pkt[9] == 6 && total > ihl + doff {
+                            let seq = u32::from_be_bytes(pkt[ihl + 4..ihl + 8].try_into().unwrap());
+                            if !seen.insert(seq) {
+                                resent += 1;
+                            }
+                        }
+                        dev.rx_queue.push_back(pkt);
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+            }
+            (got, resent)
+        });
+        let mut stream = stack
+            .dial_tcp(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 23, 0, 1)),
+                    9294,
+                )),
+                &DialOptions::default(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&vec![7u8; TOTAL]).await.unwrap();
+        let (got, resent) = srv_task.await.unwrap();
+        assert_eq!((got, resent), (TOTAL, 0));
+        drop(stream);
     }
 
     async fn orphan_peer(

@@ -1138,11 +1138,16 @@ impl DnsServer {
             let this = Arc::clone(&self);
             let s = Arc::clone(&sock);
             tokio::spawn(async move {
-                if let Some(reply) = this.handle_query(&packet, Some(peer.ip())).await {
+                if let Some(reply) = this.handle_udp_query(&packet, Some(peer.ip())).await {
                     let _ = s.send_to(&reply, peer).await;
                 }
             });
         }
+    }
+
+    pub async fn handle_udp_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
+        let reply = self.handle_query(query, client).await?;
+        Some(truncate_for_udp(query, reply))
     }
 
     pub async fn handle_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
@@ -3645,6 +3650,80 @@ pub fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16, usize)> {
     Some((labels.join("."), qtype, qend))
 }
 
+type RrSpan = (usize, usize, usize);
+
+fn rr_spans(pkt: &[u8]) -> Option<(usize, [Vec<RrSpan>; 3])> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let count = |i: usize| u16::from_be_bytes([pkt[4 + 2 * i], pkt[5 + 2 * i]]);
+    let mut pos = 12;
+    for _ in 0..count(0) {
+        pos = skip_dns_name(pkt, pos)? + 4;
+    }
+    if pos > pkt.len() {
+        return None;
+    }
+    let qend = pos;
+    let mut sections: [Vec<RrSpan>; 3] = Default::default();
+    for (i, out) in sections.iter_mut().enumerate() {
+        for _ in 0..count(i + 1) {
+            let fixed = skip_dns_name(pkt, pos)?;
+            let rdlen = u16::from_be_bytes([*pkt.get(fixed + 8)?, *pkt.get(fixed + 9)?]);
+            let end = fixed + 10 + rdlen as usize;
+            if end > pkt.len() {
+                return None;
+            }
+            out.push((pos, fixed, end));
+            pos = end;
+        }
+    }
+    Some((qend, sections))
+}
+
+fn find_opt(pkt: &[u8], extra: &[RrSpan]) -> Option<RrSpan> {
+    extra.iter().find(|r| pkt[r.1..r.1 + 2] == [0, 41]).copied()
+}
+
+pub fn truncate_for_udp(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
+    let limit = rr_spans(query)
+        .and_then(|(_, s)| find_opt(query, &s[2]))
+        .map_or(512, |r| {
+            u16::from_be_bytes([query[r.1 + 2], query[r.1 + 3]]).max(512) as usize
+        });
+    if reply.len() <= limit {
+        return reply;
+    }
+    let Some((qend, sections)) = rr_spans(&reply) else {
+        return reply;
+    };
+    let opt = find_opt(&reply, &sections[2]);
+    let budget = limit.saturating_sub(opt.map_or(0, |r| r.2 - r.0));
+    let mut out = reply[..qend].to_vec();
+    let mut fits = true;
+    for (i, section) in sections.iter().enumerate() {
+        let mut kept = 0u16;
+        for r in section.iter().filter(|r| Some(**r) != opt) {
+            if !fits || out.len() + r.2 - r.0 > budget {
+                fits = false;
+                break;
+            }
+            out.extend_from_slice(&reply[r.0..r.2]);
+            kept += 1;
+        }
+        out[6 + 2 * i..8 + 2 * i].copy_from_slice(&kept.to_be_bytes());
+    }
+    if let Some(r) = opt {
+        out.extend_from_slice(&reply[r.0..r.2]);
+        let ar = u16::from_be_bytes([out[10], out[11]]) + 1;
+        out[10..12].copy_from_slice(&ar.to_be_bytes());
+    }
+    if !fits {
+        out[2] |= 0x02;
+    }
+    out
+}
+
 fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     let mut steps = 0usize;
     loop {
@@ -5192,6 +5271,115 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    fn a_reply(q: &[u8], n: u8, opt: Option<u16>) -> Vec<u8> {
+        let mut r = q.to_vec();
+        r[2] |= 0x80;
+        r[6..8].copy_from_slice(&(n as u16).to_be_bytes());
+        for i in 0..n {
+            r.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, i]);
+        }
+        if let Some(size) = opt {
+            r[11] = 1;
+            r.extend_from_slice(&[0, 0, 41]);
+            r.extend_from_slice(&size.to_be_bytes());
+            r.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
+        r
+    }
+
+    fn edns_query(size: u16) -> Vec<u8> {
+        let mut q = make_query(9, "big.lan", QTYPE_A);
+        q[11] = 1;
+        q.extend_from_slice(&[0, 0, 41]);
+        q.extend_from_slice(&size.to_be_bytes());
+        q.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        q
+    }
+
+    #[test]
+    fn udp_replies_are_cut_to_the_client_size() {
+        let q = make_query(9, "big.lan", QTYPE_A);
+        let qlen = q.len();
+        assert_eq!(qlen, 25);
+        let small = a_reply(&q, 30, None);
+        assert_eq!(small.len(), 505);
+        assert_eq!(truncate_for_udp(&q, small.clone()), small);
+        let mut cut = a_reply(&q, 30, None);
+        cut[2] |= 0x02;
+        assert_eq!(truncate_for_udp(&q, a_reply(&q, 40, None)), cut);
+        assert_eq!(
+            truncate_for_udp(&edns_query(100), a_reply(&q, 40, None)),
+            cut
+        );
+        let big = a_reply(&q, 40, None);
+        assert_eq!(truncate_for_udp(&edns_query(1232), big.clone()), big);
+        let mut cut = a_reply(&q, 34, None);
+        cut[2] |= 0x02;
+        assert_eq!(
+            truncate_for_udp(&edns_query(570), a_reply(&q, 40, None)),
+            cut
+        );
+        let mut cut = a_reply(&q, 33, Some(570));
+        cut[2] |= 0x02;
+        assert_eq!(
+            truncate_for_udp(&edns_query(570), a_reply(&q, 40, Some(570))),
+            cut
+        );
+        let opt = [0u8, 0, 41, 2, 58, 0, 0, 0, 0, 0, 0];
+        let a = |i: u8| [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 1, i];
+        let mut txt = vec![0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 20];
+        txt.extend_from_slice(&[b'x'; 20]);
+        let sectioned = |an: &[&[u8]], ns: &[&[u8]], ar: &[&[u8]]| {
+            let mut r = q.clone();
+            r[2] |= 0x80;
+            for (i, sec) in [an, ns, ar].iter().enumerate() {
+                r[6 + 2 * i..8 + 2 * i].copy_from_slice(&(sec.len() as u16).to_be_bytes());
+            }
+            for rr in an.iter().chain(ns).chain(ar) {
+                r.extend_from_slice(rr);
+            }
+            r
+        };
+        let answers: Vec<[u8; 16]> = (0..29).map(a).collect();
+        let an: Vec<&[u8]> = answers.iter().map(|r| &r[..]).collect();
+        let fitting = sectioned(&an[..1], &[], &[&opt, &a(99)]);
+        assert_eq!(truncate_for_udp(&q, fitting.clone()), fitting);
+        let mut cut = sectioned(&an, &[], &[&opt]);
+        cut[2] |= 0x02;
+        assert_eq!(
+            truncate_for_udp(&q, sectioned(&an, &[], &[&opt, &a(98), &a(99)])),
+            cut
+        );
+        let mut with_txt = an.clone();
+        with_txt.push(&txt);
+        let mut cut = sectioned(&an, &[], &[]);
+        cut[2] |= 0x02;
+        assert_eq!(
+            truncate_for_udp(&q, sectioned(&with_txt, &[&a(97)], &[])),
+            cut
+        );
+        let mut junk = vec![0u8; 600];
+        junk[7] = 200;
+        assert_eq!(truncate_for_udp(&q, junk.clone()), junk);
+    }
+
+    #[tokio::test]
+    async fn udp_hijack_replies_are_cut_but_tcp_ones_are_not() {
+        let answers: Vec<String> = (0..40)
+            .map(|i| format!("big.lan. IN A 10.0.0.{i}"))
+            .collect();
+        let srv = rules_server(serde_json::json!([
+            {"domain": ["big.lan"], "action": "predefined", "answer": answers}
+        ]))
+        .unwrap();
+        let q = make_query(9, "big.lan", QTYPE_A);
+        let full = srv.handle_query(&q, None).await.unwrap();
+        assert_eq!(u16::from_be_bytes([full[6], full[7]]), 40);
+        let udp = srv.handle_udp_query(&q, None).await.unwrap();
+        assert_eq!(udp, truncate_for_udp(&q, full));
+        assert_ne!(udp[2] & 0x02, 0);
     }
 
     #[tokio::test]

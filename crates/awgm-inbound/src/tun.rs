@@ -1058,7 +1058,7 @@ fn handle_incoming_ip_packet(
                                 tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
                             {
                                 if let Some(reply) =
-                                    dns.handle_query(&data, Some(key.src.ip())).await
+                                    dns.handle_udp_query(&data, Some(key.src.ip())).await
                                     && reply.len() <= max_udp_payload
                                     && let Some(ip_pkt) = build_ip_udp_packet(
                                         dst_ip, dst_port, src_ip, src_port, &reply,

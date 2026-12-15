@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::net::TcpListener;
 
 use awgm_proto::TargetAddr;
 use awgm_proto::config::InboundConfig;
@@ -22,7 +21,7 @@ pub async fn run_redirect_inbound(
         .ok_or_else(|| anyhow::anyhow!("redirect inbound '{}' missing listen_port", cfg.tag))?;
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let listener = TcpListener::bind(bind_addr)
+    let listener = crate::manager::listen_tcp(bind_addr)
         .await
         .with_context(|| format!("bind redirect inbound '{}' on {}", cfg.tag, bind_addr))?;
     ready.done();

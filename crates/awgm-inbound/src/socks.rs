@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use portable_atomic::AtomicU64;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 
 use awgm_proto::config::{InboundConfig, InboundUser};
 use awgm_proto::{Network, PacketStream, TargetAddr};
@@ -30,7 +30,7 @@ pub async fn run_socks_inbound(
         .ok_or_else(|| anyhow::anyhow!("socks inbound '{}' missing listen_port", cfg.tag))?;
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let listener = TcpListener::bind(bind_addr)
+    let listener = crate::manager::listen_tcp(bind_addr)
         .await
         .with_context(|| format!("bind socks inbound {} on {}", cfg.tag, bind_addr))?;
     ready.done();
@@ -398,7 +398,7 @@ mod tests {
             dns: None,
             stats: awgm_proto::StatsRegistry::new(),
         });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (s, peer) = listener.accept().await.unwrap();

@@ -80,8 +80,38 @@ pub async fn start_inbounds(
     Ok(handles)
 }
 
+pub(crate) async fn listen_tcp(
+    addr: std::net::SocketAddr,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let l = tokio::net::TcpListener::bind(addr).await?;
+    awgm_outbound::direct::enable_keepalive(socket2::SockRef::from(&l))?;
+    Ok(l)
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn accepted_tcp_keeps_alive_like_the_reference() {
+        let l = super::listen_tcp("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let _c = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        let r = socket2::SockRef::from(&s);
+        assert!(r.keepalive().unwrap());
+        assert_eq!(
+            r.keepalive_time().unwrap(),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            r.keepalive_interval().unwrap(),
+            std::time::Duration::from_secs(75)
+        );
+        assert_eq!(r.keepalive_retries().unwrap(), 9);
+    }
+
     use super::*;
 
     fn rt() -> Arc<InboundRuntime> {

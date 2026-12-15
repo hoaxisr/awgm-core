@@ -92,6 +92,7 @@ async fn run_tproxy_tcp(
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     set_ip_transparent(&sock, bind_addr.is_ipv6())?;
+    awgm_outbound::direct::enable_keepalive(socket2::SockRef::from(&sock))?;
     sock.bind(&bind_addr.into())?;
     sock.listen(1024)?;
 

@@ -758,6 +758,15 @@ fn apply_tcp_fast_open(sock: &Socket, allow_tfo: bool) {
 #[cfg(not(target_os = "linux"))]
 fn apply_tcp_fast_open(_sock: &Socket, _allow_tfo: bool) {}
 
+pub fn enable_keepalive(sock: socket2::SockRef<'_>) -> io::Result<()> {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(300))
+        .with_interval(Duration::from_secs(75));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let ka = ka.with_retries(9);
+    sock.set_tcp_keepalive(&ka)
+}
+
 async fn connect_one_tcp(
     sa: SocketAddr,
     opts: &DialOptions,
@@ -774,6 +783,7 @@ async fn connect_one_tcp(
     apply_socket_options(&sock, opts)?;
     apply_tcp_fast_open(&sock, allow_tfo);
     let _ = sock.set_nodelay(true);
+    enable_keepalive(socket2::SockRef::from(&sock))?;
     hook(&sock, sa)?;
 
     let std_sock: std::net::TcpStream = sock.into();
@@ -1037,6 +1047,24 @@ impl PacketStream for DirectPacketStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_reference_keepalive(s: &TcpStream) {
+        let r = socket2::SockRef::from(s);
+        assert!(r.keepalive().unwrap());
+        assert_eq!(r.keepalive_time().unwrap(), Duration::from_secs(300));
+        assert_eq!(r.keepalive_interval().unwrap(), Duration::from_secs(75));
+        assert_eq!(r.keepalive_retries().unwrap(), 9);
+    }
+
+    #[tokio::test]
+    async fn dialed_tcp_keeps_alive_like_the_reference() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = TargetAddr::Ip(l.local_addr().unwrap());
+        let s = dial_tcp_with_opts(&t, &DialOptions::default())
+            .await
+            .unwrap();
+        assert_reference_keepalive(&s);
+    }
 
     #[tokio::test]
     async fn a_pinned_name_resolves_to_its_pinned_addresses_without_dns() {

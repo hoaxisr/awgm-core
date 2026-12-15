@@ -31,7 +31,7 @@ pub async fn run_http_or_mixed_inbound(
         .ok_or_else(|| anyhow::anyhow!("inbound '{}' missing listen_port", cfg.tag))?;
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let listener = TcpListener::bind(bind_addr)
+    let listener = crate::manager::listen_tcp(bind_addr)
         .await
         .with_context(|| format!("bind inbound '{}' on {}", cfg.tag, bind_addr))?;
     ready.done();

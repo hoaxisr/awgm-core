@@ -630,8 +630,9 @@ impl Router {
 
         let route_cfg: RouteConfig = cfg.route.clone().unwrap_or_default();
         let mut rule_sets = HashMap::new();
-        for rs_cfg in &route_cfg.rule_set {
-            let data = RuleSetData::from_config(rs_cfg)?;
+        for (i, rs_cfg) in route_cfg.rule_set.iter().enumerate() {
+            let data = RuleSetData::from_config(rs_cfg)
+                .with_context(|| format!("initialize router: parse rule-set[{i}]"))?;
             rule_sets.insert(rs_cfg.tag.clone(), Arc::new(data));
         }
 

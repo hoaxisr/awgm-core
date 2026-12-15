@@ -213,6 +213,17 @@ impl SourceRuleEntry {
         Ok(())
     }
 
+    fn has_conditions(&self) -> bool {
+        self.has_unsupported_runtime_and_constraints()
+            || !self.domain.0.is_empty()
+            || !self.domain_suffix.0.is_empty()
+            || !self.domain_keyword.0.is_empty()
+            || !self.domain_regex.0.is_empty()
+            || !self.ip_cidr.0.is_empty()
+            || !self.port.0.is_empty()
+            || !self.port_range.0.is_empty()
+    }
+
     fn has_unsupported_runtime_and_constraints(&self) -> bool {
         !self.network.0.is_empty()
             || !self.source_ip_cidr.0.is_empty()
@@ -228,26 +239,25 @@ impl SourceRuleEntry {
             bail!("rule-set logical nesting exceeds maximum depth {MAX_SRS_DEPTH}");
         }
         self.reject_unknown_fields()?;
-        let is_logical = match self
-            .rule_type
-            .as_deref()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .as_deref()
-        {
+        let is_logical = match self.rule_type.as_deref() {
             None | Some("") | Some("default") => false,
             Some("logical") => true,
-            Some(other) => bail!("unsupported rule type '{other}' in rule-set"),
+            Some(other) => bail!("unknown rule type: {other}"),
         };
+        if is_logical && self.has_conditions() {
+            bail!("unsupported rule-set field in a logical rule");
+        }
+        if !is_logical && (self.mode.is_some() || !self.rules.is_empty()) {
+            bail!("unsupported rule-set field in a default rule");
+        }
         if is_logical {
-            let is_and = match self
-                .mode
-                .as_deref()
-                .map(|m| m.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("and") | None => true,
+            if self.rules.is_empty() {
+                bail!("missing conditions");
+            }
+            let is_and = match self.mode.as_deref() {
+                Some("and") => true,
                 Some("or") => false,
-                Some(other) => bail!("unsupported logical mode '{other}' in rule-set"),
+                other => bail!("unknown logical mode: {}", other.unwrap_or("")),
             };
             let mut sub = Vec::with_capacity(self.rules.len());
             let mut any_skipped = false;
@@ -267,6 +277,17 @@ impl SourceRuleEntry {
                 },
                 any_skipped,
             ));
+        }
+        if !self.has_conditions() {
+            bail!("missing conditions");
+        }
+        for (name, items) in [
+            ("domain", &self.domain),
+            ("domain_suffix", &self.domain_suffix),
+        ] {
+            if items.0.iter().any(String::is_empty) {
+                bail!("{name}: empty item is not allowed");
+            }
         }
         let mut rule = DefaultRuleSet::default();
         let mut had_skipped_and = false;
@@ -402,10 +423,15 @@ impl RuleSetData {
         let mut data = Self::default();
         match cfg.source_type.as_str() {
             "inline" => {
-                for entry in &cfg.rules {
-                    let entry: SourceRuleEntry = serde_json::from_value(entry.clone())
-                        .with_context(|| format!("invalid inline rule_set '{}'", cfg.tag))?;
-                    data.rules.push(entry.to_rule(0)?.0);
+                if cfg.rules.iter().all(is_zero_json) {
+                    bail!("empty inline rule-set");
+                }
+                for (i, entry) in cfg.rules.iter().enumerate() {
+                    let rule = serde_json::from_value::<SourceRuleEntry>(entry.clone())
+                        .map_err(anyhow::Error::from)
+                        .and_then(|e| e.to_rule(0))
+                        .with_context(|| format!("parse rule_set.rules.[{i}]"))?;
+                    data.rules.push(rule.0);
                 }
             }
             "local" => {
@@ -1349,6 +1375,17 @@ pub fn normalize_host(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn is_zero_json(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(b) => !b,
+        serde_json::Value::Number(n) => n.as_f64() == Some(0.0),
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.values().all(is_zero_json),
+    }
+}
+
 pub fn normalize_suffix(s: &str) -> String {
     s.trim()
         .trim_start_matches('.')
@@ -1813,6 +1850,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_rules_fail_like_sing_box() {
+        let err = |rules: serde_json::Value| {
+            let cfg: RuleSetConfig = serde_json::from_value(
+                serde_json::json!({"type": "inline", "tag": "t", "rules": rules}),
+            )
+            .unwrap();
+            RuleSetData::from_config(&cfg)
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
+        let leaf = serde_json::json!([{"domain": ["b"]}]);
+        for (rules, want) in [
+            (serde_json::json!([]), "empty inline rule-set"),
+            (
+                serde_json::json!([{}, {"domain": []}]),
+                "empty inline rule-set",
+            ),
+            (
+                serde_json::json!([{"domain": ["a"]}, {}]),
+                "parse rule_set.rules.[1]: missing conditions",
+            ),
+            (
+                serde_json::json!([{"invert": true}]),
+                "parse rule_set.rules.[0]: missing conditions",
+            ),
+            (
+                serde_json::json!([{"type": "logical", "mode": "and", "rules": []}]),
+                "parse rule_set.rules.[0]: missing conditions",
+            ),
+            (
+                serde_json::json!([{"type": "logical", "mode": "and", "rules": [{}]}]),
+                "parse rule_set.rules.[0]: missing conditions",
+            ),
+            (
+                serde_json::json!([{"type": "logical", "rules": leaf}]),
+                "parse rule_set.rules.[0]: unknown logical mode: ",
+            ),
+            (
+                serde_json::json!([{"type": "logical", "mode": "AND", "rules": leaf}]),
+                "parse rule_set.rules.[0]: unknown logical mode: AND",
+            ),
+            (
+                serde_json::json!([{"type": "Logical", "mode": "and", "rules": leaf}]),
+                "parse rule_set.rules.[0]: unknown rule type: Logical",
+            ),
+            (
+                serde_json::json!([{"domain": ["a", ""]}]),
+                "parse rule_set.rules.[0]: domain: empty item is not allowed",
+            ),
+            (
+                serde_json::json!([{"domain_suffix": [""]}]),
+                "parse rule_set.rules.[0]: domain_suffix: empty item is not allowed",
+            ),
+        ] {
+            assert_eq!(err(rules.clone()).as_deref(), Some(want), "{rules}");
+        }
+        assert_eq!(
+            err(serde_json::json!([{"type": "default", "domain_keyword": [""]}])),
+            None
+        );
+        for bad in [
+            r#"{"version":2,"rules":[{"domain":["a"],"mode":"and"}]}"#,
+            r#"{"version":2,"rules":[{"domain":["a"],"rules":[{"domain":["b"]}]}]}"#,
+            r#"{"version":2,"rules":[{"type":"logical","mode":"and","domain":["a"],"rules":[{"domain":["b"]}]}]}"#,
+        ] {
+            assert!(
+                RuleSetData::from_bytes("t", "source", bad.as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn inline_rules_compile_like_source_rules() {
         let inline = |rules: serde_json::Value| {
             let cfg: RuleSetConfig = serde_json::from_value(
@@ -1838,8 +1948,8 @@ mod tests {
         assert_eq!(
             inline(serde_json::json!([{"domian": ["x"]}]))
                 .err()
-                .map(|e| e.to_string()),
-            Some("unsupported rule-set field 'domian'".to_string())
+                .map(|e| format!("{e:#}")),
+            Some("parse rule_set.rules.[0]: unsupported rule-set field 'domian'".to_string())
         );
     }
 

@@ -899,7 +899,7 @@ async fn run_anytls_reader<R: AsyncRead + Unpin>(
             CMD_HEART_REQUEST => {
                 let _ = writer_tx.try_send(AnyTlsOutMsg::Frame {
                     cmd: CMD_HEART_RESPONSE,
-                    sid: 0,
+                    sid,
                     data: Vec::new(),
                 });
             }
@@ -1262,7 +1262,7 @@ mod tests {
 
             // Trigger heartbeat request from server side
             let mut hb = Vec::new();
-            encode_frame(&mut hb, CMD_HEART_REQUEST, 0, &[]);
+            encode_frame(&mut hb, CMD_HEART_REQUEST, 7, &[]);
             srv.write_all(&hb).await.unwrap();
             srv.flush().await.unwrap();
 
@@ -1313,6 +1313,7 @@ mod tests {
                         }
                     }
                     CMD_HEART_RESPONSE => {
+                        assert_eq!(sid, 7);
                         got_heart_resp = true;
                     }
                     CMD_FIN if sid == 1 => {

@@ -1886,7 +1886,7 @@ impl DnsServer {
                 .await
             }
             DnsUpstream::Local => {
-                let servers = read_system_resolv_conf_excluding(self.listen_addr);
+                let servers = read_system_resolv_conf_excluding(self.listen_addr).await;
                 let deadline = tokio::time::Instant::now() + DNS_UPSTREAM_TIMEOUT;
                 let mut last_err = None;
                 for (i, sa) in servers.iter().copied().enumerate() {
@@ -2758,45 +2758,75 @@ fn is_self_dns_resolver(sa: SocketAddr, listen_addr: Option<SocketAddr>) -> bool
 type ResolvCache = (Instant, Vec<SocketAddr>);
 static SYSTEM_RESOLV_CACHE: std::sync::OnceLock<Mutex<Option<ResolvCache>>> =
     std::sync::OnceLock::new();
+static SYSTEM_RESOLV_REFRESH: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+static SYSTEM_RESOLV_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn invalidate_system_resolv_conf_cache() {
+    SYSTEM_RESOLV_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Some(lock) = SYSTEM_RESOLV_CACHE.get() {
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
-fn read_raw_resolv_conf_servers() -> Vec<SocketAddr> {
+async fn read_raw_resolv_conf_servers() -> Vec<SocketAddr> {
     const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
+    const RESOLV_NEGATIVE_CACHE_TTL: Duration = Duration::from_millis(250);
     let lock = SYSTEM_RESOLV_CACHE.get_or_init(|| Mutex::new(None));
-    let now = Instant::now();
-    if let Some((ts, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && now.saturating_duration_since(*ts) < RESOLV_CACHE_TTL
+    if let Some((expires_at, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && Instant::now() < *expires_at
     {
         return cached.clone();
     }
+    let refresh_lock = SYSTEM_RESOLV_REFRESH.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _refresh_guard = refresh_lock.lock().await;
+    if let Some((expires_at, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && Instant::now() < *expires_at
+    {
+        return cached.clone();
+    }
+    let gen_before = SYSTEM_RESOLV_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let read_res =
+        tokio::task::spawn_blocking(|| std::fs::read_to_string("/etc/resolv.conf")).await;
+    let Ok(file_res) = read_res else {
+        return Vec::new();
+    };
     let mut raw = Vec::new();
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver")
-                && let Some(token) = rest.split_whitespace().next()
-                && let Ok(ip) = token.parse::<IpAddr>()
-            {
-                let sa = SocketAddr::new(ip, 53);
-                if !raw.contains(&sa) {
-                    raw.push(sa);
+    let ttl = match file_res {
+        Ok(content) => {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("nameserver")
+                    && let Some(token) = rest.split_whitespace().next()
+                    && let Ok(ip) = token.parse::<IpAddr>()
+                {
+                    let sa = SocketAddr::new(ip, 53);
+                    if !raw.contains(&sa) {
+                        raw.push(sa);
+                    }
                 }
             }
+            if raw.is_empty() {
+                RESOLV_NEGATIVE_CACHE_TTL
+            } else {
+                RESOLV_CACHE_TTL
+            }
+        }
+        Err(_) => RESOLV_NEGATIVE_CACHE_TTL,
+    };
+    {
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if SYSTEM_RESOLV_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
+            *g = Some((Instant::now() + ttl, raw.clone()));
         }
     }
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, raw.clone()));
     raw
 }
 
-fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketAddr>, bool) {
+async fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketAddr>, bool) {
     let mut out = Vec::new();
     let mut references_self = false;
-    for sa in read_raw_resolv_conf_servers() {
+    for sa in read_raw_resolv_conf_servers().await {
         if is_self_dns_resolver(sa, listen_addr) {
             references_self = true;
         } else if !out.contains(&sa) {
@@ -2822,8 +2852,8 @@ fn read_system_resolv_conf_info(listen_addr: Option<SocketAddr>) -> (Vec<SocketA
     (out, references_self)
 }
 
-fn read_system_resolv_conf_excluding(listen_addr: Option<SocketAddr>) -> Vec<SocketAddr> {
-    read_system_resolv_conf_info(listen_addr).0
+async fn read_system_resolv_conf_excluding(listen_addr: Option<SocketAddr>) -> Vec<SocketAddr> {
+    read_system_resolv_conf_info(listen_addr).await.0
 }
 
 #[cfg(target_os = "linux")]
@@ -2866,7 +2896,7 @@ async fn resolve_dns_target(
             // Prefer pure-Rust UDP A-then-AAAA resolution via /etc/resolv.conf under a shared
             // deadline before OS getaddrinfo, avoiding musl EAI_AGAIN on AAAA timeout.
             let deadline = tokio::time::Instant::now() + DNS_UPSTREAM_TIMEOUT;
-            let (resolvers, references_self) = read_system_resolv_conf_info(listen_addr);
+            let (resolvers, references_self) = read_system_resolv_conf_info(listen_addr).await;
             for qtype in [QTYPE_A, QTYPE_AAAA] {
                 for sa in &resolvers {
                     let now = tokio::time::Instant::now();
@@ -4650,56 +4680,39 @@ pub async fn fetch_https_ech_via_cloudflare_doh(domain: &str) -> Result<Option<V
     }
 
     // Fallback to local `/etc/resolv.conf` UDP/53 nameservers (works behind strict ISP DoH blocks)
-    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                let ip_str = rest.split_whitespace().next().unwrap_or("");
-                if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    let target = SocketAddr::new(ip, 53);
-                    if let Ok(mut reply) =
-                        forward_raw_udp_dns_timeout(&query, target, None, doh_timeout).await
-                    {
-                        if (reply[2] & 0x02) != 0 {
-                            match forward_raw_tcp_dns_timeout(&query, target, None, doh_timeout)
-                                .await
-                            {
-                                Ok(tcp_reply) => reply = tcp_reply,
-                                Err(e) => {
-                                    last_err = Some(anyhow::anyhow!(
-                                        "UDP DNS ({target}) returned TC=1 and TCP fallback failed: {e}"
-                                    ));
-                                    continue;
-                                }
-                            }
-                        }
-                        if (reply[2] & 0x02) != 0 {
-                            last_err = Some(anyhow::anyhow!(
-                                "DNS ({target}) returned truncated (TC=1) HTTPS response"
-                            ));
-                            continue;
-                        }
-                        match extract_full_dns_rcode(&reply) {
-                            Some(rc)
-                                if rc == u16::from(RCODE_NOERROR)
-                                    || rc == u16::from(RCODE_NXDOMAIN) =>
-                            {
-                                return Ok(extract_https_rr_ech_configs(&reply).into_iter().find(
-                                    |wire| awgm_crypto::ech::select_ech_config(wire).is_ok(),
-                                ));
-                            }
-                            Some(rc) => {
-                                last_err = Some(anyhow::anyhow!(
-                                    "DNS ({target}) returned HTTPS RCODE {rc}"
-                                ));
-                            }
-                            None => {
-                                last_err = Some(anyhow::anyhow!(
-                                    "DNS ({target}) returned malformed HTTPS response"
-                                ));
-                            }
-                        }
+    for target in read_raw_resolv_conf_servers().await {
+        if let Ok(mut reply) = forward_raw_udp_dns_timeout(&query, target, None, doh_timeout).await
+        {
+            if (reply[2] & 0x02) != 0 {
+                match forward_raw_tcp_dns_timeout(&query, target, None, doh_timeout).await {
+                    Ok(tcp_reply) => reply = tcp_reply,
+                    Err(e) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "UDP DNS ({target}) returned TC=1 and TCP fallback failed: {e}"
+                        ));
+                        continue;
                     }
+                }
+            }
+            if (reply[2] & 0x02) != 0 {
+                last_err = Some(anyhow::anyhow!(
+                    "DNS ({target}) returned truncated (TC=1) HTTPS response"
+                ));
+                continue;
+            }
+            match extract_full_dns_rcode(&reply) {
+                Some(rc) if rc == u16::from(RCODE_NOERROR) || rc == u16::from(RCODE_NXDOMAIN) => {
+                    return Ok(extract_https_rr_ech_configs(&reply)
+                        .into_iter()
+                        .find(|wire| awgm_crypto::ech::select_ech_config(wire).is_ok()));
+                }
+                Some(rc) => {
+                    last_err = Some(anyhow::anyhow!("DNS ({target}) returned HTTPS RCODE {rc}"));
+                }
+                None => {
+                    last_err = Some(anyhow::anyhow!(
+                        "DNS ({target}) returned malformed HTTPS response"
+                    ));
                 }
             }
         }

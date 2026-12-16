@@ -550,6 +550,7 @@ async fn run_tun_loop(
 
     let wake_notify = Arc::new(Notify::new());
     let tcp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_TCP_FLOWS));
+    let mut tcp_relay_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let udp_relay_sem = Arc::new(Semaphore::new(MAX_TUN_UDP_FLOWS));
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(TUN_UDP_REPLY_CHAN_CAP);
 
@@ -630,6 +631,7 @@ async fn run_tun_loop(
                 {
                     if let Ok(permit) = Arc::clone(&tcp_relay_sem).try_acquire_owned() {
                         spawn_tun_tcp_relay(
+                            &mut tcp_relay_tasks,
                             Arc::clone(&rt),
                             tag.clone(),
                             forced_outbound.clone(),
@@ -898,6 +900,9 @@ async fn run_tun_loop(
 
         let has_active_l3_rx = l3_mgr.has_active_rx();
         tokio::select! {
+            Some(_) = tcp_relay_tasks.join_next(), if !tcp_relay_tasks.is_empty() => {
+                while tcp_relay_tasks.try_join_next().is_some() {}
+            }
             _ = &mut loop_sleep => {
                 cached_now = Instant::now();
                 need_rx_poll = true;
@@ -950,6 +955,7 @@ async fn run_tun_loop(
                     syn_half_open_count: None,
                     dead_scratch: &mut dead_flows,
                     last_udp_cap_prune: &mut last_udp_cap_prune,
+                    tcp_relay_tasks: &mut tcp_relay_tasks,
                 };
                 while rx_budget > 0 && device.rx_queue.len() < 64 {
                     match read_fd_nonblock(async_fd.as_raw_fd(), &mut pkt_buf) {
@@ -1195,6 +1201,7 @@ fn check_stalled_download_drain(
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn spawn_tun_tcp_relay(
+    tasks: &mut tokio::task::JoinSet<()>,
     rt_c: Arc<InboundRuntime>,
     tag_s: String,
     forced: Option<String>,
@@ -1204,7 +1211,8 @@ fn spawn_tun_tcp_relay(
     stream: ChannelStream,
     permit: OwnedSemaphorePermit,
 ) {
-    tokio::spawn(async move {
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move {
         let _permit = permit;
         let res = if let Some(ob_tag) = forced {
             relay_tcp_forced(
@@ -1540,13 +1548,7 @@ impl L3BypassManager {
         }
     }
 
-    fn drain_inbound(
-        &mut self,
-        tun_sink: TunSink,
-        rx_bytes: &mut u64,
-        limit: usize,
-        now: Instant,
-    ) {
+    fn drain_inbound(&mut self, tun_sink: TunSink, rx_bytes: &mut u64, limit: usize, now: Instant) {
         let mut processed = 0usize;
         while processed < limit {
             let mut found: Option<(Arc<str>, Vec<L3RxPacket>)> = None;
@@ -2307,7 +2309,7 @@ fn handle_incoming_ip_packet(
                         if l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now) =>
                     {
                         if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                            l3_mgr.prune_expired_if_due(now);
+                            l3_mgr.prune_expired_if_due(Instant::now());
                         }
                         if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
                             record_committed_l3_route(
@@ -2437,6 +2439,7 @@ fn handle_incoming_ip_packet(
                     Some(stream)
                 } else if let Ok(permit) = Arc::clone(tcp_relay_sem).try_acquire_owned() {
                     spawn_tun_tcp_relay(
+                        rx_batch.tcp_relay_tasks,
                         Arc::clone(rt),
                         tag.to_string(),
                         forced_outbound.map(|s| s.to_string()),
@@ -2469,7 +2472,7 @@ fn handle_incoming_ip_packet(
                         pending_down: Vec::new(),
                         pending_down_pos: 0,
                         down_eof: false,
-                        created_at: now,
+                        created_at: Instant::now(),
                         closing_since: None,
                         drain_stalled_since: None,
                     },
@@ -2562,7 +2565,7 @@ fn handle_incoming_ip_packet(
                     if l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now) =>
                 {
                     if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                        l3_mgr.prune_expired_if_due(now);
+                        l3_mgr.prune_expired_if_due(Instant::now());
                     }
                     if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
                         record_committed_l3_route(
@@ -2604,13 +2607,15 @@ fn handle_incoming_ip_packet(
                 Err(_) => {
                     // Throttle `retain` only when eviction is already in flight (`len < MAX`);
                     // whenever `len >= MAX`, always reap finished entries before evicting live flows.
+                    let prune_now = Instant::now();
                     if udp_flows.len() >= MAX_TUN_UDP_FLOWS
                         || rx_batch.last_udp_cap_prune.is_none_or(|prev| {
-                            now.saturating_duration_since(prev) >= TUN_UDP_CAP_PRUNE_MIN_INTERVAL
+                            prune_now.saturating_duration_since(prev)
+                                >= TUN_UDP_CAP_PRUNE_MIN_INTERVAL
                         })
                     {
                         udp_flows.retain(|_, v| !v.tx.is_closed());
-                        *rx_batch.last_udp_cap_prune = Some(now);
+                        *rx_batch.last_udp_cap_prune = Some(prune_now);
                     }
                     if let Ok(p) = udp_relay_sem.clone().try_acquire_owned() {
                         p
@@ -2629,7 +2634,7 @@ fn handle_incoming_ip_packet(
                 // Live flows own their idle timeout (uplink OR downlink activity), so always reap
                 // finished entries first before ever falling back to live batch eviction.
                 udp_flows.retain(|_, v| !v.tx.is_closed());
-                *rx_batch.last_udp_cap_prune = Some(now);
+                *rx_batch.last_udp_cap_prune = Some(Instant::now());
                 if udp_flows.len() >= MAX_TUN_UDP_FLOWS {
                     evict_oldest_tun_udp_flows(udp_flows, TUN_UDP_EVICT_BATCH);
                 }
@@ -4418,6 +4423,7 @@ struct TunRxBatchState<'a> {
     syn_half_open_count: Option<usize>,
     dead_scratch: &'a mut Vec<FlowKey>,
     last_udp_cap_prune: &'a mut Option<Instant>,
+    tcp_relay_tasks: &'a mut tokio::task::JoinSet<()>,
 }
 
 #[cfg(target_os = "linux")]

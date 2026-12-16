@@ -342,12 +342,27 @@ pub fn is_self_listen_target(orig_dst: SocketAddr, bind_addr: SocketAddr) -> boo
 #[cfg(target_os = "linux")]
 fn is_local_interface_ip(ip: IpAddr) -> bool {
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{OnceLock, RwLock};
+    use std::time::{Duration, Instant};
+
+    const LOCAL_IFACE_IP_CACHE_TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<RwLock<(Option<Instant>, Vec<IpAddr>)>> = OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| RwLock::new((None, Vec::new())));
+    if let Ok(guard) = lock.read()
+        && guard
+            .0
+            .is_some_and(|at| at.elapsed() < LOCAL_IFACE_IP_CACHE_TTL)
+    {
+        return guard.1.contains(&ip);
+    }
+
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a heap list we free below with freeifaddrs.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return false;
     }
-    let mut found = false;
+    let mut ips = Vec::new();
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: `cur` walks the list returned by getifaddrs until the null terminator.
@@ -368,15 +383,20 @@ fn is_local_interface_ip(ip: IpAddr) -> bool {
             } else {
                 None
             };
-            if addr == Some(ip) {
-                found = true;
-                break;
+            if let Some(a) = addr
+                && !ips.contains(&a)
+            {
+                ips.push(a);
             }
         }
         cur = ifa.ifa_next;
     }
     // SAFETY: `head` came from a successful getifaddrs call.
     unsafe { libc::freeifaddrs(head) };
+    let found = ips.contains(&ip);
+    if let Ok(mut guard) = lock.write() {
+        *guard = (Some(Instant::now()), ips);
+    }
     found
 }
 

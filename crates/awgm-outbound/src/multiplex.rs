@@ -2620,6 +2620,22 @@ impl MuxPool {
     /// establishes a fresh transport underlay immediately without aborting live streams.
     pub fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        let evicted = if let Ok(mut guard) = self.sessions.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].epoch != cur_epoch || !guard[i].sess.is_usable() {
+                    removed.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            removed
+        } else {
+            Vec::new()
+        };
+        drop(evicted);
     }
 
     async fn evict_session(&self, sess: &Arc<MuxSessionKind>) {
@@ -3346,5 +3362,34 @@ mod tests {
         );
         drop(pad_stream);
         drain.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_pool_on_network_change_evicts_idle_sessions_immediately() {
+        let pool = MuxPool::new(MuxOptions {
+            protocol: MuxProtocol::Yamux,
+            max_connections: 2,
+            min_streams: 4,
+            max_streams: 0,
+            padding: false,
+        });
+        let (cli, _srv) = tokio::io::duplex(8192);
+        let sess = Arc::new(MuxSessionKind::Framed(Arc::new(FramedMuxSession::start(
+            MuxProtocol::Yamux,
+            Box::new(cli) as ProxyStream,
+        ))));
+        let weak = Arc::downgrade(&sess);
+        pool.sessions
+            .lock()
+            .await
+            .push(PooledMuxSession { epoch: 0, sess });
+        assert_eq!(pool.sessions.lock().await.len(), 1);
+
+        pool.on_network_change();
+        assert_eq!(pool.sessions.lock().await.len(), 0);
+        assert!(
+            weak.upgrade().is_none(),
+            "idle MuxSessionKind must be dropped immediately on_network_change"
+        );
     }
 }

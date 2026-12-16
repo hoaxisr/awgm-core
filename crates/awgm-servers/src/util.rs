@@ -654,11 +654,48 @@ fn parse_resolv_conf_servers(content: &str) -> Vec<SocketAddr> {
     out
 }
 
-fn read_resolv_conf_servers() -> Vec<SocketAddr> {
-    match std::fs::read_to_string("/etc/resolv.conf") {
-        Ok(content) => parse_resolv_conf_servers(&content),
-        Err(_) => Vec::new(),
+async fn read_resolv_conf_servers() -> Vec<SocketAddr> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type ResolvConfCache = (Instant, Vec<SocketAddr>);
+    const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
+    const RESOLV_NEGATIVE_CACHE_TTL: Duration = Duration::from_millis(250);
+    static CACHE: OnceLock<Mutex<Option<ResolvConfCache>>> = OnceLock::new();
+    static REFRESH: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((expires_at, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && Instant::now() < *expires_at
+    {
+        return cached.clone();
     }
+    let refresh_lock = REFRESH.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _refresh_guard = refresh_lock.lock().await;
+    if let Some((expires_at, cached)) = lock.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && Instant::now() < *expires_at
+    {
+        return cached.clone();
+    }
+    let read_res =
+        tokio::task::spawn_blocking(|| std::fs::read_to_string("/etc/resolv.conf")).await;
+    let Ok(file_res) = read_res else {
+        return Vec::new();
+    };
+    let (servers, ttl) = match file_res {
+        Ok(content) => {
+            let parsed = parse_resolv_conf_servers(&content);
+            let ttl = if parsed.is_empty() {
+                RESOLV_NEGATIVE_CACHE_TTL
+            } else {
+                RESOLV_CACHE_TTL
+            };
+            (parsed, ttl)
+        }
+        Err(_) => (Vec::new(), RESOLV_NEGATIVE_CACHE_TTL),
+    };
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now() + ttl, servers.clone()));
+    servers
 }
 
 fn build_udp_dns_query(txid: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
@@ -1074,7 +1111,7 @@ async fn resolve_host_addrs_dns(
         }
     }
 
-    let mut sys_servers = read_resolv_conf_servers();
+    let mut sys_servers = read_resolv_conf_servers().await;
     if use_custom {
         sys_servers.retain(|s| !cfg.servers.contains(s));
     }

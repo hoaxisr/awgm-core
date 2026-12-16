@@ -1362,6 +1362,8 @@ struct Session {
     space_notify: Arc<Notify>,
     global_space_notify: Arc<Notify>,
     uplink_budget: Arc<InflightByteBudget>,
+    ws_bp_retry_budget: Arc<InflightByteBudget>,
+    ws_small_frame_budget: Arc<InflightByteBudget>,
     global_queued_uplink_budget: Arc<InflightByteBudget>,
     queued_uplink_budget: Arc<InflightByteBudget>,
     inner: Mutex<SessionInner>,
@@ -1409,6 +1411,8 @@ impl Session {
                 sess_uplink_cap,
                 max_body_unit,
             )),
+            ws_bp_retry_budget: Arc::new(InflightByteBudget::new(sess_uplink_cap)),
+            ws_small_frame_budget: Arc::new(InflightByteBudget::new(WS_SMALL_FRAME_SESSION_BUDGET)),
             global_queued_uplink_budget,
             queued_uplink_budget: Arc::new(InflightByteBudget::new(sess_queued_cap)),
             inner: Mutex::new(SessionInner {
@@ -1515,7 +1519,7 @@ impl Session {
             if freed_bytes > 0 {
                 self.metrics
                     .pending_bytes
-                    .fetch_sub(freed_bytes as u64, Ordering::Relaxed);
+                    .fetch_sub(freed_bytes as u64, Ordering::SeqCst);
             }
             if freed_items > 0 {
                 self.metrics
@@ -1588,7 +1592,7 @@ impl Session {
                         if !global_prereserved {
                             metrics
                                 .pending_bytes
-                                .fetch_add(added_cost as u64, Ordering::Relaxed);
+                                .fetch_add(added_cost as u64, Ordering::SeqCst);
                         }
                         metrics.pending_items.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1613,7 +1617,7 @@ impl Session {
                     g.pending_bytes = g.pending_bytes.saturating_add(extra);
                     metrics
                         .pending_bytes
-                        .fetch_add(extra as u64, Ordering::Relaxed);
+                        .fetch_add(extra as u64, Ordering::SeqCst);
                     true
                 }
                 _ => false,
@@ -1628,7 +1632,7 @@ impl Session {
             if !global_prereserved {
                 metrics
                     .pending_bytes
-                    .fetch_add(added_cost as u64, Ordering::Relaxed);
+                    .fetch_add(added_cost as u64, Ordering::SeqCst);
             }
             metrics.pending_items.fetch_add(1, Ordering::Relaxed);
             lane.pending_frames.push_back(frame);
@@ -1655,7 +1659,7 @@ impl Session {
             if closed || stream_cancel.is_cancelled() || self.cancel.is_cancelled() {
                 return false;
             }
-            let global_bytes = self.metrics.pending_bytes.load(Ordering::Acquire);
+            let global_bytes = self.metrics.pending_bytes.load(Ordering::SeqCst);
             let global_ctrl = self.metrics.ctrl_reserved_bytes.load(Ordering::Acquire);
             if (sess_bytes.saturating_add(MIN_DATA_FRAME_COST)
                 <= self.limits.max_pending_per_session
@@ -1717,7 +1721,7 @@ impl Session {
                     || g.pending_bytes <= g.ctrl_reserved_bytes;
                 if sess_ok {
                     let global_ctrl = self.metrics.ctrl_reserved_bytes.load(Ordering::Acquire);
-                    let mut cur_global = self.metrics.pending_bytes.load(Ordering::Acquire);
+                    let mut cur_global = self.metrics.pending_bytes.load(Ordering::SeqCst);
                     let mut reserved_global = false;
                     while cur_global.saturating_add(actual_cost_u64) <= max_global
                         || cur_global <= global_ctrl
@@ -1725,8 +1729,8 @@ impl Session {
                         match self.metrics.pending_bytes.compare_exchange_weak(
                             cur_global,
                             cur_global.saturating_add(actual_cost_u64),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
                         ) {
                             Ok(_) => {
                                 reserved_global = true;
@@ -1863,7 +1867,7 @@ impl Session {
         if freed_bytes > 0 {
             self.metrics
                 .pending_bytes
-                .fetch_sub(freed_bytes as u64, Ordering::Relaxed);
+                .fetch_sub(freed_bytes as u64, Ordering::SeqCst);
             self.space_notify.notify_waiters();
             self.global_space_notify.notify_waiters();
         }
@@ -2282,7 +2286,7 @@ impl Session {
                 if self
                     .metrics
                     .pending_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                         let next = cur.saturating_add(total_reserve as u64);
                         (next <= max_global).then_some(next)
                     })
@@ -2462,7 +2466,7 @@ impl Session {
                     let global_ctrl = self.metrics.ctrl_reserved_bytes.load(Ordering::Acquire);
                     self.metrics
                         .pending_bytes
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                             let next = cur.saturating_add(WINDOW_FRAME_COST as u64);
                             (next <= max_global || cur <= global_ctrl).then_some(next)
                         })
@@ -2543,7 +2547,7 @@ impl Session {
                 g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(acked_bytes);
                 self.metrics
                     .pending_bytes
-                    .fetch_sub(acked_bytes as u64, Ordering::Relaxed);
+                    .fetch_sub(acked_bytes as u64, Ordering::SeqCst);
                 self.space_notify.notify_waiters();
                 self.global_space_notify.notify_waiters();
             }
@@ -2645,7 +2649,7 @@ impl Session {
                         g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(net_drop);
                         self.metrics
                             .pending_bytes
-                            .fetch_sub(net_drop as u64, Ordering::Relaxed);
+                            .fetch_sub(net_drop as u64, Ordering::SeqCst);
                         self.space_notify.notify_waiters();
                         self.global_space_notify.notify_waiters();
                     }
@@ -2913,7 +2917,7 @@ async fn run_logical_stream(
                 .limits
                 .max_pending_per_session
                 .saturating_sub(sess_bytes);
-            let global_bytes = session.metrics.pending_bytes.load(Ordering::Acquire);
+            let global_bytes = session.metrics.pending_bytes.load(Ordering::SeqCst);
             let global_ctrl = session.metrics.ctrl_reserved_bytes.load(Ordering::Acquire);
             let global_rem = (session.limits.max_pending_global as u64)
                 .saturating_sub(global_bytes)
@@ -3048,7 +3052,7 @@ fn restore_receive_window(session: &Session, stream_id: u32, n: u32) {
                 session
                     .metrics
                     .pending_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                         let next = cur.saturating_add(WINDOW_FRAME_COST as u64);
                         (next <= max_global || cur <= global_ctrl).then_some(next)
                     })
@@ -3097,6 +3101,10 @@ struct ManagerState {
 /// and unified `ServerClientGuard` integration.
 /// Global RAII byte budget for concurrent in-flight HTTP `/api/v1/up` and WebSocket receive
 /// buffers so slow/stalled uploads cannot OOM 64 MiB MIPS32 routers.
+const WS_SMALL_FRAME_BYPASS_BYTES: usize = 256;
+const WS_SMALL_FRAME_SESSION_BUDGET: usize = 16 * 1024;
+const WS_SMALL_FRAME_GLOBAL_BUDGET: usize = 64 * 1024;
+
 struct InflightByteBudget {
     used: AtomicU64,
     cap: u64,
@@ -3131,7 +3139,7 @@ impl InflightByteBudget {
         }
         let delta_u64 = delta as u64;
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 let next = cur.saturating_add(delta_u64);
                 (next <= self.cap).then_some(next)
             })
@@ -3140,7 +3148,7 @@ impl InflightByteBudget {
 
     fn release(&self, delta: usize) {
         if delta > 0 {
-            self.used.fetch_sub(delta as u64, Ordering::AcqRel);
+            self.used.fetch_sub(delta as u64, Ordering::SeqCst);
             self.notify.notify_waiters();
         }
     }
@@ -3336,6 +3344,8 @@ pub struct TgWebProxyServer {
     state: RwLock<ManagerState>,
     conn_sem: Arc<Semaphore>,
     uplink_budget: Arc<InflightByteBudget>,
+    ws_bp_retry_budget: Arc<InflightByteBudget>,
+    ws_small_frame_budget: Arc<InflightByteBudget>,
     queued_uplink_budget: Arc<InflightByteBudget>,
 }
 
@@ -3363,6 +3373,7 @@ impl TgWebProxyServer {
             trimmed
         };
         let uplink_budget_cap = MAX_INFLIGHT_UPLINK_BYTES.max(config.limits.max_body_bytes);
+        let ws_bp_retry_cap = (uplink_budget_cap / 2).max(config.limits.max_body_bytes);
         let queued_uplink_budget_cap = MAX_QUEUED_UPLINK_BYTES.max(config.limits.max_body_bytes);
         let max_body_unit = config.limits.max_body_bytes.max(1);
         Ok(Arc::new(Self {
@@ -3391,6 +3402,8 @@ impl TgWebProxyServer {
                 uplink_budget_cap,
                 max_body_unit,
             )),
+            ws_bp_retry_budget: Arc::new(InflightByteBudget::new(ws_bp_retry_cap)),
+            ws_small_frame_budget: Arc::new(InflightByteBudget::new(WS_SMALL_FRAME_GLOBAL_BUDGET)),
             queued_uplink_budget: Arc::new(InflightByteBudget::new(queued_uplink_budget_cap)),
         }))
     }
@@ -5060,10 +5073,21 @@ impl TgWebProxyServer {
         let rd_max_bytes = self.limits.max_body_bytes;
         let rd_uplink_budget = Arc::clone(&self.uplink_budget);
         let rd_sess_budget = Arc::clone(&session.uplink_budget);
+        let rd_bp_budget = Arc::clone(&self.ws_bp_retry_budget);
+        let rd_sess_bp_budget = Arc::clone(&session.ws_bp_retry_budget);
+        let rd_small_budget = Arc::clone(&self.ws_small_frame_budget);
+        let rd_sess_small_budget = Arc::clone(&session.ws_small_frame_budget);
         let rd_idle = &rx_idle;
         let reader_fut = async move {
-            let mut ws_reader =
-                WsStreamReader::new(rd, leftover, rd_max_bytes, rd_uplink_budget, rd_sess_budget);
+            let mut ws_reader = WsStreamReader::new_with_small_budgets(
+                rd,
+                leftover,
+                rd_max_bytes,
+                rd_uplink_budget,
+                rd_sess_budget,
+                rd_small_budget,
+                rd_sess_small_budget,
+            );
             let mut up_seq = 1u64;
             while let Some(rem) = rd_idle.remaining(idle_limit) {
                 let frame_res = tokio::select! {
@@ -5073,11 +5097,13 @@ impl TgWebProxyServer {
                     r = ws_reader.read_frame(&rd_stop) => r,
                 };
                 match frame_res {
-                    Ok(WsFrame::Binary(payload, _payload_guard)) => {
+                    Ok(WsFrame::Binary(payload, payload_guard)) => {
                         rd_idle.touch();
                         if payload.is_empty() {
                             break;
                         }
+                        let mut payload_guard = Some(payload_guard);
+                        let mut _bp_guard: Option<InflightByteGuard> = None;
                         // Retry backpressure every 50ms up to 30s (matching `tproxy/server/server.go`).
                         let bp_deadline = Instant::now() + Duration::from_secs(30);
                         let mut failed = false;
@@ -5096,6 +5122,19 @@ impl TgWebProxyServer {
                                 Err(ProcessUpError::Backpressure)
                                     if Instant::now() < bp_deadline =>
                                 {
+                                    // Transfer the byte reservation out of `uplink_budget` + `ws_sem`
+                                    // into the dedicated backpressure-retry budget BEFORE sleeping so
+                                    // sibling lanes and healthy clients never starve on `ws_sem`.
+                                    if payload_guard.is_some() {
+                                        let mut candidate = InflightByteGuard::new(
+                                            Arc::clone(&rd_bp_budget),
+                                            Some(Arc::clone(&rd_sess_bp_budget)),
+                                        );
+                                        if candidate.try_grow(payload.len()) {
+                                            payload_guard = None;
+                                            _bp_guard = Some(candidate);
+                                        }
+                                    }
                                     tokio::select! {
                                         _ = rd_stop.cancelled() => { failed = true; break; }
                                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -5223,7 +5262,7 @@ impl TgWebProxyServer {
             if freed_bytes > 0 {
                 self.metrics
                     .pending_bytes
-                    .fetch_sub(freed_bytes as u64, Ordering::Relaxed);
+                    .fetch_sub(freed_bytes as u64, Ordering::SeqCst);
                 session.space_notify.notify_waiters();
                 self.global_space_notify.notify_waiters();
             }
@@ -5862,6 +5901,8 @@ struct WsStreamReader {
     max_bytes: usize,
     budget: Arc<InflightByteBudget>,
     session_budget: Arc<InflightByteBudget>,
+    small_budget: Arc<InflightByteBudget>,
+    session_small_budget: Arc<InflightByteBudget>,
     frag_buf: Vec<u8>,
     frag_guard: InflightByteGuard,
     frag_deadline: Option<tokio::time::Instant>,
@@ -5870,12 +5911,33 @@ struct WsStreamReader {
 }
 
 impl WsStreamReader {
+    #[cfg(test)]
     fn new(
         rd: tokio::net::tcp::OwnedReadHalf,
         initial: Vec<u8>,
         max_bytes: usize,
         budget: Arc<InflightByteBudget>,
         session_budget: Arc<InflightByteBudget>,
+    ) -> Self {
+        Self::new_with_small_budgets(
+            rd,
+            initial,
+            max_bytes,
+            budget,
+            session_budget,
+            Arc::new(InflightByteBudget::new(WS_SMALL_FRAME_GLOBAL_BUDGET)),
+            Arc::new(InflightByteBudget::new(WS_SMALL_FRAME_SESSION_BUDGET)),
+        )
+    }
+
+    fn new_with_small_budgets(
+        rd: tokio::net::tcp::OwnedReadHalf,
+        initial: Vec<u8>,
+        max_bytes: usize,
+        budget: Arc<InflightByteBudget>,
+        session_budget: Arc<InflightByteBudget>,
+        small_budget: Arc<InflightByteBudget>,
+        session_small_budget: Arc<InflightByteBudget>,
     ) -> Self {
         let frag_guard =
             InflightByteGuard::new(Arc::clone(&budget), Some(Arc::clone(&session_budget)));
@@ -5887,6 +5949,8 @@ impl WsStreamReader {
             max_bytes,
             budget,
             session_budget,
+            small_budget,
+            session_small_budget,
             frag_buf: Vec::new(),
             frag_guard,
             frag_deadline: None,
@@ -6110,50 +6174,78 @@ impl WsStreamReader {
                 ));
             }
             let mask = self.read_exact_array::<4>(dl).await?;
-            let mut frame_guard = InflightByteGuard::new(
-                Arc::clone(&self.budget),
-                Some(Arc::clone(&self.session_budget)),
-            );
-            // Break hold-and-wait deadlock across concurrent WS readers by acquiring bounded
-            // reader slots in strict `session -> global` order BEFORE reserving incremental bytes.
-            // Continuation frames (`self.in_binary == true`) reuse the slot held in `self.frag_guard`.
-            if !is_control && !self.in_binary {
+            // Fast path for unfragmented small binary frames (e.g. `Frame::Close`, `Frame::Window`,
+            // `Frame::Ping`, small `Frame::Open`): bypass `ws_sem` with a single atomic reservation
+            // on the dedicated small-frame budget so control frames can never deadlock or starve
+            // behind large stalled binary reads.
+            let use_small_bypass =
+                !is_control && !self.in_binary && fin && plen <= WS_SMALL_FRAME_BYPASS_BYTES;
+            let mut frame_guard = if use_small_bypass {
+                let mut g = InflightByteGuard::new(
+                    Arc::clone(&self.small_budget),
+                    Some(Arc::clone(&self.session_small_budget)),
+                );
                 let slot_deadline =
                     dl.unwrap_or_else(|| tokio::time::Instant::now() + BODY_READ_DEADLINE);
-                let sess_permit = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "WS cancelled"));
-                    }
-                    _ = tokio::time::sleep_until(slot_deadline) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "WS uplink slot wait timed out",
-                        ));
-                    }
-                    r = Arc::clone(&self.session_budget.ws_sem).acquire_owned() => {
-                        r.map_err(|_| io::Error::other("WS session slot semaphore closed"))?
-                    }
-                };
-                let global_permit = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "WS cancelled"));
-                    }
-                    _ = tokio::time::sleep_until(slot_deadline) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "WS uplink slot wait timed out",
-                        ));
-                    }
-                    r = Arc::clone(&self.budget.ws_sem).acquire_owned() => {
-                        r.map_err(|_| io::Error::other("WS global slot semaphore closed"))?
-                    }
-                };
-                frame_guard.attach_ws_permits(sess_permit, global_permit);
-            }
+                if plen > 0 && !g.reserve_wait(plen, slot_deadline, stop).await {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "WS small-frame byte budget wait timed out",
+                    ));
+                }
+                g
+            } else {
+                let mut g = InflightByteGuard::new(
+                    Arc::clone(&self.budget),
+                    Some(Arc::clone(&self.session_budget)),
+                );
+                // Break hold-and-wait deadlock across concurrent WS readers by acquiring bounded
+                // reader slots in strict `session -> global` order BEFORE reserving incremental bytes.
+                // Continuation frames (`self.in_binary == true`) reuse the slot held in `self.frag_guard`.
+                if !is_control && !self.in_binary {
+                    let slot_deadline =
+                        dl.unwrap_or_else(|| tokio::time::Instant::now() + BODY_READ_DEADLINE);
+                    let sess_permit = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "WS cancelled"));
+                        }
+                        _ = tokio::time::sleep_until(slot_deadline) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "WS uplink slot wait timed out",
+                            ));
+                        }
+                        r = Arc::clone(&self.session_budget.ws_sem).acquire_owned() => {
+                            r.map_err(|_| io::Error::other("WS session slot semaphore closed"))?
+                        }
+                    };
+                    let global_permit = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "WS cancelled"));
+                        }
+                        _ = tokio::time::sleep_until(slot_deadline) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "WS uplink slot wait timed out",
+                            ));
+                        }
+                        r = Arc::clone(&self.budget.ws_sem).acquire_owned() => {
+                            r.map_err(|_| io::Error::other("WS global slot semaphore closed"))?
+                        }
+                    };
+                    g.attach_ws_permits(sess_permit, global_permit);
+                }
+                g
+            };
             let mut payload = self
-                .read_exact_bytes(plen, (!is_control).then_some(&mut frame_guard), dl, stop)
+                .read_exact_bytes(
+                    plen,
+                    (!is_control && !use_small_bypass).then_some(&mut frame_guard),
+                    dl,
+                    stop,
+                )
                 .await?;
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i & 3];
@@ -8612,5 +8704,53 @@ mod tests {
             assert_eq!(g.pending_bytes, 0);
         }
         assert_eq!(http_metrics.pending_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn ws_small_control_binary_frame_bypasses_saturated_ws_sem() {
+        let max_frame = 32 * 1024;
+        let global_budget = Arc::new(InflightByteBudget::with_ws_slots(max_frame, max_frame));
+        let sess_budget = Arc::new(InflightByteBudget::with_ws_slots(max_frame, max_frame));
+        // Saturate BOTH session and global `ws_sem` (simulating stalled large binary readers).
+        let _held_sess = Arc::clone(&sess_budget.ws_sem).try_acquire_owned().unwrap();
+        let _held_glob = Arc::clone(&global_budget.ws_sem)
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(sess_budget.ws_sem.available_permits(), 0);
+        assert_eq!(global_budget.ws_sem.available_permits(), 0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let mut body = Vec::new();
+            Frame::window(7, 4096).encode_into(&mut body);
+            assert!(body.len() <= WS_SMALL_FRAME_BYPASS_BYTES);
+            let mask = [0x11u8, 0x22, 0x33, 0x44];
+            let mut wire = Vec::with_capacity(6 + body.len());
+            wire.push(0x82); // FIN=1, binary
+            wire.push(0x80 | (body.len() as u8));
+            wire.extend_from_slice(&mask);
+            for (i, b) in body.iter().enumerate() {
+                wire.push(*b ^ mask[i & 3]);
+            }
+            cli.write_all(&wire).await.unwrap();
+        });
+        let (srv_sock, _) = listener.accept().await.unwrap();
+        let (rd, _wr) = srv_sock.into_split();
+        let stop = CancellationToken::new();
+        let mut r = WsStreamReader::new(rd, Vec::new(), max_frame, global_budget, sess_budget);
+        let frame = tokio::time::timeout(Duration::from_secs(2), r.read_frame(&stop))
+            .await
+            .expect("small unfragmented control frame must bypass saturated ws_sem")
+            .unwrap();
+        writer.await.unwrap();
+        match frame {
+            WsFrame::Binary(payload, guard) => {
+                assert_eq!(payload.len(), FRAME_HEADER_SIZE + 4);
+                drop(guard);
+            }
+            _ => panic!("expected Binary WS frame"),
+        }
     }
 }

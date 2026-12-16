@@ -1,12 +1,12 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use awgm_proto::{BoxFuture, PacketStream, ProxyStream, TargetAddr};
 
-use crate::replay::ReplayReader;
+use crate::replay::{CancelSafeFrameWriter, ReplayReader};
 
 pub const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 const UOT_ATYP_IPV4: u8 = 0x00;
@@ -16,7 +16,7 @@ const UOT_ATYP_DOMAIN: u8 = 0x02;
 /// Bidirectional sing-box UoT v2 (`SagerNet/sing/common/uot`) packet stream over any `AsyncRead`/`AsyncWrite`.
 pub struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
     reader: Mutex<ReplayReader<R>>,
-    writer: Mutex<W>,
+    writer: Mutex<CancelSafeFrameWriter<W>>,
 }
 
 impl UotV2PacketStream<ReadHalf<ProxyStream>, WriteHalf<ProxyStream>> {
@@ -24,7 +24,7 @@ impl UotV2PacketStream<ReadHalf<ProxyStream>, WriteHalf<ProxyStream>> {
         let (r, w) = tokio::io::split(stream);
         Self {
             reader: Mutex::new(ReplayReader::new(r)),
-            writer: Mutex::new(w),
+            writer: Mutex::new(CancelSafeFrameWriter::new(w)),
         }
     }
 }
@@ -33,7 +33,7 @@ impl<R, W> UotV2PacketStream<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
         Self {
             reader: Mutex::new(ReplayReader::new(reader)),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(CancelSafeFrameWriter::new(writer)),
         }
     }
 }
@@ -141,13 +141,15 @@ where
                     "UoT v2 datagram exceeds u16::MAX",
                 ));
             }
-            let mut pkt = Vec::with_capacity(32 + data.len());
-            encode_uot_addr(target, &mut pkt)?;
-            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            pkt.extend_from_slice(data);
             let mut w = self.writer.lock().await;
-            w.write_all(&pkt).await?;
-            w.flush().await?;
+            w.write_frame_with(|pkt| {
+                pkt.reserve(32 + data.len());
+                encode_uot_addr(target, pkt)?;
+                pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(data);
+                Ok(())
+            })
+            .await?;
             Ok(data.len())
         })
     }
@@ -216,5 +218,39 @@ mod tests {
         let mut empty_dom = std::io::Cursor::new(&[UOT_ATYP_DOMAIN, 0x00, 0x00, 0x35][..]);
         let err = decode_uot_addr_async(&mut empty_dom).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn uot_v2_send_to_is_cancel_safe_under_stalled_stream() {
+        let (srv, cli) = tokio::io::duplex(8);
+        let client_ps = UotV2PacketStream::from_stream(Box::new(cli));
+        let server_ps = UotV2PacketStream::from_stream(Box::new(srv));
+        let t1 = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+        let t2 = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
+
+        // Frame 1 is > 8 bytes so `send_to` writes a partial prefix then stalls -> cancel it.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                client_ps.send_to(b"first-long-payload", &t1),
+            )
+            .await
+            .is_err()
+        );
+
+        let rx_task = tokio::spawn(async move {
+            let mut b1 = [0u8; 64];
+            let (n1, a1) = server_ps.recv_from(&mut b1).await.unwrap();
+            let mut b2 = [0u8; 64];
+            let (n2, a2) = server_ps.recv_from(&mut b2).await.unwrap();
+            ((b1[..n1].to_vec(), a1), (b2[..n2].to_vec(), a2))
+        });
+
+        client_ps.send_to(b"second", &t2).await.unwrap();
+        let ((p1, a1), (p2, a2)) = rx_task.await.unwrap();
+        assert_eq!(p1, b"first-long-payload");
+        assert_eq!(a1, t1);
+        assert_eq!(p2, b"second");
+        assert_eq!(a2, t2);
     }
 }

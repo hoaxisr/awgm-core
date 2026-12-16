@@ -2260,9 +2260,11 @@ async fn reconcile_inbounds(
         .collect();
     for port in to_remove {
         if let Some(old) = running.remove(&port) {
-            old.stats.close_all();
+            // Abort and await listener task FIRST so its JoinSet cancels all in-flight handshakes
+            // and relays before `stats.close_all()` sweeps any remaining active registrations.
             old.handle.abort();
             let _ = old.handle.await;
+            old.stats.close_all();
         }
         let removed_ob = pinned_outbounds
             .write()
@@ -2646,8 +2648,16 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                 let emit_c = Arc::clone(&emitter);
                 let tcp_sem = Arc::new(tokio::sync::Semaphore::new(MAX_FIRC_TCP_CONNS));
                 bg_handles.push(tokio::spawn(async move {
+                    let mut tcp_conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
                     loop {
-                        let (stream, peer) = match listener.accept().await {
+                        let accepted = tokio::select! {
+                            Some(_) = tcp_conn_tasks.join_next(), if !tcp_conn_tasks.is_empty() => {
+                                while tcp_conn_tasks.try_join_next().is_some() {}
+                                continue;
+                            }
+                            res = listener.accept() => res,
+                        };
+                        let (stream, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(e) => match e.kind() {
                                 std::io::ErrorKind::Interrupted
@@ -2662,6 +2672,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                                 }
                             },
                         };
+                        while tcp_conn_tasks.try_join_next().is_some() {}
                         let Ok(_conn_permit) = Arc::clone(&tcp_sem).try_acquire_owned() else {
                             log::debug!(
                                 "firc-worker --tcp-port concurrency limit ({MAX_FIRC_TCP_CONNS}) reached; dropping {peer}"
@@ -2675,7 +2686,7 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
                         let map_t = Arc::clone(&map_c);
                         let flows_t = Arc::clone(&flows_c);
                         let emit_t = Arc::clone(&emit_c);
-                        tokio::spawn(async move {
+                        tcp_conn_tasks.spawn(async move {
                             let _permit = _conn_permit;
                             let Ok(local_raw) = stream.local_addr() else {
                                 return;
@@ -2928,10 +2939,12 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     tokio::pin!(shutdown);
 
     let mut exit_err: Option<anyhow::Error> = None;
+    let mut tun_exited = false;
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
             tun_res = &mut tun_handle => {
+                tun_exited = true;
                 match tun_res {
                     Ok(Ok(())) => log::warn!("firc-worker TUN loop stopped unexpectedly"),
                     Ok(Err(e)) => {
@@ -3212,17 +3225,21 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         p.handle.abort();
     }
     for (_, ib) in running_inbounds {
-        ib.stats.close_all();
         ib.handle.abort();
         let _ = ib.handle.await;
+        ib.stats.close_all();
+    }
+    for h in bg_handles {
+        h.abort();
+        let _ = h.await;
+    }
+    if !tun_exited {
+        tun_handle.abort();
+        let _ = tun_handle.await;
     }
     tcp_flows.close_all();
     tun_stats.close_all();
     tcp_stats.close_all();
-    tun_handle.abort();
-    for h in bg_handles {
-        h.abort();
-    }
     let old_pool_cands = pool.set_candidates_and_active(Vec::new(), Vec::new());
     let drained_pinned: Vec<Arc<dyn Outbound>> = {
         let mut map = pinned_outbounds.write().unwrap_or_else(|e| e.into_inner());
@@ -3242,6 +3259,8 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         .await;
     }
     drop(route_guard);
+    let em_flush = Arc::clone(&emitter);
+    let _ = tokio::task::spawn_blocking(move || em_flush.finish(Duration::from_secs(2))).await;
     match exit_err {
         Some(e) => Err(e),
         None => Ok(()),

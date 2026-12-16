@@ -408,6 +408,26 @@ impl Outbound for AnytlsOutbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        let evicted = if let Ok(mut pool) = self.sessions.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < pool.len() {
+                if pool[i].epoch != cur_epoch || !pool[i].is_pool_eligible() {
+                    let s = pool.swap_remove(i);
+                    s.evict_from_pool();
+                    removed.push(s);
+                } else {
+                    i += 1;
+                }
+            }
+            removed
+        } else {
+            Vec::new()
+        };
+        // Dropping idle sessions outside the pool lock releases their reader/writer tasks and FDs immediately
+        // while active streams holding `Arc<AnyTlsSession>` keep running cleanly.
+        drop(evicted);
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
@@ -2173,5 +2193,35 @@ mod tests {
             .unwrap();
         assert_eq!(stream_q.load(Ordering::Acquire), 0);
         assert_eq!(session_q.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn on_network_change_evicts_idle_pooled_sessions_immediately() {
+        let cfg = OutboundConfig {
+            tag: "anytls-netchg".to_string(),
+            outbound_type: "anytls".to_string(),
+            server: Some("127.0.0.1".to_string()),
+            server_port: Some(443),
+            password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let ob = AnytlsOutbound::from_config(&cfg, DialOptions::default()).unwrap();
+        let (cli, _srv) = tokio::io::duplex(4096);
+        let sess = AnyTlsSession::from_stream_with_epoch(
+            cli,
+            ob.password_sha256,
+            Arc::clone(&ob.padding_scheme),
+            0,
+        );
+        let weak = Arc::downgrade(&sess);
+        ob.sessions.lock().await.push(sess);
+        assert_eq!(ob.sessions.lock().await.len(), 1);
+
+        ob.on_network_change();
+        assert_eq!(ob.sessions.lock().await.len(), 0);
+        assert!(
+            weak.upgrade().is_none(),
+            "idle AnyTlsSession must be dropped immediately on_network_change"
+        );
     }
 }

@@ -1055,8 +1055,10 @@ async fn cmd_run(cfg: Config) -> Result<()> {
     let mut inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt))?;
 
     // Start Mode 2 multi-TUN channels (`tun_mux`) if configured
+    let mut firc_emitter: Option<Arc<FircEmitter>> = None;
     if let Some(mux_cfg) = cfg.tun_mux.clone() {
         let emitter = Arc::new(FircEmitter::new(mux_cfg.firc_events));
+        firc_emitter = Some(Arc::clone(&emitter));
         let emit_cb: Arc<dyn Fn(&FircEvent) + Send + Sync> = Arc::new(move |ev: &FircEvent| {
             emitter.emit(ev);
         });
@@ -1091,11 +1093,24 @@ async fn cmd_run(cfg: Config) -> Result<()> {
     wait_for_shutdown_signal().await;
     log::info!("shutdown signal received, stopping awgm-core...");
     outbounds.flush_desync_caches();
-    for h in inbound_handles {
+    for h in &inbound_handles {
         h.abort();
     }
-    for h in bg_tasks {
+    for h in &bg_tasks {
         h.abort();
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        for h in inbound_handles {
+            let _ = h.await;
+        }
+        for h in bg_tasks {
+            let _ = h.await;
+        }
+    })
+    .await;
+    if let Some(em) = firc_emitter {
+        let _ =
+            tokio::task::spawn_blocking(move || em.finish(std::time::Duration::from_secs(2))).await;
     }
     Ok(())
 }

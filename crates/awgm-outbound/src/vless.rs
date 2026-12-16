@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use awgm_crypto::vision::VisionTls13Stream;
@@ -13,7 +13,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::DialOptions;
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
-use crate::replay::ReplayReader;
+use crate::replay::{CancelSafeFrameWriter, ReplayReader};
 use crate::transport::{StreamSecurity, StreamTransport};
 use crate::vmess::VmessXudpStream;
 
@@ -248,7 +248,7 @@ impl Outbound for VlessOutbound {
             let (reader, writer) = tokio::io::split(stream);
             Ok(Box::new(VlessUdpStream {
                 reader: Mutex::new(ReplayReader::new(reader)),
-                writer: Mutex::new((writer, Vec::new())),
+                writer: Mutex::new(CancelSafeFrameWriter::new(writer)),
                 default_target: target.clone(),
             }) as Box<dyn PacketStream>)
         })
@@ -450,7 +450,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
 
 struct VlessUdpStream {
     reader: Mutex<ReplayReader<ReadHalf<ProxyStream>>>,
-    writer: Mutex<(WriteHalf<ProxyStream>, Vec<u8>)>,
+    writer: Mutex<CancelSafeFrameWriter<WriteHalf<ProxyStream>>>,
     default_target: TargetAddr,
 }
 
@@ -467,18 +467,14 @@ impl PacketStream for VlessUdpStream {
                     "UDP datagram too large",
                 ));
             }
-            let mut guard = self.writer.lock().await;
-            let (w, tx_buf) = &mut *guard;
-            tx_buf.clear();
-            tx_buf.reserve(2 + data.len());
-            tx_buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            tx_buf.extend_from_slice(data);
-            w.write_all(tx_buf).await?;
-            w.flush().await?;
-            if tx_buf.capacity() > 4096 {
-                tx_buf.clear();
-                tx_buf.shrink_to(2048);
-            }
+            let mut w = self.writer.lock().await;
+            w.write_frame_with(|tx_buf| {
+                tx_buf.reserve(2 + data.len());
+                tx_buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                tx_buf.extend_from_slice(data);
+                Ok(())
+            })
+            .await?;
             Ok(data.len())
         })
     }
@@ -513,6 +509,7 @@ impl PacketStream for VlessUdpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn vless_plain_stream_does_not_reparse_payload_after_separate_header() {

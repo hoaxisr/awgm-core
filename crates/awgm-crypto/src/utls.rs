@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use anyhow::{Context, Result, bail};
 use hkdf::Hkdf;
@@ -3070,7 +3070,9 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         consecutive_post_hs_records: 0,
         write_fatal: false,
         write_shutdown: WriteShutdownState::Open,
-        writer_parked: false,
+        pending_key_update_flush: false,
+        parked_writer: None,
+        parked_key_update_reader: None,
     })
 }
 
@@ -3122,9 +3124,16 @@ pub struct UtlsStream<S> {
     consecutive_post_hs_records: u8,
     write_fatal: bool,
     write_shutdown: WriteShutdownState,
-    /// True while `AsyncWrite::poll_write`/`poll_flush` is parked in `Poll::Pending` on `inner`,
-    /// so `poll_read` KeyUpdate(0) best-effort flush never steals the writer's epoll waker.
-    writer_parked: bool,
+    /// True after a `KeyUpdate(0)` record has been written to `inner` until `inner.poll_flush` finishes.
+    pending_key_update_flush: bool,
+    /// Saved waker of an `AsyncWrite` call currently parked (`Poll::Pending`) on `inner`,
+    /// combined via `DualWaker` if `poll_read` drives a `KeyUpdate(0)` write/flush so neither
+    /// a live writer's waker is stolen nor a cancelled write can permanently disable KeyUpdate flushing.
+    parked_writer: Option<Waker>,
+    /// Saved waker of a `poll_read` call parked on `inner` while flushing a `KeyUpdate(0)` reply,
+    /// combined via `DualWaker` if `poll_write`/`poll_flush` subsequently polls `inner` so a
+    /// cancelled writer cannot steal the reader's write/flush waker.
+    parked_key_update_reader: Option<Waker>,
 }
 
 impl<S> UtlsStream<S> {
@@ -3178,6 +3187,11 @@ impl<S> UtlsStream<S> {
         self.write_buf = Vec::new();
         self.write_pos = 0;
         self.pending_key_updates = 0;
+        self.pending_key_update_flush = false;
+        self.parked_writer = None;
+        if let Some(w) = self.parked_key_update_reader.take() {
+            w.wake();
+        }
     }
 
     fn enqueue_client_key_update(&mut self) -> io::Result<()> {
@@ -3352,21 +3366,93 @@ impl<S> UtlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> UtlsStream<S> {
     fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
-        while !self.writer_parked
-            && !self.write_fatal
-            && self.write_shutdown == WriteShutdownState::Open
-            && self.pending_key_updates > 0
-            && self.write_pos < self.write_buf.len()
+        if self.write_fatal
+            || self.write_shutdown != WriteShutdownState::Open
+            || (self.pending_key_updates == 0 && !self.pending_key_update_flush)
         {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..]) {
-                Poll::Ready(Ok(n)) if n > 0 => self.write_pos += n,
-                _ => break,
+            return;
+        }
+        let dual_waker = self
+            .parked_writer
+            .as_ref()
+            .filter(|w| !w.will_wake(cx.waker()))
+            .map(|w| crate::reality::combine_wakers(cx.waker(), w));
+        let mut local_cx = TaskContext::from_waker(dual_waker.as_ref().unwrap_or(cx.waker()));
+        let io_cx = &mut local_cx;
+        let mut made_progress = false;
+        let mut hit_pending = false;
+        const MAX_EINTR_RETRIES: u8 = 4;
+        let mut eintr_retries = 0u8;
+
+        while self.write_pos < self.write_buf.len() {
+            match Pin::new(&mut self.inner).poll_write(io_cx, &self.write_buf[self.write_pos..]) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    self.write_pos += n;
+                    made_progress = true;
+                    eintr_retries = 0;
+                }
+                Poll::Pending => {
+                    hit_pending = true;
+                    break;
+                }
+                Poll::Ready(Err(e))
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && eintr_retries < MAX_EINTR_RETRIES =>
+                {
+                    eintr_retries += 1;
+                    continue;
+                }
+                _ => {
+                    self.parked_key_update_reader = None;
+                    if let Some(w) = self.parked_writer.take() {
+                        w.wake();
+                    }
+                    return;
+                }
             }
         }
-        if self.write_pos >= self.write_buf.len() && !self.write_buf.is_empty() {
-            self.write_buf.clear();
-            self.write_pos = 0;
-            self.pending_key_updates = 0;
+        if self.write_pos >= self.write_buf.len() {
+            if !self.write_buf.is_empty() {
+                self.write_buf.clear();
+                self.write_pos = 0;
+            }
+            if self.pending_key_updates > 0 {
+                self.pending_key_update_flush = true;
+            }
+        }
+        eintr_retries = 0;
+        while !hit_pending && self.pending_key_update_flush {
+            match Pin::new(&mut self.inner).poll_flush(io_cx) {
+                Poll::Ready(Ok(())) => {
+                    self.pending_key_update_flush = false;
+                    self.pending_key_updates = 0;
+                    made_progress = true;
+                }
+                Poll::Pending => {
+                    hit_pending = true;
+                }
+                Poll::Ready(Err(e))
+                    if e.kind() == io::ErrorKind::Interrupted
+                        && eintr_retries < MAX_EINTR_RETRIES =>
+                {
+                    eintr_retries += 1;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.parked_key_update_reader = None;
+                    if let Some(w) = self.parked_writer.take() {
+                        w.wake();
+                    }
+                    return;
+                }
+            }
+        }
+        if hit_pending {
+            self.parked_key_update_reader = Some(cx.waker().clone());
+        } else {
+            self.parked_key_update_reader = None;
+            if made_progress && let Some(w) = self.parked_writer.take() {
+                w.wake();
+            }
         }
     }
 }
@@ -3690,14 +3776,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
                 "TLS stream write closed after fatal error",
             )));
         }
-        this.writer_parked = false;
+        this.parked_writer = None;
+        let dual_waker = this
+            .parked_key_update_reader
+            .as_ref()
+            .filter(|w| !w.will_wake(cx.waker()))
+            .map(|w| crate::reality::combine_wakers(cx.waker(), w));
+        let mut local_cx = TaskContext::from_waker(dual_waker.as_ref().unwrap_or(cx.waker()));
+        let io_cx = &mut local_cx;
         while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+            match Pin::new(&mut this.inner).poll_write(io_cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => {
-                    this.writer_parked = true;
+                    this.parked_writer = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    if let Some(w) = this.parked_key_update_reader.take() {
+                        w.wake();
+                    }
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Err(e)) => {
@@ -3716,7 +3812,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         }
         this.write_buf.clear();
         this.write_pos = 0;
-        this.pending_key_updates = 0;
+        if this.pending_key_updates > 0 {
+            this.pending_key_update_flush = true;
+        }
+        if this.pending_key_update_flush {
+            match Pin::new(&mut this.inner).poll_flush(io_cx) {
+                Poll::Pending => {
+                    this.parked_writer = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    if let Some(w) = this.parked_key_update_reader.take() {
+                        w.wake();
+                    }
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Err(e)) => {
+                    this.mark_write_fatal();
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    this.pending_key_update_flush = false;
+                    this.pending_key_updates = 0;
+                    this.parked_key_update_reader = None;
+                }
+            }
+        }
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -3762,7 +3883,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         if this.write_pos == this.write_buf.len() {
             this.write_buf.clear();
             this.write_pos = 0;
-            this.pending_key_updates = 0;
         }
         Poll::Ready(Ok(n))
     }
@@ -3775,14 +3895,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
                 "TLS stream write closed after fatal error",
             )));
         }
-        this.writer_parked = false;
+        this.parked_writer = None;
+        let dual_waker = this
+            .parked_key_update_reader
+            .as_ref()
+            .filter(|w| !w.will_wake(cx.waker()))
+            .map(|w| crate::reality::combine_wakers(cx.waker(), w));
+        let mut local_cx = TaskContext::from_waker(dual_waker.as_ref().unwrap_or(cx.waker()));
+        let io_cx = &mut local_cx;
         while this.write_pos < this.write_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[this.write_pos..]) {
+            match Pin::new(&mut this.inner).poll_write(io_cx, &this.write_buf[this.write_pos..]) {
                 Poll::Pending => {
-                    this.writer_parked = true;
+                    this.parked_writer = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                    if let Some(w) = this.parked_key_update_reader.take() {
+                        w.wake();
+                    }
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Err(e)) => {
@@ -3801,13 +3931,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         }
         this.write_buf = Vec::new();
         this.write_pos = 0;
-        this.pending_key_updates = 0;
-        match Pin::new(&mut this.inner).poll_flush(cx) {
+        if this.pending_key_updates > 0 {
+            this.pending_key_update_flush = true;
+        }
+        match Pin::new(&mut this.inner).poll_flush(io_cx) {
             Poll::Pending => {
-                this.writer_parked = true;
+                this.parked_writer = Some(cx.waker().clone());
                 Poll::Pending
             }
-            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Ready(Ok(())) => {
+                this.pending_key_update_flush = false;
+                this.pending_key_updates = 0;
+                this.parked_key_update_reader = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    this.mark_write_fatal();
+                } else if let Some(w) = this.parked_key_update_reader.take() {
+                    w.wake();
+                }
+                Poll::Ready(Err(e))
+            }
         }
     }
 
@@ -3858,11 +4003,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.inner).poll_shutdown(cx) {
             Poll::Pending => {
-                this.writer_parked = true;
+                this.parked_writer = Some(cx.waker().clone());
                 Poll::Pending
             }
             Poll::Ready(res) => {
-                this.writer_parked = false;
+                this.parked_writer = None;
                 Poll::Ready(res)
             }
         }
@@ -4212,7 +4357,9 @@ mod tests {
             consecutive_post_hs_records: 0,
             write_fatal: false,
             write_shutdown: WriteShutdownState::Open,
-            writer_parked: false,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
         };
 
         // 1. Fragmented NewSessionTicket (0x04) across two post-handshake records reassembles cleanly,
@@ -4294,7 +4441,9 @@ mod tests {
             consecutive_post_hs_records: 0,
             write_fatal: false,
             write_shutdown: WriteShutdownState::Open,
-            writer_parked: false,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
         };
         srv2.write_all(&[0x17, 0x03, 0x03, 0x00, 0x20, 0xde, 0xad])
             .await
@@ -4378,7 +4527,9 @@ mod tests {
             consecutive_post_hs_records: 0,
             write_fatal: false,
             write_shutdown: WriteShutdownState::Open,
-            writer_parked: false,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
         };
 
         // Coalesce two valid encrypted records followed by an encrypted fatal alert in one write.
@@ -4499,7 +4650,9 @@ mod tests {
             consecutive_post_hs_records: 0,
             write_fatal: false,
             write_shutdown: WriteShutdownState::Open,
-            writer_parked: false,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
         };
 
         stream.write_all(b"once-only").await.unwrap();
@@ -4928,7 +5081,9 @@ mod tests {
             consecutive_post_hs_records: 0,
             write_fatal: false,
             write_shutdown: WriteShutdownState::Open,
-            writer_parked: false,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
         };
 
         let mut records = Vec::new();
@@ -4965,5 +5120,399 @@ mod tests {
             }
         }
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn utls_key_update_flushes_buffered_inner_and_recovers_after_cancelled_write() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BufferedGateIo {
+            inner: tokio::io::DuplexStream,
+            buf: Vec<u8>,
+            write_blocked: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for BufferedGateIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for BufferedGateIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.write_blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                self.buf.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                if self.write_blocked.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                let this = self.get_mut();
+                while !this.buf.is_empty() {
+                    match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "eof",
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            this.buf.drain(..n);
+                        }
+                    }
+                }
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                match self.as_mut().poll_flush(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (cli_duplex, mut srv_io) = tokio::io::duplex(65_536);
+        let write_blocked = Arc::new(AtomicBool::new(true));
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let mut s_secret = vec![0x31u8; 32];
+        let c_secret = vec![0x41u8; 32];
+        let (r_cip, r_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+        let (mut srv_cip, mut srv_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (chk_cip, chk_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+
+        let mut stream = UtlsStream {
+            inner: BufferedGateIo {
+                inner: cli_duplex,
+                buf: Vec::new(),
+                write_blocked: Arc::clone(&write_blocked),
+            },
+            suite,
+            info: UtlsConnectionInfo {
+                cipher_suite: suite,
+                key_exchange_group: GROUP_X25519,
+                alpn: Some(b"h2".to_vec()),
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
+            read_cipher: r_cip,
+            read_iv: r_iv,
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(s_secret.clone()),
+            write_cipher: w_cip,
+            write_iv: w_iv,
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(c_secret),
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            read_fatal: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
+        };
+
+        // Cancel a parked flush so `parked_writer` is populated, then unblock inner IO.
+        let _ = stream.write(b"hi").await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), stream.flush())
+                .await
+                .is_err()
+        );
+        assert!(stream.parked_writer.is_some());
+        write_blocked.store(false, Ordering::Release);
+
+        // Server sends KeyUpdate(1) + app data; `poll_read` must flush KeyUpdate(0) via `poll_flush`.
+        let mut srv_seq = 0u64;
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(
+            &srv_cip,
+            &srv_iv,
+            &mut srv_seq,
+            0x16,
+            &[0x18, 0x00, 0x00, 0x01, 0x01],
+            &mut wire,
+        )
+        .unwrap();
+        s_secret = tls13_hkdf_expand_label(suite, &s_secret, b"traffic upd", &[], 32).unwrap();
+        let (nc, ni) = derive_traffic_keys(suite, &s_secret).unwrap();
+        srv_cip = nc;
+        srv_iv = ni;
+        srv_seq = 0;
+        encrypt_tls13_record_into(&srv_cip, &srv_iv, &mut srv_seq, 0x17, b"ok", &mut wire).unwrap();
+        srv_io.write_all(&wire).await.unwrap();
+
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+        assert_eq!(stream.pending_key_updates, 0);
+        assert!(!stream.pending_key_update_flush);
+
+        let mut c_seq = 0u64;
+        let (hdr1, mut pay1) = read_tls_record(&mut srv_io).await.unwrap();
+        let t1 = decrypt_tls13_record(&chk_cip, &chk_iv, &mut c_seq, &hdr1, &mut pay1).unwrap();
+        assert_eq!(t1, 0x17);
+        assert_eq!(&pay1, b"hi");
+        let (hdr2, mut pay2) = read_tls_record(&mut srv_io).await.unwrap();
+        let t2 = decrypt_tls13_record(&chk_cip, &chk_iv, &mut c_seq, &hdr2, &mut pay2).unwrap();
+        assert_eq!(t2, 0x16);
+        assert_eq!(&pay2, &[0x18, 0x00, 0x00, 0x01, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn test_utls_key_update_interrupted_retries_and_wakes_reader() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct EintrIo {
+            inner: tokio::io::DuplexStream,
+            write_eintr: Arc<AtomicUsize>,
+            flush_eintr: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for EintrIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for EintrIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self
+                    .write_eintr
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "injected eintr write",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self
+                    .flush_eintr
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "injected eintr flush",
+                    )));
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        struct FlagWake(AtomicBool);
+        impl Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (cli_duplex, mut srv_io) = tokio::io::duplex(65_536);
+        let write_eintr = Arc::new(AtomicUsize::new(2));
+        let flush_eintr = Arc::new(AtomicUsize::new(2));
+        let suite = Tls13CipherSuite::Aes128GcmSha256;
+        let mut s_secret = vec![0x51u8; 32];
+        let c_secret = vec![0x61u8; 32];
+        let (r_cip, r_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+        let (mut srv_cip, mut srv_iv) = derive_traffic_keys(suite, &s_secret).unwrap();
+        let (chk_cip, chk_iv) = derive_traffic_keys(suite, &c_secret).unwrap();
+
+        let mut stream = UtlsStream {
+            inner: EintrIo {
+                inner: cli_duplex,
+                write_eintr: Arc::clone(&write_eintr),
+                flush_eintr: Arc::clone(&flush_eintr),
+            },
+            suite,
+            info: UtlsConnectionInfo {
+                cipher_suite: suite,
+                key_exchange_group: GROUP_X25519,
+                alpn: Some(b"h2".to_vec()),
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
+            read_cipher: r_cip,
+            read_iv: r_iv,
+            read_seq: 0,
+            server_app_secret: Zeroizing::new(s_secret.clone()),
+            write_cipher: w_cip,
+            write_iv: w_iv,
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(c_secret),
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            read_fatal: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
+        };
+
+        // 1. try_flush_pending_key_update retries transient EINTR on both poll_write and poll_flush.
+        let mut srv_seq = 0u64;
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(
+            &srv_cip,
+            &srv_iv,
+            &mut srv_seq,
+            0x16,
+            &[0x18, 0x00, 0x00, 0x01, 0x01],
+            &mut wire,
+        )
+        .unwrap();
+        s_secret = tls13_hkdf_expand_label(suite, &s_secret, b"traffic upd", &[], 32).unwrap();
+        let (nc, ni) = derive_traffic_keys(suite, &s_secret).unwrap();
+        srv_cip = nc;
+        srv_iv = ni;
+        srv_seq = 0;
+        encrypt_tls13_record_into(&srv_cip, &srv_iv, &mut srv_seq, 0x17, b"ok", &mut wire).unwrap();
+        srv_io.write_all(&wire).await.unwrap();
+
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+        assert_eq!(stream.pending_key_updates, 0);
+        assert!(!stream.pending_key_update_flush);
+        assert_eq!(write_eintr.load(Ordering::Acquire), 0);
+        assert_eq!(flush_eintr.load(Ordering::Acquire), 0);
+        let mut c_seq = 0u64;
+        let (hdr, mut pay) = read_tls_record(&mut srv_io).await.unwrap();
+        let ty = decrypt_tls13_record(&chk_cip, &chk_iv, &mut c_seq, &hdr, &mut pay).unwrap();
+        assert_eq!(ty, 0x16);
+        assert_eq!(&pay, &[0x18, 0x00, 0x00, 0x01, 0x00]);
+
+        // 2. Interrupted errors in poll_write / poll_flush must wake parked_key_update_reader
+        //    without poisoning `write_fatal`.
+        let noop_waker = Waker::from(Arc::new(FlagWake(AtomicBool::new(false))));
+        let mut cx = TaskContext::from_waker(&noop_waker);
+
+        stream.pending_key_updates = 1;
+        stream.enqueue_client_key_update().unwrap();
+        let w1 = Arc::new(FlagWake(AtomicBool::new(false)));
+        stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w1)));
+        write_eintr.store(1, Ordering::Release);
+        match Pin::new(&mut stream).poll_write(&mut cx, b"x") {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected Interrupted on poll_write drain, got {other:?}"),
+        }
+        assert!(w1.0.load(Ordering::Acquire));
+        assert!(stream.parked_key_update_reader.is_none());
+        assert!(!stream.write_fatal);
+
+        let w2 = Arc::new(FlagWake(AtomicBool::new(false)));
+        stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w2)));
+        flush_eintr.store(1, Ordering::Release);
+        match Pin::new(&mut stream).poll_write(&mut cx, b"x") {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected Interrupted on poll_write flush, got {other:?}"),
+        }
+        assert!(w2.0.load(Ordering::Acquire));
+        assert!(stream.parked_key_update_reader.is_none());
+        assert!(!stream.write_fatal);
+
+        stream.enqueue_client_key_update().unwrap();
+        let w3 = Arc::new(FlagWake(AtomicBool::new(false)));
+        stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w3)));
+        write_eintr.store(1, Ordering::Release);
+        match Pin::new(&mut stream).poll_flush(&mut cx) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected Interrupted on poll_flush drain, got {other:?}"),
+        }
+        assert!(w3.0.load(Ordering::Acquire));
+        assert!(stream.parked_key_update_reader.is_none());
+        assert!(!stream.write_fatal);
+
+        let w4 = Arc::new(FlagWake(AtomicBool::new(false)));
+        stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w4)));
+        flush_eintr.store(1, Ordering::Release);
+        match Pin::new(&mut stream).poll_flush(&mut cx) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected Interrupted on poll_flush inner flush, got {other:?}"),
+        }
+        assert!(w4.0.load(Ordering::Acquire));
+        assert!(stream.parked_key_update_reader.is_none());
+        assert!(!stream.write_fatal);
+
+        stream.flush().await.unwrap();
+        assert_eq!(stream.pending_key_updates, 0);
+        assert!(!stream.pending_key_update_flush);
     }
 }

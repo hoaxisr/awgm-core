@@ -197,8 +197,16 @@ async fn serve_tproxy_tcp(
     );
 
     let conn_sem = Arc::new(Semaphore::new(MAX_TPROXY_TCP_CONNS));
+    let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                while conn_tasks.try_join_next().is_some() {}
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, peer) = match accepted {
             Ok(v) => v,
             Err(e) => match e.kind() {
                 io::ErrorKind::Interrupted
@@ -211,6 +219,7 @@ async fn serve_tproxy_tcp(
                 }
             },
         };
+        while conn_tasks.try_join_next().is_some() {}
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
             drop(stream);
             continue;
@@ -233,7 +242,7 @@ async fn serve_tproxy_tcp(
         }
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
             let _permit = permit;
             let target = TargetAddr::Ip(orig_dst);
             if let Err(e) = relay_tcp(
@@ -410,10 +419,6 @@ async fn serve_tproxy_udp(
             if peer.is_ipv6() != orig_dst.is_ipv6() {
                 continue;
             }
-            if is_tproxy_self_target(orig_dst, bind_addr) {
-                log::debug!("tproxy udp dropped self-loop {peer} -> {orig_dst}");
-                continue;
-            }
             let key = (peer, orig_dst);
 
             if let Some(entry) = sessions.get_mut(&key) {
@@ -423,6 +428,11 @@ async fn serve_tproxy_udp(
                     continue;
                 }
                 sessions.remove(&key);
+            }
+
+            if is_tproxy_self_target(orig_dst, bind_addr) {
+                log::debug!("tproxy udp dropped self-loop {peer} -> {orig_dst}");
+                continue;
             }
 
             // Route synchronously BEFORE allocating payload or evicting live sessions so rejected

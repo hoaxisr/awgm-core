@@ -819,6 +819,38 @@ impl Outbound for NaiveOutbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        for slot in &self.h2_pool {
+            let evicted = if let Ok(mut guard) = slot.try_lock() {
+                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                if guard
+                    .as_ref()
+                    .is_some_and(|c| c.epoch != cur_epoch || c.driver.is_finished())
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(evicted);
+        }
+        for slot in &self.h3_pool {
+            let evicted = if let Ok(mut guard) = slot.try_lock() {
+                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+                if guard
+                    .as_ref()
+                    .is_some_and(|c| c.epoch != cur_epoch || c.conn.close_reason().is_some())
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(evicted);
+        }
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
@@ -863,7 +895,7 @@ impl Outbound for NaiveOutbound {
             let (r, w) = tokio::io::split(stream);
             Ok(Box::new(UotV2PacketStream {
                 reader: Mutex::new(crate::replay::ReplayReader::new(r)),
-                writer: Mutex::new(w),
+                writer: Mutex::new(crate::replay::CancelSafeFrameWriter::new(w)),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -1576,7 +1608,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
 
 struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
     reader: Mutex<crate::replay::ReplayReader<R>>,
-    writer: Mutex<W>,
+    writer: Mutex<crate::replay::CancelSafeFrameWriter<W>>,
 }
 
 /// Encodes the sing-box UoT v2 request header (`is_connect = 0` + `SocksaddrSerializer(0.0.0.0:0)`).
@@ -1682,13 +1714,15 @@ where
                     "UoT v2 datagram exceeds u16::MAX",
                 ));
             }
-            let mut pkt = Vec::with_capacity(32 + data.len());
-            encode_uot_addr(target, &mut pkt)?;
-            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            pkt.extend_from_slice(data);
             let mut w = self.writer.lock().await;
-            w.write_all(&pkt).await?;
-            w.flush().await?;
+            w.write_frame_with(|pkt| {
+                pkt.reserve(32 + data.len());
+                encode_uot_addr(target, pkt)?;
+                pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(data);
+                Ok(())
+            })
+            .await?;
             Ok(data.len())
         })
     }
@@ -2092,11 +2126,11 @@ mod tests {
         let (br, bw) = tokio::io::split(b);
         let client = UotV2PacketStream {
             reader: Mutex::new(crate::replay::ReplayReader::new(ar)),
-            writer: Mutex::new(aw),
+            writer: Mutex::new(crate::replay::CancelSafeFrameWriter::new(aw)),
         };
         let server = UotV2PacketStream {
             reader: Mutex::new(crate::replay::ReplayReader::new(br)),
-            writer: Mutex::new(bw),
+            writer: Mutex::new(crate::replay::CancelSafeFrameWriter::new(bw)),
         };
 
         for (target, payload) in [

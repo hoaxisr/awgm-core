@@ -769,7 +769,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
             this.pending_tx_direct = true;
         }
 
-        let _ = this.flush_tx_buf(cx)?;
+        if this.flush_tx_buf(cx)?.is_pending() {
+            this.inner.clear_parked_writer();
+        }
         Poll::Ready(Ok(buf.len()))
     }
 

@@ -1044,6 +1044,34 @@ impl Outbound for TrustTunnelOutbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        let evicted_udp = if let Ok(mut guard) = self.udp_mux.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            if guard
+                .as_ref()
+                .is_some_and(|m| m.epoch != cur_epoch || m.is_closed())
+            {
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(evicted_udp);
+        let evicted_h2 = if let Ok(mut guard) = self.h2_pool.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            if guard
+                .as_ref()
+                .is_some_and(|e| e.epoch != cur_epoch || e.dead.load(Ordering::Acquire))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(evicted_h2);
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {

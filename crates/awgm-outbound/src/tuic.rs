@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use portable_atomic::AtomicU64;
 use quinn::{Connection, Endpoint, TransportConfig};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use awgm_crypto::quic_crypto::new_pure_endpoint_config;
 use awgm_crypto::utls::UtlsClientConfig;
@@ -40,6 +40,11 @@ const MAX_TUIC_RASM_ENTRIES: usize = 16;
 const MAX_TUIC_UNI_CONCURRENCY: usize = 64;
 #[cfg(not(target_pointer_width = "64"))]
 const MAX_TUIC_UNI_CONCURRENCY: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const MAX_TUIC_DISSOCIATE_TASKS: usize = 16;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_TUIC_DISSOCIATE_TASKS: usize = 8;
 
 #[cfg(target_pointer_width = "64")]
 const MAX_TUIC_UDP_ASSOCS: usize = 1024;
@@ -153,6 +158,7 @@ struct TuicSession {
     conn: Connection,
     udp_demux: TuicDemuxMap,
     demux_tasks: Vec<tokio::task::JoinHandle<()>>,
+    dissociate_sem: Arc<Semaphore>,
 }
 
 impl Drop for TuicSession {
@@ -391,6 +397,7 @@ impl TuicOutbound {
             conn,
             udp_demux,
             demux_tasks,
+            dissociate_sem: Arc::new(Semaphore::new(MAX_TUIC_DISSOCIATE_TASKS)),
         })
     }
 }
@@ -806,6 +813,23 @@ impl Outbound for TuicOutbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
+        let evicted = if let Ok(mut guard) = self.conn.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            if guard
+                .as_ref()
+                .is_some_and(|s| s.epoch != cur_epoch || s.conn.close_reason().is_some())
+            {
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(sess) = evicted {
+            sess.conn.close(0u32.into(), b"network changed");
+            drop(sess);
+        }
     }
 }
 
@@ -838,11 +862,13 @@ impl Drop for TuicUdpStream {
         }
         if removed
             && self.sess.conn.close_reason().is_none()
+            && let Ok(permit) = Arc::clone(&self.sess.dissociate_sem).try_acquire_owned()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let conn = self.sess.conn.clone();
             let assoc_id = self.assoc_id;
             handle.spawn(async move {
+                let _permit = permit;
                 if let Ok(Ok(mut uni)) =
                     tokio::time::timeout(Duration::from_secs(2), conn.open_uni()).await
                 {

@@ -59,8 +59,16 @@ pub(crate) async fn serve_redirect_listener(
 
     let cfg = Arc::new(cfg);
     let conn_sem = Arc::new(Semaphore::new(MAX_REDIRECT_TCP_CONNS));
+    let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                while conn_tasks.try_join_next().is_some() {}
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, peer) = match accepted {
             Ok(pair) => pair,
             Err(e) => match e.kind() {
                 io::ErrorKind::Interrupted
@@ -73,6 +81,7 @@ pub(crate) async fn serve_redirect_listener(
                 }
             },
         };
+        while conn_tasks.try_join_next().is_some() {}
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
             drop(stream);
             continue;
@@ -81,7 +90,7 @@ pub(crate) async fn serve_redirect_listener(
         crate::tune_accepted_tcp(&stream);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
             let _permit = permit;
             let Ok(local_raw) = stream.local_addr() else {
                 return;

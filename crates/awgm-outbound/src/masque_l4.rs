@@ -295,21 +295,27 @@ impl MasqueL4Pool {
 
     async fn acquire_session(&self, slot_idx: usize) -> Result<(L4StreamLease, bool, u32)> {
         let slot = &self.slots[slot_idx];
-        let mut guard = slot.lock().await;
         for attempt in 0..2 {
-            let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
-            if let Some(existing) = guard.session.as_ref() {
-                if existing.is_usable(cur_epoch) {
-                    return Ok((
-                        L4StreamLease::acquire(Arc::clone(existing)),
-                        true,
-                        cur_epoch,
-                    ));
+            let cur_epoch = {
+                let mut guard = slot.lock().await;
+                let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+                if let Some(existing) = guard.session.as_ref() {
+                    if existing.is_usable(cur_epoch) {
+                        return Ok((
+                            L4StreamLease::acquire(Arc::clone(existing)),
+                            true,
+                            cur_epoch,
+                        ));
+                    }
+                    if let Some(old) = guard.session.take() {
+                        spawn_graceful_drain(old, self.drain_timeout);
+                    }
                 }
-                if let Some(old) = guard.session.take() {
-                    spawn_graceful_drain(old, self.drain_timeout);
-                }
-            }
+                cur_epoch
+            };
+            // Dial DNS/ECH/QUIC/H3 outside `slot` mutex so cyclic `domain_resolver` detours,
+            // `on_network_change()`, `evict_session_if_same()`, and `spawn_goaway_reaper()`
+            // cannot deadlock or stall behind a slow handshake.
             let target = self.cfg.current_target();
             let connect_res = tokio::select! {
                 biased;
@@ -331,11 +337,38 @@ impl MasqueL4Pool {
                     if attempt == 0 && self.cfg.net_epoch.load(Ordering::Acquire) != cur_epoch {
                         continue;
                     }
+                    // Coalesce onto a usable session installed by a concurrent dialer on this slot
+                    // instead of failing on a redundant dial's transient error.
+                    let guard = slot.lock().await;
+                    let latest_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+                    if let Some(existing) = guard.session.as_ref()
+                        && existing.is_usable(latest_epoch)
+                    {
+                        return Ok((
+                            L4StreamLease::acquire(Arc::clone(existing)),
+                            true,
+                            latest_epoch,
+                        ));
+                    }
                     return Err(err);
                 }
             };
+            let mut guard = slot.lock().await;
             let post_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
             if post_epoch == cur_epoch {
+                // Coalesce with any concurrent dialer that already installed a usable session
+                // for this epoch; dropping the zero-stream `fresh` closes its QUIC socket via Drop.
+                if let Some(existing) = guard.session.as_ref() {
+                    if existing.is_usable(cur_epoch) {
+                        let lease = L4StreamLease::acquire(Arc::clone(existing));
+                        drop(guard);
+                        drop(fresh);
+                        return Ok((lease, true, cur_epoch));
+                    }
+                    if let Some(old) = guard.session.take() {
+                        spawn_graceful_drain(old, self.drain_timeout);
+                    }
+                }
                 let lease = L4StreamLease::acquire(Arc::clone(&fresh));
                 spawn_goaway_reaper(
                     Arc::downgrade(slot),
@@ -349,6 +382,7 @@ impl MasqueL4Pool {
                 guard.session = Some(fresh);
                 return Ok((lease, false, cur_epoch));
             }
+            drop(guard);
             // Network/endpoint epoch changed mid-handshake: drop the zero-stream stale session
             // immediately and re-dial once on the updated epoch/target.
             if attempt == 0 {

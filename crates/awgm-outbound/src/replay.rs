@@ -14,10 +14,108 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Upper bound on one in-flight frame (u16 payload + address/header overhead).
 const MAX_REPLAY_FRAME: usize = 64 * 1024 + 1024;
+
+/// Cancel-safe framed writer for UDP-over-stream `send_to` implementations.
+///
+/// If a `send_to` future is dropped mid-write (for example by `tokio::select!`, a timeout,
+/// or aborting a handshake emitter task), a plain `write_all` leaves a truncated frame on
+/// the underlying byte stream, permanently desynchronizing framing for all subsequent
+/// datagrams on the same live UDP tunnel. `CancelSafeFrameWriter` retains the partially
+/// written frame inside the writer state and drains its remaining suffix before encoding
+/// or writing the next frame.
+pub(crate) struct CancelSafeFrameWriter<W> {
+    inner: W,
+    pending: Vec<u8>,
+    pos: usize,
+    needs_flush: bool,
+}
+
+impl<W> CancelSafeFrameWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+            pos: 0,
+            needs_flush: false,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> CancelSafeFrameWriter<W> {
+    /// Finishes any previously interrupted frame or pending flush, encodes the next frame into the
+    /// internal buffer via `build`, writes it completely, and flushes `inner`.
+    pub(crate) async fn write_frame_with<F>(&mut self, build: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    {
+        self.drain_pending().await?;
+        self.pending.clear();
+        self.pos = 0;
+        if let Err(e) = build(&mut self.pending) {
+            self.pending.clear();
+            self.pos = 0;
+            return Err(e);
+        }
+        self.needs_flush = true;
+        self.drain_pending().await
+    }
+
+    async fn drain_pending(&mut self) -> io::Result<()> {
+        while self.pos < self.pending.len() {
+            match self.inner.write(&self.pending[self.pos..]).await {
+                Ok(0) => {
+                    if self.pos == 0 {
+                        self.pending.clear();
+                        self.needs_flush = false;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "UDP-over-stream writer returned 0 bytes",
+                    ));
+                }
+                Ok(n) => self.pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(e) => {
+                    if self.pos == 0 {
+                        self.pending.clear();
+                        self.needs_flush = false;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.pos = 0;
+            if self.pending.capacity() > 4096 {
+                self.pending.shrink_to(2048);
+            }
+        }
+        if self.needs_flush {
+            loop {
+                match self.inner.flush().await {
+                    Ok(()) => {
+                        self.needs_flush = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct ReplayReader<R> {
     inner: R,
@@ -133,5 +231,180 @@ mod tests {
         r.read_exact(&mut body).await.unwrap();
         r.commit();
         assert_eq!(body, b"z");
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_frame_writer_preserves_framing_after_mid_write_cancel() {
+        let (tx, mut rx) = tokio::io::duplex(4);
+        let mut w = CancelSafeFrameWriter::new(tx);
+
+        // First frame (10 bytes) writes 4 bytes into duplex(4) then stalls -> cancelled by timeout.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                w.write_frame_with(|buf| {
+                    buf.extend_from_slice(&8u16.to_be_bytes());
+                    buf.extend_from_slice(b"12345678");
+                    Ok(())
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(w.pos, 4);
+        assert_eq!(w.pending.len(), 10);
+
+        // Drain reader in background while sending a second frame; the interrupted first frame
+        // must be finished cleanly before the second frame begins.
+        let reader = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                let len = rx.read_u16().await.unwrap() as usize;
+                let mut body = vec![0u8; len];
+                rx.read_exact(&mut body).await.unwrap();
+                frames.push(body);
+            }
+            frames
+        });
+
+        w.write_frame_with(|buf| {
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            buf.extend_from_slice(b"WXYZ");
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // A build error after partial push must not pollute `pending` for subsequent frames.
+        let err = w
+            .write_frame_with(|buf| {
+                buf.extend_from_slice(b"garbage");
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "bad frame"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(w.pending.is_empty());
+
+        let frames = reader.await.unwrap();
+        assert_eq!(frames, vec![b"12345678".to_vec(), b"WXYZ".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_frame_writer_retries_interrupted_and_finishes_cancelled_flush() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct MockWriter {
+            buf: Vec<u8>,
+            flushed: Vec<u8>,
+            eintr_writes: Arc<AtomicUsize>,
+            eintr_flushes: Arc<AtomicUsize>,
+            block_flush: Arc<AtomicBool>,
+            fail_next_write: Arc<AtomicBool>,
+        }
+
+        impl AsyncWrite for MockWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                src: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "fail0")));
+                }
+                if self
+                    .eintr_writes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+                }
+                self.buf.extend_from_slice(src);
+                Poll::Ready(Ok(src.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if self.block_flush.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                if self
+                    .eintr_flushes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+                }
+                let this = self.get_mut();
+                this.flushed.extend_from_slice(&this.buf);
+                this.buf.clear();
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        let eintr_writes = Arc::new(AtomicUsize::new(2));
+        let eintr_flushes = Arc::new(AtomicUsize::new(1));
+        let block_flush = Arc::new(AtomicBool::new(true));
+        let fail_next_write = Arc::new(AtomicBool::new(false));
+        let mut w = CancelSafeFrameWriter::new(MockWriter {
+            buf: Vec::new(),
+            flushed: Vec::new(),
+            eintr_writes: Arc::clone(&eintr_writes),
+            eintr_flushes: Arc::clone(&eintr_flushes),
+            block_flush: Arc::clone(&block_flush),
+            fail_next_write: Arc::clone(&fail_next_write),
+        });
+
+        // 1. Write retries Interrupted twice, buffers frame1, then stalls and cancels in flush().
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                w.write_frame_with(|b| {
+                    b.extend_from_slice(b"frame1");
+                    Ok(())
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(w.pending.is_empty());
+        assert!(w.needs_flush);
+        assert!(w.inner.flushed.is_empty());
+
+        // 2. Unblock flush; next call fails in `build()` AFTER `drain_pending()` -> frame1 MUST
+        //    already be flushed (including retrying EINTR on flush)!
+        block_flush.store(false, Ordering::Release);
+        let err = w
+            .write_frame_with(|_| Err(io::Error::new(io::ErrorKind::InvalidInput, "bad target")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!w.needs_flush);
+        assert_eq!(w.inner.flushed, b"frame1");
+
+        // 3. A non-Interrupted write error at pos == 0 rolls back `pending` & `needs_flush` cleanly.
+        fail_next_write.store(true, Ordering::Release);
+        let err2 = w
+            .write_frame_with(|b| {
+                b.extend_from_slice(b"dropped");
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
+        assert!(w.pending.is_empty());
+        assert!(!w.needs_flush);
+
+        w.write_frame_with(|b| {
+            b.extend_from_slice(b"frame2");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(w.inner.flushed, b"frame1frame2");
     }
 }

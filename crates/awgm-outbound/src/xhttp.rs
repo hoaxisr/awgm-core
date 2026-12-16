@@ -34,6 +34,7 @@ const XHTTP_PACKET_UP_CHAN_CAP: usize = 8;
 const XHTTP_32BIT_MAX_POST_BYTES: usize = 128 * 1024;
 const MAX_H2_BATCH_FRAMES: usize = 32;
 const XHTTP_IDLE_CONN_SECS: u32 = 300;
+const XHTTP_BROKEN_IDLE_SECS: u32 = 5;
 const XHTTP_PING_TIMEOUT_SECS: u64 = 15;
 const MAX_H1_POST_RESP_BYTES: usize = 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
@@ -123,6 +124,7 @@ impl Xmux {
         };
         for c in old {
             c.broken.store(true, Ordering::Release);
+            let _dropped_conn = c.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
             c.h1_posts
                 .0
                 .lock()
@@ -136,7 +138,7 @@ impl Xmux {
         let requests = rand_between(self.opts.h_max_request_times) as i32;
         let secs = rand_between(self.opts.h_max_reusable_secs);
         let c = Arc::new(XmuxClient {
-            conn: tokio::sync::OnceCell::new(),
+            conn: std::sync::Mutex::new(None),
             broken: Arc::new(AtomicBool::new(false)),
             streams: Arc::new(AtomicI32::new(0)),
             h1_posts: H1Pool::default(),
@@ -183,7 +185,7 @@ impl Xmux {
 
 #[derive(Debug)]
 pub(crate) struct XmuxClient {
-    conn: tokio::sync::OnceCell<(SendRequest<Bytes>, Arc<PeerLimit>)>,
+    conn: std::sync::Mutex<Option<(SendRequest<Bytes>, Arc<PeerLimit>)>>,
     broken: Arc<AtomicBool>,
     streams: Arc<AtomicI32>,
     h1_posts: H1Pool,
@@ -225,55 +227,94 @@ impl XmuxClient {
     }
 
     async fn h2(&self, dial: &XhttpDialer) -> Result<(SendRequest<Bytes>, Arc<PeerLimit>)> {
-        let res = self
-            .conn
-            .get_or_try_init(|| async {
-                let stream = dial().await?;
-                let limit = Arc::new(PeerLimit::default());
-                let reads = Arc::new(AtomicU32::new(0));
-                let sniff = SettingsSniff {
-                    inner: stream,
-                    head: Vec::new(),
-                    done: false,
-                    out: Arc::clone(&limit),
-                    reads: Arc::clone(&reads),
-                };
-                let (send, mut conn) = h2::client::Builder::new()
-                    .initial_window_size(XHTTP_H2_STREAM_WINDOW)
-                    .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
-                    .max_frame_size(XHTTP_H2_MAX_FRAME_SIZE)
-                    .enable_push(false)
-                    .handshake(sniff)
-                    .await
-                    .context("XHTTP HTTP/2 handshake failed")?;
-                let ping = conn.ping_pong();
-                let broken = Arc::clone(&self.broken);
-                let task = tokio::spawn(async move {
-                    if let Err(e) = conn.await {
-                        log::debug!("XHTTP H2 connection ended: {e}");
-                    }
-                    broken.store(true, Ordering::Release);
-                });
-                if let Some(ping) = ping {
-                    tokio::spawn(keep_conn(
-                        ping,
-                        reads,
-                        Arc::clone(&self.streams),
-                        Arc::clone(&self.broken),
-                        self.keep_alive,
-                        task.abort_handle(),
-                    ));
+        {
+            let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((send, limit)) = guard.as_ref() {
+                if self.broken.load(Ordering::Acquire) {
+                    anyhow::bail!("XHTTP client invalidated");
                 }
-                Ok::<_, anyhow::Error>((send, limit))
-            })
-            .await;
-        match res {
-            Ok((send, limit)) => Ok((send.clone(), Arc::clone(limit))),
-            Err(e) => {
-                self.broken.store(true, Ordering::Release);
-                Err(e)
+                return Ok((send.clone(), Arc::clone(limit)));
             }
         }
+        if self.broken.load(Ordering::Acquire) {
+            anyhow::bail!("XHTTP client invalidated");
+        }
+        // Dial TCP/TLS/ECH and complete the HTTP/2 handshake OUTSIDE any client/pool lock so
+        // cyclic `domain_resolver` / `detour` chains cannot self-deadlock on a shared OnceCell.
+        let dial_res: Result<_> = async {
+            let stream = dial().await?;
+            let limit = Arc::new(PeerLimit::default());
+            let reads = Arc::new(AtomicU32::new(0));
+            let sniff = SettingsSniff {
+                inner: stream,
+                head: Vec::new(),
+                done: false,
+                out: Arc::clone(&limit),
+                reads: Arc::clone(&reads),
+            };
+            let (send, conn) = h2::client::Builder::new()
+                .initial_window_size(XHTTP_H2_STREAM_WINDOW)
+                .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
+                .max_frame_size(XHTTP_H2_MAX_FRAME_SIZE)
+                .enable_push(false)
+                .handshake(sniff)
+                .await
+                .context("XHTTP HTTP/2 handshake failed")?;
+            Ok((send, conn, limit, reads))
+        }
+        .await;
+        let (send, mut conn, limit, reads) = match dial_res {
+            Ok(v) => v,
+            Err(e) => {
+                // Coalesce onto a live connection installed by a concurrent dialer rather than
+                // poisoning a healthy `XmuxClient` with a redundant dial's failure.
+                // Mark `broken` while holding `self.conn` so a concurrent winner cannot install
+                // a fresh connection between releasing the lock and setting `broken`.
+                let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.broken.load(Ordering::Acquire)
+                    && let Some((existing_send, existing_limit)) = guard.as_ref()
+                {
+                    return Ok((existing_send.clone(), Arc::clone(existing_limit)));
+                }
+                self.broken.store(true, Ordering::Release);
+                drop(guard);
+                return Err(e);
+            }
+        };
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.broken.load(Ordering::Acquire) {
+            drop(guard);
+            drop(send);
+            drop(conn);
+            anyhow::bail!("XHTTP client invalidated during dial");
+        }
+        if let Some((existing_send, existing_limit)) = guard.as_ref() {
+            let res = (existing_send.clone(), Arc::clone(existing_limit));
+            drop(guard);
+            drop(send);
+            drop(conn);
+            return Ok(res);
+        }
+        let ping = conn.ping_pong();
+        let broken = Arc::clone(&self.broken);
+        let task = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                log::debug!("XHTTP H2 connection ended: {e}");
+            }
+            broken.store(true, Ordering::Release);
+        });
+        if let Some(ping) = ping {
+            tokio::spawn(keep_conn(
+                ping,
+                reads,
+                Arc::clone(&self.streams),
+                Arc::clone(&self.broken),
+                self.keep_alive,
+                task.abort_handle(),
+            ));
+        }
+        *guard = Some((send.clone(), Arc::clone(&limit)));
+        Ok((send, limit))
     }
 
     async fn h1_dial(&self, dial: &XhttpDialer, mark: bool) -> Result<ProxyStream> {
@@ -393,7 +434,7 @@ async fn keep_conn(
     let (mut last, mut quiet, mut idle) = (reads.load(Ordering::Acquire), 0u32, 0u32);
     loop {
         tick.tick().await;
-        if broken.load(Ordering::Acquire) {
+        if conn.is_finished() {
             return;
         }
         let now = reads.load(Ordering::Acquire);
@@ -404,7 +445,12 @@ async fn keep_conn(
         } else {
             idle + 1
         };
-        let mut dead = idle >= XHTTP_IDLE_CONN_SECS;
+        let idle_limit = if broken.load(Ordering::Acquire) {
+            XHTTP_BROKEN_IDLE_SECS
+        } else {
+            XHTTP_IDLE_CONN_SECS
+        };
+        let mut dead = idle >= idle_limit;
         if !dead && period > 0 && quiet >= period {
             let pong = tokio::time::timeout(
                 std::time::Duration::from_secs(XHTTP_PING_TIMEOUT_SECS),
@@ -1595,6 +1641,7 @@ mod tests {
         reads: Arc<AtomicU32>,
         streams: Arc<AtomicI32>,
         broken: Arc<AtomicBool>,
+        conn_handle: tokio::task::AbortHandle,
     }
 
     async fn kept(keep_alive: i64) -> Kept {
@@ -1619,6 +1666,7 @@ mod tests {
             let _ = conn.await;
             b.store(true, Ordering::Release);
         });
+        let conn_handle = task.abort_handle();
         let streams = Arc::new(AtomicI32::new(0));
         tokio::spawn(keep_conn(
             ping,
@@ -1634,6 +1682,7 @@ mod tests {
             reads,
             streams,
             broken,
+            conn_handle,
         }
     }
 
@@ -2514,5 +2563,173 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dials.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_conn_stays_active_when_broken_set_externally_and_reaps_when_idle() {
+        let k = kept(2).await;
+        k.streams.store(1, Ordering::Release);
+        // Simulate external invalidation (e.g. `on_network_change` or single-stream error):
+        // live sibling streams must still receive H2 PING watchdog ticks.
+        k.broken.store(true, Ordering::Release);
+        let pongs = pongs_in(&k, 6).await;
+        assert!(
+            pongs >= 2,
+            "keep_conn must keep PING watchdog active on externally broken live conn, got {pongs}"
+        );
+        // Once active streams drain to 0 on an externally broken client, keep_conn must reap
+        // `conn` promptly within `XHTTP_BROKEN_IDLE_SECS` instead of exiting and leaking it.
+        k.streams.store(0, Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_secs(
+            u64::from(XHTTP_BROKEN_IDLE_SECS) + 2,
+        ))
+        .await;
+        assert!(
+            k.conn_handle.is_finished(),
+            "broken idle H2 conn task itself must be aborted by keep_conn"
+        );
+        let pongs_after = pongs_in(&k, 6).await;
+        assert_eq!(
+            pongs_after, 0,
+            "broken idle H2 conn must be aborted promptly by keep_conn"
+        );
+    }
+
+    #[tokio::test]
+    async fn xmux_h2_dial_does_not_hold_lock_across_dial_and_rejects_invalidated_dial() {
+        let xmux = Xmux::new(XhttpXmux::default());
+        let client = xmux.get();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let dial_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let dial: XhttpDialer = Arc::new({
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let dial_n = Arc::clone(&dial_n);
+            move || {
+                let idx = dial_n.fetch_add(1, Ordering::AcqRel);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    let (cli, srv) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        if let Ok(mut s) = h2::server::handshake(srv).await {
+                            while let Some(Ok(_)) = s.accept().await {}
+                        }
+                    });
+                    if idx == 0 {
+                        let tx = entered.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        let rx = release.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                    Ok(Box::new(cli) as ProxyStream)
+                })
+            }
+        });
+
+        let c1 = Arc::clone(&client);
+        let d1 = Arc::clone(&dial);
+        let t1 = tokio::spawn(async move { c1.h2(&d1).await });
+        entered_rx.await.unwrap();
+
+        // While Caller 1 is blocked inside `dial()`, Caller 2 MUST NOT deadlock on `client.h2()`.
+        let c2 = Arc::clone(&client);
+        let d2 = Arc::clone(&dial);
+        let res2 = tokio::time::timeout(std::time::Duration::from_secs(2), c2.h2(&d2))
+            .await
+            .expect("concurrent caller must not deadlock behind slow dial()");
+        assert!(res2.is_ok());
+
+        // Now release Caller 1: it coalesces onto Caller 2's installed H2 connection cleanly.
+        let _ = release_tx.send(());
+        assert!(t1.await.unwrap().is_ok());
+
+        // Network change mid-dial must reject the stale dial without caching it.
+        let xmux2 = Xmux::new(XhttpXmux::default());
+        let client_stale = xmux2.get();
+        let (e2_tx, e2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (r2_tx, r2_rx) = tokio::sync::oneshot::channel::<()>();
+        let e2 = Arc::new(std::sync::Mutex::new(Some(e2_tx)));
+        let r2 = Arc::new(std::sync::Mutex::new(Some(r2_rx)));
+        let stale_dial: XhttpDialer = Arc::new(move || {
+            let e2 = Arc::clone(&e2);
+            let r2 = Arc::clone(&r2);
+            Box::pin(async move {
+                let (cli, srv) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    if let Ok(mut s) = h2::server::handshake(srv).await {
+                        while let Some(Ok(_)) = s.accept().await {}
+                    }
+                });
+                let tx = e2.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let rx = r2.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(Box::new(cli) as ProxyStream)
+            })
+        });
+        let cs = Arc::clone(&client_stale);
+        let ts = tokio::spawn(async move { cs.h2(&stale_dial).await });
+        e2_rx.await.unwrap();
+        xmux2.on_network_change();
+        let _ = r2_tx.send(());
+        assert!(ts.await.unwrap().is_err());
+        assert!(client_stale.conn.lock().unwrap().is_none());
+
+        // Redundant concurrent dial failure must coalesce onto winner instead of poisoning `broken`.
+        let xmux3 = Xmux::new(XhttpXmux::default());
+        let client_race = xmux3.get();
+        let (e3_tx, e3_rx) = tokio::sync::oneshot::channel::<()>();
+        let (r3_tx, r3_rx) = tokio::sync::oneshot::channel::<()>();
+        let e3 = Arc::new(std::sync::Mutex::new(Some(e3_tx)));
+        let r3 = Arc::new(std::sync::Mutex::new(Some(r3_rx)));
+        let race_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let race_dial: XhttpDialer = Arc::new(move || {
+            let idx = race_n.fetch_add(1, Ordering::AcqRel);
+            let e3 = Arc::clone(&e3);
+            let r3 = Arc::clone(&r3);
+            Box::pin(async move {
+                if idx == 0 {
+                    let tx = e3.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = r3.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    anyhow::bail!("simulated redundant dial failure");
+                }
+                let (cli, srv) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    if let Ok(mut s) = h2::server::handshake(srv).await {
+                        while let Some(Ok(_)) = s.accept().await {}
+                    }
+                });
+                Ok(Box::new(cli) as ProxyStream)
+            })
+        });
+        let cr1 = Arc::clone(&client_race);
+        let rd1 = Arc::clone(&race_dial);
+        let tr1 = tokio::spawn(async move { cr1.h2(&rd1).await });
+        e3_rx.await.unwrap();
+        // Caller 2 wins and installs a healthy H2 connection.
+        assert!(client_race.h2(&race_dial).await.is_ok());
+        // Caller 1's redundant dial fails -> must coalesce onto Caller 2 without marking `broken`.
+        let _ = r3_tx.send(());
+        assert!(tr1.await.unwrap().is_ok());
+        assert!(!client_race.broken.load(Ordering::Acquire));
     }
 }

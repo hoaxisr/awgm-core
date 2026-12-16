@@ -13,7 +13,7 @@ use awgm_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::DialOptions;
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
-use crate::replay::ReplayReader;
+use crate::replay::{CancelSafeFrameWriter, ReplayReader};
 use crate::transport::{StreamSecurity, StreamTransport};
 
 const TROJAN_CMD_TCP: u8 = 0x01;
@@ -183,7 +183,7 @@ impl Outbound for TrojanOutbound {
             let (reader, writer) = tokio::io::split(stream);
             Ok(Box::new(TrojanUdpStream {
                 reader: Mutex::new(ReplayReader::new(reader)),
-                writer: Mutex::new(writer),
+                writer: Mutex::new(CancelSafeFrameWriter::new(writer)),
             }) as Box<dyn PacketStream>)
         })
     }
@@ -363,7 +363,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrojanTcpStream<S> {
 
 struct TrojanUdpStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
     reader: Mutex<ReplayReader<R>>,
-    writer: Mutex<W>,
+    writer: Mutex<CancelSafeFrameWriter<W>>,
 }
 
 impl<R, W> PacketStream for TrojanUdpStream<R, W>
@@ -383,15 +383,16 @@ where
                     "Trojan UDP datagram exceeds u16::MAX",
                 ));
             }
-            let mut pkt = Vec::with_capacity(32 + data.len());
-            target.encode_socks5(&mut pkt)?;
-            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            pkt.extend_from_slice(b"\r\n");
-            pkt.extend_from_slice(data);
-
             let mut w = self.writer.lock().await;
-            w.write_all(&pkt).await?;
-            w.flush().await?;
+            w.write_frame_with(|pkt| {
+                pkt.reserve(32 + data.len());
+                target.encode_socks5(pkt)?;
+                pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(b"\r\n");
+                pkt.extend_from_slice(data);
+                Ok(())
+            })
+            .await?;
             Ok(data.len())
         })
     }
@@ -475,11 +476,11 @@ mod tests {
         let (cr, cw) = tokio::io::split(cli_u);
         let client_udp = TrojanUdpStream {
             reader: Mutex::new(ReplayReader::new(cr)),
-            writer: Mutex::new(cw),
+            writer: Mutex::new(CancelSafeFrameWriter::new(cw)),
         };
         let server_udp = TrojanUdpStream {
             reader: Mutex::new(ReplayReader::new(sr)),
-            writer: Mutex::new(sw),
+            writer: Mutex::new(CancelSafeFrameWriter::new(sw)),
         };
         let dst = TargetAddr::from_host_port("8.8.8.8", 53);
         client_udp.send_to(b"dns-query", &dst).await.unwrap();

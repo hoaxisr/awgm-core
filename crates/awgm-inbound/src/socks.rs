@@ -187,12 +187,29 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("bind socks inbound {} on {}", cfg.tag, bind_addr))?;
+    serve_socks_listener(listener, cfg, rt).await
+}
+
+pub async fn serve_socks_listener(
+    listener: TcpListener,
+    cfg: InboundConfig,
+    rt: Arc<InboundRuntime>,
+) -> Result<()> {
+    let bind_addr = listener.local_addr()?;
     log::info!("SOCKS5 inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
     let conn_sem = Arc::new(Semaphore::new(MAX_SOCKS_TCP_CONNS));
+    let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                while conn_tasks.try_join_next().is_some() {}
+                continue;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, peer) = match accepted {
             Ok(v) => v,
             Err(e) => match e.kind() {
                 io::ErrorKind::Interrupted
@@ -205,6 +222,7 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
                 }
             },
         };
+        while conn_tasks.try_join_next().is_some() {}
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -213,7 +231,7 @@ pub async fn run_socks_inbound(cfg: InboundConfig, rt: Arc<InboundRuntime>) -> R
         crate::tune_accepted_tcp(&stream);
         let cfg_c = Arc::clone(&cfg);
         let rt_c = Arc::clone(&rt);
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
             let _permit = permit;
             if let Err(e) = handle_socks5_stream(stream, peer, &cfg_c, rt_c, false).await {
                 log::debug!("socks5 {} error: {e:#}", peer);
@@ -531,11 +549,15 @@ async fn handle_socks5_udp_associate(
     let mut route_cache: HashMap<TargetAddr, CachedUdpRoute> = HashMap::new();
     let mut last_prune = Instant::now();
     let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(16);
+    let mut dns_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let deadline = tokio::time::sleep(SOCKS_UDP_IDLE_TIMEOUT);
     tokio::pin!(deadline);
 
     loop {
         tokio::select! {
+            Some(_) = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
+                while dns_tasks.try_join_next().is_some() {}
+            }
             ctrl_res = tcp_ctrl.read(&mut ctrl_buf) => {
                 match ctrl_res {
                     Ok(0) | Err(_) => break,
@@ -615,6 +637,7 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
                 if decision.action == RouteAction::HijackDns {
+                    while dns_tasks.try_join_next().is_some() {}
                     if let Some(dns) = rt.dns.clone()
                         && let Ok(dns_permit) = Arc::clone(socks_dns_task_sem()).try_acquire_owned()
                     {
@@ -623,26 +646,29 @@ async fn handle_socks5_udp_associate(
                         let sock_tx = Arc::clone(&udp_sock);
                         let act_tx = down_act_tx.clone();
                         let client_ip = peer.ip();
-                        tokio::spawn(async move {
+                        dns_tasks.spawn(async move {
                             let _dns_permit = dns_permit;
-                            if let Some(reply) =
-                                dns.handle_query_with_client(&query, Some(client_ip)).await
-                            {
-                                let mut frame = Vec::with_capacity(32 + reply.len().min(4096));
-                                frame.extend_from_slice(&[0x00, 0x00, 0x00]);
-                                if reply_target.encode_socks5(&mut frame).is_ok() {
-                                    let max_payload = 65_507usize.saturating_sub(frame.len());
-                                    let wire =
-                                        awgm_router::dns::truncate_dns_reply_for_udp_with_limit_cow(
-                                            &query,
-                                            &reply,
-                                            max_payload,
-                                        );
-                                    let _ = act_tx.try_send(());
-                                    frame.extend_from_slice(&wire);
-                                    let _ = sock_tx.send_to(&frame, src).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(10), async move {
+                                if let Some(reply) =
+                                    dns.handle_query_with_client(&query, Some(client_ip)).await
+                                {
+                                    let mut frame = Vec::with_capacity(32 + reply.len().min(4096));
+                                    frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                    if reply_target.encode_socks5(&mut frame).is_ok() {
+                                        let max_payload = 65_507usize.saturating_sub(frame.len());
+                                        let wire =
+                                            awgm_router::dns::truncate_dns_reply_for_udp_with_limit_cow(
+                                                &query,
+                                                &reply,
+                                                max_payload,
+                                            );
+                                        let _ = act_tx.try_send(());
+                                        frame.extend_from_slice(&wire);
+                                        let _ = sock_tx.send_to(&frame, src).await;
+                                    }
                                 }
-                            }
+                            })
+                            .await;
                         });
                     }
                     continue;
@@ -1138,5 +1164,72 @@ mod tests {
         assert_eq!(sem.available_permits(), 2);
         drop(_other_assoc_permit);
         assert_eq!(sem.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn aborting_socks_listener_cancels_udp_associate_and_releases_global_permit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(
+                awgm_router::Router::from_config(&awgm_proto::Config::default(), None).unwrap(),
+            ),
+            outbounds: awgm_outbound::OutboundRegistry::from_entries(Vec::new()),
+            stats: awgm_proto::StatsRegistry::new(),
+            dns: None,
+        });
+        let cfg = InboundConfig {
+            inbound_type: "socks".to_string(),
+            tag: "socks-abort-test".to_string(),
+            listen: Some("127.0.0.1".to_string()),
+            listen_port: Some(addr.port()),
+            ..Default::default()
+        };
+
+        let before = socks_udp_assoc_sem().available_permits();
+        let listener_handle = tokio::spawn(async move {
+            let _ = serve_socks_listener(listener, cfg, rt).await;
+        });
+
+        let mut cli = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .expect("connect to pre-bound SOCKS5 listener must not time out")
+            .unwrap();
+        // Complete SOCKS5 no-auth greeting + UDP ASSOCIATE (0x03).
+        cli.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g_resp = [0u8; 2];
+        cli.read_exact(&mut g_resp).await.unwrap();
+        assert_eq!(g_resp, [0x05, 0x00]);
+        cli.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut u_resp = [0u8; 10];
+        cli.read_exact(&mut u_resp).await.unwrap();
+        assert_eq!(u_resp[1], 0x00);
+
+        assert!(
+            socks_udp_assoc_sem().available_permits() < before,
+            "UDP ASSOCIATE must hold a global assoc permit while open"
+        );
+
+        // Abort the listener WITHOUT closing `cli`: JoinSet drop must cancel the child UDP
+        // associate task immediately and restore the global permit.
+        listener_handle.abort();
+        let _ = listener_handle.await;
+
+        let mut restored = false;
+        for _ in 0..100 {
+            if socks_udp_assoc_sem().available_permits() >= before {
+                restored = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            restored,
+            "aborting SOCKS5 listener must cancel child UDP ASSOCIATE task and release permit"
+        );
+        drop(cli);
     }
 }

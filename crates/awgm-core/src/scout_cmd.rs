@@ -210,6 +210,7 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
             if writer
                 .emit_error(&format!("runtime init failed: {e}"))
                 .is_err()
+                || writer.finish().is_err()
             {
                 return ScoutExitCode::StdoutErr;
             }
@@ -217,7 +218,7 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
         }
     };
 
-    let code = rt.block_on(async move {
+    let (code, writer) = rt.block_on(async move {
         let writer = ScoutEventWriter::stdout();
         let cancel = CancellationToken::new();
         let sig_cancel = cancel.child_token();
@@ -227,7 +228,7 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
             StdinReadOutcome::Data(b) => b,
             StdinReadOutcome::Aborted => {
                 sig_task.abort();
-                return ScoutExitCode::Ok;
+                return (ScoutExitCode::Ok, writer);
             }
             StdinReadOutcome::TooLarge => {
                 sig_task.abort();
@@ -238,9 +239,9 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
                     ))
                     .is_err()
                 {
-                    return ScoutExitCode::StdoutErr;
+                    return (ScoutExitCode::StdoutErr, writer);
                 }
-                return ScoutExitCode::ConfigErr;
+                return (ScoutExitCode::ConfigErr, writer);
             }
             StdinReadOutcome::IoError(e) => {
                 sig_task.abort();
@@ -248,16 +249,16 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
                     .emit_error(&format!("failed to read config from stdin: {e}"))
                     .is_err()
                 {
-                    return ScoutExitCode::StdoutErr;
+                    return (ScoutExitCode::StdoutErr, writer);
                 }
-                return ScoutExitCode::ConfigErr;
+                return (ScoutExitCode::ConfigErr, writer);
             }
         };
 
         if cancel.is_cancelled() {
             drop(raw);
             sig_task.abort();
-            return ScoutExitCode::Ok;
+            return (ScoutExitCode::Ok, writer);
         }
 
         let cfg = match parse_config_bytes(&raw.0) {
@@ -269,19 +270,22 @@ pub fn cmd_scout_sync(args: &[String]) -> ScoutExitCode {
                 drop(raw);
                 sig_task.abort();
                 if writer.emit_error(&e.to_string()).is_err() {
-                    return ScoutExitCode::StdoutErr;
+                    return (ScoutExitCode::StdoutErr, writer);
                 }
-                return ScoutExitCode::ConfigErr;
+                return (ScoutExitCode::ConfigErr, writer);
             }
         };
 
         let code = run_scout(&cfg, &writer, cancel).await;
         sig_task.abort();
-        code
+        (code, writer)
     });
 
     // Do not block process exit on a detached blocking stdin thread if aborted.
     rt.shutdown_background();
+    if code != ScoutExitCode::StdoutErr && writer.finish().is_err() {
+        return ScoutExitCode::StdoutErr;
+    }
     code
 }
 

@@ -1715,8 +1715,11 @@ impl FpServer {
             }
         };
 
+        let owner_mismatch = cred
+            .owner_uuid
+            .is_some_and(|ou| vless_owner.is_some_and(|vu| vu != ou));
         // Reject QUIC (UDP/443) so clients fall back to TCP/443.
-        if is_udp && target.port() == 443 {
+        if owner_mismatch || (is_udp && target.port() == 443) {
             return (
                 403,
                 "Forbidden",
@@ -4790,6 +4793,61 @@ mod tests {
         .await;
         assert_eq!(r2.status, 429);
         assert_eq!(p2.status, FP_STATUS_RESOURCE_LIMIT);
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn a_credential_bound_to_one_uuid_refuses_another_vless_uuid() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let secret = test_secret(0x6b);
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "bound".to_string(),
+                secret: secret.clone(),
+                owner_uuid: Some(owner),
+                max_ips: 0,
+            }],
+            vless_clients: vec![
+                VlessClientSpec {
+                    uuid: owner,
+                    max_ips: 0,
+                },
+                VlessClientSpec {
+                    uuid: other,
+                    max_ips: 0,
+                },
+            ],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_task = tokio::spawn(Arc::clone(&srv).serve_listener(listener, stop.clone()));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let payload = build_vless_header(&other, VLESS_CMD_TCP, target, &[]);
+        let open = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [0x51; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &payload,
+        };
+        let (r, p) =
+            send_fp_call(srv_addr, "POST", "/fp", "bound", &secret, &open, false, "").await;
+        assert_eq!(r.status, 403);
+        assert_eq!(p.status, FP_STATUS_FORBIDDEN);
         stop.cancel();
         let _ = srv_task.await;
     }

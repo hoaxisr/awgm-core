@@ -4,7 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+#[cfg(not(target_os = "linux"))]
+use std::sync::Condvar;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -93,13 +95,13 @@ const WG_CRYPTO_MAX_WORKERS: usize = 4;
 #[cfg(not(target_pointer_width = "64"))]
 const WG_CRYPTO_MAX_WORKERS: usize = 3;
 #[cfg(target_pointer_width = "64")]
-const WG_CRYPTO_HELPER_SPINS: usize = 2048;
+const WG_CRYPTO_HELPER_SPINS: usize = 1024;
 #[cfg(not(target_pointer_width = "64"))]
-const WG_CRYPTO_HELPER_SPINS: usize = 512;
+const WG_CRYPTO_HELPER_SPINS: usize = 256;
 #[cfg(target_pointer_width = "64")]
-const WG_CRYPTO_LEADER_SPINS: u32 = 256;
+const WG_CRYPTO_LEADER_SPINS: u32 = 2048;
 #[cfg(not(target_pointer_width = "64"))]
-const WG_CRYPTO_LEADER_SPINS: u32 = 128;
+const WG_CRYPTO_LEADER_SPINS: u32 = 512;
 const WG_CRYPTO_WORKER_STACK: usize = 128 * 1024;
 const DEFAULT_DIRECT_WG_MTU: u32 = 1408;
 const DEFAULT_DETOUR_WG_MTU: u32 = 1220;
@@ -2639,6 +2641,23 @@ fn storage_to_socket_addr(
     }
 }
 
+/// Allocates a zero-initialized heap `Vec` of length `WG_BATCH_SIZE` directly (holding a `NonNull`
+/// pointer rather than `Box<[T; N]>` so `&mut` reborrows of the owning struct do not invalidate
+/// cached raw pointers into the allocation while `need_prepare == false`).
+///
+/// # Safety
+/// `T` must be valid when all-bytes-zeroed (e.g. `libc` POD structs `sockaddr_storage`, `iovec`,
+/// `mmsghdr`).
+#[cfg(target_os = "linux")]
+unsafe fn alloc_zeroed_batch_vec<T>() -> Vec<T> {
+    let mut v: Vec<T> = Vec::with_capacity(WG_BATCH_SIZE);
+    for _ in 0..WG_BATCH_SIZE {
+        // SAFETY: Caller guarantees all-zero bit pattern is valid for `T`.
+        v.push(unsafe { std::mem::zeroed() });
+    }
+    v
+}
+
 /// Allocates a zero-initialized heap array directly via `Vec` to avoid materializing multi-KiB
 /// temporaries on 128 KiB MIPS32 stacks.
 ///
@@ -2647,12 +2666,8 @@ fn storage_to_socket_addr(
 /// `mmsghdr`).
 #[cfg(target_os = "linux")]
 unsafe fn alloc_zeroed_batch<T>() -> Box<[T; WG_BATCH_SIZE]> {
-    let mut v: Vec<T> = Vec::with_capacity(WG_BATCH_SIZE);
-    for _ in 0..WG_BATCH_SIZE {
-        // SAFETY: Caller guarantees all-zero bit pattern is valid for `T`.
-        v.push(unsafe { std::mem::zeroed() });
-    }
-    v.into_boxed_slice()
+    unsafe { alloc_zeroed_batch_vec() }
+        .into_boxed_slice()
         .try_into()
         .unwrap_or_else(|_| unreachable!())
 }
@@ -2689,7 +2704,9 @@ impl CoarseClock {
 
     #[inline]
     fn now_sec_nonzero(&self) -> u32 {
-        (self.elapsed_100ms.load(Ordering::Relaxed) / 10).max(1)
+        // Matches `elapsed_sec_nonzero(start)` (`elapsed_secs + 1`): 0s -> 1, 1s -> 2, ...
+        // Since `u32::MAX / 10 < u32::MAX`, `+ 1` cannot overflow.
+        (self.elapsed_100ms.load(Ordering::Relaxed) / 10) + 1
     }
 }
 
@@ -2819,10 +2836,10 @@ fn sendmmsg_raw(
         let n = unsafe {
             libc::syscall(
                 libc::SYS_sendmmsg,
-                fd,
+                fd as libc::c_long,
                 scratch.hdrs.as_mut_ptr(),
-                count as libc::c_uint,
-                libc::MSG_DONTWAIT as libc::c_uint,
+                count as libc::c_long,
+                libc::MSG_DONTWAIT as libc::c_long,
             )
         };
         if n >= 0 {
@@ -2907,6 +2924,7 @@ async fn send_udp_batch(udp: &UdpPair, bufs: &[Vec<u8>], addrs: &[SocketAddr]) {
 struct RxBatchBuffers {
     head_pad: usize,
     pkt_cap: usize,
+    need_prepare: bool,
     pkts: Vec<Vec<u8>>,
     lens: [usize; WG_BATCH_SIZE],
     src_addrs: [Option<SocketAddr>; WG_BATCH_SIZE],
@@ -2914,14 +2932,16 @@ struct RxBatchBuffers {
     dispatch_batch: Vec<L3RxPacket>,
     taken_slots: Vec<usize>,
     refill_bufs: Vec<Vec<u8>>,
-    raw_addrs: Box<[libc::sockaddr_storage; WG_BATCH_SIZE]>,
-    iovs: Box<[libc::iovec; WG_BATCH_SIZE]>,
-    hdrs: Box<[libc::mmsghdr; WG_BATCH_SIZE]>,
+    raw_addrs: Vec<libc::sockaddr_storage>,
+    iovs: Vec<libc::iovec>,
+    hdrs: Vec<libc::mmsghdr>,
 }
 
-// SAFETY: `RxBatchBuffers` is exclusively owned by a single RX task; raw pointers stored inside
-// `iovs`/`hdrs` are rewritten synchronously inside `recvmmsg_raw` before each `libc::recvmmsg`
-// call and are never dereferenced across `.await` points.
+// SAFETY: `RxBatchBuffers` is exclusively owned by a single RX task. `pkts`, `raw_addrs`, `iovs`,
+// and `hdrs` are heap-allocated `Vec` buffers whose addresses remain stable across moves; cached
+// raw pointers inside `iovs`/`hdrs` are only reused across a `WouldBlock` retry while no code
+// mutably accesses `pkts`/`raw_addrs`/`iovs`, and `need_prepare` is reset to `true` before any
+// mutation, `Detour` borrow, non-`WouldBlock` error, or batch processing.
 #[cfg(target_os = "linux")]
 unsafe impl Send for RxBatchBuffers {}
 
@@ -2940,6 +2960,7 @@ impl RxBatchBuffers {
         Self {
             head_pad,
             pkt_cap,
+            need_prepare: true,
             pkts,
             lens: [0; WG_BATCH_SIZE],
             src_addrs: [None; WG_BATCH_SIZE],
@@ -2949,37 +2970,46 @@ impl RxBatchBuffers {
             refill_bufs: Vec::with_capacity(WG_BATCH_SIZE),
             // SAFETY: `libc::sockaddr_storage`, `libc::iovec`, and `libc::mmsghdr` are C POD
             // structs whose all-zero bit pattern is valid.
-            raw_addrs: unsafe { alloc_zeroed_batch() },
-            iovs: unsafe { alloc_zeroed_batch() },
-            hdrs: unsafe { alloc_zeroed_batch() },
+            raw_addrs: unsafe { alloc_zeroed_batch_vec() },
+            iovs: unsafe { alloc_zeroed_batch_vec() },
+            hdrs: unsafe { alloc_zeroed_batch_vec() },
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usize> {
-    let count = rx.pkts.len().min(WG_BATCH_SIZE);
+    let count = rx
+        .pkts
+        .len()
+        .min(rx.raw_addrs.len())
+        .min(rx.iovs.len())
+        .min(rx.hdrs.len())
+        .min(WG_BATCH_SIZE);
     let head_pad = rx.head_pad;
-    let storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    for (iov, pkt) in rx.iovs[..count].iter_mut().zip(rx.pkts[..count].iter_mut()) {
-        debug_assert!(pkt.len() > head_pad);
-        // SAFETY: `pkt.len() > head_pad`, so `add(head_pad)` stays within `pkt`'s allocation.
-        iov.iov_base = unsafe { pkt.as_mut_ptr().add(head_pad) }.cast();
-        iov.iov_len = pkt.len() - head_pad;
-    }
-    // Derive base raw pointers once so `hdrs[0..count]` share one provenance without
-    // per-iteration `&mut` reborrows invalidating earlier pointers.
-    let addrs_ptr = rx.raw_addrs.as_mut_ptr();
-    let iovs_ptr = rx.iovs.as_mut_ptr();
-    for (i, hdr) in rx.hdrs.iter_mut().enumerate().take(count) {
-        hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast();
-        hdr.msg_hdr.msg_namelen = storage_len;
-        hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
-        hdr.msg_hdr.msg_iovlen = 1 as _;
-        hdr.msg_hdr.msg_control = std::ptr::null_mut();
-        hdr.msg_hdr.msg_controllen = 0 as _;
-        hdr.msg_hdr.msg_flags = 0;
-        hdr.msg_len = 0;
+    if rx.need_prepare {
+        let storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        for (iov, pkt) in rx.iovs[..count].iter_mut().zip(rx.pkts[..count].iter_mut()) {
+            debug_assert!(pkt.len() > head_pad);
+            // SAFETY: `pkt.len() > head_pad`, so `add(head_pad)` stays within `pkt`'s allocation.
+            iov.iov_base = unsafe { pkt.as_mut_ptr().add(head_pad) }.cast();
+            iov.iov_len = pkt.len() - head_pad;
+        }
+        // Derive base raw pointers once so `hdrs[0..count]` share one provenance without
+        // per-iteration `&mut` reborrows invalidating earlier pointers.
+        let addrs_ptr = rx.raw_addrs.as_mut_ptr();
+        let iovs_ptr = rx.iovs.as_mut_ptr();
+        for (i, hdr) in rx.hdrs.iter_mut().enumerate().take(count) {
+            hdr.msg_hdr.msg_name = unsafe { addrs_ptr.add(i) }.cast();
+            hdr.msg_hdr.msg_namelen = storage_len;
+            hdr.msg_hdr.msg_iov = unsafe { iovs_ptr.add(i) };
+            hdr.msg_hdr.msg_iovlen = 1 as _;
+            hdr.msg_hdr.msg_control = std::ptr::null_mut();
+            hdr.msg_hdr.msg_controllen = 0 as _;
+            hdr.msg_hdr.msg_flags = 0;
+            hdr.msg_len = 0;
+        }
+        rx.need_prepare = false;
     }
     loop {
         let n = unsafe {
@@ -2992,6 +3022,7 @@ fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usi
             )
         };
         if n >= 0 {
+            rx.need_prepare = true;
             let got = (n as usize).min(count);
             for (i, hdr) in rx.hdrs.iter().enumerate().take(got) {
                 if (hdr.msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 {
@@ -3009,6 +3040,9 @@ fn recvmmsg_raw(fd: libc::c_int, rx: &mut RxBatchBuffers) -> std::io::Result<usi
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::Interrupted {
             continue;
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            rx.need_prepare = true;
         }
         return Err(err);
     }
@@ -3411,12 +3445,49 @@ struct PoolShared {
     dispatch_lock: StdMutex<()>,
     job: UnsafeCell<ActiveJob>,
     next_idx: AtomicUsize,
-    epoch: AtomicUsize,
+    epoch: AtomicU32,
     pending_helpers: AtomicUsize,
     sleeping_helpers: AtomicUsize,
     worker_panicked: AtomicBool,
+    #[cfg(not(target_os = "linux"))]
     wake_mu: StdMutex<()>,
+    #[cfg(not(target_os = "linux"))]
     wake_cv: Condvar,
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn futex_wait_u32(atom: &AtomicU32, expected: u32) {
+    // SAFETY: `AtomicU32` has the exact 4-byte aligned `u32` layout required by Linux `SYS_futex`.
+    // Passing a NULL `timespec` avoids any 32-bit/64-bit `time_t` ABI dependency.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            atom as *const AtomicU32,
+            (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as libc::c_long,
+            expected as libc::c_long,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0 as libc::c_long,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn futex_wake_all_u32(atom: &AtomicU32) {
+    // SAFETY: `AtomicU32` has the exact 4-byte aligned `u32` layout required by Linux `SYS_futex`.
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            atom as *const AtomicU32,
+            (libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG) as libc::c_long,
+            libc::c_int::MAX as libc::c_long,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<u32>(),
+            0 as libc::c_long,
+        );
+    }
 }
 
 // SAFETY: `job` is written exclusively by the holder of `dispatch_lock` while
@@ -3485,11 +3556,13 @@ impl WgCryptoPool {
                     stride: 1,
                 }),
                 next_idx: AtomicUsize::new(0),
-                epoch: AtomicUsize::new(0),
+                epoch: AtomicU32::new(0),
                 pending_helpers: AtomicUsize::new(0),
                 sleeping_helpers: AtomicUsize::new(0),
                 worker_panicked: AtomicBool::new(false),
+                #[cfg(not(target_os = "linux"))]
                 wake_mu: StdMutex::new(()),
+                #[cfg(not(target_os = "linux"))]
                 wake_cv: Condvar::new(),
             });
             let mut spawned = 0usize;
@@ -3522,7 +3595,7 @@ impl WgCryptoPool {
             }
         }
 
-        let mut my_epoch = 0usize;
+        let mut my_epoch = 0u32;
         loop {
             let mut cur_epoch = shared.epoch.load(Ordering::Relaxed);
             if cur_epoch == my_epoch {
@@ -3538,15 +3611,28 @@ impl WgCryptoPool {
                 fence(Ordering::Acquire);
             } else {
                 shared.sleeping_helpers.fetch_add(1, Ordering::SeqCst);
-                cur_epoch = shared.epoch.load(Ordering::SeqCst);
-                if cur_epoch == my_epoch {
-                    let mut g = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(target_os = "linux")]
+                {
                     loop {
-                        cur_epoch = shared.epoch.load(Ordering::Acquire);
+                        cur_epoch = shared.epoch.load(Ordering::SeqCst);
                         if cur_epoch != my_epoch {
                             break;
                         }
-                        g = shared.wake_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        futex_wait_u32(&shared.epoch, my_epoch);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    cur_epoch = shared.epoch.load(Ordering::SeqCst);
+                    if cur_epoch == my_epoch {
+                        let mut g = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            cur_epoch = shared.epoch.load(Ordering::Acquire);
+                            if cur_epoch != my_epoch {
+                                break;
+                            }
+                            g = shared.wake_cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                 }
                 shared.sleeping_helpers.fetch_sub(1, Ordering::SeqCst);
@@ -3647,12 +3733,17 @@ impl WgCryptoPool {
         let new_epoch = self.shared.epoch.load(Ordering::Relaxed).wrapping_add(1);
         self.shared.epoch.store(new_epoch, Ordering::SeqCst);
         if self.shared.sleeping_helpers.load(Ordering::SeqCst) > 0 {
-            let _g = self
-                .shared
-                .wake_mu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.shared.wake_cv.notify_all();
+            #[cfg(target_os = "linux")]
+            futex_wake_all_u32(&self.shared.epoch);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _g = self
+                    .shared
+                    .wake_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.shared.wake_cv.notify_all();
+            }
         }
 
         // Leader participates in work-stealing alongside helpers.
@@ -3674,9 +3765,9 @@ impl WgCryptoPool {
 
 #[cfg(target_os = "linux")]
 fn pin_crypto_helper_off_cpu0() {
-    // On router SoCs (MT7621 / EN7528 / MT798x) NIC softirqs heavily load cpu0.
-    // When at least 3 CPUs are allowed by our inherited affinity mask, exclude cpu0
-    // from crypto helper threads so softirq preemption does not stall batch barriers.
+    // On 4+ logical CPU router SoCs (e.g. MT7621 2C/4T) NIC softirqs heavily load cpu0.
+    // Exclude cpu0 only when at least 4 CPUs are allowed so 3+ CPUs (cpu1..) remain for
+    // `leader + 2 helpers` without forcing 3 crypto threads onto 2 cores on 3-CPU SoCs.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
@@ -3689,12 +3780,12 @@ fn pin_crypto_helper_off_cpu0() {
         for cpu in 0..libc::CPU_SETSIZE as usize {
             if libc::CPU_ISSET(cpu, &set) {
                 allowed += 1;
-                if allowed >= 3 {
+                if allowed >= 4 {
                     break;
                 }
             }
         }
-        if allowed >= 3 {
+        if allowed >= 4 {
             libc::CPU_CLR(0, &mut set);
             let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         }
@@ -3752,7 +3843,7 @@ unsafe fn encrypt_tx_range(
                 slot.ok = false;
                 continue;
             };
-            let plaintext = std::mem::take(&mut slot.plaintext);
+            let plaintext = &slot.plaintext;
             let padded_plain_len = plaintext.len() + slot.pad_len;
             let total_len = s4 + MSG_TRANSPORT_HEADER_SIZE + padded_plain_len + AEAD_TAG_SIZE;
             wire.clear();
@@ -3769,8 +3860,7 @@ unsafe fn encrypt_tx_range(
             let hdr_end = wire.len();
 
             let content_start = hdr_end;
-            wire.extend_from_slice(&plaintext);
-            awgm_proto::recycle_l3_pkt_buf(plaintext);
+            wire.extend_from_slice(plaintext);
             if slot.pad_len > 0 {
                 wire.resize(content_start + padded_plain_len, 0);
             }
@@ -4247,6 +4337,7 @@ fn process_rx_batch_at(
     ctrl_tx: &mpsc::Sender<CtrlEvent>,
     batch_now: Instant,
 ) {
+    rx_bufs.need_prepare = true;
     let pool = WgCryptoPool::global();
 
     let mut valid_count = 0usize;
@@ -4342,6 +4433,7 @@ async fn run_tx_worker(
         .collect();
     let mut tx_slots: Vec<TxSlot> = (0..WG_BATCH_SIZE).map(|_| TxSlot::empty()).collect();
     let mut wire_addrs: Vec<SocketAddr> = Vec::with_capacity(WG_BATCH_SIZE);
+    let mut recycle_plaintexts: Vec<Vec<u8>> = Vec::with_capacity(WG_BATCH_SIZE);
     #[cfg(target_os = "linux")]
     let mut scratch_tx: Option<TxMmsgScratch> = None;
     let pool = WgCryptoPool::global();
@@ -4447,7 +4539,9 @@ async fn run_tx_worker(
         }
 
         let mut wire_count = 0usize;
-        for (i, slot) in tx_slots.iter().enumerate().take(job_count) {
+        recycle_plaintexts.clear();
+        for (i, slot) in tx_slots.iter_mut().enumerate().take(job_count) {
+            recycle_plaintexts.push(std::mem::take(&mut slot.plaintext));
             if slot.ok {
                 if wire_count != i {
                     wire_bufs.swap(wire_count, i);
@@ -4456,6 +4550,7 @@ async fn run_tx_worker(
                 wire_count += 1;
             }
         }
+        awgm_proto::recycle_l3_pkt_bufs(recycle_plaintexts.drain(..));
 
         if wire_count > 0 {
             #[cfg(target_os = "linux")]
@@ -4485,7 +4580,7 @@ async fn run_tx_worker(
 /// - Forwards candidate Response/Cookie packets to Control when `any_pending_hs` is active
 ///   without blocking Transport fallthrough (preserving `random_trailers = true` collision safety).
 /// - Decrypts Transport in-place, enforces RFC 6479 replay + global RPF, and dispatches to L3/stack.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(test)]
 fn handle_rx_datagram(
     raw: &mut [u8],
     src_addr: SocketAddr,
@@ -4610,9 +4705,6 @@ async fn run_rx_worker_with_clock(
     let mut snap = snap_rx.borrow_and_update().clone();
     let max_pad = obf.s4.max(obf.s2).max(obf.s3);
     let head_pad = (4 - (obf.s4 & 3)) & 3;
-    #[cfg(target_pointer_width = "64")]
-    let rx_pkt_cap = (mtu + max_pad + head_pad + 512).clamp(4096, 65_536);
-    #[cfg(not(target_pointer_width = "64"))]
     let rx_pkt_cap = (mtu + max_pad + head_pad + 512).clamp(2560, 65_536);
     #[cfg(not(target_os = "linux"))]
     let mut detour_buf: Option<Vec<u8>> = None;
@@ -4639,6 +4731,9 @@ async fn run_rx_worker_with_clock(
                         let bufs = rx_bufs.get_or_insert_with(|| {
                             Box::new(RxBatchBuffers::new(rx_pkt_cap, obf.s4))
                         });
+                        // Detour mutably borrows `bufs.pkts[0]` below; force re-preparation before
+                        // any subsequent Direct `recvmmsg_raw` call even if `recv_from` is cancelled.
+                        bufs.need_prepare = true;
                         let hp = bufs.head_pad;
                         tokio::select! {
                             changed = snap_rx.changed() => {
@@ -4646,6 +4741,9 @@ async fn run_rx_worker_with_clock(
                                     break;
                                 }
                                 snap = snap_rx.borrow_and_update().clone();
+                                if let Some(ref c) = coarse_clock {
+                                    c.refresh();
+                                }
                                 continue;
                             }
                             recv_res = stream.recv_from(&mut bufs.pkts[0][hp..]) => recv_res,
@@ -4660,6 +4758,9 @@ async fn run_rx_worker_with_clock(
                                     break;
                                 }
                                 snap = snap_rx.borrow_and_update().clone();
+                                if let Some(ref c) = coarse_clock {
+                                    c.refresh();
+                                }
                                 continue;
                             }
                             recv_res = stream.recv_from(buf) => recv_res,
@@ -4670,6 +4771,9 @@ async fn run_rx_worker_with_clock(
                         Ok((n, src_target)) => {
                             if snap_rx.has_changed().unwrap_or(false) {
                                 snap = snap_rx.borrow_and_update().clone();
+                                if let Some(ref c) = coarse_clock {
+                                    c.refresh();
+                                }
                             }
                             #[cfg(target_os = "linux")]
                             {
@@ -4712,13 +4816,17 @@ async fn run_rx_worker_with_clock(
                             {
                                 let buf = detour_buf.get_or_insert_with(|| vec![0u8; rx_pkt_cap]);
                                 if let Some(src_addr) = resolve_detour_src_addr(src_target, &snap) {
-                                    handle_rx_datagram(
+                                    let batch_now = coarse_clock
+                                        .as_deref()
+                                        .map_or_else(Instant::now, CoarseClock::now);
+                                    handle_rx_datagram_at(
                                         &mut buf[..n],
                                         src_addr,
                                         &snap,
                                         &obf,
                                         &inbound_disp,
                                         &ctrl_tx,
+                                        batch_now,
                                     );
                                 }
                             }
@@ -4730,6 +4838,9 @@ async fn run_rx_worker_with_clock(
                     if let Some(e) = detour_err {
                         if snap_rx.has_changed().unwrap_or(false) {
                             snap = snap_rx.borrow_and_update().clone();
+                            if let Some(ref c) = coarse_clock {
+                                c.refresh();
+                            }
                         }
                         let still_same_stream = matches!(
                             &snap.transport,
@@ -4751,6 +4862,9 @@ async fn run_rx_worker_with_clock(
                                                 return;
                                             }
                                             snap = snap_rx.borrow_and_update().clone();
+                                            if let Some(ref c) = coarse_clock {
+                                                c.refresh();
+                                            }
                                             let still_same = matches!(
                                                 &snap.transport,
                                                 WgTransport::Detour(d)
@@ -4775,6 +4889,9 @@ async fn run_rx_worker_with_clock(
                         break;
                     }
                     snap = snap_rx.borrow_and_update().clone();
+                    if let Some(ref c) = coarse_clock {
+                        c.refresh();
+                    }
                 }
             }
             WgTransport::Direct(udp) => {
@@ -4788,6 +4905,9 @@ async fn run_rx_worker_with_clock(
                                 break;
                             }
                             snap = snap_rx.borrow_and_update().clone();
+                            if let Some(ref c) = coarse_clock {
+                                c.refresh();
+                            }
                         }
                         res = wait_readable_opt(v4.as_deref()) => {
                             if res.is_err() {
@@ -4796,6 +4916,9 @@ async fn run_rx_worker_with_clock(
                             }
                             if snap_rx.has_changed().unwrap_or(false) {
                                 snap = snap_rx.borrow_and_update().clone();
+                                if let Some(ref c) = coarse_clock {
+                                    c.refresh();
+                                }
                             }
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v4.clone()
@@ -4849,6 +4972,9 @@ async fn run_rx_worker_with_clock(
                             }
                             if snap_rx.has_changed().unwrap_or(false) {
                                 snap = snap_rx.borrow_and_update().clone();
+                                if let Some(ref c) = coarse_clock {
+                                    c.refresh();
+                                }
                             }
                             if let WgTransport::Direct(cur_udp) = &snap.transport
                                 && let Some(sock) = cur_udp.v6.clone()
@@ -4909,20 +5035,30 @@ async fn run_rx_worker_with_clock(
                                 break;
                             }
                             snap = snap_rx.borrow_and_update().clone();
+                            if let Some(ref c) = coarse_clock {
+                                c.refresh();
+                            }
                         }
                         recv_res = recv_udp_opt(v4.as_deref(), buf_v4) => {
                             match recv_res {
                                 Ok((n, src_addr)) => {
                                     if snap_rx.has_changed().unwrap_or(false) {
                                         snap = snap_rx.borrow_and_update().clone();
+                                        if let Some(ref c) = coarse_clock {
+                                            c.refresh();
+                                        }
                                     }
-                                    handle_rx_datagram(
+                                    let batch_now = coarse_clock
+                                        .as_deref()
+                                        .map_or_else(Instant::now, CoarseClock::now);
+                                    handle_rx_datagram_at(
                                         &mut buf_v4[..n],
                                         src_addr,
                                         &snap,
                                         &obf,
                                         &inbound_disp,
                                         &ctrl_tx,
+                                        batch_now,
                                     );
                                 }
                                 Err(_) => {
@@ -4935,14 +5071,21 @@ async fn run_rx_worker_with_clock(
                                 Ok((n, src_addr)) => {
                                     if snap_rx.has_changed().unwrap_or(false) {
                                         snap = snap_rx.borrow_and_update().clone();
+                                        if let Some(ref c) = coarse_clock {
+                                            c.refresh();
+                                        }
                                     }
-                                    handle_rx_datagram(
+                                    let batch_now = coarse_clock
+                                        .as_deref()
+                                        .map_or_else(Instant::now, CoarseClock::now);
+                                    handle_rx_datagram_at(
                                         &mut buf_v6[..n],
                                         src_addr,
                                         &snap,
                                         &obf,
                                         &inbound_disp,
                                         &ctrl_tx,
+                                        batch_now,
                                     );
                                 }
                                 Err(_) => {
@@ -12656,6 +12799,17 @@ mod tests {
         let prev = clock.elapsed_100ms.load(Ordering::Relaxed);
         let _ = clock.refresh();
         assert!(clock.elapsed_100ms.load(Ordering::Relaxed) >= prev);
+        // Verify exact parity with `elapsed_sec_nonzero` (0s -> 1, 1s -> 2, 10s -> 11).
+        clock.elapsed_100ms.store(0, Ordering::Relaxed);
+        assert_eq!(clock.now_sec_nonzero(), 1);
+        clock.elapsed_100ms.store(9, Ordering::Relaxed);
+        assert_eq!(clock.now_sec_nonzero(), 1);
+        clock.elapsed_100ms.store(10, Ordering::Relaxed);
+        assert_eq!(clock.now_sec_nonzero(), 2);
+        clock.elapsed_100ms.store(105, Ordering::Relaxed);
+        assert_eq!(clock.now_sec_nonzero(), 11);
+        clock.elapsed_100ms.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(clock.now_sec_nonzero(), (u32::MAX / 10) + 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -12701,5 +12855,64 @@ mod tests {
             let (n, _) = recv_sock.recv_from(&mut rbuf).unwrap();
             assert_eq!(&rbuf[..n], expected.as_slice());
         }
+    }
+
+    #[test]
+    fn wg_crypto_pool_futex_wake_and_parallel_execution() {
+        let pool = WgCryptoPool::global();
+        for round in 0..3u32 {
+            if round == 1 {
+                // Allow helper threads to exhaust spin budget and park on futex/condvar,
+                // verifying lossless wakeup on the subsequent batch.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let mut out = vec![0usize; 64];
+            let sync_out = SyncSliceMut::new(&mut out);
+            pool.execute_in_place(64, 4, &|start, end| {
+                for idx in start..end {
+                    // SAFETY: Disjoint index ranges handed out by `execute_in_place`.
+                    unsafe {
+                        *sync_out.get_mut(idx) = idx * 3 + (round as usize);
+                    }
+                }
+            });
+            for (i, &val) in out.iter().enumerate() {
+                assert_eq!(val, i * 3 + (round as usize));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recvmmsg_raw_wouldblock_then_receive_reuses_prepared_headers() {
+        let recv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock.set_nonblocking(true).unwrap();
+        let dst = recv_sock.local_addr().unwrap();
+        let send_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let src = send_sock.local_addr().unwrap();
+
+        let mut rx = RxBatchBuffers::new(2560, 12);
+        assert!(rx.need_prepare);
+        let err = recvmmsg_raw(recv_sock.as_raw_fd(), &mut rx).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!rx.need_prepare);
+
+        // Second call hits the fast path (`need_prepare == false`) and delivers packets cleanly.
+        send_sock.send_to(b"hello-recvmmsg", dst).unwrap();
+        let mut got = 0usize;
+        for _ in 0..20 {
+            match recvmmsg_raw(recv_sock.as_raw_fd(), &mut rx) {
+                Ok(n) if n > 0 => {
+                    got = n;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert_eq!(got, 1);
+        assert!(rx.need_prepare);
+        let hp = rx.head_pad;
+        assert_eq!(&rx.pkts[0][hp..hp + rx.lens[0]], b"hello-recvmmsg");
+        assert_eq!(rx.src_addrs[0], Some(src));
     }
 }

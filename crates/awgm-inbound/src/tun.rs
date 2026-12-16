@@ -848,7 +848,8 @@ async fn run_tun_loop(
         }
         l3_mgr.drain_ready(tun_sink, &mut tx_bytes);
         l3_mgr.flush_outbound(&mut tx_bytes);
-        l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128, cached_now);
+        let l3_rx_budget = if tcp_flows.is_empty() { 256 } else { 128 };
+        l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, l3_rx_budget, cached_now);
 
         if cached_now.saturating_duration_since(last_firc_report) >= Duration::from_secs(2) {
             cached_now = Instant::now();
@@ -930,9 +931,12 @@ async fn run_tun_loop(
             }
             (leaf_tag, pkts) = poll_l3_inbound(&mut l3_mgr.attached, &mut l3_mgr.rx_poll_cursor), if has_active_l3_rx => {
                 let first_n = pkts.len();
+                let l3_rx_budget = if tcp_flows.is_empty() { 256 } else { 128 };
                 l3_mgr.handle_inbound_batch(&leaf_tag, pkts, tun_sink, &mut rx_bytes, cached_now);
-                if first_n < 128 {
-                    l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, 128 - first_n, cached_now);
+                if first_n < l3_rx_budget {
+                    l3_mgr.drain_inbound(tun_sink, &mut rx_bytes, l3_rx_budget - first_n, cached_now);
+                } else {
+                    l3_mgr.flush_inbound_coalescer(tun_sink);
                 }
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
@@ -1573,24 +1577,33 @@ impl L3BypassManager {
             processed += pkts.len();
             self.handle_inbound_batch(&leaf_tag, pkts, tun_sink, rx_bytes, now);
         }
+        self.flush_inbound_coalescer(tun_sink);
+    }
+
+    #[inline]
+    fn flush_inbound_coalescer(&mut self, tun_sink: TunSink) {
+        self.tx_coalescer.flush(|framed| {
+            let _ = tun_sink.write_framed(framed);
+        });
     }
 
     fn handle_inbound_batch(
         &mut self,
         leaf_tag: &str,
-        pkts: Vec<L3RxPacket>,
+        mut pkts: Vec<L3RxPacket>,
         tun_sink: TunSink,
         rx_bytes: &mut u64,
         now: Instant,
     ) {
         let Some(att) = self.attached.get_mut(leaf_tag) else {
-            awgm_proto::recycle_l3_rx_bufs(pkts.into_iter().map(|p| p.buf));
+            awgm_proto::recycle_l3_rx_bufs(pkts.drain(..).map(|p| p.buf));
+            awgm_proto::recycle_l3_rx_batch(pkts);
             return;
         };
         let mut batch_bytes = 0u64;
         let mut last_synced: Option<(u8, FlowKey)> = None;
         self.recycle_bufs.clear();
-        for mut pkt in pkts {
+        for mut pkt in pkts.drain(..) {
             if let Some(meta) = att.nat.translate_inbound_slice(pkt.as_mut_slice(), now) {
                 att.last_active = now;
                 if meta.has_flow {
@@ -1616,9 +1629,7 @@ impl L3BypassManager {
             }
             self.recycle_bufs.push(pkt.buf);
         }
-        self.tx_coalescer.flush(|framed| {
-            let _ = tun_sink.write_framed(framed);
-        });
+        awgm_proto::recycle_l3_rx_batch(pkts);
         if !self.recycle_bufs.is_empty() {
             awgm_proto::recycle_l3_rx_bufs(self.recycle_bufs.drain(..));
         }

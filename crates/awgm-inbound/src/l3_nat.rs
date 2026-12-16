@@ -2101,23 +2101,29 @@ mod tests {
         nat.last_rev_tcp = Some((first_closing_port, key(0), now));
         nat.last_fwd_tcp = Some((key(0), first_closing_port, now));
 
+        // Trigger the first batch eviction with a UDP flow so no subsequent TCP allocation masks
+        // whether `evict_oldest_batch` actually cleared `last_fwd_tcp`.
         let later = now + Duration::from_secs(10);
-        for i in 0..200 {
-            nat.get_or_alloc(key(1_000_000 + i), later, false, true)
-                .unwrap();
-        }
-        assert!(
-            (MAX_L3_NAT_ENTRIES - L3_NAT_EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len())
-        );
+        let udp_trigger = NatFlowKey {
+            proto: IPPROTO_UDP,
+            ..key(999_999)
+        };
+        nat.get_or_alloc(udp_trigger, later, false, false).unwrap();
         assert!(
             nat.last_rev_tcp.is_none(),
             "batch eviction of MRU-cached TCP port must invalidate last_rev_tcp"
         );
         assert!(
-            !nat
-                .last_fwd_tcp
-                .is_some_and(|(k, p, _)| k == key(0) || p == first_closing_port),
-            "batch eviction of MRU-cached TCP port must invalidate evicted last_fwd_tcp"
+            nat.last_fwd_tcp.is_none(),
+            "batch eviction of MRU-cached TCP port must invalidate last_fwd_tcp"
+        );
+
+        for i in 0..199 {
+            nat.get_or_alloc(key(1_000_000 + i), later, false, true)
+                .unwrap();
+        }
+        assert!(
+            (MAX_L3_NAT_ENTRIES - L3_NAT_EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len())
         );
         let live_kept = (0..MAX_L3_NAT_ENTRIES as u32)
             .filter(|i| i % 2 == 1 && nat.fwd.contains_key(&key(*i)))
@@ -2165,6 +2171,12 @@ mod tests {
         let _ = nat.get_or_alloc(k, now, false, false).unwrap();
         assert_eq!(nat.last_fwd_tcp, Some((k, port, now)));
         assert!(nat.remove_flow(IPPROTO_TCP, k.client_ip, k.client_port, k.dst_ip, k.dst_port));
+        assert!(nat.last_fwd_tcp.is_none());
+
+        // Re-allocate and verify prune_expired clears last_fwd_tcp once idle timeout expires.
+        let port4 = nat.get_or_alloc(k, now, false, true).unwrap();
+        assert_eq!(nat.last_fwd_tcp, Some((k, port4, now)));
+        nat.prune_expired(now + TCP_IDLE_TIMEOUT + Duration::from_secs(1));
         assert!(nat.last_fwd_tcp.is_none());
     }
 

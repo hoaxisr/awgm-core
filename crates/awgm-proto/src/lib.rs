@@ -47,11 +47,26 @@ const L3_RX_POOL_MAX: usize = 512;
 #[cfg(not(target_pointer_width = "64"))]
 const L3_RX_POOL_MAX: usize = 256;
 
+#[cfg(target_pointer_width = "64")]
+const L3_RX_BATCH_POOL_MAX: usize = 32;
+#[cfg(not(target_pointer_width = "64"))]
+const L3_RX_BATCH_POOL_MAX: usize = 16;
+
+#[cfg(target_pointer_width = "64")]
+const L3_RX_BATCH_DEFAULT_CAP: usize = 64;
+#[cfg(not(target_pointer_width = "64"))]
+const L3_RX_BATCH_DEFAULT_CAP: usize = 32;
+
+const L3_RX_BATCH_MIN_CAP: usize = 16;
+const L3_RX_BATCH_MAX_CAP: usize = 128;
+
 const L3_PKT_POOL_MIN_CAP: usize = 1500;
 const L3_PKT_POOL_MAX_CAP: usize = 4096;
 
 static L3_PKT_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 static L3_RX_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+static L3_RX_BATCH_POOL: std::sync::Mutex<Vec<Vec<L3RxPacket>>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Acquires a recycled L3 packet buffer from the bounded pool and copies `src` into it,
 /// avoiding per-packet `malloc`/`free` churn across TUN <-> WireGuard/AWG/MASQUE L3 channels.
@@ -109,6 +124,54 @@ pub fn recycle_l3_pkt_buf(mut buf: Vec<u8>) {
     {
         buf.clear();
         pool.push(buf);
+    }
+}
+
+/// Returns a batch of L3 packet buffers to `L3_PKT_POOL` under a single pool lock.
+/// Releases the pool lock before dropping any overflow buffers so `free()` runs lock-free.
+#[inline]
+pub fn recycle_l3_pkt_bufs(bufs: impl IntoIterator<Item = Vec<u8>>) {
+    let mut iter = bufs.into_iter();
+    let Ok(mut pool) = L3_PKT_POOL.lock() else {
+        return;
+    };
+    for mut buf in &mut iter {
+        if pool.len() >= L3_PKT_POOL_MAX {
+            drop(pool);
+            drop(buf);
+            return;
+        }
+        let cap = buf.capacity();
+        if (L3_PKT_POOL_MIN_CAP..=L3_PKT_POOL_MAX_CAP).contains(&cap) {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+}
+
+/// Acquires a pre-sized `Vec<L3RxPacket>` batch container from `L3_RX_BATCH_POOL`, eliminating
+/// per-batch `mmap`/`munmap` churn from growing `Vec<L3RxPacket>` under musl `mallocng`.
+#[inline]
+pub fn take_l3_rx_batch() -> Vec<L3RxPacket> {
+    if let Ok(mut pool) = L3_RX_BATCH_POOL.lock()
+        && let Some(mut batch) = pool.pop()
+    {
+        batch.clear();
+        return batch;
+    }
+    Vec::with_capacity(L3_RX_BATCH_DEFAULT_CAP)
+}
+
+/// Returns a drained `Vec<L3RxPacket>` batch container to `L3_RX_BATCH_POOL`.
+#[inline]
+pub fn recycle_l3_rx_batch(mut batch: Vec<L3RxPacket>) {
+    batch.clear();
+    let cap = batch.capacity();
+    if (L3_RX_BATCH_MIN_CAP..=L3_RX_BATCH_MAX_CAP).contains(&cap)
+        && let Ok(mut pool) = L3_RX_BATCH_POOL.lock()
+        && pool.len() < L3_RX_BATCH_POOL_MAX
+    {
+        pool.push(batch);
     }
 }
 
@@ -327,5 +390,37 @@ mod tests {
         assert_eq!(batch[0].len(), 4096);
         assert!(batch[0].capacity() <= L3_PKT_POOL_MAX_CAP);
         recycle_l3_rx_bufs(batch);
+    }
+
+    #[test]
+    fn l3_rx_batch_and_pkt_batch_pools_reuse_and_bound_capacity() {
+        let mut b = take_l3_rx_batch();
+        assert!(b.is_empty());
+        assert!(b.capacity() >= L3_RX_BATCH_MIN_CAP);
+        b.push(L3RxPacket::from_vec(vec![1u8; 64]));
+        recycle_l3_rx_batch(b);
+
+        let b2 = take_l3_rx_batch();
+        assert!(b2.is_empty());
+        assert!(b2.capacity() <= L3_RX_BATCH_MAX_CAP);
+        recycle_l3_rx_batch(b2);
+
+        // Oversized container must be dropped instead of polluting the pool.
+        let huge = Vec::<L3RxPacket>::with_capacity(L3_RX_BATCH_MAX_CAP + 64);
+        recycle_l3_rx_batch(huge);
+        let b3 = take_l3_rx_batch();
+        assert!(b3.capacity() <= L3_RX_BATCH_MAX_CAP);
+        recycle_l3_rx_batch(b3);
+
+        // Batch recycle of TX packet buffers preserves MTU-range buffers and ignores empty/oversized.
+        recycle_l3_pkt_bufs([
+            Vec::new(),
+            vec![0xaa; 1500],
+            Vec::with_capacity(L3_PKT_POOL_MAX_CAP + 512),
+        ]);
+        let p = take_l3_pkt_buf(&[1, 2, 3]);
+        assert_eq!(p.as_slice(), &[1, 2, 3]);
+        assert!(p.capacity() <= L3_PKT_POOL_MAX_CAP);
+        recycle_l3_pkt_buf(p);
     }
 }

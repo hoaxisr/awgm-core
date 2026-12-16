@@ -1394,6 +1394,9 @@ pub(crate) fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::R
         .max_blocking_threads(max_blocking)
         .thread_keep_alive(std::time::Duration::from_secs(10));
 
+    #[cfg(target_os = "linux")]
+    builder.on_thread_start(pin_tokio_worker_off_cpu0_if_4plus);
+
     // Compact stacks in release builds (debug builds keep 2 MiB for unoptimized TLS/ML-KEM frames).
     #[cfg(not(debug_assertions))]
     {
@@ -1404,6 +1407,35 @@ pub(crate) fn build_tokio_runtime(role: RuntimeRole) -> Result<tokio::runtime::R
     }
 
     builder.build().context("failed to build Tokio runtime")
+}
+
+/// On 4+ logical CPU Linux routers (e.g. MT7621 2C/4T where `eth0` IRQ/softirq saturates `cpu0`),
+/// steer Tokio worker threads away from `cpu0` while preserving 3+ usable CPUs (`cpu1..`).
+/// Leaves 1-3 CPU routers (such as 3-core AArch64 SoCs) and tighter `taskset` masks untouched.
+#[cfg(target_os = "linux")]
+fn pin_tokio_worker_off_cpu0_if_4plus() {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        if !libc::CPU_ISSET(0, &set) {
+            return;
+        }
+        let mut allowed = 0usize;
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                allowed += 1;
+                if allowed >= 4 {
+                    break;
+                }
+            }
+        }
+        if allowed >= 4 {
+            libc::CPU_CLR(0, &mut set);
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
 }
 
 #[cfg(unix)]

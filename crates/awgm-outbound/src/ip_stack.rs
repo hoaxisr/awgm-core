@@ -379,8 +379,8 @@ impl L3Dispatcher {
         }
 
         let hub = self.hub.as_ref().unwrap();
-        let mut slot_batches: [Vec<L3RxPacket>; L3_NAT_SLOTS] =
-            [const { Vec::new() }; L3_NAT_SLOTS];
+        let mut slot_batches: [Option<Vec<L3RxPacket>>; L3_NAT_SLOTS] =
+            [const { None }; L3_NAT_SLOTS];
         let mut fallback: Vec<L3RxPacket> = Vec::new();
         for pkt in pkts.drain(..) {
             if let Some(port) = extract_inbound_l3_demux_port(pkt.as_slice())
@@ -388,7 +388,9 @@ impl L3Dispatcher {
             {
                 let slot_idx = ((port - L3_NAT_PORT_BASE) / L3_NAT_SLOT_SIZE) as usize;
                 if slot_idx < L3_NAT_SLOTS {
-                    slot_batches[slot_idx].push(pkt);
+                    slot_batches[slot_idx]
+                        .get_or_insert_with(awgm_proto::take_l3_rx_batch)
+                        .push(pkt);
                     continue;
                 }
             }
@@ -398,29 +400,30 @@ impl L3Dispatcher {
         let mut closed_mask = 0u8;
         {
             let slots = hub.slots.read().unwrap_or_else(|e| e.into_inner());
-            for (slot_idx, batch) in slot_batches.into_iter().enumerate() {
+            for (slot_idx, maybe_batch) in slot_batches.into_iter().enumerate() {
+                let Some(mut batch) = maybe_batch else {
+                    continue;
+                };
                 if batch.is_empty() {
+                    awgm_proto::recycle_l3_rx_batch(batch);
                     continue;
                 }
                 if let Some(tx) = &slots[slot_idx] {
                     match tx.try_send(batch) {
                         Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(dropped)) => {
-                            for p in dropped {
-                                awgm_proto::recycle_l3_rx_buf(p.buf);
-                            }
+                        Err(mpsc::error::TrySendError::Full(mut dropped)) => {
+                            awgm_proto::recycle_l3_rx_bufs(dropped.drain(..).map(|p| p.buf));
+                            awgm_proto::recycle_l3_rx_batch(dropped);
                         }
-                        Err(mpsc::error::TrySendError::Closed(dropped)) => {
-                            for p in dropped {
-                                awgm_proto::recycle_l3_rx_buf(p.buf);
-                            }
+                        Err(mpsc::error::TrySendError::Closed(mut dropped)) => {
+                            awgm_proto::recycle_l3_rx_bufs(dropped.drain(..).map(|p| p.buf));
+                            awgm_proto::recycle_l3_rx_batch(dropped);
                             closed_mask |= 1u8 << slot_idx;
                         }
                     }
                 } else {
-                    for p in batch {
-                        awgm_proto::recycle_l3_rx_buf(p.buf);
-                    }
+                    awgm_proto::recycle_l3_rx_bufs(batch.drain(..).map(|p| p.buf));
+                    awgm_proto::recycle_l3_rx_batch(batch);
                 }
             }
         }

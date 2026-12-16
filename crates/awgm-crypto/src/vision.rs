@@ -204,13 +204,7 @@ impl VisionState {
     /// Wraps `data` into Vision padded frame(s) if padding is active.
     /// Returns `None` when padding has already ended (caller should write `data` plain).
     pub fn wrap(&mut self, data: &[u8], may_direct: bool, out: &mut Vec<u8>) -> bool {
-        if self.is_filtering() {
-            for chunk in data.chunks(VISION_BUF) {
-                if self.filter_packet(chunk) {
-                    break;
-                }
-            }
-        }
+        self.filter_chunks(data);
         if !self.is_padding {
             return false;
         }
@@ -284,6 +278,23 @@ impl VisionState {
     /// Stops as soon as `recv_direct` flips true so the caller can switch the underlying TLS stream
     /// to direct mode before reading any further bytes!
     pub fn unwrap_into(&mut self, input: &[u8], dst: &mut Vec<u8>) -> io::Result<usize> {
+        let start = dst.len();
+        let pos = self.unwrap_frames(input, dst)?;
+        self.filter_chunks(&dst[start..]);
+        Ok(pos)
+    }
+
+    fn filter_chunks(&mut self, data: &[u8]) {
+        if self.is_filtering() {
+            for chunk in data.chunks(VISION_BUF) {
+                if self.filter_packet(chunk) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn unwrap_frames(&mut self, input: &[u8], dst: &mut Vec<u8>) -> io::Result<usize> {
         let mut pos = 0;
         while pos < input.len() {
             if self.recv_done {
@@ -569,15 +580,6 @@ impl<T: DirectIo> AsyncRead for VisionTls13Stream<T> {
                         }
                     }
 
-                    if this.state.is_filtering() && !this.rx_out.is_empty() {
-                        let copy = this.rx_out.clone();
-                        for chunk in copy.chunks(VISION_BUF) {
-                            if this.state.filter_packet(chunk) {
-                                break;
-                            }
-                        }
-                    }
-
                     if this.state.recv_direct {
                         if !this.may_direct {
                             return Poll::Ready(Err(io::Error::new(
@@ -705,6 +707,24 @@ mod tests {
         assert_eq!(String::from_utf8(decoded).unwrap(), expected);
         assert!(receiver.recv_done);
         assert!(!receiver.recv_direct);
+    }
+
+    #[test]
+    fn received_packets_spend_the_shared_filter_budget() {
+        let uuid = [0x66u8; 16];
+        let mut client = VisionState::new(uuid);
+        let mut server = VisionState::new(uuid);
+        for i in 0..3 {
+            let mut wire = Vec::new();
+            assert!(client.wrap(format!("up-{i}").as_bytes(), true, &mut wire));
+            let mut plain = Vec::new();
+            server.unwrap_into(&wire, &mut plain).unwrap();
+            assert_eq!(plain, format!("up-{i}").as_bytes());
+        }
+        let padded = (0..8)
+            .take_while(|_| server.wrap(b"down", true, &mut Vec::new()))
+            .count();
+        assert_eq!(padded, 4);
     }
 
     #[test]

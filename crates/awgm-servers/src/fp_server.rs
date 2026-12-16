@@ -1481,9 +1481,9 @@ impl FpServer {
                 && early_ka;
         }
 
-        // 2. Pre-validate X-FP-Auth format, timestamp skew, and known client_id BEFORE allocating body.
+        // 2. Pre-validate X-FP-Auth format and timestamp skew BEFORE allocating body.
         let now_ms = (self.clock_ms)();
-        if !precheck_fp_auth_head(&head, &cfg.credentials, now_ms) {
+        if !precheck_fp_auth_head(&head, now_ms) {
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
             return write_fp_response(
                 reader.get_mut(),
@@ -3369,7 +3369,7 @@ fn is_trusted_proxy_ip(ip: IpAddr, trusted: &[IpAddr]) -> bool {
     })
 }
 
-fn precheck_fp_auth_head(head: &ParsedHttpHead, creds: &[FpCredential], now_ms: i64) -> bool {
+fn precheck_fp_auth_head(head: &ParsedHttpHead, now_ms: i64) -> bool {
     let Some(auth) = head.fp_auth.as_deref() else {
         return false;
     };
@@ -3395,12 +3395,7 @@ fn precheck_fp_auth_head(head: &ParsedHttpHead, creds: &[FpCredential], now_ms: 
     let Some(ts_ms) = parse_strict_i64(ts_str) else {
         return false;
     };
-    if (now_ms as i128 - ts_ms as i128).abs() > FP_AUTH_SKEW_MS {
-        return false;
-    }
-    creds
-        .iter()
-        .any(|c| c.client_id.eq_ignore_ascii_case(client_id))
+    (now_ms as i128 - ts_ms as i128).abs() <= FP_AUTH_SKEW_MS
 }
 
 fn resolve_effective_client_ip(
@@ -4848,6 +4843,55 @@ mod tests {
             send_fp_call(srv_addr, "POST", "/fp", "bound", &secret, &open, false, "").await;
         assert_eq!(r.status, 403);
         assert_eq!(p.status, FP_STATUS_FORBIDDEN);
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn unknown_and_known_client_ids_fail_auth_the_same_way() {
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "known".to_string(),
+                secret: test_secret(0x7c),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            ..Default::default()
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = FpServer::new(cfg, guard, Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_task = tokio::spawn(Arc::clone(&srv).serve_listener(listener, stop.clone()));
+        let mut seen = Vec::new();
+        for id in ["known", "unknown"] {
+            let auth = format!(
+                "{id}:{}:0123456789abcdef0123456789abcdef:{}",
+                current_epoch_ms(),
+                "0".repeat(64)
+            );
+            let body = [0u8; 60];
+            let mut req = Vec::new();
+            for last in ["", "Connection: close\r\n"] {
+                req.extend_from_slice(
+                    format!(
+                        "POST /fp HTTP/1.1\r\nHost: example.com\r\nX-FP-Version: fp/1\r\n\
+                         X-FP-Auth: {auth}\r\nContent-Length: 60\r\n{last}\r\n"
+                    )
+                    .as_bytes(),
+                );
+                req.extend_from_slice(&body);
+            }
+            let mut c = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+            c.write_all(&req).await.unwrap();
+            let mut out = Vec::new();
+            let _ = timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            let text = String::from_utf8_lossy(&out).into_owned();
+            seen.push(text.matches("HTTP/1.1 401").count());
+        }
+        assert_eq!(seen, vec![2, 2]);
         stop.cancel();
         let _ = srv_task.await;
     }

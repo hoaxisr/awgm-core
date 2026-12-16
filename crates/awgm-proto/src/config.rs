@@ -1567,6 +1567,8 @@ pub struct RouteRuleConfig {
     pub timeout: Option<String>,
     #[serde(default)]
     pub udp_timeout: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

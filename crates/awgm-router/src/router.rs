@@ -623,6 +623,7 @@ pub struct Router {
     default_mark: Option<u32>,
     fakeip: Option<Arc<FakeIpPool>>,
     autolist: RwLock<Arc<AutolistEngine>>,
+    rules_info: Vec<RuleInfo>,
 }
 
 impl Router {
@@ -678,7 +679,23 @@ impl Router {
         let autolist_outbound = infer_autolist_outbound(cfg, &fallback_outbound);
         let autolist = Arc::new(AutolistEngine::with_target_outbound(autolist_outbound));
 
+        let rules_info = route_cfg
+            .rules
+            .iter()
+            .map(|r| RuleInfo {
+                rule_type: if is_logical_rule(r) {
+                    "logical"
+                } else {
+                    "default"
+                }
+                .to_string(),
+                payload: rule_payload(r),
+                proxy: rule_action_text(r, &fallback_outbound),
+            })
+            .collect();
+
         Ok(Self {
+            rules_info,
             rules,
             rule_sets: Arc::new(RuleSets::new(rule_sets)),
             block_outbounds,
@@ -857,27 +874,166 @@ impl Router {
     }
 
     pub fn rules_info(&self) -> Vec<RuleInfo> {
-        let mut out: Vec<RuleInfo> = self
-            .rules
+        self.rules_info.clone()
+    }
+}
+
+fn is_logical_rule(r: &RouteRuleConfig) -> bool {
+    r.rule_type
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
+}
+
+fn list_item(name: &str, values: &[String], cap: Option<&str>) -> Option<String> {
+    match values {
+        [] => None,
+        [one] => Some(format!("{name}={one}")),
+        _ => Some(match cap {
+            Some(more) if values.len() > 3 => format!("{name}=[{}{more}]", values[..3].join(" ")),
+            _ => format!("{name}=[{}]", values.join(" ")),
+        }),
+    }
+}
+
+fn prefix_text(raw: &str) -> String {
+    let (addr, bits) = raw.trim().split_once('/').unwrap_or((raw.trim(), ""));
+    match addr.parse::<IpAddr>() {
+        Ok(ip) if bits.is_empty() => format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }),
+        Ok(ip) => format!("{ip}/{bits}"),
+        Err(_) => raw.to_string(),
+    }
+}
+
+fn rule_payload(r: &RouteRuleConfig) -> String {
+    let body = if is_logical_rule(r) {
+        let op = if r.mode.as_deref().map(str::trim) == Some("and") {
+            " && "
+        } else {
+            " || "
+        };
+        r.rules
             .iter()
-            .map(|r| RuleInfo {
-                rule_type: r.summary_type.clone(),
-                payload: r.summary_payload.clone(),
-                proxy: r.outbound.clone(),
-            })
-            .collect();
-        out.push(RuleInfo {
-            rule_type: "Match".to_string(),
-            payload: String::new(),
-            proxy: self.final_outbound.clone(),
-        });
-        out
+            .map(rule_payload)
+            .collect::<Vec<_>>()
+            .join(op)
+    } else {
+        let cidrs = |v: &[String]| v.iter().map(|c| prefix_text(c)).collect::<Vec<_>>();
+        let ports: Vec<String> = r.port.0.iter().map(u16::to_string).collect();
+        [
+            list_item("inbound", &r.inbound.0, None),
+            r.ip_version.map(|v| format!("ip_version={v}")),
+            list_item("network", &r.network.0, None),
+            list_item("protocol", &r.protocol.0, None),
+            list_item("client", &r.client.0, None),
+            list_item("domain", &r.domain.0, Some("...")),
+            list_item("domain_suffix", &r.domain_suffix.0, Some("...")),
+            list_item("domain_keyword", &r.domain_keyword.0, Some("...")),
+            list_item("domain_regex", &r.domain_regex.0, Some("")),
+            list_item("source_ip_cidr", &cidrs(&r.source_ip_cidr.0), Some("...")),
+            list_item("ip_cidr", &cidrs(&r.ip_cidr.0), Some("...")),
+            r.ip_is_private.then(|| "ip_is_private=true".to_string()),
+            list_item("port", &ports, None),
+            list_item("port_range", &r.port_range.0, None),
+            list_item("rule_set", &r.rule_set.0, None),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+    };
+    if r.invert { format!("!({body})") } else { body }
+}
+
+fn rule_action_text(r: &RouteRuleConfig, default_outbound: &str) -> String {
+    let parse = |raw: Option<&str>| {
+        raw.and_then(|t| awgm_proto::duration::parse_go_duration_strict(t, "").ok())
+            .filter(|d| !d.is_zero())
+    };
+    let mut options = Vec::new();
+    if parse(r.udp_timeout.as_deref()).is_some() {
+        options.push("udp-timeout".to_string());
+    }
+    let outbound = r.outbound.as_deref().unwrap_or(default_outbound);
+    let action = r
+        .action
+        .as_deref()
+        .map(|a| a.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match action.as_str() {
+        "reject" => match r.method.as_deref().map(str::trim) {
+            None | Some("" | "default") => "reject".to_string(),
+            Some(m) => format!("reject({m})"),
+        },
+        "hijack-dns" | "resolve" => action,
+        "sniff" => {
+            let mut parts = r.sniffer.0.clone();
+            parts.extend(parse(r.timeout.as_deref()).map(go_duration_text));
+            if parts.is_empty() {
+                "sniff".to_string()
+            } else {
+                format!("sniff({})", parts.join(","))
+            }
+        }
+        "route-options" => format!("route-options({})", options.join(",")),
+        "bypass" => match r.outbound.as_deref() {
+            None | Some("") => "bypass()".to_string(),
+            Some(o) => format!(
+                "bypass({})",
+                [vec![o.to_string()], options].concat().join(",")
+            ),
+        },
+        _ => format!(
+            "route({})",
+            [vec![outbound.to_string()], options].concat().join(",")
+        ),
+    }
+}
+
+fn go_duration_text(d: Duration) -> String {
+    fn frac(v: u128, unit: u128, suffix: &str) -> String {
+        let (whole, rest) = (v / unit, v % unit);
+        if rest == 0 {
+            return format!("{whole}{suffix}");
+        }
+        let width = unit.ilog10() as usize;
+        let digits = format!("{rest:0width$}");
+        format!("{whole}.{}{suffix}", digits.trim_end_matches('0'))
+    }
+    let ns = d.as_nanos();
+    match ns {
+        0 => "0s".to_string(),
+        1..=999 => format!("{ns}ns"),
+        1_000..=999_999 => frac(ns, 1_000, "µs"),
+        1_000_000..=999_999_999 => frac(ns, 1_000_000, "ms"),
+        _ => {
+            let (h, rest) = (ns / 3_600_000_000_000, ns % 3_600_000_000_000);
+            let (m, s) = (rest / 60_000_000_000, rest % 60_000_000_000);
+            let mut out = String::new();
+            if h > 0 {
+                out.push_str(&format!("{h}h"));
+            }
+            if h > 0 || m > 0 {
+                out.push_str(&format!("{m}m"));
+            }
+            out.push_str(&frac(s, 1_000_000_000, "s"));
+            out
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_info_matches_the_reference_clash_rules() {
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"action": "sniff"}, {"action": "sniff", "sniffer": ["tls", "http"], "timeout": "300ms"}, {"inbound": "in", "action": "route-options", "udp_timeout": "30s"}, {"action": "resolve"}, {"protocol": "dns", "action": "hijack-dns"}, {"domain": ["a.example", "b.example"], "outbound": "alt"}, {"domain_suffix": [".ex"], "action": "route", "outbound": "alt", "udp_timeout": "1m"}, {"ip_cidr": ["10.0.0.0/8"], "action": "reject"}, {"port": [25], "action": "reject", "method": "drop"}, {"type": "logical", "mode": "and", "rules": [{"port": [1]}, {"network": "udp"}], "outbound": "alt"}, {"inbound": ["in", "in2"], "network": ["tcp"], "port": [80, 443], "port_range": ["1000:2000"], "invert": true, "outbound": "alt"}, {"ip_cidr": ["1.1.1.1", "10.0.0.0/8", "fd00::/8", "192.168.0.0/16"], "source_ip_cidr": ["192.168.1.0/24"], "outbound": "alt"}, {"domain_keyword": ["a", "b", "c", "d"], "domain_regex": ["^x$", "^y$", "^z$", "^w$"], "outbound": "alt"}, {"ip_version": 6, "protocol": ["tls", "quic"], "outbound": "alt"}, {"action": "sniff", "timeout": "1m"}, {"domain_suffix": ["x.com"], "domain": ["a.com", "b.com", "c.com", "d.com"], "outbound": "alt"}, {"type": "logical", "mode": "or", "invert": true, "rules": [{"domain": ["q.com"], "invert": true}, {"ip_cidr": ["2001:db8::1"]}], "outbound": "alt"}, {"ip_is_private": true, "outbound": "direct"}, {"action": "bypass", "outbound": "alt", "udp_timeout": "5s"}, {"action": "bypass"}, {"action": "sniff", "timeout": "1500us"}, {"action": "sniff", "timeout": "90m"}, {"action": "sniff", "timeout": "1.5s"}], "final": "direct"}}"#).unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        let got = serde_json::to_value(router.rules_info()).unwrap();
+        let want: serde_json::Value = serde_json::from_str(r#"[{"type": "default", "payload": "", "proxy": "sniff"}, {"type": "default", "payload": "", "proxy": "sniff(tls,http,300ms)"}, {"type": "default", "payload": "inbound=in", "proxy": "route-options(udp-timeout)"}, {"type": "default", "payload": "", "proxy": "resolve"}, {"type": "default", "payload": "protocol=dns", "proxy": "hijack-dns"}, {"type": "default", "payload": "domain=[a.example b.example]", "proxy": "route(alt)"}, {"type": "default", "payload": "domain_suffix=.ex", "proxy": "route(alt,udp-timeout)"}, {"type": "default", "payload": "ip_cidr=10.0.0.0/8", "proxy": "reject"}, {"type": "default", "payload": "port=25", "proxy": "reject(drop)"}, {"type": "logical", "payload": "port=1 && network=udp", "proxy": "route(alt)"}, {"type": "default", "payload": "!(inbound=[in in2] network=tcp port=[80 443] port_range=1000:2000)", "proxy": "route(alt)"}, {"type": "default", "payload": "source_ip_cidr=192.168.1.0/24 ip_cidr=[1.1.1.1/32 10.0.0.0/8 fd00::/8...]", "proxy": "route(alt)"}, {"type": "default", "payload": "domain_keyword=[a b c...] domain_regex=[^x$ ^y$ ^z$]", "proxy": "route(alt)"}, {"type": "default", "payload": "ip_version=6 protocol=[tls quic]", "proxy": "route(alt)"}, {"type": "default", "payload": "", "proxy": "sniff(1m0s)"}, {"type": "default", "payload": "domain=[a.com b.com c.com...] domain_suffix=x.com", "proxy": "route(alt)"}, {"type": "logical", "payload": "!(!(domain=q.com) || ip_cidr=2001:db8::1/128)", "proxy": "route(alt)"}, {"type": "default", "payload": "ip_is_private=true", "proxy": "route(direct)"}, {"type": "default", "payload": "", "proxy": "bypass(alt,udp-timeout)"}, {"type": "default", "payload": "", "proxy": "bypass()"}, {"type": "default", "payload": "", "proxy": "sniff(1.5ms)"}, {"type": "default", "payload": "", "proxy": "sniff(1h30m0s)"}, {"type": "default", "payload": "", "proxy": "sniff(1.5s)"}]"#).unwrap();
+        assert_eq!(got, want);
+    }
 
     #[test]
     fn empty_domain_items_fail_like_sing_box() {

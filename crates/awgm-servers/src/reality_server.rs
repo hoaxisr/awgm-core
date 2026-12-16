@@ -1163,14 +1163,10 @@ impl Tls13ServerStream {
 
                     match rec_type {
                         TLS_REC_CCS => {
-                            self.useless_records += 1;
-                            if self.useless_records > MAX_USELESS_RECORDS {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "too many TLS CCS records",
-                                ));
-                            }
-                            continue;
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected TLS CCS after handshake",
+                            ));
                         }
                         TLS_REC_ALERT => {
                             // RFC 8446 §5: post-handshake alerts MUST be encrypted inside 0x17.
@@ -3720,6 +3716,43 @@ mod tests {
     use awgm_crypto::reality::{Fingerprint, RealityClientConfig, Tls13Stream};
     use awgm_proto::{BoxFuture, PacketStream};
     use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn a_plaintext_ccs_after_the_handshake_fails_the_read() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(lis.local_addr().unwrap()).await.unwrap();
+        let (tcp, _) = lis.accept().await.unwrap();
+        let suite = Tls13Suite::Aes128GcmSha256;
+        let (read_cipher, read_iv) = derive_traffic_keys(suite, &[1u8; 32]).unwrap();
+        let (write_cipher, write_iv) = derive_traffic_keys(suite, &[2u8; 32]).unwrap();
+        let mut tls = Tls13ServerStream {
+            tcp,
+            suite,
+            read_secret: Zeroizing::new(vec![1u8; 32]),
+            read_cipher,
+            read_iv,
+            read_seq: 0,
+            write_secret: Zeroizing::new(vec![2u8; 32]),
+            write_cipher,
+            write_iv,
+            write_seq: 0,
+            key_updates: 0,
+            useless_records: 0,
+            raw_in: Vec::new(),
+            raw_in_pos: 0,
+            read_direct: false,
+            write_direct: false,
+            eof: false,
+        };
+        peer.write_all(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
+            .await
+            .unwrap();
+        drop(peer);
+        let res = timeout(Duration::from_secs(5), tls.read_event())
+            .await
+            .unwrap();
+        assert!(res.is_err());
+    }
 
     struct DirectTestOutbound;
 

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
@@ -29,7 +29,7 @@ use crate::guard::{ClientLease, ConnKind, ServerClientGuard, parse_client_ip};
 use crate::tg_mtproto::TelegramProxyServer;
 use crate::util::{
     IdleTracker, SecretKey32, cancel_or_timeout, is_http_token, link_cancellation, parse_ascii_u64,
-    read_bounded_line, strip_http_line_ending,
+    read_bounded_line, strip_http_line_ending, write_all_vectored,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -67,6 +67,17 @@ const MAX_HTTP_LINE_BYTES: usize = 4096;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_HTTP_CONNS: usize = 512;
+#[cfg(target_pointer_width = "32")]
+const MAX_PREAUTH_HTTP_CONNS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_PREAUTH_HTTP_CONNS: usize = 128;
+#[cfg(target_pointer_width = "32")]
+const MAX_PUBLIC_UPSTREAM_CONNS: usize = 16;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_PUBLIC_UPSTREAM_CONNS: usize = 32;
+/// Hard cap on AES-128 token-filter evaluations per HTTP request in `PublicCoverMode::Upstream`
+/// secret scanning; exceeding this budget fails closed (blocks forwarding to public upstream).
+const MAX_SECRET_SCAN_WINDOWS: usize = 512;
 #[cfg(target_pointer_width = "32")]
 const MAX_INFLIGHT_UPLINK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
@@ -2496,6 +2507,223 @@ impl Session {
         still_deferred
     }
 
+    /// Drain pending window/data frames for `lane_id` into `out` (reusing its capacity),
+    /// returning `(next_cursor, count, removed_cost)` if at least one frame was drained.
+    fn encode_lane_batch_locked(
+        &self,
+        lane: &mut LaneState,
+        out: &mut Vec<u8>,
+    ) -> Option<(u64, usize, usize)> {
+        if lane.pending_windows.is_empty() && lane.pending_frames.is_empty() {
+            return None;
+        }
+        let batch_limit = self
+            .profile
+            .carrier_batch_bytes
+            .min(MAX_CARRIER_BATCH_BYTES);
+        let win_wlen = FRAME_HEADER_SIZE + 4;
+
+        // Pre-compute exact wire size so `out.reserve` eliminates intermediate reallocations.
+        let mut planned_len = 0usize;
+        let mut planned_count = 0usize;
+        for _ in lane.pending_windows.keys() {
+            if planned_count > 0
+                && (planned_len + win_wlen > batch_limit || planned_count >= MAX_BATCH_FRAMES)
+            {
+                break;
+            }
+            planned_len += win_wlen;
+            planned_count += 1;
+        }
+        for f in &lane.pending_frames {
+            let wlen = f.wire_len();
+            if planned_count > 0
+                && (planned_len + wlen > batch_limit || planned_count >= MAX_BATCH_FRAMES)
+            {
+                break;
+            }
+            planned_len += wlen;
+            planned_count += 1;
+        }
+
+        out.clear();
+        out.reserve(planned_len);
+
+        let mut count = 0usize;
+        let mut removed_cost = 0usize;
+        while !lane.pending_windows.is_empty() {
+            if count > 0 && (out.len() + win_wlen > batch_limit || count >= MAX_BATCH_FRAMES) {
+                break;
+            }
+            let (sid, inc) = lane.pending_windows.pop_first().unwrap();
+            Frame::window(sid, inc).encode_into(out);
+            removed_cost += win_wlen + QUEUE_ITEM_COST;
+            count += 1;
+        }
+        while let Some(front) = lane.pending_frames.front() {
+            let wlen = front.wire_len();
+            if count > 0 && (out.len() + wlen > batch_limit || count >= MAX_BATCH_FRAMES) {
+                break;
+            }
+            let f = lane.pending_frames.pop_front().unwrap();
+            f.encode_into(out);
+            removed_cost += wlen + QUEUE_ITEM_COST;
+            count += 1;
+        }
+
+        let next_cursor = lane.down_cursor.saturating_add(1);
+        lane.unacked_base = lane.down_cursor;
+        lane.down_cursor = next_cursor;
+        Some((next_cursor, count, removed_cost))
+    }
+
+    /// Drain pending frames for a WebSocket lane directly into `out` without retaining `unacked`
+    /// or allocating an `Arc<[u8]>`, updating per-session and global pending byte accounting.
+    fn drain_lane_ws_into_locked(
+        &self,
+        g_ref: &mut SessionInner,
+        lane_id: u32,
+        out: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let lane = g_ref.lanes.get_mut(&lane_id)?;
+        let (next_cursor, count, removed_cost) = self.encode_lane_batch_locked(lane, out)?;
+        lane.unacked = None;
+        lane.unacked_bytes = 0;
+        if count > 0 {
+            g_ref.pending_items = g_ref.pending_items.saturating_sub(count);
+            self.metrics
+                .pending_items
+                .fetch_sub(count as u64, Ordering::Relaxed);
+        }
+        if removed_cost > 0 {
+            g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(removed_cost);
+            self.metrics
+                .pending_bytes
+                .fetch_sub(removed_cost as u64, Ordering::SeqCst);
+            self.space_notify.notify_waiters();
+            self.global_space_notify.notify_waiters();
+        }
+        Some(next_cursor)
+    }
+
+    /// WebSocket-specialized downlink poll: single-lock fast path when data is already queued,
+    /// reusing caller's `out` buffer (0 `Arc::from` copies, 0 `Vec` reallocations, 0 `Notify`
+    /// registrations on busy streams).
+    async fn poll_down_ws_into(
+        &self,
+        lane_id: u32,
+        cursor: u64,
+        wait_timeout: Duration,
+        out: &mut Vec<u8>,
+    ) -> Result<WsPollResult, ProcessUpError> {
+        let (my_gen, notify) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err(ProcessUpError::Closed);
+            }
+            g.last_activity = Instant::now();
+            let g_ref = &mut *g;
+            let Some(lane) = g_ref.lanes.get_mut(&lane_id) else {
+                if self.profile.carrier_mode.is_lanes()
+                    && lane_id != 0
+                    && g_ref.closed_streams.contains(&lane_id)
+                {
+                    return Ok(WsPollResult::LaneClosed(cursor));
+                }
+                return Err(ProcessUpError::Protocol);
+            };
+            if cursor != lane.down_cursor {
+                return Err(ProcessUpError::Protocol);
+            }
+            let acked_bytes = lane.unacked_bytes;
+            lane.unacked = None;
+            lane.unacked_bytes = 0;
+            if acked_bytes > 0 {
+                g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(acked_bytes);
+                self.metrics
+                    .pending_bytes
+                    .fetch_sub(acked_bytes as u64, Ordering::SeqCst);
+                self.space_notify.notify_waiters();
+                self.global_space_notify.notify_waiters();
+            }
+
+            let _ = self.flush_deferred_windows_locked(g_ref, lane_id);
+
+            let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
+            lane.poll_gen = lane.poll_gen.wrapping_add(1).max(1);
+            let poll_gen = lane.poll_gen;
+            let n = Arc::clone(&lane.notify);
+            n.notify_waiters();
+
+            if let Some(next_cursor) = self.drain_lane_ws_into_locked(g_ref, lane_id, out) {
+                return Ok(WsPollResult::Data(next_cursor));
+            }
+            let lane = g_ref.lanes.get(&lane_id).unwrap();
+            if lane.closed && lane_id != 0 {
+                if lane.unacked.is_none() && !lane.ws_active {
+                    g_ref.lanes.remove(&lane_id);
+                }
+                return Ok(WsPollResult::LaneClosed(cursor));
+            }
+            (poll_gen, n)
+        };
+
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let s_notified = self.space_notify.notified();
+            tokio::pin!(s_notified);
+            s_notified.as_mut().enable();
+            let g_notified = self.global_space_notify.notified();
+            tokio::pin!(g_notified);
+            g_notified.as_mut().enable();
+            let has_deferred = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.closed {
+                    return Err(ProcessUpError::Closed);
+                }
+                let g_ref = &mut *g;
+                let Some(lane_gen) = g_ref.lanes.get(&lane_id).map(|l| l.poll_gen) else {
+                    return Ok(WsPollResult::LaneClosed(cursor));
+                };
+                if lane_gen != my_gen {
+                    return Ok(WsPollResult::Empty(cursor));
+                }
+                let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
+                if let Some(next_cursor) = self.drain_lane_ws_into_locked(g_ref, lane_id, out) {
+                    return Ok(WsPollResult::Data(next_cursor));
+                }
+                let lane = g_ref.lanes.get(&lane_id).unwrap();
+                if lane.closed && lane_id != 0 {
+                    if lane.unacked.is_none() && !lane.ws_active {
+                        g_ref.lanes.remove(&lane_id);
+                    }
+                    return Ok(WsPollResult::LaneClosed(cursor));
+                }
+                still_deferred
+            };
+            if has_deferred {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(ProcessUpError::Closed),
+                    _ = notified => {}
+                    _ = s_notified => {}
+                    _ = g_notified => {}
+                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty(cursor)),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => return Err(ProcessUpError::Closed),
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty(cursor)),
+                }
+            }
+        }
+    }
+
     async fn poll_down_lane(
         &self,
         lane_id: u32,
@@ -2589,43 +2817,12 @@ impl Session {
                 }
                 let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
                 let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
-                if !lane.pending_windows.is_empty() || !lane.pending_frames.is_empty() {
-                    let batch_limit = self
-                        .profile
-                        .carrier_batch_bytes
-                        .min(MAX_CARRIER_BATCH_BYTES);
-                    let mut body = Vec::new();
-                    let mut count = 0usize;
-                    let mut removed_cost = 0usize;
-                    let win_wlen = FRAME_HEADER_SIZE + 4;
-                    while !lane.pending_windows.is_empty() {
-                        if count > 0
-                            && (body.len() + win_wlen > batch_limit || count >= MAX_BATCH_FRAMES)
-                        {
-                            break;
-                        }
-                        let (sid, inc) = lane.pending_windows.pop_first().unwrap();
-                        Frame::window(sid, inc).encode_into(&mut body);
-                        removed_cost += win_wlen + QUEUE_ITEM_COST;
-                        count += 1;
-                    }
-                    while let Some(front) = lane.pending_frames.front() {
-                        let wlen = front.wire_len();
-                        if count > 0
-                            && (body.len() + wlen > batch_limit || count >= MAX_BATCH_FRAMES)
-                        {
-                            break;
-                        }
-                        let f = lane.pending_frames.pop_front().unwrap();
-                        f.encode_into(&mut body);
-                        removed_cost += wlen + QUEUE_ITEM_COST;
-                        count += 1;
-                    }
-                    let body: Arc<[u8]> = Arc::from(body);
+                let mut raw_body = Vec::new();
+                if let Some((next_cursor, count, removed_cost)) =
+                    self.encode_lane_batch_locked(lane, &mut raw_body)
+                {
+                    let body: Arc<[u8]> = Arc::from(raw_body);
                     let body_len = body.len();
-                    let next_cursor = lane.down_cursor.saturating_add(1);
-                    lane.unacked_base = lane.down_cursor;
-                    lane.down_cursor = next_cursor;
                     // In WebSocket mode (including lane 0 where `g_ref.ws_attached` is set instead of
                     // `lane.ws_active`) there is no HTTP cursor replay, so do not pin `unacked`.
                     let retained_bytes = if self.profile.carrier_mode.is_ws() {
@@ -2693,6 +2890,12 @@ enum ProcessUpError {
 
 enum PollResult {
     Data { next_cursor: u64, body: Arc<[u8]> },
+    Empty(u64),
+    LaneClosed(u64),
+}
+
+enum WsPollResult {
+    Data(u64),
     Empty(u64),
     LaneClosed(u64),
 }
@@ -3343,6 +3546,8 @@ pub struct TgWebProxyServer {
     global_space_notify: Arc<Notify>,
     state: RwLock<ManagerState>,
     conn_sem: Arc<Semaphore>,
+    preauth_sem: Arc<Semaphore>,
+    public_upstream_sem: Arc<Semaphore>,
     uplink_budget: Arc<InflightByteBudget>,
     ws_bp_retry_budget: Arc<InflightByteBudget>,
     ws_small_frame_budget: Arc<InflightByteBudget>,
@@ -3398,6 +3603,8 @@ impl TgWebProxyServer {
                 closed_tokens: HashMap::new(),
             }),
             conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNS)),
+            preauth_sem: Arc::new(Semaphore::new(MAX_PREAUTH_HTTP_CONNS)),
+            public_upstream_sem: Arc::new(Semaphore::new(MAX_PUBLIC_UPSTREAM_CONNS)),
             uplink_budget: Arc::new(InflightByteBudget::with_ws_slots(
                 uplink_budget_cap,
                 max_body_unit,
@@ -3534,20 +3741,44 @@ impl TgWebProxyServer {
             }
         }
 
-        // 2. Sliding 43-char base64url scan across raw target and headers using a lock-free
-        //    Arc snapshot of profiles so scanning never holds `self.state.read()` or starves
-        //    writers, while scanning the entire bounded (16 KiB) request head without fail-open
-        //    truncation that could leak secrets to `PublicCoverMode::Upstream`.
+        // 1b. Direct Bridge capability query: `GET <base_prefix>?bridge=<43-char-cap>`
+        if req.method == "GET"
+            && req.path == self.base_prefix
+            && req.raw_query.len() == 50
+            && let Some(cap_b64) = req.raw_query.strip_prefix("bridge=")
+            && let Some(dec) = decode_canonical_token43(cap_b64)
+        {
+            let profiles = {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(&st.profiles)
+            };
+            if Self::has_capability_in_profiles(&profiles, &dec) {
+                return true;
+            }
+        }
+
+        // 2. Full-head sliding 43-char base64url scan is only needed in `PublicCoverMode::Upstream`
+        //    so a misplaced secret in arbitrary URL/headers can never be forwarded to a third-party
+        //    origin. In `NotFound`/`Builtin` modes nothing is forwarded externally, avoiding up to
+        //    ~15,400 unauthenticated software AES-128 encryptions per 16 KiB request.
+        if !matches!(self.cover, PublicCoverMode::Upstream(_)) {
+            return false;
+        }
         let profiles = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&st.profiles)
         };
-        if self.scan_string_for_secret_with_profiles(&profiles, &req.raw_target) {
+        let mut remaining_windows = MAX_SECRET_SCAN_WINDOWS;
+        if self.scan_string_for_secret_with_profiles(
+            &profiles,
+            &req.raw_target,
+            &mut remaining_windows,
+        ) {
             return true;
         }
         for (k, v) in &req.headers {
-            if self.scan_string_for_secret_with_profiles(&profiles, k)
-                || self.scan_string_for_secret_with_profiles(&profiles, v)
+            if self.scan_string_for_secret_with_profiles(&profiles, k, &mut remaining_windows)
+                || self.scan_string_for_secret_with_profiles(&profiles, v, &mut remaining_windows)
             {
                 return true;
             }
@@ -3561,13 +3792,15 @@ impl TgWebProxyServer {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             Arc::clone(&st.profiles)
         };
-        self.scan_string_for_secret_with_profiles(&profiles, raw)
+        let mut budget = MAX_SECRET_SCAN_WINDOWS;
+        self.scan_string_for_secret_with_profiles(&profiles, raw, &mut budget)
     }
 
     fn scan_string_for_secret_with_profiles(
         &self,
         profiles: &[CompiledProfile],
         raw: &str,
+        remaining_windows: &mut usize,
     ) -> bool {
         if raw.len() < 43 {
             return false;
@@ -3614,6 +3847,12 @@ impl TgWebProxyServer {
                 if let Ok(decoded) = LENIENT_B64.decode(sub) {
                     let mut off = 0usize;
                     while off + 32 <= decoded.len() {
+                        if *remaining_windows == 0 {
+                            // Fail closed: never forward an oversized unverified base64url blob
+                            // to `PublicCoverMode::Upstream`, and stop burning CPU on AES checks.
+                            return true;
+                        }
+                        *remaining_windows -= 1;
                         let slice = &decoded[off..off + 32];
                         if Self::has_capability_in_profiles(profiles, slice)
                             || self.token_signer.classify(slice) != TokenClass::External
@@ -3695,12 +3934,19 @@ impl TgWebProxyServer {
                             drop(stream);
                             continue;
                         };
+                        let Ok(preauth_permit) = self.preauth_sem.clone().try_acquire_owned() else {
+                            drop(permit);
+                            drop(stream);
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let srv = Arc::clone(self);
                         let conn_sd = shutdown.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = srv.handle_http_conn(stream, peer, conn_sd).await;
+                            let _ = srv
+                                .handle_http_conn(stream, peer, preauth_permit, conn_sd)
+                                .await;
                         });
                     }
                     Err(_) => {
@@ -3887,6 +4133,7 @@ impl TgWebProxyServer {
         self: &Arc<Self>,
         stream: TcpStream,
         peer: SocketAddr,
+        preauth_permit: OwnedSemaphorePermit,
         shutdown: CancellationToken,
     ) -> Result<()> {
         let mut reader = BufReader::with_capacity(4096, stream);
@@ -3901,8 +4148,13 @@ impl TgWebProxyServer {
 
         // Probing-parity secret-first gate: unauthenticated traffic NEVER sees internal behavior.
         if !self.has_internal_secret(&req) {
-            return self.serve_public(reader, &req, shutdown).await;
+            return self
+                .serve_public(reader, &req, preauth_permit, shutdown)
+                .await;
         }
+        // Release pre-auth slot immediately after passing the secret gate so authenticated
+        // long-lived streams (/down, /ws, /up) never hold pre-auth capacity.
+        drop(preauth_permit);
 
         // Strict Host check for internal traffic (exactly one Host header matching `public_hostname` or `:443`).
         let host_hdr = req.first_header("host").unwrap_or("");
@@ -4000,6 +4252,7 @@ impl TgWebProxyServer {
         &self,
         reader: BufReader<TcpStream>,
         req: &ParsedHttpReq,
+        preauth_permit: OwnedSemaphorePermit,
         shutdown: CancellationToken,
     ) -> Result<()> {
         let leftover = reader.buffer().to_vec();
@@ -4050,6 +4303,39 @@ impl TgWebProxyServer {
                 Ok(())
             }
             PublicCoverMode::Upstream(upstream_addr) => {
+                let host_count = req.header_count("host");
+                if host_count > 1 || (req.is_http11 && host_count == 0) {
+                    let _ = write_http_response(
+                        &mut s,
+                        400,
+                        "Bad Request",
+                        "text/plain; charset=utf-8",
+                        &[("Cache-Control", "no-store")],
+                        b"bad request\n",
+                        req.method == "HEAD",
+                        &shutdown,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                // Release pre-auth slot BEFORE acquiring the dedicated public-upstream semaphore
+                // so unauthenticated cover relays never starve authenticated carriers or pre-auth slots.
+                drop(preauth_permit);
+                let Ok(_upstream_permit) = self.public_upstream_sem.clone().try_acquire_owned()
+                else {
+                    let _ = write_http_response(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        &[("Cache-Control", "no-store")],
+                        b"service unavailable\n",
+                        req.method == "HEAD",
+                        &shutdown,
+                    )
+                    .await;
+                    return Ok(());
+                };
                 // Loop guard via `X-Awgm-Proxy-Hop`
                 let hops: Vec<&str> = req
                     .headers
@@ -4112,7 +4398,12 @@ impl TgWebProxyServer {
                         }
                     }
                 }
-                let mut head_out = format!("{} {} HTTP/1.1\r\n", req.method, req.raw_target);
+                let http_ver = if req.is_http11 {
+                    "HTTP/1.1"
+                } else {
+                    "HTTP/1.0"
+                };
+                let mut head_out = format!("{} {} {http_ver}\r\n", req.method, req.raw_target);
                 for (k, v) in &req.headers {
                     let k_lower = k.to_ascii_lowercase();
                     if matches!(
@@ -4880,9 +5171,10 @@ impl TgWebProxyServer {
                 v.split(',')
                     .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
             });
-        let valid_upgrade = req
-            .first_header("upgrade")
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        let valid_upgrade = req.is_http11
+            && req
+                .first_header("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
             && has_conn_upgrade
             && req.first_header("sec-websocket-version") == Some("13");
         if !valid_upgrade
@@ -5167,55 +5459,91 @@ impl TgWebProxyServer {
 
         let wr_stop = ws_stop.clone();
         let wr_session = Arc::clone(&session);
-        let wr_client_ip = client_ip.to_string();
         let ping_period = self.timeouts.long_poll.max(Duration::from_secs(1));
         let writer_fut = async move {
+            enum WsOutAction {
+                Pong(Vec<u8>),
+                Ping,
+                Data(u64),
+                Empty,
+                Stop,
+            }
             let mut down_cursor = 0u64;
+            let mut ws_body = Vec::with_capacity(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
             let mut ping_tick = tokio::time::interval(ping_period);
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_tick.tick().await; // consume immediate initial tick
             loop {
-                let poll_fut = wr_session.poll_down_lane(
-                    lane_id,
-                    down_cursor,
-                    None,
-                    &wr_client_ip,
-                    ping_period,
-                );
-                tokio::select! {
+                let action = tokio::select! {
                     biased;
-                    _ = wr_stop.cancelled() => break,
+                    _ = wr_stop.cancelled() => WsOutAction::Stop,
                     maybe_pong = pong_rx.recv() => match maybe_pong {
-                        Some(p) => {
-                            if !matches!(
-                                cancel_or_timeout(WS_WRITE_TIMEOUT, &wr_stop, ws_write_frame(&mut wr, 0x0A, &p)).await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
-                        }
-                        None => break,
+                        Some(p) => WsOutAction::Pong(p),
+                        None => WsOutAction::Stop,
                     },
-                    _ = ping_tick.tick() => {
+                    _ = ping_tick.tick() => WsOutAction::Ping,
+                    down_res = wr_session.poll_down_ws_into(
+                        lane_id,
+                        down_cursor,
+                        ping_period,
+                        &mut ws_body,
+                    ) => match down_res {
+                        Ok(WsPollResult::Data(next_cursor)) => WsOutAction::Data(next_cursor),
+                        Ok(WsPollResult::Empty(_)) => WsOutAction::Empty,
+                        Ok(WsPollResult::LaneClosed(_)) | Err(_) => WsOutAction::Stop,
+                    }
+                };
+                match action {
+                    WsOutAction::Stop => break,
+                    WsOutAction::Pong(p) => {
                         if !matches!(
-                            cancel_or_timeout(WS_WRITE_TIMEOUT, &wr_stop, ws_write_frame(&mut wr, 0x09, &[])).await,
+                            cancel_or_timeout(
+                                WS_WRITE_TIMEOUT,
+                                &wr_stop,
+                                ws_write_frame(&mut wr, 0x0A, &p),
+                            )
+                            .await,
                             Some(Ok(()))
                         ) {
                             break;
                         }
                     }
-                    down_res = poll_fut => match down_res {
-                        Ok(PollResult::Data { next_cursor, body }) => {
-                            down_cursor = next_cursor;
-                            if !matches!(
-                                cancel_or_timeout(WS_WRITE_TIMEOUT, &wr_stop, ws_write_frame(&mut wr, 0x02, &body)).await,
-                                Some(Ok(()))
-                            ) {
-                                break;
-                            }
+                    WsOutAction::Ping => {
+                        if !matches!(
+                            cancel_or_timeout(
+                                WS_WRITE_TIMEOUT,
+                                &wr_stop,
+                                ws_write_frame(&mut wr, 0x09, &[]),
+                            )
+                            .await,
+                            Some(Ok(()))
+                        ) {
+                            break;
                         }
-                        Ok(PollResult::Empty(_)) => {}
-                        Ok(PollResult::LaneClosed(_)) | Err(_) => break,
+                        if ws_body.capacity() > 64 * 1024 {
+                            ws_body.clear();
+                            ws_body.shrink_to(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
+                        }
+                    }
+                    WsOutAction::Data(next_cursor) => {
+                        down_cursor = next_cursor;
+                        if !matches!(
+                            cancel_or_timeout(
+                                WS_WRITE_TIMEOUT,
+                                &wr_stop,
+                                ws_write_frame(&mut wr, 0x02, &ws_body),
+                            )
+                            .await,
+                            Some(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    WsOutAction::Empty => {
+                        if ws_body.capacity() > 64 * 1024 {
+                            ws_body.clear();
+                            ws_body.shrink_to(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
+                        }
                     }
                 }
             }
@@ -5549,6 +5877,7 @@ fn compile_mux_endpoints(endpoints: &[TgWebMuxEndpoint]) -> Result<Vec<MuxEndpoi
 
 struct ParsedHttpReq {
     method: String,
+    is_http11: bool,
     raw_target: String,
     path: String,
     raw_query: String,
@@ -5580,7 +5909,7 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
         .await?
         .ok_or_else(|| anyhow!("EOF reading request line"))?;
     total += first.len();
-    let clean = strip_http_line_ending(&first, false).ok_or_else(|| anyhow!("bad req line"))?;
+    let clean = strip_http_line_ending(&first, true).ok_or_else(|| anyhow!("bad req line"))?;
     let line_str = std::str::from_utf8(clean).context("non-UTF8 req line")?;
     let mut parts = line_str.split(' ');
     let method = parts
@@ -5597,7 +5926,7 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
         .next()
         .filter(|v| *v == "HTTP/1.1" || *v == "HTTP/1.0")
         .ok_or_else(|| anyhow!("bad http version"))?;
-    let _ = version;
+    let is_http11 = version == "HTTP/1.1";
     if parts.next().is_some() {
         bail!("extra tokens in request line");
     }
@@ -5623,7 +5952,7 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
             .ok_or_else(|| anyhow!("EOF in headers"))?;
         total += line.len();
         let clean =
-            strip_http_line_ending(&line, false).ok_or_else(|| anyhow!("bad header line"))?;
+            strip_http_line_ending(&line, true).ok_or_else(|| anyhow!("bad header line"))?;
         if clean.is_empty() {
             break;
         }
@@ -5648,14 +5977,14 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
             let cl_u64 =
                 parse_ascii_u64(val_trimmed).ok_or_else(|| anyhow!("bad content-length"))?;
             let cl = usize::try_from(cl_u64).map_err(|_| anyhow!("content-length overflow"))?;
-            if let Some(prev) = content_len {
-                if prev != cl {
-                    bail!("conflicting content-length");
-                }
-            } else {
-                content_len = Some(cl);
+            if content_len.is_some() {
+                bail!("duplicate content-length");
             }
+            content_len = Some(cl);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !is_http11 {
+                bail!("transfer-encoding not allowed in HTTP/1.0");
+            }
             if val_trimmed.eq_ignore_ascii_case("chunked") && !chunked {
                 chunked = true;
             } else {
@@ -5670,6 +5999,7 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
 
     Ok(ParsedHttpReq {
         method,
+        is_http11,
         raw_target,
         path,
         raw_query,
@@ -6319,11 +6649,11 @@ async fn ws_write_frame(
         hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    wr.write_all(&hdr[..hdr_len]).await?;
-    if !payload.is_empty() {
-        wr.write_all(payload).await?;
+    if payload.is_empty() {
+        wr.write_all(&hdr[..hdr_len]).await
+    } else {
+        write_all_vectored(wr, &[&hdr[..hdr_len], payload]).await
     }
-    wr.flush().await
 }
 
 async fn write_internal_404(s: &mut TcpStream, stop: &CancellationToken) -> io::Result<()> {
@@ -7060,6 +7390,7 @@ mod tests {
         );
         let fake_req = ParsedHttpReq {
             method: "GET".to_string(),
+            is_http11: true,
             raw_target: "/".to_string(),
             path: "/".to_string(),
             raw_query: String::new(),
@@ -8752,5 +9083,267 @@ mod tests {
             }
             _ => panic!("expected Binary WS frame"),
         }
+    }
+
+    #[tokio::test]
+    async fn tg_web_http_hardening_preauth_isolation_and_secret_scan_budget() {
+        // 1. Strict HTTP/1.x parser rejects bare LF, HTTP/1.0 Transfer-Encoding, and duplicate CL.
+        let mut r_lf = BufReader::new(&b"GET / HTTP/1.1\nHost: a\n\n"[..]);
+        assert!(read_http_req_head(&mut r_lf).await.is_err());
+        let mut r_te10 = BufReader::new(
+            &b"POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        );
+        assert!(read_http_req_head(&mut r_te10).await.is_err());
+        let mut r_dupcl = BufReader::new(
+            &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n"[..],
+        );
+        assert!(read_http_req_head(&mut r_dupcl).await.is_err());
+
+        // 2. Secret scan budget: NotFound skips sliding header scan (returns false), while
+        //    Upstream fails closed (returns true) once MAX_SECRET_SCAN_WINDOWS is exhausted.
+        let secret = vec![0x11u8; 16];
+        let make_srv = |cover: PublicCoverMode| {
+            TgWebProxyServer::new(
+                TgWebConfig {
+                    public_hostname: "scan.example.com".to_string(),
+                    base_path: String::new(),
+                    token_signer: TokenSigner::random().unwrap(),
+                    cover,
+                    limits: TgWebLimits::default(),
+                    timeouts: TgWebTimeouts::default(),
+                    profiles: vec![TgWebProfile {
+                        name: "p".to_string(),
+                        user_id: None,
+                        secret: secret.clone(),
+                        carrier_mode: CarrierMode::Https,
+                        backend: TgWebBackend::Tcp("127.0.0.1:1".parse().unwrap()),
+                        carrier_batch_bytes: MAX_CARRIER_BATCH_BYTES,
+                    }],
+                    self_hop_label: "tproxy:test".to_string(),
+                    trusted_proxies: Vec::new(),
+                    trust_cf_connecting_ip: false,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let huge_blob = "A".repeat(3500);
+        let huge_req = ParsedHttpReq {
+            method: "GET".to_string(),
+            is_http11: true,
+            raw_target: "/".to_string(),
+            path: "/".to_string(),
+            raw_query: String::new(),
+            has_force_query: false,
+            headers: vec![
+                ("Host".to_string(), "scan.example.com".to_string()),
+                ("X-Junk-1".to_string(), huge_blob.clone()),
+                ("X-Junk-2".to_string(), huge_blob),
+            ],
+            content_len: 0,
+            chunked: false,
+        };
+        let srv_nf = make_srv(PublicCoverMode::NotFound);
+        assert!(!srv_nf.has_internal_secret(&huge_req));
+        let srv_up = make_srv(PublicCoverMode::Upstream("127.0.0.1:1".parse().unwrap()));
+        assert!(
+            srv_up.has_internal_secret(&huge_req),
+            "Upstream mode must fail closed once MAX_SECRET_SCAN_WINDOWS is exhausted"
+        );
+
+        // 2b. PublicCoverMode::Upstream must reject duplicate Host even on HTTP/1.0 (RFC 9112 §3.2).
+        let up_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_lis.local_addr().unwrap();
+        let stop_up = CancellationToken::new();
+        let up_run = Arc::clone(&srv_up);
+        let sd_up = stop_up.clone();
+        let up_task = tokio::spawn(async move {
+            let _ = up_run.serve_listener(up_lis, sd_up).await;
+        });
+        let dup_host_resp = raw_http(
+            up_addr,
+            b"GET / HTTP/1.0\r\nHost: a.example.com\r\nHost: b.example.com\r\n\r\n",
+        )
+        .await;
+        assert_eq!(parse_http_resp(&dup_host_resp).0, 400);
+        stop_up.cancel();
+        let _ = up_task.await;
+
+        // 3. Pre-auth semaphore isolates conn_sem even when flooded beyond MAX_PREAUTH_HTTP_CONNS.
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let run_srv = Arc::clone(&srv_nf);
+        let sd = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = run_srv.serve_listener(lis, sd).await;
+        });
+        let mut held = Vec::with_capacity(MAX_PREAUTH_HTTP_CONNS);
+        for _ in 0..MAX_PREAUTH_HTTP_CONNS {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let sat_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while srv_nf.preauth_sem.available_permits() > 0
+            && tokio::time::Instant::now() < sat_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(srv_nf.preauth_sem.available_permits(), 0);
+        let mut overflow = Vec::with_capacity(16);
+        for _ in 0..16 {
+            overflow.push(TcpStream::connect(addr).await.unwrap());
+        }
+        for mut extra in overflow {
+            let mut b = [0u8; 8];
+            let res = timeout(Duration::from_secs(2), extra.read(&mut b))
+                .await
+                .expect("overflow pre-auth socket must close promptly");
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "overflow socket must be rejected/closed, got {res:?}"
+            );
+        }
+        assert!(
+            srv_nf.conn_sem.available_permits()
+                >= MAX_CONCURRENT_HTTP_CONNS - MAX_PREAUTH_HTTP_CONNS,
+            "conn_sem must remain isolated from >MAX_PREAUTH idle flood"
+        );
+        drop(held);
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_poll_down_ws_into_fast_path_wait_close_and_vectored_ws_frame() {
+        let profile = Arc::new(TgWebProfile {
+            name: "ws-lanes".into(),
+            user_id: Some("u1".into()),
+            secret: [0x11u8; 16],
+            carrier_mode: CarrierMode::WebSocketLanes,
+            carrier_batch_bytes: 256 * 1024,
+            backend: TgWebBackend::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+            max_ips: 0,
+        });
+        let limits = TgWebLimits {
+            max_pending_per_session: 4 * 1024 * 1024,
+            max_pending_global: 8 * 1024 * 1024,
+            ..TgWebLimits::default()
+        };
+        let metrics = Arc::new(TgWebMetrics::default());
+        let global_space_notify = Arc::new(Notify::new());
+        let sess = Arc::new(Session::new(
+            [0x42u8; 32],
+            profile,
+            limits,
+            TgWebTimeouts::default(),
+            "198.51.100.10".into(),
+            None,
+            metrics,
+            global_space_notify,
+        ));
+        {
+            let mut g = sess.inner.lock().unwrap();
+            g.lanes.insert(7, LaneState::new());
+        }
+
+        // 1. Fast path: already queued data drains in a single lock reusing caller Vec capacity,
+        //    leaving `unacked == None` and dropping pending_bytes back to 0 immediately.
+        let payload1 = vec![0x5Au8; 4096];
+        assert!(
+            sess.enqueue_downlink_data_bounded(&CancellationToken::new(), 7, payload1.clone())
+                .await
+        );
+        let mut reuse_buf = Vec::with_capacity(16 * 1024);
+        let orig_ptr = reuse_buf.as_ptr();
+        let res1 = sess
+            .poll_down_ws_into(7, 0, Duration::from_millis(50), &mut reuse_buf)
+            .await
+            .expect("fast-path ws poll ok");
+        assert!(matches!(res1, WsPollResult::Data(1)));
+        assert_eq!(reuse_buf.as_ptr(), orig_ptr, "fast path must reuse Vec buffer");
+        let frames1 = decode_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(frames1.len(), 1);
+        assert_eq!(frames1[0].payload, payload1);
+        assert_eq!(sess.metrics.pending_bytes.load(Ordering::SeqCst), 0);
+        {
+            let g = sess.inner.lock().unwrap();
+            assert!(g.lanes.get(&7).unwrap().unacked.is_none());
+        }
+
+        // 2. Wait path: parked poll_down_ws_into wakes promptly when data arrives.
+        let sess_tx = Arc::clone(&sess);
+        let wake_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let ok = sess_tx
+                .enqueue_downlink_data_bounded(&CancellationToken::new(), 7, b"WAKE-OK".to_vec())
+                .await;
+            assert!(ok);
+        });
+        let res2 = timeout(
+            Duration::from_secs(2),
+            sess.poll_down_ws_into(7, 1, Duration::from_secs(5), &mut reuse_buf),
+        )
+        .await
+        .expect("parked ws poll must wake promptly")
+        .expect("parked ws poll ok");
+        wake_task.await.unwrap();
+        assert!(matches!(res2, WsPollResult::Data(2)));
+        let frames2 = decode_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(frames2.len(), 1);
+        assert_eq!(frames2[0].payload, b"WAKE-OK");
+
+        // 3. Closed drained non-zero lane returns LaneClosed.
+        {
+            let mut g = sess.inner.lock().unwrap();
+            g.lanes.get_mut(&7).unwrap().closed = true;
+        }
+        let res3 = sess
+            .poll_down_ws_into(7, 2, Duration::from_millis(50), &mut reuse_buf)
+            .await
+            .expect("closed lane poll ok");
+        assert!(matches!(res3, WsPollResult::LaneClosed(2)));
+
+        // 4. Vectored ws_write_frame encodes 0B, <126B, 126..=65535B, and >65535B frames cleanly.
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let (cli_res, srv_res) = tokio::join!(TcpStream::connect(addr), lis.accept());
+        let mut cli = cli_res.unwrap();
+        let (srv, _) = srv_res.unwrap();
+        let (_sr, mut sw) = srv.into_split();
+
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![],
+            b"small-payload".to_vec(),
+            vec![0x33u8; 2000],
+            vec![0x77u8; 70_000],
+        ];
+        let expected_payloads = payloads.clone();
+        let writer = tokio::spawn(async move {
+            for p in payloads {
+                ws_write_frame(&mut sw, 0x02, &p).await.unwrap();
+            }
+        });
+        for exp in expected_payloads {
+            let mut h2 = [0u8; 2];
+            cli.read_exact(&mut h2).await.unwrap();
+            assert_eq!(h2[0], 0x82);
+            assert_eq!(h2[1] & 0x80, 0);
+            let len7 = (h2[1] & 0x7f) as usize;
+            let plen = if len7 < 126 {
+                len7
+            } else if len7 == 126 {
+                let mut ext = [0u8; 2];
+                cli.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            } else {
+                let mut ext = [0u8; 8];
+                cli.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            };
+            let mut got = vec![0u8; plen];
+            cli.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, exp);
+        }
+        writer.await.unwrap();
     }
 }

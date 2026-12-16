@@ -3190,13 +3190,15 @@ where
 
         let mut buf = Vec::with_capacity(1024);
         let mut hdr_tmp = vec![0u8; 2048];
+        let mut scan_from = 0usize;
         let header_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
+            if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                break scan_from + rel;
             }
             if buf.len() > MAX_DOH_HEADER_BYTES {
                 bail!("DoH HTTP response headers exceeded {MAX_DOH_HEADER_BYTES} bytes");
             }
+            scan_from = buf.len().saturating_sub(3);
             let n = stream.read(&mut hdr_tmp).await?;
             if n == 0 {
                 bail!("DoH connection closed before HTTP headers completed");
@@ -3270,24 +3272,194 @@ where
     .context("DoH request timeout")?
 }
 
-async fn read_http_chunked_body<S>(stream: &mut S, mut raw: Vec<u8>) -> Result<Vec<u8>>
+enum DohChunkState {
+    SizeLine,
+    Data(usize),
+    DataCr,
+    DataLf,
+    Trailers {
+        at_line_start: bool,
+        saw_cr: bool,
+        bytes: usize,
+    },
+    Done,
+}
+
+/// Incremental O(N) HTTP/1.1 chunked response decoder for DoH bodies.
+struct DohChunkedDecoder {
+    state: DohChunkState,
+    line_buf: Vec<u8>,
+    out: Vec<u8>,
+    wire_bytes: usize,
+}
+
+impl DohChunkedDecoder {
+    const MAX_SIZE_LINE_BYTES: usize = 1024;
+    const MAX_WIRE_BYTES: usize = MAX_DOH_BODY_BYTES * 2;
+
+    fn new() -> Self {
+        Self {
+            state: DohChunkState::SizeLine,
+            line_buf: Vec::new(),
+            out: Vec::new(),
+            wire_bytes: 0,
+        }
+    }
+
+    /// Feeds newly read bytes into the decoder. Returns `Ok(true)` once the terminating
+    /// `0\r\n...\r\n` block is complete, `Ok(false)` when more bytes are needed.
+    fn feed(&mut self, data: &[u8]) -> Result<bool> {
+        let mut i = 0usize;
+        while i < data.len() {
+            if matches!(self.state, DohChunkState::Done) {
+                return Ok(true);
+            }
+            if let DohChunkState::Data(rem) = self.state {
+                let take = rem.min(data.len() - i);
+                self.wire_bytes = self.wire_bytes.saturating_add(take);
+                if self.wire_bytes > Self::MAX_WIRE_BYTES {
+                    bail!("chunked DoH wire buffer exceeded limit");
+                }
+                self.out.extend_from_slice(&data[i..i + take]);
+                i += take;
+                let left = rem - take;
+                self.state = if left == 0 {
+                    DohChunkState::DataCr
+                } else {
+                    DohChunkState::Data(left)
+                };
+                continue;
+            }
+            let b = data[i];
+            i += 1;
+            self.wire_bytes = self.wire_bytes.saturating_add(1);
+            if self.wire_bytes > Self::MAX_WIRE_BYTES {
+                bail!("chunked DoH wire buffer exceeded limit");
+            }
+            match self.state {
+                DohChunkState::SizeLine => {
+                    if b == b'\n' {
+                        if self.line_buf.last() != Some(&b'\r') {
+                            bail!("malformed chunked DoH size line (bare LF)");
+                        }
+                        self.line_buf.pop();
+                        let line = std::str::from_utf8(&self.line_buf)
+                            .context("invalid chunk size UTF-8")?;
+                        if line.bytes().any(|c| (c < 0x20 && c != b'\t') || c == 0x7f) {
+                            bail!("control character or bare CR in chunked DoH size line");
+                        }
+                        // RFC 9112 §7.1: `chunk-size = 1*HEXDIG` with optional BWS only before `;`.
+                        let hex_part = match line.split_once(';') {
+                            Some((sz_s, _)) => sz_s.trim_end_matches([' ', '\t']),
+                            None => line,
+                        };
+                        if hex_part.is_empty() || !hex_part.bytes().all(|c| c.is_ascii_hexdigit()) {
+                            bail!("invalid hex chunk size '{hex_part}'");
+                        }
+                        let chunk_len = usize::from_str_radix(hex_part, 16)
+                            .with_context(|| format!("invalid hex chunk size '{hex_part}'"))?;
+                        self.line_buf.clear();
+                        if chunk_len > MAX_DOH_BODY_BYTES {
+                            bail!("chunked DoH chunk size {chunk_len} exceeds limit");
+                        }
+                        if chunk_len == 0 {
+                            self.state = DohChunkState::Trailers {
+                                at_line_start: true,
+                                saw_cr: false,
+                                bytes: 0,
+                            };
+                        } else {
+                            if self.out.len().saturating_add(chunk_len) > MAX_DOH_BODY_BYTES {
+                                bail!("chunked DoH body exceeds limit");
+                            }
+                            self.state = DohChunkState::Data(chunk_len);
+                        }
+                    } else {
+                        if self.line_buf.len() >= Self::MAX_SIZE_LINE_BYTES {
+                            bail!("chunked DoH size line too long");
+                        }
+                        self.line_buf.push(b);
+                    }
+                }
+                DohChunkState::DataCr => {
+                    if b != b'\r' {
+                        bail!("malformed chunked DoH body (missing trailing CR)");
+                    }
+                    self.state = DohChunkState::DataLf;
+                }
+                DohChunkState::DataLf => {
+                    if b != b'\n' {
+                        bail!("malformed chunked DoH body (missing trailing LF)");
+                    }
+                    self.state = DohChunkState::SizeLine;
+                }
+                DohChunkState::Trailers {
+                    at_line_start,
+                    saw_cr,
+                    bytes,
+                } => {
+                    let next_bytes = bytes.saturating_add(1);
+                    if next_bytes > MAX_DOH_HEADER_BYTES {
+                        bail!("chunked DoH trailers exceeded limit");
+                    }
+                    if saw_cr {
+                        if b != b'\n' {
+                            bail!("malformed chunked DoH trailers (bare CR)");
+                        }
+                        if at_line_start {
+                            self.state = DohChunkState::Done;
+                            return Ok(true);
+                        }
+                        self.state = DohChunkState::Trailers {
+                            at_line_start: true,
+                            saw_cr: false,
+                            bytes: next_bytes,
+                        };
+                    } else if b == b'\r' {
+                        self.state = DohChunkState::Trailers {
+                            at_line_start,
+                            saw_cr: true,
+                            bytes: next_bytes,
+                        };
+                    } else if b == b'\n' {
+                        bail!("malformed chunked DoH trailers (bare LF)");
+                    } else if (b < 0x20 && b != b'\t') || b == 0x7f {
+                        bail!("control character in chunked DoH trailers");
+                    } else {
+                        self.state = DohChunkState::Trailers {
+                            at_line_start: false,
+                            saw_cr: false,
+                            bytes: next_bytes,
+                        };
+                    }
+                }
+                DohChunkState::Data(_) | DohChunkState::Done => unreachable!(),
+            }
+        }
+        Ok(matches!(self.state, DohChunkState::Done))
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+async fn read_http_chunked_body<S>(stream: &mut S, initial: Vec<u8>) -> Result<Vec<u8>>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
+    let mut dec = DohChunkedDecoder::new();
+    if dec.feed(&initial)? {
+        return Ok(dec.into_body());
+    }
     let mut tmp = vec![0u8; 4096];
     loop {
-        match try_decode_http_chunked(&raw)? {
-            Some(decoded) => return Ok(decoded),
-            None => {
-                if raw.len() > MAX_DOH_BODY_BYTES * 2 {
-                    bail!("chunked DoH wire buffer exceeded limit");
-                }
-                let n = stream.read(&mut tmp).await?;
-                if n == 0 {
-                    bail!("truncated chunked DoH response at EOF");
-                }
-                raw.extend_from_slice(&tmp[..n]);
-            }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            bail!("truncated chunked DoH response at EOF");
+        }
+        if dec.feed(&tmp[..n])? {
+            return Ok(dec.into_body());
         }
     }
 }
@@ -3295,49 +3467,13 @@ where
 /// Attempts to decode a complete HTTP/1.1 chunked body from `raw`.
 /// Returns `Ok(Some(decoded))` once the terminating `0\r\n...\r\n` chunk is complete,
 /// `Ok(None)` if more bytes are needed, or `Err` on malformed/oversized framing.
+#[cfg(test)]
 fn try_decode_http_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Ok(None);
-        };
-        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
-            .context("invalid chunk size UTF-8")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let chunk_len = usize::from_str_radix(size_line, 16)
-            .with_context(|| format!("invalid hex chunk size '{size_line}'"))?;
-        if chunk_len > MAX_DOH_BODY_BYTES {
-            bail!("chunked DoH chunk size {chunk_len} exceeds limit");
-        }
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            // Require either immediate `\r\n` (no trailers) or trailer block ending in `\r\n\r\n`
-            if raw[pos..].starts_with(b"\r\n") || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(Some(out));
-            }
-            return Ok(None);
-        }
-        let Some(data_end) = pos.checked_add(chunk_len) else {
-            bail!("chunked DoH offset overflow");
-        };
-        let Some(frame_end) = data_end.checked_add(2) else {
-            bail!("chunked DoH offset overflow");
-        };
-        if frame_end > raw.len() {
-            return Ok(None);
-        }
-        if &raw[data_end..frame_end] != b"\r\n" {
-            bail!("malformed chunked DoH body (missing trailing CRLF)");
-        }
-        if out.len().saturating_add(chunk_len) > MAX_DOH_BODY_BYTES {
-            bail!("chunked DoH body exceeds limit");
-        }
-        out.extend_from_slice(&raw[pos..data_end]);
-        pos = frame_end;
+    let mut dec = DohChunkedDecoder::new();
+    if dec.feed(raw)? {
+        Ok(Some(dec.into_body()))
+    } else {
+        Ok(None)
     }
 }
 
@@ -5161,6 +5297,91 @@ mod tests {
             .unwrap();
         assert_eq!(got, expected_reply);
         srv_task.abort();
+
+        // Incremental O(N) decoder handles 1-byte-trickled chunks + trailers cleanly and enforces limits.
+        let mut dec = DohChunkedDecoder::new();
+        let mut tiny_stream = Vec::new();
+        for i in 0..4000usize {
+            tiny_stream.extend_from_slice(b"1\r\n");
+            tiny_stream.push(b'a' + (i % 26) as u8);
+            tiny_stream.extend_from_slice(b"\r\n");
+        }
+        tiny_stream.extend_from_slice(b"0\r\nX-Tr: ok\r\n\r\n");
+        let mut done = false;
+        for byte in tiny_stream.chunks(1) {
+            done = dec.feed(byte).unwrap();
+        }
+        assert!(done);
+        let decoded = dec.into_body();
+        assert_eq!(decoded.len(), 4000);
+        assert_eq!(decoded[0], b'a');
+        assert_eq!(decoded[3999], b'a' + (3999 % 26) as u8);
+
+        // Strict RFC 9112 §7.1 / RFC 9110 §5.5 rejections and boundary checks.
+        for bad in [
+            &b"4\r\r\nABCD\r\n0\r\n\r\n"[..],
+            &b"4;ext=a\rb\r\nABCD\r\n0\r\n\r\n"[..],
+            &b"4;ext=\x00\r\nABCD\r\n0\r\n\r\n"[..],
+            &b"+4\r\nABCD\r\n0\r\n\r\n"[..],
+            &b" 4\r\nABCD\r\n0\r\n\r\n"[..],
+            &b"\x0b4\r\nABCD\r\n0\r\n\r\n"[..],
+            &b"4\nABCD\r\n0\r\n\r\n"[..],
+            &b"0\r\nX-Tr: a\x00b\r\n\r\n"[..],
+            &b"0\r\nX-Tr: ok\n\r\n"[..],
+        ] {
+            assert!(
+                try_decode_http_chunked(bad).is_err(),
+                "must reject malformed chunked DoH input {bad:?}"
+            );
+        }
+        // Oversized size line (> 1024 bytes) and oversized trailers (> MAX_DOH_HEADER_BYTES).
+        let mut long_sz = b"1;".to_vec();
+        long_sz.extend(std::iter::repeat_n(b'x', 1030));
+        long_sz.extend_from_slice(b"\r\na\r\n0\r\n\r\n");
+        assert!(try_decode_http_chunked(&long_sz).is_err());
+
+        let mut huge_tr = b"0\r\nX-Tr: ".to_vec();
+        huge_tr.extend(std::iter::repeat_n(b'a', MAX_DOH_HEADER_BYTES + 16));
+        huge_tr.extend_from_slice(b"\r\n\r\n");
+        assert!(try_decode_http_chunked(&huge_tr).is_err());
+
+        // Exact MAX_DOH_BODY_BYTES across 2 chunks succeeds; +1 byte fails.
+        let half = MAX_DOH_BODY_BYTES / 2;
+        let other_half = MAX_DOH_BODY_BYTES - half;
+        let mut exact_max = format!("{half:x}\r\n").into_bytes();
+        exact_max.extend(std::iter::repeat_n(b'a', half));
+        exact_max.extend_from_slice(b"\r\n");
+        exact_max.extend_from_slice(format!("{other_half:x}\r\n").as_bytes());
+        exact_max.extend(std::iter::repeat_n(b'b', other_half));
+        exact_max.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(
+            try_decode_http_chunked(&exact_max).unwrap().unwrap().len(),
+            MAX_DOH_BODY_BYTES
+        );
+        let mut over_max = format!("{half:x}\r\n").into_bytes();
+        over_max.extend(std::iter::repeat_n(b'a', half));
+        over_max.extend_from_slice(b"\r\n");
+        over_max.extend_from_slice(format!("{:x}\r\n", other_half + 1).as_bytes());
+        over_max.extend(std::iter::repeat_n(b'b', other_half + 1));
+        over_max.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(try_decode_http_chunked(&over_max).is_err());
+
+        // Wire-size cap (MAX_DOH_BODY_BYTES * 2) rejects padded chunk extensions.
+        let mut dec_wire = DohChunkedDecoder::new();
+        let mut ext_chunk = b"1;".to_vec();
+        ext_chunk.extend(std::iter::repeat_n(b'p', 512));
+        ext_chunk.extend_from_slice(b"\r\na\r\n");
+        let mut hit_wire_err = false;
+        for _ in 0..400 {
+            if dec_wire.feed(&ext_chunk).is_err() {
+                hit_wire_err = true;
+                break;
+            }
+        }
+        assert!(
+            hit_wire_err,
+            "wire-size cap must reject padded chunk extensions"
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -67,6 +67,11 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHARED_HTTP_MAX_CONNS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const SHARED_HTTP_MAX_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const SHARED_HTTP_MAX_PREAUTH_CONNS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const SHARED_HTTP_MAX_PREAUTH_CONNS: usize = 128;
+const SHARED_HTTP_MAX_UNAUTH_FP_REQS: usize = 8;
 #[cfg(target_pointer_width = "32")]
 const SHARED_HTTP_BUF_READER_CAP: usize = 4096;
 #[cfg(not(target_pointer_width = "32"))]
@@ -3021,6 +3026,7 @@ async fn serve_shared_vless_fp_listener(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let conn_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_CONNS));
+    let preauth_conn_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_PREAUTH_CONNS));
     let head_peek_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_HEAD_PEEK));
 
     let vless_prune = Arc::clone(&vless_srv);
@@ -3062,13 +3068,27 @@ async fn serve_shared_vless_fp_listener(
             drop(stream);
             continue;
         };
+        let Ok(preauth_permit) = Arc::clone(&preauth_conn_sem).try_acquire_owned() else {
+            drop(conn_permit);
+            drop(stream);
+            continue;
+        };
         let vl = Arc::clone(&vless_srv);
         let fp = Arc::clone(&fp_srv);
         let peek_sem = Arc::clone(&head_peek_sem);
         let conn_sd = shutdown.clone();
         tokio::spawn(async move {
             let _conn_permit = conn_permit;
-            dispatch_shared_vless_fp_conn(stream, peer, vl, fp, peek_sem, conn_sd).await;
+            dispatch_shared_vless_fp_conn(
+                stream,
+                peer,
+                vl,
+                fp,
+                peek_sem,
+                Some(preauth_permit),
+                conn_sd,
+            )
+            .await;
         });
     }
 
@@ -3150,19 +3170,27 @@ async fn dispatch_shared_vless_fp_conn(
     vless_srv: Arc<VlessXhttpServer>,
     fp_srv: Arc<FpServer>,
     head_peek_sem: Arc<Semaphore>,
+    mut preauth_permit: Option<OwnedSemaphorePermit>,
     shutdown: CancellationToken,
 ) {
     let mut pending: Vec<u8> = Vec::new();
-    let mut first_req = true;
+    let mut has_authenticated = false;
+    let mut proxy_promoted = false;
+    let mut unauth_fp_reqs = 0usize;
 
     loop {
-        let is_first_req = first_req;
-        let idle_timeout = if is_first_req {
-            SHARED_HTTP_HEAD_TIMEOUT
-        } else {
+        let is_trusted_proxy = fp_srv.is_trusted_proxy_peer(peer.ip());
+        if proxy_promoted && !has_authenticated && !is_trusted_proxy {
+            return;
+        }
+        let idle_trusted =
+            (has_authenticated && unauth_fp_reqs == 0) || (proxy_promoted && is_trusted_proxy);
+        let is_unauth_phase = !idle_trusted;
+        let idle_timeout = if idle_trusted {
             FP_KEEPALIVE_IDLE_TIMEOUT
+        } else {
+            SHARED_HTTP_HEAD_TIMEOUT
         };
-        first_req = false;
 
         // Fast path 1: pipelined bytes already in `pending` hold a complete HTTP head.
         let initial_search_len = pending.len().min(SHARED_HTTP_HEAD_MAX_BYTES);
@@ -3173,11 +3201,11 @@ async fn dispatch_shared_vless_fp_conn(
             // or keeping a 4 KiB buffer alive across keep-alive requests, so idle pooled
             // connections can never starve pre-auth header peeking.
             let mut fast_end = None;
-            let mut first_req_deadline = None;
+            let mut unauth_deadline = None;
             if pending.is_empty() {
                 let idle_deadline = tokio::time::Instant::now() + idle_timeout;
-                if is_first_req {
-                    first_req_deadline = Some(idle_deadline);
+                if is_unauth_phase {
+                    unauth_deadline = Some(idle_deadline);
                 }
                 loop {
                     let ready = tokio::select! {
@@ -3208,7 +3236,7 @@ async fn dispatch_shared_vless_fp_conn(
             if let Some(end) = fast_end {
                 end
             } else {
-                let head_deadline = first_req_deadline
+                let head_deadline = unauth_deadline
                     .unwrap_or_else(|| tokio::time::Instant::now() + SHARED_HTTP_HEAD_TIMEOUT);
                 match read_remaining_shared_http_head(
                     &mut stream,
@@ -3232,6 +3260,9 @@ async fn dispatch_shared_vless_fp_conn(
         let is_fp = is_finiteproto_http_head(&pending[..head_end.min(pending.len())]);
         let rewind = RewindStream::new(pending, stream);
         if !is_fp {
+            // Release shared pre-auth permit before handoff; `VlessXhttpServer` enforces its own
+            // `preauth_sem` isolation internally.
+            drop(preauth_permit.take());
             let _ = Box::pin(vless_srv.handle_http_conn(rewind, peer.ip(), shutdown)).await;
             return;
         }
@@ -3239,15 +3270,38 @@ async fn dispatch_shared_vless_fp_conn(
         // Dispatch exactly ONE FiniteProto HTTP/1.1 request, preserving any keep-alive
         // socket and pipelined bytes so subsequent requests (including pooled VLESS XHTTP
         // requests from reverse proxies like Caddy/nginx/cloudflared) re-enter sniffing.
+        let is_trusted_proxy_pre = fp_srv.is_trusted_proxy_peer(peer.ip());
+        let allow_unauth_ka =
+            is_trusted_proxy_pre || unauth_fp_reqs + 1 < SHARED_HTTP_MAX_UNAUTH_FP_REQS;
         let mut reader = BufReader::with_capacity(SHARED_HTTP_BUF_READER_CAP, rewind);
-        let keep_alive = Box::pin(fp_srv.handle_one_http_request(
+        let outcome = Box::pin(fp_srv.handle_one_http_request_outcome(
             &mut reader,
             peer,
             SHARED_HTTP_HEAD_TIMEOUT,
+            allow_unauth_ka,
+            &mut preauth_permit,
             &shutdown,
         ))
         .await;
-        if !keep_alive {
+        let is_trusted_proxy_now = fp_srv.is_trusted_proxy_peer(peer.ip());
+        if outcome.authenticated {
+            has_authenticated = true;
+            unauth_fp_reqs = 0;
+            drop(preauth_permit.take());
+        } else if is_trusted_proxy_now {
+            proxy_promoted = true;
+            unauth_fp_reqs = 0;
+            drop(preauth_permit.take());
+        } else {
+            if proxy_promoted && !has_authenticated {
+                return;
+            }
+            unauth_fp_reqs += 1;
+            if unauth_fp_reqs >= SHARED_HTTP_MAX_UNAUTH_FP_REQS {
+                return;
+            }
+        }
+        if !outcome.keep_alive {
             return;
         }
         let buffered = reader.buffer().to_vec();
@@ -5422,6 +5476,7 @@ mod tests {
             vl_srv,
             Arc::clone(&fp_srv),
             Arc::new(Semaphore::new(4)),
+            None,
             CancellationToken::new(),
         );
         let fp_fut = fp_srv.handle_http_conn(srv_stream2, peer, CancellationToken::new());

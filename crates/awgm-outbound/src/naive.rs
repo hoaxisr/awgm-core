@@ -716,8 +716,16 @@ impl NaiveOutbound {
             }
             let (status, padding_enabled) =
                 match tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                    loop {
+                    const MAX_H3_RESPONSE_FRAMES: usize = 32;
+                    for _ in 0..MAX_H3_RESPONSE_FRAMES {
                         let ftype = read_quinn_varint(&mut recv).await?;
+                        // RFC 9114 §7.2: reject control-only and reserved HTTP/2 frame types.
+                        if matches!(
+                            ftype,
+                            0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d
+                        ) {
+                            bail!("naive H3 forbidden frame type 0x{ftype:x} on CONNECT stream");
+                        }
                         let flen = read_quinn_varint(&mut recv).await?;
                         if flen > 65_536 {
                             bail!("naive H3 response frame too large ({flen})");
@@ -725,12 +733,20 @@ impl NaiveOutbound {
                         if ftype == H3_FRAME_DATA {
                             bail!("naive H3 unexpected DATA frame before response HEADERS");
                         }
-                        let mut body = vec![0u8; flen as usize];
-                        recv.read_exact(&mut body).await?;
                         if ftype == H3_FRAME_HEADERS {
+                            let mut body = vec![0u8; flen as usize];
+                            recv.read_exact(&mut body).await?;
                             return parse_h3_connect_response(&body);
                         }
+                        let mut rem = flen as usize;
+                        let mut scratch = [0u8; 512];
+                        while rem > 0 {
+                            let take = rem.min(scratch.len());
+                            recv.read_exact(&mut scratch[..take]).await?;
+                            rem -= take;
+                        }
                     }
+                    bail!("naive H3 exceeded {MAX_H3_RESPONSE_FRAMES} frames before HEADERS")
                 })
                 .await
                 {
@@ -1164,149 +1180,197 @@ impl NaiveH3Stream {
     }
 }
 
+fn poll_read_h3_connect<R: AsyncRead + Unpin>(
+    recv: &mut R,
+    rx_state: &mut H3RxState,
+    rx_frame_type: &mut u64,
+    rx_frame_rem: &mut u64,
+    cx: &mut TaskContext<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    const MAX_H3_POLL_STEPS: usize = 64;
+    const MAX_H3_SKIP_FRAME_BYTES: u64 = 65_536;
+    if buf.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+    let mut steps = 0usize;
+    loop {
+        if steps >= MAX_H3_POLL_STEPS {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        steps += 1;
+        match rx_state {
+            H3RxState::ReadType {
+                buf: vbuf,
+                pos,
+                need,
+            } => {
+                let want = need.unwrap_or(1);
+                let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
+                match Pin::new(&mut *recv).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        if n == 0 {
+                            if *pos == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated H3 frame type varint",
+                            )));
+                        }
+                        *pos += n;
+                        if need.is_none() {
+                            *need = Some(1usize << (vbuf[0] >> 6));
+                        }
+                        if *pos == need.unwrap() {
+                            *rx_frame_type = decode_quic_varint(&vbuf[..*pos]);
+                            // RFC 9114 §7.2: fail fast on control-only or reserved HTTP/2 frames.
+                            if matches!(
+                                *rx_frame_type,
+                                0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d
+                            ) {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "naive H3 unexpected frame type 0x{:x} on CONNECT stream",
+                                        *rx_frame_type
+                                    ),
+                                )));
+                            }
+                            *rx_state = H3RxState::ReadLen {
+                                buf: [0u8; 8],
+                                pos: 0,
+                                need: None,
+                            };
+                        }
+                    }
+                }
+            }
+            H3RxState::ReadLen {
+                buf: vbuf,
+                pos,
+                need,
+            } => {
+                let want = need.unwrap_or(1);
+                let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
+                match Pin::new(&mut *recv).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated H3 frame length varint",
+                            )));
+                        }
+                        *pos += n;
+                        if need.is_none() {
+                            *need = Some(1usize << (vbuf[0] >> 6));
+                        }
+                        if *pos == need.unwrap() {
+                            *rx_frame_rem = decode_quic_varint(&vbuf[..*pos]);
+                            if *rx_frame_rem == 0 {
+                                *rx_state = H3RxState::ReadType {
+                                    buf: [0u8; 8],
+                                    pos: 0,
+                                    need: None,
+                                };
+                            } else if *rx_frame_type == H3_FRAME_DATA {
+                                *rx_state = H3RxState::ReadData;
+                            } else {
+                                if *rx_frame_rem > MAX_H3_SKIP_FRAME_BYTES {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "naive H3 non-DATA frame too large ({} bytes)",
+                                            *rx_frame_rem
+                                        ),
+                                    )));
+                                }
+                                *rx_state = H3RxState::SkipFrame;
+                            }
+                        }
+                    }
+                }
+            }
+            H3RxState::ReadData => {
+                let limit = (*rx_frame_rem).min(buf.remaining() as u64) as usize;
+                let dst = buf.initialize_unfilled_to(limit);
+                let mut sub = ReadBuf::new(dst);
+                match Pin::new(&mut *recv).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated H3 DATA frame",
+                            )));
+                        }
+                        buf.advance(n);
+                        *rx_frame_rem -= n as u64;
+                        if *rx_frame_rem == 0 {
+                            *rx_state = H3RxState::ReadType {
+                                buf: [0u8; 8],
+                                pos: 0,
+                                need: None,
+                            };
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            H3RxState::SkipFrame => {
+                let mut scratch = [0u8; 512];
+                let limit = (*rx_frame_rem).min(scratch.len() as u64) as usize;
+                let mut sub = ReadBuf::new(&mut scratch[..limit]);
+                match Pin::new(&mut *recv).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated H3 non-DATA frame",
+                            )));
+                        }
+                        *rx_frame_rem -= n as u64;
+                        if *rx_frame_rem == 0 {
+                            *rx_state = H3RxState::ReadType {
+                                buf: [0u8; 8],
+                                pos: 0,
+                                need: None,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl AsyncRead for NaiveH3Stream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
         let this = self.as_mut().get_mut();
-        loop {
-            match &mut this.rx_state {
-                H3RxState::ReadType {
-                    buf: vbuf,
-                    pos,
-                    need,
-                } => {
-                    let want = need.unwrap_or(1);
-                    let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
-                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                if *pos == 0 {
-                                    return Poll::Ready(Ok(()));
-                                }
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated H3 frame type varint",
-                                )));
-                            }
-                            *pos += n;
-                            if need.is_none() {
-                                *need = Some(1usize << (vbuf[0] >> 6));
-                            }
-                            if *pos == need.unwrap() {
-                                this.rx_frame_type = decode_quic_varint(&vbuf[..*pos]);
-                                this.rx_state = H3RxState::ReadLen {
-                                    buf: [0u8; 8],
-                                    pos: 0,
-                                    need: None,
-                                };
-                            }
-                        }
-                    }
-                }
-                H3RxState::ReadLen {
-                    buf: vbuf,
-                    pos,
-                    need,
-                } => {
-                    let want = need.unwrap_or(1);
-                    let mut sub = ReadBuf::new(&mut vbuf[*pos..want]);
-                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated H3 frame length varint",
-                                )));
-                            }
-                            *pos += n;
-                            if need.is_none() {
-                                *need = Some(1usize << (vbuf[0] >> 6));
-                            }
-                            if *pos == need.unwrap() {
-                                this.rx_frame_rem = decode_quic_varint(&vbuf[..*pos]);
-                                if this.rx_frame_rem == 0 {
-                                    this.rx_state = H3RxState::ReadType {
-                                        buf: [0u8; 8],
-                                        pos: 0,
-                                        need: None,
-                                    };
-                                } else if this.rx_frame_type == H3_FRAME_DATA {
-                                    this.rx_state = H3RxState::ReadData;
-                                } else {
-                                    this.rx_state = H3RxState::SkipFrame;
-                                }
-                            }
-                        }
-                    }
-                }
-                H3RxState::ReadData => {
-                    let limit = this.rx_frame_rem.min(buf.remaining() as u64) as usize;
-                    let dst = buf.initialize_unfilled_to(limit);
-                    let mut sub = ReadBuf::new(dst);
-                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated H3 DATA frame",
-                                )));
-                            }
-                            buf.advance(n);
-                            this.rx_frame_rem -= n as u64;
-                            if this.rx_frame_rem == 0 {
-                                this.rx_state = H3RxState::ReadType {
-                                    buf: [0u8; 8],
-                                    pos: 0,
-                                    need: None,
-                                };
-                            }
-                            return Poll::Ready(Ok(()));
-                        }
-                    }
-                }
-                H3RxState::SkipFrame => {
-                    let mut scratch = [0u8; 512];
-                    let limit = this.rx_frame_rem.min(scratch.len() as u64) as usize;
-                    let mut sub = ReadBuf::new(&mut scratch[..limit]);
-                    match Pin::new(&mut this.recv).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated H3 non-DATA frame",
-                                )));
-                            }
-                            this.rx_frame_rem -= n as u64;
-                            if this.rx_frame_rem == 0 {
-                                this.rx_state = H3RxState::ReadType {
-                                    buf: [0u8; 8],
-                                    pos: 0,
-                                    need: None,
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        poll_read_h3_connect(
+            &mut this.recv,
+            &mut this.rx_state,
+            &mut this.rx_frame_type,
+            &mut this.rx_frame_rem,
+            cx,
+            buf,
+        )
     }
 }
 
@@ -2230,5 +2294,75 @@ mod tests {
         drop(padded);
         drop(client_io);
         drain_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn naive_h3_reader_rejects_forbidden_oversized_and_yields_on_zero_len_burst() {
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let init_state = || H3RxState::ReadType {
+            buf: [0u8; 8],
+            pos: 0,
+            need: None,
+        };
+
+        // 1. RFC 9114 §7.2 forbidden control-only frame type fails fast.
+        let mut raw = Vec::new();
+        write_quic_varint(&mut raw, 0x04); // SETTINGS
+        write_quic_varint(&mut raw, 0);
+        let mut cursor = std::io::Cursor::new(raw);
+        let (mut st, mut ft, mut fr) = (init_state(), 0u64, 0u64);
+        let mut out = [0u8; 16];
+        let mut rb = ReadBuf::new(&mut out);
+        match poll_read_h3_connect(&mut cursor, &mut st, &mut ft, &mut fr, &mut cx, &mut rb) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for SETTINGS on CONNECT, got {other:?}"),
+        }
+
+        // 2. Oversized non-DATA frame fails fast.
+        let mut raw = Vec::new();
+        write_quic_varint(&mut raw, 0x21);
+        write_quic_varint(&mut raw, 100_000);
+        let mut cursor = std::io::Cursor::new(raw);
+        let (mut st, mut ft, mut fr) = (init_state(), 0u64, 0u64);
+        let mut out = [0u8; 16];
+        let mut rb = ReadBuf::new(&mut out);
+        match poll_read_h3_connect(&mut cursor, &mut st, &mut ft, &mut fr, &mut cx, &mut rb) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData for huge non-DATA frame, got {other:?}"),
+        }
+
+        // 3. Burst of zero-len frames yields Poll::Pending rather than spinning unboundedly.
+        let mut raw = Vec::new();
+        for _ in 0..80 {
+            write_quic_varint(&mut raw, 0x21);
+            write_quic_varint(&mut raw, 0);
+        }
+        write_quic_varint(&mut raw, H3_FRAME_DATA);
+        write_quic_varint(&mut raw, 2);
+        raw.extend_from_slice(b"hi");
+        let mut cursor = std::io::Cursor::new(raw);
+        let (mut st, mut ft, mut fr) = (init_state(), 0u64, 0u64);
+        let mut out = [0u8; 16];
+        let mut rb = ReadBuf::new(&mut out);
+        assert!(matches!(
+            poll_read_h3_connect(&mut cursor, &mut st, &mut ft, &mut fr, &mut cx, &mut rb),
+            Poll::Pending
+        ));
+        let mut got = Vec::new();
+        loop {
+            let mut b = [0u8; 16];
+            let mut rb = ReadBuf::new(&mut b);
+            match poll_read_h3_connect(&mut cursor, &mut st, &mut ft, &mut fr, &mut cx, &mut rb) {
+                Poll::Pending => continue,
+                Poll::Ready(Ok(())) => {
+                    if rb.filled().is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(rb.filled());
+                }
+                Poll::Ready(Err(e)) => panic!("unexpected err: {e}"),
+            }
+        }
+        assert_eq!(&got, b"hi");
     }
 }

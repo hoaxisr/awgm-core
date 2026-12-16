@@ -36,7 +36,14 @@ const MAX_H2_BATCH_FRAMES: usize = 32;
 const XHTTP_IDLE_CONN_SECS: u32 = 300;
 const XHTTP_BROKEN_IDLE_SECS: u32 = 5;
 const XHTTP_PING_TIMEOUT_SECS: u64 = 15;
+const XHTTP_H2_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const XHTTP_POST_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_H1_POST_RESP_BYTES: usize = 1024 * 1024;
+const MAX_H2_POST_RESP_BYTES: usize = MAX_H1_POST_RESP_BYTES;
+#[cfg(target_pointer_width = "64")]
+const MAX_XMUX_CONNECTIONS: i32 = 32;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_XMUX_CONNECTIONS: i32 = 8;
 #[cfg(target_pointer_width = "64")]
 const XHTTP_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 #[cfg(target_pointer_width = "64")]
@@ -111,7 +118,7 @@ impl Xmux {
     fn new(opts: XhttpXmux) -> Self {
         Self {
             concurrency: rand_between(opts.max_concurrency) as i32,
-            connections: rand_between(opts.max_connections) as i32,
+            connections: (rand_between(opts.max_connections) as i32).min(MAX_XMUX_CONNECTIONS),
             opts,
             clients: std::sync::Mutex::new(Vec::new()),
         }
@@ -252,14 +259,18 @@ impl XmuxClient {
                 out: Arc::clone(&limit),
                 reads: Arc::clone(&reads),
             };
-            let (send, conn) = h2::client::Builder::new()
-                .initial_window_size(XHTTP_H2_STREAM_WINDOW)
-                .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
-                .max_frame_size(XHTTP_H2_MAX_FRAME_SIZE)
-                .enable_push(false)
-                .handshake(sniff)
-                .await
-                .context("XHTTP HTTP/2 handshake failed")?;
+            let (send, conn) = tokio::time::timeout(
+                XHTTP_H2_HANDSHAKE_TIMEOUT,
+                h2::client::Builder::new()
+                    .initial_window_size(XHTTP_H2_STREAM_WINDOW)
+                    .initial_connection_window_size(XHTTP_H2_CONN_WINDOW)
+                    .max_frame_size(XHTTP_H2_MAX_FRAME_SIZE)
+                    .enable_push(false)
+                    .handshake(sniff),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("XHTTP HTTP/2 handshake timed out"))?
+            .context("XHTTP HTTP/2 handshake failed")?;
             Ok((send, conn, limit, reads))
         }
         .await;
@@ -359,15 +370,16 @@ impl XmuxClient {
                 }
                 None => self.h1_dial(dial, false).await?,
             };
-            let sent = async {
+            let sent = tokio::time::timeout(XHTTP_POST_IO_TIMEOUT, async {
                 conn.write_all(&wire).await?;
                 conn.flush().await
-            }
+            })
             .await;
             match sent {
-                Ok(()) => {}
-                Err(e) if fresh => return Err(e.into()),
-                Err(_) => continue,
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if fresh => return Err(e.into()),
+                Ok(Err(_)) => continue,
+                Err(_) => anyhow::bail!("XHTTP H1 POST write timed out"),
             }
             // Read and validate this POST's own response before returning the socket
             // to the shared pool so errors never contaminate unrelated flows or go
@@ -376,29 +388,37 @@ impl XmuxClient {
             let mut discard = vec![0u8; 4096];
             let mut drained = 0usize;
             let mut retry_stale = false;
-            loop {
-                match reader.read(&mut discard).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        drained = drained.saturating_add(n);
-                        if drained > MAX_H1_POST_RESP_BYTES {
-                            anyhow::bail!("XHTTP POST response body too large");
+            let drain_res = tokio::time::timeout(XHTTP_POST_IO_TIMEOUT, async {
+                loop {
+                    match reader.read(&mut discard).await {
+                        Ok(0) => return Ok(()),
+                        Ok(n) => {
+                            drained = drained.saturating_add(n);
+                            if drained > MAX_H1_POST_RESP_BYTES {
+                                anyhow::bail!("XHTTP POST response body too large");
+                            }
                         }
-                    }
-                    Err(e) => {
-                        if !fresh
-                            && !reader.saw_bytes()
-                            && matches!(
-                                e.kind(),
-                                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                            )
-                        {
-                            retry_stale = true;
-                            break;
+                        Err(e) => {
+                            if !fresh
+                                && !reader.saw_bytes()
+                                && matches!(
+                                    e.kind(),
+                                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                                )
+                            {
+                                retry_stale = true;
+                                return Ok(());
+                            }
+                            return Err(anyhow::Error::new(e).context("XHTTP POST response"));
                         }
-                        return Err(anyhow::Error::new(e).context("XHTTP POST response"));
                     }
                 }
+            })
+            .await;
+            match drain_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => anyhow::bail!("XHTTP H1 POST response timed out"),
             }
             if retry_stale {
                 continue;
@@ -907,7 +927,14 @@ async fn connect_packet_up(
                 break;
             };
             if let Some(body) = body
-                && send_all_h2_body(&mut body_tx, body).await.is_err()
+                && !matches!(
+                    tokio::time::timeout(
+                        XHTTP_POST_IO_TIMEOUT,
+                        send_all_h2_body(&mut body_tx, body),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
             {
                 cur.broken.store(true, Ordering::Release);
                 errored = true;
@@ -919,23 +946,36 @@ async fn connect_packet_up(
             tasks.spawn(async move {
                 let _p = permit;
                 let _a = active;
-                match resp_f.await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let mut body = resp.into_body();
-                        while let Some(item) = body.data().await {
-                            match item {
-                                Ok(d) => {
-                                    let _ = body.flow_control().release_capacity(d.len());
-                                }
-                                Err(_) => {
-                                    failed_task.store(true, std::sync::atomic::Ordering::Release);
-                                    return false;
+                let drained = tokio::time::timeout(XHTTP_POST_IO_TIMEOUT, async {
+                    match resp_f.await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let mut body = resp.into_body();
+                            let mut total = 0usize;
+                            while let Some(item) = body.data().await {
+                                match item {
+                                    Ok(d) => {
+                                        total = total.saturating_add(d.len());
+                                        if total > MAX_H2_POST_RESP_BYTES {
+                                            return Err(true);
+                                        }
+                                        let _ = body.flow_control().release_capacity(d.len());
+                                    }
+                                    Err(_) => return Err(false),
                                 }
                             }
+                            Ok(())
                         }
-                        true
+                        Ok(_) => Err(false),
+                        Err(_) => Err(true),
                     }
-                    Ok(_) => {
+                })
+                .await;
+                match drained {
+                    Ok(Ok(())) => true,
+                    Ok(Err(mark_broken)) => {
+                        if mark_broken {
+                            post_client.broken.store(true, Ordering::Release);
+                        }
                         failed_task.store(true, std::sync::atomic::Ordering::Release);
                         false
                     }
@@ -2731,5 +2771,15 @@ mod tests {
         let _ = r3_tx.send(());
         assert!(tr1.await.unwrap().is_ok());
         assert!(!client_race.broken.load(Ordering::Acquire));
+
+        // Xmux::new must clamp untrusted huge `max_connections` values.
+        let clamped = Xmux::new(XhttpXmux {
+            max_connections: XrayRange {
+                from: 100_000,
+                to: 100_000,
+            },
+            ..Default::default()
+        });
+        assert_eq!(clamped.connections, MAX_XMUX_CONNECTIONS);
     }
 }

@@ -34,7 +34,7 @@ use tokio::io::{
     WriteHalf,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -125,6 +125,11 @@ const FP_MAX_TRAILER_BYTES: usize = 4096;
 const FP_MAX_CONCURRENT_CONNS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const FP_MAX_CONCURRENT_CONNS: usize = 1024;
+#[cfg(target_pointer_width = "32")]
+const FP_MAX_CONCURRENT_PREAUTH_CONNS: usize = 32;
+#[cfg(not(target_pointer_width = "32"))]
+const FP_MAX_CONCURRENT_PREAUTH_CONNS: usize = 128;
+const FP_MAX_UNAUTH_REQS_PER_CONN: usize = 8;
 #[cfg(target_pointer_width = "32")]
 const FP_BUF_READER_CAP: usize = 4096;
 #[cfg(not(target_pointer_width = "32"))]
@@ -1423,6 +1428,13 @@ impl FpReplayCache {
     }
 }
 
+/// Outcome of serving one HTTP/1.1 request in [`FpServer::handle_one_http_request_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpHttpReqResult {
+    pub keep_alive: bool,
+    pub authenticated: bool,
+}
+
 /// Native FiniteProto (`FP01` / `fp/1`) server.
 pub struct FpServer {
     config: RwLock<Arc<RuntimeConfig>>,
@@ -1434,6 +1446,7 @@ pub struct FpServer {
     budget: Arc<GlobalBufBudget>,
     req_budget: Arc<GlobalBufBudget>,
     conn_sem: Arc<Semaphore>,
+    preauth_conn_sem: Arc<Semaphore>,
     preauth_body_sem: Arc<Semaphore>,
     preauth_ip_counts: Arc<Mutex<HashMap<String, usize>>>,
     preauth_ip_bytes: Arc<Mutex<HashMap<String, usize>>>,
@@ -1476,6 +1489,7 @@ impl FpServer {
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             req_budget: Arc::new(GlobalBufBudget::new(FP_MAX_INFLIGHT_REQ_BYTES)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
+            preauth_conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
             preauth_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             preauth_ip_bytes: Arc::new(Mutex::new(HashMap::new())),
@@ -1504,6 +1518,7 @@ impl FpServer {
             budget: Arc::new(GlobalBufBudget::new(max_global)),
             req_budget: Arc::new(GlobalBufBudget::new(FP_MAX_INFLIGHT_REQ_BYTES)),
             conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_CONNS)),
+            preauth_conn_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_CONNS)),
             preauth_body_sem: Arc::new(Semaphore::new(FP_MAX_CONCURRENT_PREAUTH_BODIES)),
             preauth_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             preauth_ip_bytes: Arc::new(Mutex::new(HashMap::new())),
@@ -1518,6 +1533,20 @@ impl FpServer {
 
     pub fn global_buf_used(&self) -> usize {
         self.budget.used()
+    }
+
+    /// Returns `true` if `peer_ip` belongs to the configured `trusted_proxies` set
+    /// (normalizing IPv4-mapped IPv6 addresses).
+    pub fn is_trusted_proxy_peer(&self, peer_ip: IpAddr) -> bool {
+        let normalized = match peer_ip {
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(IpAddr::V4)
+                .unwrap_or(IpAddr::V6(v6)),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        };
+        let cfg_snap = self.config.read().unwrap_or_else(|e| e.into_inner());
+        is_trusted_proxy_ip(normalized, &cfg_snap.trusted_proxies)
     }
 
     pub fn active_session_count(&self) -> usize {
@@ -1745,11 +1774,17 @@ impl FpServer {
                 drop(stream);
                 continue;
             };
+            let Ok(preauth_permit) = Arc::clone(&self.preauth_conn_sem).try_acquire_owned() else {
+                drop(permit);
+                drop(stream);
+                continue;
+            };
             let srv = Arc::clone(&self);
             let conn_stop = stop.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                srv.handle_http_conn(stream, peer, conn_stop).await;
+                srv.handle_http_conn_with_preauth(stream, peer, conn_stop, Some(preauth_permit))
+                    .await;
             });
         }
 
@@ -1767,21 +1802,73 @@ impl FpServer {
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let Ok(preauth_permit) = Arc::clone(&self.preauth_conn_sem).try_acquire_owned() else {
+            return;
+        };
+        self.handle_http_conn_with_preauth(stream, peer, stop, Some(preauth_permit))
+            .await;
+    }
+
+    async fn handle_http_conn_with_preauth<S>(
+        self: Arc<Self>,
+        stream: S,
+        peer: SocketAddr,
+        stop: CancellationToken,
+        mut preauth_permit: Option<OwnedSemaphorePermit>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let mut reader = BufReader::with_capacity(FP_BUF_READER_CAP, stream);
-        let mut first_req = true;
+        let mut has_authenticated = false;
+        let mut proxy_promoted = false;
+        let mut unauth_reqs = 0usize;
 
         loop {
-            let read_timeout = if first_req {
-                FP_IO_HEADER_TIMEOUT
-            } else {
+            // Re-check `trusted_proxies` live on every iteration so hot-reload removal takes
+            // effect immediately and never leaves a dropped-preauth socket unguarded.
+            let is_trusted_proxy = self.is_trusted_proxy_peer(peer.ip());
+            if proxy_promoted && !has_authenticated && !is_trusted_proxy {
+                return;
+            }
+            let idle_trusted =
+                (has_authenticated && unauth_reqs == 0) || (proxy_promoted && is_trusted_proxy);
+            let read_timeout = if idle_trusted {
                 FP_KEEPALIVE_IDLE_TIMEOUT
+            } else {
+                FP_IO_HEADER_TIMEOUT
             };
-            first_req = false;
+            let allow_unauth_keep_alive =
+                is_trusted_proxy || unauth_reqs + 1 < FP_MAX_UNAUTH_REQS_PER_CONN;
 
-            if !self
-                .handle_one_http_request(&mut reader, peer, read_timeout, &stop)
-                .await
-            {
+            let outcome = self
+                .handle_one_http_request_outcome(
+                    &mut reader,
+                    peer,
+                    read_timeout,
+                    allow_unauth_keep_alive,
+                    &mut preauth_permit,
+                    &stop,
+                )
+                .await;
+            let is_trusted_proxy_now = self.is_trusted_proxy_peer(peer.ip());
+            if outcome.authenticated {
+                has_authenticated = true;
+                unauth_reqs = 0;
+                drop(preauth_permit.take());
+            } else if is_trusted_proxy_now {
+                proxy_promoted = true;
+                unauth_reqs = 0;
+                drop(preauth_permit.take());
+            } else {
+                if proxy_promoted && !has_authenticated {
+                    return;
+                }
+                unauth_reqs += 1;
+                if unauth_reqs >= FP_MAX_UNAUTH_REQS_PER_CONN {
+                    return;
+                }
+            }
+            if !outcome.keep_alive {
                 return;
             }
         }
@@ -1800,6 +1887,32 @@ impl FpServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let mut no_permit = None;
+        self.handle_one_http_request_outcome(reader, peer, read_timeout, true, &mut no_permit, stop)
+            .await
+            .keep_alive
+    }
+
+    /// Serve exactly ONE HTTP/1.1 request and return both keep-alive eligibility and whether
+    /// the request passed full authenticated FiniteProto verification (non-replay).
+    /// When `preauth_permit` is supplied, it is released immediately upon fresh-nonce auth
+    /// BEFORE any upstream dial or response write.
+    pub async fn handle_one_http_request_outcome<S>(
+        self: &Arc<Self>,
+        reader: &mut BufReader<S>,
+        peer: SocketAddr,
+        read_timeout: Duration,
+        allow_unauth_keep_alive: bool,
+        preauth_permit: &mut Option<OwnedSemaphorePermit>,
+        stop: &CancellationToken,
+    ) -> FpHttpReqResult
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let closed_unauth = FpHttpReqResult {
+            keep_alive: false,
+            authenticated: false,
+        };
         // Wait for the first byte of the next request with `read_timeout` (up to 60s on keep-alive),
         // then bound reading the entire request head strictly to remaining time on first-request
         // connections (never doubling `FP_IO_HEADER_TIMEOUT`), or a fresh `FP_IO_HEADER_TIMEOUT`
@@ -1807,19 +1920,19 @@ impl FpServer {
         let wait_start = TokioInstant::now();
         let first_ok = tokio::select! {
             biased;
-            _ = stop.cancelled() => return false,
+            _ = stop.cancelled() => return closed_unauth,
             res = timeout(read_timeout, reader.fill_buf()) => match res {
                 Ok(Ok(buf)) => !buf.is_empty(),
                 _ => false,
             },
         };
         if !first_ok {
-            return false;
+            return closed_unauth;
         }
         let head_timeout = if read_timeout <= FP_IO_HEADER_TIMEOUT {
             let rem = read_timeout.saturating_sub(wait_start.elapsed());
             if rem.is_zero() {
-                return false;
+                return closed_unauth;
             }
             rem
         } else {
@@ -1848,56 +1961,70 @@ impl FpServer {
         let mut req_lease = ReqBudgetLease::new(Arc::clone(&self.req_budget), preauth_ip_spec);
         let head = tokio::select! {
             biased;
-            _ = stop.cancelled() => return false,
+            _ = stop.cancelled() => return closed_unauth,
             res = timeout(head_timeout, read_http_head(reader, &mut req_lease)) => match res {
                 Ok(Ok(Some(head))) => head,
-                Ok(Ok(None)) => return false, // clean EOF
+                Ok(Ok(None)) => return closed_unauth, // clean EOF
                 Ok(Err(HttpParseError::Busy)) => {
                     drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 503, "Service Unavailable", "busy\n", false, false, stop).await;
-                    return false;
+                    return closed_unauth;
                 }
                 Ok(Err(HttpParseError::UriTooLong)) => {
                     drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 414, "URI Too Long", "uri too long\n", false, false, stop).await;
-                    return false;
+                    return closed_unauth;
                 }
                 Ok(Err(HttpParseError::PayloadTooLarge)) => {
                     drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 413, "Payload Too Large", "payload too large\n", false, false, stop).await;
-                    return false;
+                    return closed_unauth;
                 }
                 Ok(Err(HttpParseError::BadRequest)) => {
                     drop(req_lease);
                     let _ = write_plain_http(reader.get_mut(), 400, "Bad Request", "bad request\n", false, false, stop).await;
-                    return false;
+                    return closed_unauth;
                 }
-                Ok(Err(HttpParseError::Io)) | Err(_) => return false,
+                Ok(Err(HttpParseError::Io)) | Err(_) => return closed_unauth,
             },
         };
 
-        self.dispatch_request(reader, head, req_lease, peer, stop)
-            .await
+        self.dispatch_request(
+            reader,
+            head,
+            req_lease,
+            peer,
+            allow_unauth_keep_alive,
+            preauth_permit,
+            stop,
+        )
+        .await
     }
 
     /// Handle one parsed HTTP request head (pre-validating path/version/auth BEFORE reading body
     /// incrementally so unauthenticated requests cannot amplify memory).
-    /// Returns `true` if connection may remain open for keep-alive.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_request<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         reader: &mut BufReader<S>,
         mut head: ParsedHttpHead,
         mut req_lease: ReqBudgetLease,
         peer: SocketAddr,
+        allow_unauth_keep_alive: bool,
+        preauth_permit: &mut Option<OwnedSemaphorePermit>,
         stop: &CancellationToken,
-    ) -> bool {
+    ) -> FpHttpReqResult {
+        let closed_unauth = FpHttpReqResult {
+            keep_alive: false,
+            authenticated: false,
+        };
         let cfg = self
             .config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let is_head = head.method.eq_ignore_ascii_case("HEAD");
-        let early_ka = head.keep_alive && !head.has_body_carrier;
+        let early_ka = allow_unauth_keep_alive && head.keep_alive && !head.has_body_carrier;
 
         if !is_supported_fp_method(&head.method) {
             drop(head);
@@ -1912,13 +2039,13 @@ impl FpServer {
                 stop,
             )
             .await;
-            return false;
+            return closed_unauth;
         }
 
         if best_matching_prefix(&head.path, &cfg.path_prefixes).is_none() {
             drop(head);
             drop(req_lease);
-            return write_plain_http(
+            let ka = write_plain_http(
                 reader.get_mut(),
                 404,
                 "Not Found",
@@ -1930,12 +2057,16 @@ impl FpServer {
             .await
             .is_ok()
                 && early_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
 
         if head.fp_version.is_none() && head.fp_auth.is_none() {
             drop(head);
             drop(req_lease);
-            return write_plain_http(
+            let ka = write_plain_http(
                 reader.get_mut(),
                 404,
                 "Not Found",
@@ -1947,12 +2078,16 @@ impl FpServer {
             .await
             .is_ok()
                 && early_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
 
         if cfg.credentials.is_empty() {
             drop(head);
             drop(req_lease);
-            return write_plain_http(
+            let ka = write_plain_http(
                 reader.get_mut(),
                 403,
                 "Forbidden",
@@ -1964,6 +2099,10 @@ impl FpServer {
             .await
             .is_ok()
                 && early_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
 
         // 1. Query-string secret guard & X-FP-Version exact check -> 400 BAD_REQUEST (before reading body!).
@@ -1973,7 +2112,7 @@ impl FpServer {
             drop(head);
             drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
-            return write_fp_response(
+            let ka = write_fp_response(
                 reader.get_mut(),
                 400,
                 "Bad Request",
@@ -1985,6 +2124,10 @@ impl FpServer {
             .await
             .is_ok()
                 && early_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
 
         // 2. Pre-validate X-FP-Auth syntax and timestamp skew BEFORE reading body (without
@@ -1995,7 +2138,7 @@ impl FpServer {
             drop(head);
             drop(req_lease);
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
-            return write_fp_response(
+            let ka = write_fp_response(
                 reader.get_mut(),
                 401,
                 "Unauthorized",
@@ -2007,6 +2150,10 @@ impl FpServer {
             .await
             .is_ok()
                 && early_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
 
         // 3. Read HTTP body incrementally (bounded by `req_budget`, global pre-auth concurrency
@@ -2045,7 +2192,7 @@ impl FpServer {
                     stop,
                 )
                 .await;
-                return false;
+                return closed_unauth;
             }
             let Some(ip_guard) = PreauthIpGuard::try_acquire(
                 &self.preauth_ip_counts,
@@ -2064,7 +2211,7 @@ impl FpServer {
                     stop,
                 )
                 .await;
-                return false;
+                return closed_unauth;
             };
             let Ok(permit) = self.preauth_body_sem.try_acquire() else {
                 drop(ip_guard);
@@ -2080,11 +2227,11 @@ impl FpServer {
                     stop,
                 )
                 .await;
-                return false;
+                return closed_unauth;
             };
             let read_res = tokio::select! {
                 biased;
-                _ = stop.cancelled() => return false,
+                _ = stop.cancelled() => return closed_unauth,
                 r = timeout(
                     FP_PREAUTH_BODY_TIMEOUT,
                     read_http_body_incremental(reader, head.chunked, head.content_length, &mut req_lease),
@@ -2107,7 +2254,7 @@ impl FpServer {
                         stop,
                     )
                     .await;
-                    return false;
+                    return closed_unauth;
                 }
                 Ok(Err(HttpParseError::PayloadTooLarge)) => {
                     drop(permit);
@@ -2124,7 +2271,7 @@ impl FpServer {
                         stop,
                     )
                     .await;
-                    return false;
+                    return closed_unauth;
                 }
                 Ok(Err(HttpParseError::BadRequest)) => {
                     drop(permit);
@@ -2141,9 +2288,9 @@ impl FpServer {
                         stop,
                     )
                     .await;
-                    return false;
+                    return closed_unauth;
                 }
-                Ok(Err(_)) | Err(_) => return false,
+                Ok(Err(_)) | Err(_) => return closed_unauth,
             }
         } else {
             (Vec::new(), None, None)
@@ -2186,19 +2333,24 @@ impl FpServer {
                     drop(preauth_body_permit);
                     drop(_preauth_ip_guard);
                     drop(req_lease);
+                    let unauth_ka = allow_unauth_keep_alive && keep_alive;
                     let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
-                    return write_fp_response(
+                    let ka = write_fp_response(
                         writer,
                         400,
                         "Bad Request",
                         &eresp,
                         is_head,
-                        keep_alive,
+                        unauth_ka,
                         stop,
                     )
                     .await
                     .is_ok()
-                        && keep_alive;
+                        && unauth_ka;
+                    return FpHttpReqResult {
+                        keep_alive: ka,
+                        authenticated: false,
+                    };
                 }
             }
         } else {
@@ -2215,19 +2367,24 @@ impl FpServer {
             drop(preauth_body_permit);
             drop(_preauth_ip_guard);
             drop(req_lease);
+            let unauth_ka = allow_unauth_keep_alive && keep_alive;
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
-            return write_fp_response(
+            let ka = write_fp_response(
                 writer,
                 401,
                 "Unauthorized",
                 &eresp,
                 is_head,
-                keep_alive,
+                unauth_ka,
                 stop,
             )
             .await
             .is_ok()
-                && keep_alive;
+                && unauth_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         };
         drop(preauth_body_permit);
         drop(_preauth_ip_guard);
@@ -2240,19 +2397,17 @@ impl FpServer {
                 drop(raw_fp_bytes);
                 drop(req);
                 drop(req_lease);
+                let unauth_ka = allow_unauth_keep_alive && keep_alive;
                 let eresp = FpResponseEnvelope::error(FP_STATUS_BAD_REQUEST, 0, [0u8; 16], 0);
-                return write_fp_response(
-                    writer,
-                    400,
-                    "Bad Request",
-                    &eresp,
-                    is_head,
-                    keep_alive,
-                    stop,
-                )
-                .await
-                .is_ok()
-                    && keep_alive;
+                let ka =
+                    write_fp_response(writer, 400, "Bad Request", &eresp, is_head, unauth_ka, stop)
+                        .await
+                        .is_ok()
+                        && unauth_ka;
+                return FpHttpReqResult {
+                    keep_alive: ka,
+                    authenticated: false,
+                };
             }
         };
 
@@ -2292,37 +2447,53 @@ impl FpServer {
                     drop(req_lease);
                     let (http_code, http_reason, resp_env) =
                         wait_idempotent_open(&existing, open_sid, stop).await;
-                    return write_fp_response(
+                    // Replayed idempotent OPENs must NOT drop `preauth_permit` or promote an
+                    // untrusted connection out of `preauth_conn_sem`; fresh-nonce UP/DOWN will.
+                    let unauth_ka = allow_unauth_keep_alive && keep_alive;
+                    let ka = write_fp_response(
                         writer,
                         http_code,
                         http_reason,
                         &resp_env,
                         is_head,
-                        keep_alive,
+                        unauth_ka,
                         stop,
                     )
                     .await
                     .is_ok()
-                        && keep_alive;
+                        && unauth_ka;
+                    return FpHttpReqResult {
+                        keep_alive: ka,
+                        authenticated: false,
+                    };
                 }
             }
             drop(raw_fp_bytes);
             drop(req);
             drop(req_lease);
+            let unauth_ka = allow_unauth_keep_alive && keep_alive;
             let eresp = FpResponseEnvelope::error(FP_STATUS_UNAUTHORIZED, 0, [0u8; 16], 0);
-            return write_fp_response(
+            let ka = write_fp_response(
                 writer,
                 401,
                 "Unauthorized",
                 &eresp,
                 is_head,
-                keep_alive,
+                unauth_ka,
                 stop,
             )
             .await
             .is_ok()
-                && keep_alive;
+                && unauth_ka;
+            return FpHttpReqResult {
+                keep_alive: ka,
+                authenticated: false,
+            };
         }
+
+        // Release connection-level pre-auth slot immediately once HMAC + fresh-nonce verification
+        // succeeds, BEFORE any slow upstream DNS/dial/write or response flush.
+        drop(preauth_permit.take());
 
         if is_head && fpreq.max_down_bytes as usize > FP_HEAD_MAX_DOWN_BYTES {
             fpreq.max_down_bytes = FP_HEAD_MAX_DOWN_BYTES as u32;
@@ -2347,7 +2518,7 @@ impl FpServer {
         drop(req);
         drop(req_lease);
 
-        write_fp_response(
+        let ka = write_fp_response(
             writer,
             http_code,
             http_reason,
@@ -2358,7 +2529,11 @@ impl FpServer {
         )
         .await
         .is_ok()
-            && keep_alive
+            && keep_alive;
+        FpHttpReqResult {
+            keep_alive: ka,
+            authenticated: true,
+        }
     }
 
     async fn handle_open(
@@ -7460,5 +7635,267 @@ mod tests {
             0,
             "full ACK after large burst must release unacked_down capacity"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fp_unauthenticated_idle_conns_bounded_by_preauth_sem_and_req_cap() {
+        let secret = SecretKey32::new([0x5au8; 32]);
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "c1".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            vless_clients: Vec::new(),
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            trusted_proxies: Vec::new(),
+            trust_cf_connecting_ip: false,
+            skip_dns_acl: true,
+            resolve_opts: TargetResolveOptions::default(),
+            max_sessions: 16,
+            max_global_buf_bytes: 256 * 1024,
+            idle_timeout: Duration::from_secs(30),
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let outbound: Arc<dyn Outbound> = Arc::new(DirectTestOutbound);
+        let srv = FpServer::new(cfg, guard, outbound).unwrap();
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_run = Arc::clone(&srv);
+        let sd = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        async fn read_http_resp_head<S: AsyncRead + Unpin>(reader: &mut BufReader<S>) -> String {
+            let status_line = timeout(Duration::from_secs(2), read_bounded_line(reader, 4096))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut head = String::from_utf8(status_line).unwrap();
+            let mut cl = 0usize;
+            loop {
+                let line = timeout(Duration::from_secs(2), read_bounded_line(reader, 4096))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if line == b"\r\n" {
+                    break;
+                }
+                let s_line = std::str::from_utf8(&line).unwrap();
+                if let Some((k, v)) = s_line.trim_end_matches("\r\n").split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    cl = v.trim().parse::<usize>().unwrap();
+                }
+                head.push_str(s_line);
+            }
+            if cl > 0 {
+                let mut body = vec![0u8; cl];
+                timeout(Duration::from_secs(2), reader.read_exact(&mut body))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            head
+        }
+
+        // 1. Unauthenticated connection closes after FP_MAX_UNAUTH_REQS_PER_CONN requests.
+        let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(s);
+        let mut last_head = String::new();
+        for i in 0..FP_MAX_UNAUTH_REQS_PER_CONN {
+            reader
+                .get_mut()
+                .write_all(b"GET /wrong HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+                .await
+                .unwrap();
+            reader.get_mut().flush().await.unwrap();
+            let head = read_http_resp_head(&mut reader).await;
+            assert!(
+                head.starts_with("HTTP/1.1 404 "),
+                "req #{i} expected 404 response, got: {head}"
+            );
+            if i + 1 < FP_MAX_UNAUTH_REQS_PER_CONN {
+                assert!(
+                    head.to_ascii_lowercase().contains("connection: keep-alive"),
+                    "req #{i} before cap must send Connection: keep-alive, got: {head}"
+                );
+            }
+            last_head = head;
+        }
+        assert!(
+            last_head.to_ascii_lowercase().contains("connection: close"),
+            "final unauthenticated request must send Connection: close, got: {last_head}"
+        );
+        // Socket must now reach EOF.
+        let mut eof_buf = [0u8; 16];
+        let n = timeout(Duration::from_secs(2), reader.read(&mut eof_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // 2. Idle unauthenticated connections cap at FP_MAX_CONCURRENT_PREAUTH_CONNS even when
+        //    flooded beyond the cap (+16), rejecting overflow without consuming or leaking conn_sem.
+        const { assert!(FP_MAX_CONCURRENT_PREAUTH_CONNS < FP_MAX_CONCURRENT_CONNS) };
+        let mut held = Vec::with_capacity(FP_MAX_CONCURRENT_PREAUTH_CONNS);
+        for _ in 0..FP_MAX_CONCURRENT_PREAUTH_CONNS {
+            held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let sat_deadline = TokioInstant::now() + Duration::from_secs(2);
+        while srv.preauth_conn_sem.available_permits() > 0 && TokioInstant::now() < sat_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(srv.preauth_conn_sem.available_permits(), 0);
+
+        let mut overflow = Vec::with_capacity(16);
+        for _ in 0..16 {
+            overflow.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        for mut extra in overflow {
+            let mut b = [0u8; 8];
+            let res = timeout(Duration::from_secs(2), extra.read(&mut b))
+                .await
+                .expect("overflow pre-auth socket must close promptly");
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "overflow socket must be rejected/closed, got {res:?}"
+            );
+        }
+        assert!(
+            srv.conn_sem.available_permits()
+                >= FP_MAX_CONCURRENT_CONNS - FP_MAX_CONCURRENT_PREAUTH_CONNS,
+            "conn_sem must stay isolated from >MAX_PREAUTH flood"
+        );
+        drop(held);
+
+        // 3. Replayed idempotent FP_OP_OPEN must NOT promote an untrusted connection or drop preauth_permit.
+        let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_lis.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let _conn = echo_lis.accept().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let sid = [0x77u8; 16];
+        let target_payload = echo_addr.to_string().into_bytes();
+        let env = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 1024,
+            payload: &target_payload,
+        };
+        let raw_fp = encode_fp_request(&env).unwrap();
+        let ts_str = current_epoch_ms().to_string();
+        let nonce = "abcdef0123456789replaynonce1";
+        let sig = compute_fp_hmac(&secret, "POST", "/fp", "c1", &ts_str, nonce, &raw_fp);
+        let mut open_wire = format!(
+            "POST /fp HTTP/1.1\r\nHost: x\r\nX-FP-Version: fp/1\r\nX-FP-Auth: c1:{ts_str}:{nonce}:{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            hex::encode(sig),
+            raw_fp.len()
+        )
+        .into_bytes();
+        open_wire.extend_from_slice(&raw_fp);
+
+        // Fresh OPEN promotes (`authenticated == true`), creates session, and drops `preauth_permit`.
+        let (mut cli_a, srv_a) = tokio::io::duplex(4096);
+        cli_a.write_all(&open_wire).await.unwrap();
+        let mut r_a = BufReader::new(srv_a);
+        let mut permit_a = Some(
+            timeout(
+                Duration::from_secs(2),
+                Arc::clone(&srv.preauth_conn_sem).acquire_owned(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let out_a = srv
+            .handle_one_http_request_outcome(
+                &mut r_a,
+                "198.51.100.10:12345".parse().unwrap(),
+                FP_IO_HEADER_TIMEOUT,
+                true,
+                &mut permit_a,
+                &stop,
+            )
+            .await;
+        assert!(out_a.authenticated);
+        assert!(out_a.keep_alive);
+        assert!(
+            permit_a.is_none(),
+            "fresh authenticated OPEN must release preauth_permit"
+        );
+        assert_eq!(
+            srv.active_session_count(),
+            1,
+            "fresh OPEN must actually create an active session"
+        );
+        let mut cli_a_reader = BufReader::new(cli_a);
+        let head_a = read_http_resp_head(&mut cli_a_reader).await;
+        assert!(
+            head_a.starts_with("HTTP/1.1 200 OK\r\n"),
+            "fresh OPEN must succeed with 200 OK, got: {head_a}"
+        );
+
+        // Exact replay of the same OPEN hits idempotent 200 OK cache, but must NOT promote or drop permit!
+        let (mut cli_b, srv_b) = tokio::io::duplex(4096);
+        cli_b.write_all(&open_wire).await.unwrap();
+        let mut r_b = BufReader::new(srv_b);
+        let mut permit_b = Some(
+            timeout(
+                Duration::from_secs(2),
+                Arc::clone(&srv.preauth_conn_sem).acquire_owned(),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+        let out_b = srv
+            .handle_one_http_request_outcome(
+                &mut r_b,
+                "198.51.100.11:12346".parse().unwrap(),
+                FP_IO_HEADER_TIMEOUT,
+                false,
+                &mut permit_b,
+                &stop,
+            )
+            .await;
+        assert!(
+            !out_b.authenticated,
+            "replayed idempotent OPEN must not promote untrusted connection"
+        );
+        assert!(
+            !out_b.keep_alive,
+            "replayed OPEN must honor allow_unauth_keep_alive=false"
+        );
+        assert!(
+            permit_b.is_some(),
+            "replayed OPEN must NOT release preauth_permit"
+        );
+        let mut cli_b_reader = BufReader::new(cli_b);
+        let head_b = read_http_resp_head(&mut cli_b_reader).await;
+        assert!(
+            head_b.starts_with("HTTP/1.1 200 OK\r\n")
+                && head_b.to_ascii_lowercase().contains("connection: close"),
+            "replayed idempotent OPEN must return 200 OK with Connection: close, got: {head_b}"
+        );
+        drop(permit_b);
+
+        echo_task.abort();
+        stop.cancel();
+        let _ = srv_task.await;
     }
 }

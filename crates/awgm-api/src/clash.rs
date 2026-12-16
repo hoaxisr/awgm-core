@@ -37,6 +37,7 @@ const MAX_WS_CLIENT_FRAME_BYTES: usize = 65_536;
 const MAX_CONCURRENT_API_CONNS: usize = 16;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_API_CONNS: usize = 64;
+const MAX_CONCURRENT_API_STREAMS: usize = MAX_CONCURRENT_API_CONNS / 2;
 #[cfg(target_pointer_width = "32")]
 const MAX_CONCURRENT_DELAY_PROBES: usize = 8;
 #[cfg(not(target_pointer_width = "32"))]
@@ -74,6 +75,7 @@ pub struct ClashApiState {
     #[cfg(feature = "proton")]
     pub(crate) proton: Arc<ProtonController>,
     delay_probe_sem: Arc<Semaphore>,
+    stream_sem: Arc<Semaphore>,
     #[cfg(feature = "scout")]
     scout_start_sem: Arc<Semaphore>,
 }
@@ -101,6 +103,7 @@ impl ClashApiState {
             #[cfg(feature = "proton")]
             proton: Arc::new(ProtonController::new()),
             delay_probe_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DELAY_PROBES)),
+            stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_API_STREAMS)),
             #[cfg(feature = "scout")]
             scout_start_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SCOUT_STARTS)),
         }
@@ -1155,6 +1158,18 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             .await;
             return Ok(());
         }
+        let Ok(_stream_permit) = Arc::clone(&state.stream_sem).try_acquire_owned() else {
+            drop(buf);
+            write_json(
+                &mut stream,
+                429,
+                "Too Many Requests",
+                r#"{"message":"too many concurrent streaming connections"}"#,
+                cors_origin,
+            )
+            .await?;
+            return Ok(());
+        };
         let leftover = buf.as_slice()[header_end + 4..].to_vec();
         drop(buf);
         let key = ws_key.unwrap_or_default();
@@ -1768,6 +1783,18 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             return Ok(());
         }
         ("GET", "/v1/scout/stream") => {
+            let Ok(_stream_permit) = Arc::clone(&state.stream_sem).try_acquire_owned() else {
+                drop(body);
+                write_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    r#"{"message":"too many concurrent streaming connections"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
             let since_id = last_event_id
                 .or_else(|| query.get("since").and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(0);
@@ -2007,10 +2034,34 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             write_json(&mut stream, 200, "OK", &payload, cors_origin).await?;
         }
         ("GET", "/traffic") => {
+            let Ok(_stream_permit) = Arc::clone(&state.stream_sem).try_acquire_owned() else {
+                drop(body);
+                write_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    r#"{"message":"too many concurrent streaming connections"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
             drop(body);
             stream_http_traffic(stream, state, cors_origin).await?;
         }
         ("GET", "/logs") => {
+            let Ok(_stream_permit) = Arc::clone(&state.stream_sem).try_acquire_owned() else {
+                drop(body);
+                write_json(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    r#"{"message":"too many concurrent streaming connections"}"#,
+                    cors_origin,
+                )
+                .await?;
+                return Ok(());
+            };
             let min_rank = log_level_rank(query.get("level").map(String::as_str).unwrap_or("info"));
             drop(body);
             stream_http_logs(stream, state, min_rank, cors_origin).await?;
@@ -4543,5 +4594,92 @@ mod tests {
         assert_eq!(rx_pos, 0);
         assert!(rx_buf.is_empty());
         cli2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_lived_log_streams_cannot_starve_rest_endpoints() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "test-v".into(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
+            while let Ok((stream, _)) = lis.accept().await {
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let st = Arc::clone(&srv_state);
+                tokio::spawn(async move {
+                    let _p = permit;
+                    let _ = handle_http_conn(stream, st).await;
+                });
+            }
+        });
+
+        // Open MAX_CONCURRENT_API_STREAMS idle /logs?level=silent connections and read their 200 headers.
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_API_STREAMS);
+        for _ in 0..MAX_CONCURRENT_API_STREAMS {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /logs?level=silent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut hdr = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut hdr))
+                .await
+                .unwrap()
+                .unwrap();
+            let head = std::str::from_utf8(&hdr[..n]).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 "), "got: {head}");
+            held.push(s);
+        }
+
+        // One more /logs stream must be rejected with 429, while GET /version still returns 200 OK.
+        let mut extra_logs = TcpStream::connect(addr).await.unwrap();
+        extra_logs
+            .write_all(b"GET /logs?level=silent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_429 = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            extra_logs.read_to_end(&mut resp_429),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let s429 = String::from_utf8_lossy(&resp_429);
+        assert!(
+            s429.starts_with("HTTP/1.1 429 "),
+            "expected 429, got: {s429}"
+        );
+
+        let mut rest = TcpStream::connect(addr).await.unwrap();
+        rest.write_all(b"GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_200 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), rest.read_to_end(&mut resp_200))
+            .await
+            .unwrap()
+            .unwrap();
+        let s200 = String::from_utf8_lossy(&resp_200);
+        assert!(s200.starts_with("HTTP/1.1 200 "), "REST starved: {s200}");
+
+        drop(held);
+        srv.abort();
     }
 }

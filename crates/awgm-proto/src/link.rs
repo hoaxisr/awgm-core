@@ -1839,13 +1839,28 @@ fn read_rfc9000_varint(b: &[u8]) -> Result<(u64, usize)> {
     Ok((v, n))
 }
 
+const TT_MAX_DECODED_BYTES: usize = 64 * 1024;
+const TT_MAX_B64_BYTES: usize = (TT_MAX_DECODED_BYTES / 3 + 1) * 4 + 64;
+const TT_MAX_ADDRESSES: usize = 64;
+const TT_MAX_CERT_DER_BYTES: usize = 32 * 1024;
+const TT_MAX_CERT_CHAIN_LEN: usize = 16;
+const TT_MIN_CERT_BODY_BYTES: usize = 32;
+
 /// Converts concatenated ASN.1 DER X.509 certificate(s) into PEM blocks without external x509 crates.
 fn der_chain_to_pem(mut der: &[u8]) -> Result<String> {
     if der.is_empty() {
         bail!("trusttunnel: empty DER certificate");
     }
+    if der.len() > TT_MAX_CERT_DER_BYTES {
+        bail!("trusttunnel: DER certificate chain too large");
+    }
     let mut pem = String::new();
+    let mut cert_count = 0usize;
     while !der.is_empty() {
+        cert_count += 1;
+        if cert_count > TT_MAX_CERT_CHAIN_LEN {
+            bail!("trusttunnel: too many certificates in chain (max {TT_MAX_CERT_CHAIN_LEN})");
+        }
         if der.len() < 2 || der[0] != 0x30 {
             bail!("trusttunnel: invalid ASN.1 DER certificate sequence");
         }
@@ -1862,6 +1877,9 @@ fn der_chain_to_pem(mut der: &[u8]) -> Result<String> {
             }
             (2 + count, l)
         };
+        if body_len < TT_MIN_CERT_BODY_BYTES {
+            bail!("trusttunnel: DER certificate body too small ({body_len} bytes)");
+        }
         let total = hdr_len
             .checked_add(body_len)
             .ok_or_else(|| anyhow::anyhow!("trusttunnel: DER length overflow"))?;
@@ -1885,7 +1903,13 @@ fn decode_tt_payload(b64: &str, label_override: &str) -> Result<Vec<ParsedLink>>
     if b64.is_empty() {
         bail!("trusttunnel: empty payload");
     }
+    if b64.len() > TT_MAX_B64_BYTES {
+        bail!("trusttunnel: payload too large");
+    }
     let raw = decode_b64_flexible(b64).context("trusttunnel: base64url decode")?;
+    if raw.len() > TT_MAX_DECODED_BYTES {
+        bail!("trusttunnel: decoded payload too large");
+    }
     let mut data = raw.as_slice();
 
     let mut hostname = String::new();
@@ -1918,12 +1942,22 @@ fn decode_tt_payload(b64: &str, label_override: &str) -> Result<Vec<ParsedLink>>
                 }
             }
             TT_TAG_HOSTNAME => hostname = String::from_utf8_lossy(val).into_owned(),
-            TT_TAG_ADDRESSES => addresses.push(String::from_utf8_lossy(val).into_owned()),
+            TT_TAG_ADDRESSES => {
+                if addresses.len() >= TT_MAX_ADDRESSES {
+                    bail!("trusttunnel: too many addresses (max {TT_MAX_ADDRESSES})");
+                }
+                addresses.push(String::from_utf8_lossy(val).into_owned());
+            }
             TT_TAG_CUSTOM_SNI => custom_sni = String::from_utf8_lossy(val).into_owned(),
             TT_TAG_USERNAME => username = String::from_utf8_lossy(val).into_owned(),
             TT_TAG_PASSWORD => password = String::from_utf8_lossy(val).into_owned(),
             TT_TAG_SKIP_VERIFY => skip_verify = val == [1],
-            TT_TAG_CERTIFICATE => certificate = der_chain_to_pem(val)?,
+            TT_TAG_CERTIFICATE => {
+                if val.len() > TT_MAX_CERT_DER_BYTES {
+                    bail!("trusttunnel: certificate too large");
+                }
+                certificate = der_chain_to_pem(val)?;
+            }
             TT_TAG_ANTI_DPI => anti_dpi = val == [1],
             TT_TAG_NAME => ep_name = String::from_utf8_lossy(val).into_owned(),
             _ => {}
@@ -3049,5 +3083,47 @@ mod tests {
         let tr = ob.transport.as_ref().unwrap().as_config().unwrap();
         assert!(crate::xhttp::XhttpOptions::from_transport(tr).is_ok());
         assert!(dl_link("auto", ok).is_ok());
+    }
+
+    #[test]
+    fn trusttunnel_deeplink_rejects_oom_amplification_payloads() {
+        fn push_tlv(dst: &mut Vec<u8>, tag: u8, val: &[u8]) {
+            dst.push(tag);
+            let len = val.len();
+            if len < 64 {
+                dst.push(len as u8);
+            } else {
+                dst.push(0x40 | ((len >> 8) as u8));
+                dst.push((len & 0xff) as u8);
+            }
+            dst.extend_from_slice(val);
+        }
+
+        // 1. Trivially tiny 2-byte DER SEQUENCE bomb must be rejected.
+        let mut tiny_certs = Vec::new();
+        for _ in 0..100 {
+            tiny_certs.extend_from_slice(&[0x30, 0x00]);
+        }
+        assert!(der_chain_to_pem(&tiny_certs).is_err());
+
+        // 2. Excess certificate chain count (> TT_MAX_CERT_CHAIN_LEN) must be rejected.
+        let mut many_certs = Vec::new();
+        for _ in 0..(TT_MAX_CERT_CHAIN_LEN + 1) {
+            many_certs.push(0x30);
+            many_certs.push(TT_MIN_CERT_BODY_BYTES as u8);
+            many_certs.extend(std::iter::repeat_n(0x41u8, TT_MIN_CERT_BODY_BYTES));
+        }
+        assert!(der_chain_to_pem(&many_certs).is_err());
+
+        // 3. Excess TT_TAG_ADDRESSES entries (> TT_MAX_ADDRESSES) must be rejected.
+        let mut tlv = Vec::new();
+        push_tlv(&mut tlv, TT_TAG_HOSTNAME as u8, b"vpn.example.com");
+        push_tlv(&mut tlv, TT_TAG_USERNAME as u8, b"user");
+        push_tlv(&mut tlv, TT_TAG_PASSWORD as u8, b"pass");
+        for _ in 0..(TT_MAX_ADDRESSES + 1) {
+            push_tlv(&mut tlv, TT_TAG_ADDRESSES as u8, b"1.1.1.1:443");
+        }
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&tlv);
+        assert!(decode_tt_payload(&b64, "").is_err());
     }
 }

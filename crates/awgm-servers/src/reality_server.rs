@@ -1623,12 +1623,19 @@ enum ClientHelloReadErr {
 async fn read_client_hello_buffered(
     client: &mut TcpStream,
 ) -> std::result::Result<(Vec<u8>, Vec<u8>), ClientHelloReadErr> {
+    const MAX_CLIENT_HELLO_RECORDS: usize = 16;
+    const MAX_CLIENT_HELLO_RAW_WIRE: usize = MAX_CLIENT_HELLO_BYTES + MAX_CLIENT_HELLO_RECORDS * 5;
     let mut raw_wire: Vec<u8> = Vec::with_capacity(1024);
     let mut hs_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut expected_total: Option<usize> = None;
     let mut first_record = true;
+    let mut record_count = 0usize;
 
     loop {
+        record_count += 1;
+        if record_count > MAX_CLIENT_HELLO_RECORDS {
+            return Err(ClientHelloReadErr::ProtocolMismatch(raw_wire));
+        }
         let mut hdr = [0u8; 5];
         if first_record {
             first_record = false;
@@ -1663,15 +1670,25 @@ async fn read_client_hello_buffered(
         }
 
         let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-        if rec_len == 0 || hs_buf.len().saturating_add(rec_len) > MAX_CLIENT_HELLO_BYTES {
+        if rec_len == 0
+            || hs_buf.len().saturating_add(rec_len) > MAX_CLIENT_HELLO_BYTES
+            || raw_wire.len().saturating_add(rec_len) > MAX_CLIENT_HELLO_RAW_WIRE
+        {
             return Err(ClientHelloReadErr::ProtocolMismatch(raw_wire));
         }
-        let mut rec_body = vec![0u8; rec_len];
-        if client.read_exact(&mut rec_body).await.is_err() {
-            return Err(ClientHelloReadErr::IoOrEof);
+        // Read incrementally in bounded stack chunks so a 5-byte slowloris header claiming
+        // 16 KiB never triggers an eager 16 KiB heap allocation before payload bytes arrive.
+        let mut rem = rec_len;
+        let mut chunk = [0u8; 2048];
+        while rem > 0 {
+            let take = rem.min(chunk.len());
+            if client.read_exact(&mut chunk[..take]).await.is_err() {
+                return Err(ClientHelloReadErr::IoOrEof);
+            }
+            raw_wire.extend_from_slice(&chunk[..take]);
+            hs_buf.extend_from_slice(&chunk[..take]);
+            rem -= take;
         }
-        raw_wire.extend_from_slice(&rec_body);
-        hs_buf.extend_from_slice(&rec_body);
 
         if expected_total.is_none() && hs_buf.len() >= 4 {
             if hs_buf[0] != 0x01 {
@@ -6074,5 +6091,44 @@ mod tests {
             Err(err) => assert_eq!(err.kind(), io::ErrorKind::InvalidData),
             Ok(_) => panic!("post-handshake plaintext CCS must error"),
         }
+
+        // Fragmented 1-byte ClientHello flood (>16 TLS records) must reject with bounded raw_wire.
+        let lis2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = lis2.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr2).await.unwrap();
+            let mut wire = Vec::new();
+            // 4-byte ClientHello header claiming 100 bytes, split across 20 1-byte TLS records.
+            wire.extend_from_slice(&[
+                TLS_REC_HANDSHAKE,
+                0x03,
+                0x01,
+                0x00,
+                0x04,
+                0x01,
+                0x00,
+                0x00,
+                0x64,
+            ]);
+            for _ in 0..20 {
+                wire.extend_from_slice(&[TLS_REC_HANDSHAKE, 0x03, 0x01, 0x00, 0x01, 0xaa]);
+            }
+            let _ = s.write_all(&wire).await;
+        });
+        let (mut srv2, _) = lis2.accept().await.unwrap();
+        match read_client_hello_buffered(&mut srv2).await {
+            Err(ClientHelloReadErr::ProtocolMismatch(raw)) => {
+                assert!(raw.len() <= MAX_CLIENT_HELLO_BYTES + 16 * 5);
+            }
+            Err(ClientHelloReadErr::IoOrEof) => {
+                panic!(
+                    "expected ProtocolMismatch on >16 fragmented ClientHello records, got IoOrEof"
+                )
+            }
+            Ok(_) => {
+                panic!("expected ProtocolMismatch on >16 fragmented ClientHello records, got Ok")
+            }
+        }
+        writer.await.unwrap();
     }
 }

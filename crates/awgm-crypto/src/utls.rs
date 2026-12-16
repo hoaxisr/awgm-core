@@ -2872,6 +2872,8 @@ async fn utls_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let mut hs_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut sent_ccs = false;
     let mut ccs_seen = 0usize;
+    const MAX_HANDSHAKE_RECORDS: usize = 512;
+    let mut hs_records = 0usize;
 
     while !engine.is_connected() {
         let (hdr, mut body) = read_tls_record(&mut stream).await?;
@@ -2916,6 +2918,10 @@ async fn utls_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if body.is_empty() {
             bail!("empty TLS 1.3 handshake record fragment");
+        }
+        hs_records += 1;
+        if hs_records > MAX_HANDSHAKE_RECORDS {
+            bail!("too many TLS handshake records (max {MAX_HANDSHAKE_RECORDS})");
         }
         if hs_buf.len() + body.len() > MAX_HANDSHAKE_BUF {
             bail!("TLS handshake buffer exceeded limit");
@@ -5514,5 +5520,45 @@ mod tests {
         stream.flush().await.unwrap();
         assert_eq!(stream.pending_key_updates, 0);
         assert!(!stream.pending_key_update_flush);
+    }
+
+    #[tokio::test]
+    async fn test_utls_handshake_rejects_excessive_1byte_handshake_records() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (cli, mut srv) = tokio::io::duplex(65_536);
+        let srv_task = tokio::spawn(async move {
+            let mut ch_buf = [0u8; 4096];
+            let _ = srv.read(&mut ch_buf).await;
+            // Send a 4-byte ServerHello header claiming 600 bytes, followed by 520 1-byte records.
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x02, 0x58]);
+            for _ in 0..520 {
+                wire.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x01, 0x00]);
+            }
+            let _ = srv.write_all(&wire).await;
+        });
+
+        let cfg = UtlsClientConfig {
+            fingerprint: UtlsFingerprint::Chrome,
+            server_name: "example.com".into(),
+            disable_sni: false,
+            alpn: vec!["h2".into()],
+            verifier: build_server_cert_verifier(true, &[], None).unwrap(),
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: false,
+            record_fragment: false,
+            quic_parrot: false,
+        };
+        let err = utls_handshake(cli, cfg)
+            .await
+            .err()
+            .expect("must reject >512 handshake records");
+        assert!(
+            err.to_string().contains("too many TLS handshake records"),
+            "unexpected error: {err:#}"
+        );
+        srv_task.await.unwrap();
     }
 }

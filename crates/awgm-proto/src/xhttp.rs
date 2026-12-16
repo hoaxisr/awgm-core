@@ -6,6 +6,11 @@ use serde_json::{Map, Value};
 
 use crate::config::{StringOrVec, TlsConfig, TransportConfig};
 
+pub const MAX_XHTTP_PADDING_BYTES: i32 = 65_536;
+pub const MAX_XHTTP_SESSION_ID_LEN: i32 = 256;
+pub const MAX_XHTTP_SESSION_ID_TABLE_LEN: usize = 256;
+pub const MAX_XHTTP_XMUX_CONNECTIONS: i32 = 64;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XrayRange {
     pub from: i32,
@@ -244,6 +249,9 @@ fn check_base(mode: &str, o: &mut XhttpBase) -> Result<()> {
     {
         bail!("x_padding_bytes cannot be disabled");
     }
+    if o.x_padding_bytes.to > MAX_XHTTP_PADDING_BYTES {
+        bail!("x_padding_bytes exceeds maximum ({MAX_XHTTP_PADDING_BYTES})");
+    }
     if o.x_padding_key.is_empty() {
         o.x_padding_key = "x_padding".into();
     }
@@ -317,8 +325,17 @@ fn check_base(mode: &str, o: &mut XhttpBase) -> Result<()> {
         if o.session_id_length.from <= 0 {
             bail!("session_id_length.from must be greater than 0");
         }
+        if o.session_id_length.to > MAX_XHTTP_SESSION_ID_LEN {
+            bail!("session_id_length exceeds maximum ({MAX_XHTTP_SESSION_ID_LEN})");
+        }
         if !o.session_id_table.is_ascii() {
             bail!("session_id_table must contain only ASCII characters");
+        }
+        if o.session_id_table.len() > MAX_XHTTP_SESSION_ID_TABLE_LEN {
+            bail!("session_id_table exceeds maximum length ({MAX_XHTTP_SESSION_ID_TABLE_LEN})");
+        }
+        if !o.session_id_table.bytes().all(|b| b.is_ascii_graphic()) {
+            bail!("session_id_table must contain only printable ASCII characters");
         }
         if session_room(&o.session_id_table, o.session_id_length) < 1 << 31 {
             bail!("session_id_table or session_id_length is too small");
@@ -329,6 +346,9 @@ fn check_base(mode: &str, o: &mut XhttpBase) -> Result<()> {
         Some(x) if *x == XhttpXmux::default() => o.xmux = Some(default_xmux()),
         Some(x) if x.max_connections.to > 0 && x.max_concurrency.to > 0 => {
             bail!("max_connections cannot be specified together with max_concurrency")
+        }
+        Some(x) if x.max_connections.to > MAX_XHTTP_XMUX_CONNECTIONS => {
+            bail!("xmux.max_connections exceeds maximum ({MAX_XHTTP_XMUX_CONNECTIONS})")
         }
         _ => {}
     }
@@ -510,6 +530,13 @@ pub fn from_xray_extra(raw: &str, mode: &str) -> Map<String, Value> {
             out.insert((*key).into(), val);
         }
     }
+    if out
+        .get("x_padding_bytes")
+        .and_then(bounds)
+        .is_some_and(|(_, hi)| hi > i64::from(MAX_XHTTP_PADDING_BYTES))
+    {
+        out.remove("x_padding_bytes");
+    }
     let table_ok = out
         .get("session_id_table")
         .and_then(Value::as_str)
@@ -522,7 +549,10 @@ pub fn from_xray_extra(raw: &str, mode: &str) -> Map<String, Value> {
                 .and_then(bounds)
                 .is_some_and(|(lo, hi)| {
                     lo > 0
+                        && hi <= i64::from(MAX_XHTTP_SESSION_ID_LEN)
+                        && t.len() <= MAX_XHTTP_SESSION_ID_TABLE_LEN
                         && t.is_ascii()
+                        && t.bytes().all(|b| b.is_ascii_graphic())
                         && session_room(
                             t,
                             XrayRange {
@@ -569,8 +599,10 @@ pub fn from_xray_extra(raw: &str, mode: &str) -> Map<String, Value> {
                 }
             }
         }
-        let upper = |k: &str| xmux.get(k).and_then(bounds).map_or(0, |b| b.1);
-        if upper("max_concurrency") > 0 && upper("max_connections") > 0 {
+        let upper = |m: &Map<String, Value>, k: &str| m.get(k).and_then(bounds).map_or(0, |b| b.1);
+        if upper(&xmux, "max_connections") > i64::from(MAX_XHTTP_XMUX_CONNECTIONS)
+            || (upper(&xmux, "max_concurrency") > 0 && upper(&xmux, "max_connections") > 0)
+        {
             xmux.remove("max_connections");
         }
         if !xmux.is_empty() {
@@ -815,8 +847,34 @@ mod tests {
             "auto",
         );
         let parsed = opts(Value::Object(mf)).unwrap();
-        assert_eq!(parsed.base.x_padding_bytes, XrayRange { from: 100, to: 100 });
+        assert_eq!(
+            parsed.base.x_padding_bytes,
+            XrayRange { from: 100, to: 100 }
+        );
         assert_eq!(parsed.base.sc_max_buffered_posts, 30);
         assert_eq!(parsed.base.xmux.as_ref().unwrap().h_keep_alive_period, -1);
+    }
+
+    #[test]
+    fn oversized_xhttp_padding_session_table_and_xmux_are_rejected() {
+        use serde_json::json;
+        let long_table = "a".repeat(257);
+        assert!(opts(json!({"session_id_table": long_table, "session_id_length": 4})).is_err());
+        assert!(opts(json!({"session_id_table": "abc def", "session_id_length": 16})).is_err());
+        assert!(opts(json!({"session_id_table": "hex", "session_id_length": 257})).is_err());
+        assert!(opts(json!({"x_padding_bytes": 2_000_000_000})).is_err());
+        assert!(opts(json!({"xmux": {"max_connections": 100_000}})).is_err());
+
+        let m = from_xray_extra(
+            &format!(
+                r#"{{"xPaddingBytes":2000000000,"sessionIDTable":"{}","sessionIDLength":4,"xmux":{{"maxConnections":100000}}}}"#,
+                "a".repeat(257)
+            ),
+            "packet-up",
+        );
+        assert!(!m.contains_key("x_padding_bytes"));
+        assert!(!m.contains_key("session_id_table"));
+        assert!(!m.contains_key("session_id_length"));
+        assert!(!m.contains_key("xmux"));
     }
 }

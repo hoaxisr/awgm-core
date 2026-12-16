@@ -194,15 +194,26 @@ pub(crate) fn huffman_len(s: &str) -> usize {
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 fn rand_from(n: usize, charset: &[u8]) -> String {
-    let limit = 256 - 256 % charset.len();
+    if n == 0 || charset.is_empty() {
+        return String::new();
+    }
+    let n = n.min((awgm_proto::xhttp::MAX_XHTTP_PADDING_BYTES as usize).saturating_mul(2));
+    let charset = &charset[..charset.len().min(u32::MAX as usize)];
+    let len = charset.len() as u64;
+    // Uniform rejection sampling in u32 space guarantees `limit > 0` for any charset length.
+    let space = u64::from(u32::MAX) + 1;
+    let limit = space - (space % len);
     let mut out = String::with_capacity(n);
+    let mut produced = 0usize;
     let mut buf = [0u8; 256];
-    while out.len() < n {
+    while produced < n {
         let _ = random_bytes(&mut buf);
-        for &b in &buf {
-            if (b as usize) < limit {
-                out.push(charset[b as usize % charset.len()] as char);
-                if out.len() == n {
+        for chunk in buf.as_chunks::<4>().0 {
+            let v = u64::from(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            if v < limit {
+                out.push(charset[(v % len) as usize] as char);
+                produced += 1;
+                if produced == n {
                     break;
                 }
             }
@@ -212,6 +223,7 @@ fn rand_from(n: usize, charset: &[u8]) -> String {
 }
 
 pub(crate) fn tokenish(target: usize) -> String {
+    let target = target.min(awgm_proto::xhttp::MAX_XHTTP_PADDING_BYTES as usize);
     let n = ((target as f64) / 0.8).ceil().max(1.0) as usize;
     let mut s = rand_from(n, BASE62);
     let mut adjust = 'X';
@@ -241,7 +253,8 @@ fn padding(o: &XhttpBase) -> String {
         }
     } else {
         o.x_padding_bytes
-    });
+    })
+    .min(i64::from(awgm_proto::xhttp::MAX_XHTTP_PADDING_BYTES));
     if len <= 0 {
         return String::new();
     }
@@ -550,7 +563,9 @@ pub(crate) fn packet_cap(
     let pad_max = if o.x_padding_bytes.to == 0 {
         1000
     } else {
-        o.x_padding_bytes.to
+        o.x_padding_bytes
+            .to
+            .min(awgm_proto::xhttp::MAX_XHTTP_PADDING_BYTES)
     };
     let mut worst = o.clone();
     worst.x_padding_bytes = XrayRange {
@@ -573,8 +588,9 @@ pub(crate) fn packet_cap(
 }
 
 pub(crate) fn session_id(o: &XhttpBase) -> String {
-    let len = rand_between(o.session_id_length);
-    if o.session_id_table.is_empty() || len <= 0 {
+    let len = rand_between(o.session_id_length)
+        .min(i64::from(awgm_proto::xhttp::MAX_XHTTP_SESSION_ID_LEN));
+    if o.session_id_table.is_empty() || !o.session_id_table.is_ascii() || len <= 0 {
         return uuid::Uuid::new_v4().to_string();
     }
     rand_from(len as usize, o.session_id_table.as_bytes())
@@ -891,5 +907,38 @@ mod tests {
         let cookie = req.headers().get("cookie").unwrap().to_str().unwrap();
         assert!(cookie.contains("user=1"), "{cookie}");
         assert!(cookie.contains("sid=abc"), "{cookie}");
+    }
+
+    #[test]
+    fn rand_from_and_padding_stay_bounded_on_adversarial_inputs() {
+        // Charset > 256 bytes previously triggered an infinite synchronous loop (`limit == 0`).
+        let wide = vec![b'x'; 300];
+        let s = rand_from(16, &wide);
+        assert_eq!(s.len(), 16);
+        assert!(rand_from(16, &[]).is_empty());
+        // Non-ASCII byte in charset must still stop at exact `n` characters, never overshooting.
+        assert_eq!(rand_from(1, &[0x80]).chars().count(), 1);
+        assert_eq!(rand_from(5, &[0x80, 0xff]).chars().count(), 5);
+
+        let mut o = base(serde_json::json!({}));
+        o.x_padding_bytes = XrayRange {
+            from: i32::MAX,
+            to: i32::MAX,
+        };
+        assert_eq!(
+            padding(&o).len(),
+            awgm_proto::xhttp::MAX_XHTTP_PADDING_BYTES as usize
+        );
+        o.session_id_table = "0123456789abcdef".into();
+        o.session_id_length = XrayRange {
+            from: i32::MAX,
+            to: i32::MAX,
+        };
+        assert_eq!(
+            session_id(&o).len(),
+            awgm_proto::xhttp::MAX_XHTTP_SESSION_ID_LEN as usize
+        );
+        o.session_id_table = "ab\u{00e9}".into();
+        assert_eq!(session_id(&o).len(), 36);
     }
 }

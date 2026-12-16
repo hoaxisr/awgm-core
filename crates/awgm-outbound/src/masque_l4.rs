@@ -1010,8 +1010,16 @@ impl<S: Unpin, R: AsyncRead + Unpin> AsyncRead for H3DataStream<S, R> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        const MAX_H3_POLL_STEPS: usize = 64;
+        const MAX_H3_SKIP_FRAME_BYTES: u64 = 65_536;
         let this = self.as_mut().get_mut();
+        let mut steps = 0usize;
         loop {
+            if steps >= MAX_H3_POLL_STEPS {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            steps += 1;
             match &mut this.rx_state {
                 H3L4RxState::ReadType {
                     buf: vbuf,
@@ -1100,6 +1108,15 @@ impl<S: Unpin, R: AsyncRead + Unpin> AsyncRead for H3DataStream<S, R> {
                                 } else if this.rx_frame_type == H3_FRAME_DATA {
                                     this.rx_state = H3L4RxState::ReadData;
                                 } else {
+                                    if this.rx_frame_rem > MAX_H3_SKIP_FRAME_BYTES {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!(
+                                                "masque L4 non-DATA H3 frame too large ({} bytes)",
+                                                this.rx_frame_rem
+                                            ),
+                                        )));
+                                    }
                                     this.rx_state = H3L4RxState::SkipFrame;
                                 }
                             }
@@ -1795,5 +1812,43 @@ mod tests {
         let mut out = Vec::new();
         ds.read_to_end(&mut out).await.unwrap();
         assert_eq!(&out, b"pong");
+
+        // Oversized non-DATA frame must fail fast instead of draining indefinitely.
+        let (mut srv, cli) = tokio::io::duplex(256);
+        let mut raw = Vec::new();
+        push_quic_varint(&mut raw, 0x21);
+        push_quic_varint(&mut raw, 100_000);
+        srv.write_all(&raw).await.unwrap();
+        drop(srv);
+        let (tx_unused, _rx_unused) = tokio::io::duplex(64);
+        let mut ds = H3DataStream::new(tx_unused, cli);
+        let mut buf = [0u8; 16];
+        let err = ds.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Zero-length frame burst must yield via Poll::Pending instead of starving the executor.
+        let (mut srv, cli) = tokio::io::duplex(4096);
+        let mut raw = Vec::new();
+        for _ in 0..80 {
+            push_quic_varint(&mut raw, 0x21);
+            push_quic_varint(&mut raw, 0);
+        }
+        push_quic_varint(&mut raw, H3_FRAME_DATA);
+        push_quic_varint(&mut raw, 2);
+        raw.extend_from_slice(b"ok");
+        srv.write_all(&raw).await.unwrap();
+        drop(srv);
+        let (tx_unused, _rx_unused) = tokio::io::duplex(64);
+        let mut ds = H3DataStream::new(tx_unused, cli);
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        let mut b = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut b);
+        assert!(matches!(
+            Pin::new(&mut ds).poll_read(&mut cx, &mut rb),
+            Poll::Pending
+        ));
+        let mut rest = Vec::new();
+        ds.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"ok");
     }
 }

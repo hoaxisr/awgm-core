@@ -513,13 +513,19 @@ enum ReqBodyMode {
     Chunked(ChunkedTracker),
 }
 
+const MAX_CHUNK_TRAILER_BYTES: usize = 8192;
+
 #[derive(Debug, PartialEq, Eq)]
 enum ChunkedState {
     SizeLine,
     Data(u64),
     DataCr,
     DataLf,
-    Trailers { at_line_start: bool, saw_cr: bool },
+    Trailers {
+        at_line_start: bool,
+        saw_cr: bool,
+        bytes: usize,
+    },
     Done,
 }
 
@@ -584,6 +590,7 @@ impl ChunkedTracker {
                             self.state = ChunkedState::Trailers {
                                 at_line_start: true,
                                 saw_cr: false,
+                                bytes: 0,
                             };
                         } else {
                             self.state = ChunkedState::Data(sz);
@@ -632,9 +639,17 @@ impl ChunkedTracker {
                 ChunkedState::Trailers {
                     at_line_start,
                     saw_cr,
+                    bytes,
                 } => {
                     let b = data[i];
                     i += 1;
+                    let next_bytes = bytes.saturating_add(1);
+                    if next_bytes > MAX_CHUNK_TRAILER_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunked trailers exceeded limit",
+                        ));
+                    }
                     if saw_cr {
                         if b != b'\n' {
                             return Err(io::Error::new(
@@ -649,21 +664,29 @@ impl ChunkedTracker {
                         self.state = ChunkedState::Trailers {
                             at_line_start: true,
                             saw_cr: false,
+                            bytes: next_bytes,
                         };
                     } else if b == b'\r' {
                         self.state = ChunkedState::Trailers {
                             at_line_start,
                             saw_cr: true,
+                            bytes: next_bytes,
                         };
                     } else if b == b'\n' {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "bare LF in chunk trailers",
                         ));
+                    } else if (b < 0x20 && b != b'\t') || b == 0x7f {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "control character in chunk trailers",
+                        ));
                     } else {
                         self.state = ChunkedState::Trailers {
                             at_line_start: false,
                             saw_cr: false,
+                            bytes: next_bytes,
                         };
                     }
                 }
@@ -734,10 +757,8 @@ fn rebuild_plain_http_request(
                 let parsed = val
                     .parse::<u64>()
                     .context("invalid Content-Length header")?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    bail!("conflicting Content-Length headers");
+                if content_length.is_some() {
+                    bail!("duplicate Content-Length headers");
                 }
                 content_length = Some(parsed);
             }
@@ -747,6 +768,9 @@ fn rebuild_plain_http_request(
         bail!("invalid Host header count ({host_count})");
     }
     let has_transfer_encoding = !te_codings.is_empty();
+    if has_transfer_encoding && !version.eq_ignore_ascii_case("HTTP/1.1") {
+        bail!("Transfer-Encoding is not allowed in {version}");
+    }
     if has_transfer_encoding && content_length.is_some() {
         bail!("conflicting Transfer-Encoding and Content-Length");
     }
@@ -1302,6 +1326,24 @@ Upgrade: websocket";
         );
         let mut tr3 = ChunkedTracker::new();
         assert!(tr3.feed(b"5;a\rb\r\nhello\r\n0\r\n\r\n").is_err());
+
+        // Reject HTTP/1.0 Transfer-Encoding, duplicate Content-Length, and control/oversized trailers
+        let te_10 =
+            "POST http://a.example/ HTTP/1.0\r\nHost: a.example\r\nTransfer-Encoding: chunked";
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.0", te_10, b"0\r\n\r\n", None).is_err()
+        );
+        let dup_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 5\r\nContent-Length: 5";
+        assert!(
+            rebuild_plain_http_request("POST", "/", "HTTP/1.1", dup_cl, b"hello", None).is_err()
+        );
+        let mut tr4 = ChunkedTracker::new();
+        assert!(tr4.feed(b"0\r\nX-Bad: a\x00b\r\n\r\n").is_err());
+        let mut tr5 = ChunkedTracker::new();
+        let mut huge_trailer = b"0\r\nX-Huge: ".to_vec();
+        huge_trailer.extend(std::iter::repeat_n(b'a', MAX_CHUNK_TRAILER_BYTES + 16));
+        huge_trailer.extend_from_slice(b"\r\n\r\n");
+        assert!(tr5.feed(&huge_trailer).is_err());
     }
 
     #[test]

@@ -1087,6 +1087,8 @@ pub struct Tls13Stream<S = TcpStream> {
     plain_in_pos: usize,
     post_hs_buf: Vec<u8>,
     consecutive_post_hs_msgs: usize,
+    consecutive_post_hs_records: usize,
+    consecutive_empty_records: usize,
     pending_key_updates: usize,
     read_eof: bool,
     read_fatal: bool,
@@ -1141,8 +1143,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
         // Read ServerHello (skipping optional ChangeCipherSpec, bounded against DoS)
         const MAX_HANDSHAKE_BUF: usize = 65_536;
         const MAX_CCS_RECORDS: usize = 4;
+        const MAX_HANDSHAKE_RECORDS: usize = 512;
         let mut hs_buf = Vec::new();
         let mut ccs_seen = 0usize;
+        let mut hs_records = 0usize;
         let sh = loop {
             let (rtype, _hdr, payload) = read_tls_record_raw(&mut stream).await?;
             match rtype {
@@ -1160,6 +1164,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                 0x16 => {
                     if payload.is_empty() {
                         bail!("empty plaintext TLS 1.3 handshake record");
+                    }
+                    hs_records += 1;
+                    if hs_records > MAX_HANDSHAKE_RECORDS {
+                        bail!("too many TLS handshake records (max {MAX_HANDSHAKE_RECORDS})");
                     }
                     if hs_buf.len().saturating_add(payload.len()) > MAX_HANDSHAKE_BUF {
                         bail!("ServerHello handshake buffer exceeded limit");
@@ -1269,6 +1277,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                         0x16 => {
                             if payload.is_empty() {
                                 bail!("empty encrypted TLS 1.3 handshake record");
+                            }
+                            hs_records += 1;
+                            if hs_records > MAX_HANDSHAKE_RECORDS {
+                                bail!(
+                                    "too many TLS handshake records (max {MAX_HANDSHAKE_RECORDS})"
+                                );
                             }
                             if enc_hs_buf.len().saturating_add(payload.len()) > MAX_HANDSHAKE_BUF {
                                 bail!("encrypted TLS handshake flight exceeds size limit");
@@ -1451,6 +1465,8 @@ impl<S> Tls13Stream<S> {
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            consecutive_empty_records: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -1554,6 +1570,8 @@ impl<S> Tls13Stream<S> {
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            consecutive_empty_records: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -1990,12 +2008,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                         ));
                                     }
                                     if plain.is_empty() {
+                                        const MAX_CONSECUTIVE_EMPTY_RECORDS: usize = 32;
+                                        this.consecutive_empty_records += 1;
+                                        if this.consecutive_empty_records
+                                            > MAX_CONSECUTIVE_EMPTY_RECORDS
+                                        {
+                                            fail_or_defer!(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "excessive consecutive empty TLS application_data records",
+                                            ));
+                                        }
                                         if reset_raw {
                                             this.reset_raw_in_if_empty();
                                         }
                                         continue;
                                     }
+                                    this.consecutive_empty_records = 0;
                                     this.consecutive_post_hs_msgs = 0;
+                                    this.consecutive_post_hs_records = 0;
                                     let n = plain.len().min(buf.remaining());
                                     buf.put_slice(&plain[..n]);
                                     if n < plain.len() {
@@ -2023,10 +2053,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                     return Poll::Ready(Ok(()));
                                 }
                                 0x16 => {
+                                    const MAX_CONSECUTIVE_POST_HS_RECORDS: usize = 128;
                                     if plain.is_empty() {
                                         fail_or_defer!(io::Error::new(
                                             io::ErrorKind::InvalidData,
                                             "empty post-handshake TLS record",
+                                        ));
+                                    }
+                                    this.consecutive_post_hs_records += 1;
+                                    if this.consecutive_post_hs_records
+                                        > MAX_CONSECUTIVE_POST_HS_RECORDS
+                                    {
+                                        fail_or_defer!(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "excessive consecutive post-handshake TLS records without application data",
                                         ));
                                     }
                                     let hs_copy = plain.to_vec();
@@ -2673,6 +2713,8 @@ mod tests {
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            consecutive_empty_records: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -2893,6 +2935,8 @@ mod tests {
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            consecutive_empty_records: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -3013,6 +3057,8 @@ mod tests {
             plain_in_pos: 0,
             post_hs_buf: Vec::new(),
             consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            consecutive_empty_records: 0,
             pending_key_updates: 0,
             read_eof: false,
             read_fatal: false,
@@ -4008,5 +4054,67 @@ mod tests {
         tls.flush().await.unwrap();
         assert_eq!(tls.pending_key_updates, 0);
         assert!(!tls.pending_key_update_flush);
+    }
+
+    #[tokio::test]
+    async fn test_tls13_stream_rejects_empty_record_and_post_hs_record_floods() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. 33 consecutive empty 0x17 application_data records must fail with InvalidData.
+        let (cli1, mut srv1) = tokio::io::duplex(65_536);
+        let s_sec = vec![0x33u8; 32];
+        let c_sec = vec![0x44u8; 32];
+        let (srv_cip, srv_iv) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec).unwrap();
+        let (r_cip, r_iv) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec).unwrap();
+        let (w_cip, w_iv) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &c_sec).unwrap();
+        let mut tls1 = Tls13Stream::from_traffic_keys(
+            cli1,
+            Tls13Suite::Aes128GcmSha256,
+            (r_cip, r_iv, Zeroizing::new(s_sec.clone())),
+            (w_cip, w_iv, Zeroizing::new(c_sec.clone())),
+            MAX_TLS_PLAINTEXT,
+        );
+        let mut seq1 = 0u64;
+        let mut flood1 = Vec::new();
+        for _ in 0..33 {
+            encrypt_tls13_record_into(&srv_cip, &srv_iv, &mut seq1, 0x17, &[], &mut flood1)
+                .unwrap();
+        }
+        srv1.write_all(&flood1).await.unwrap();
+        let mut buf = [0u8; 16];
+        let err1 = tls1.read(&mut buf).await.unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
+
+        // 2. 129 consecutive 1-byte fragmented 0x16 post-handshake records must fail with InvalidData.
+        let (cli2, mut srv2) = tokio::io::duplex(65_536);
+        let (srv_cip2, srv_iv2) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec).unwrap();
+        let (r_cip2, r_iv2) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec).unwrap();
+        let (w_cip2, w_iv2) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &c_sec).unwrap();
+        let mut tls2 = Tls13Stream::from_traffic_keys(
+            cli2,
+            Tls13Suite::Aes128GcmSha256,
+            (r_cip2, r_iv2, Zeroizing::new(s_sec)),
+            (w_cip2, w_iv2, Zeroizing::new(c_sec)),
+            MAX_TLS_PLAINTEXT,
+        );
+        let mut seq2 = 0u64;
+        let mut flood2 = Vec::new();
+        // Send a 4-byte header declaring a 500-byte NewSessionTicket, then 128 1-byte fragments.
+        encrypt_tls13_record_into(
+            &srv_cip2,
+            &srv_iv2,
+            &mut seq2,
+            0x16,
+            &[0x04, 0x00, 0x01, 0xf4],
+            &mut flood2,
+        )
+        .unwrap();
+        for _ in 0..128 {
+            encrypt_tls13_record_into(&srv_cip2, &srv_iv2, &mut seq2, 0x16, &[0xaa], &mut flood2)
+                .unwrap();
+        }
+        srv2.write_all(&flood2).await.unwrap();
+        let err2 = tls2.read(&mut buf).await.unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
     }
 }

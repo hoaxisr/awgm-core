@@ -2692,10 +2692,15 @@ async fn run_servers_daemon(
 
     log::info!("shutdown signal received, stopping awgm-core servers...");
     shutdown.cancel();
-    for h in handles {
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, h).await;
-    }
+    drain_handles(handles, SHUTDOWN_DRAIN_TIMEOUT).await;
     Ok(())
+}
+
+async fn drain_handles<T>(handles: Vec<tokio::task::JoinHandle<T>>, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    for h in handles {
+        let _ = tokio::time::timeout_at(deadline, h).await;
+    }
 }
 
 async fn wait_for_signals_with_reload(
@@ -2765,6 +2770,16 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn stuck_servers_share_one_drain_deadline() {
+        let handles: Vec<_> = (0..2)
+            .map(|_| tokio::spawn(std::future::pending::<()>()))
+            .collect();
+        let started = std::time::Instant::now();
+        drain_handles(handles, Duration::from_millis(200)).await;
+        assert!(started.elapsed() < Duration::from_millis(350));
+    }
 
     #[test]
     fn servers_config_validation_enforces_loopback_token_and_uniqueness() {

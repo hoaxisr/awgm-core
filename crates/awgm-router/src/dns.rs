@@ -1346,6 +1346,23 @@ impl DnsServer {
         if let Some(cache) = &self.cache {
             cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        let mut evicted_quic = Vec::new();
+        for srv in &self.servers {
+            if let DnsUpstream::Doq { pool, .. } | DnsUpstream::Doh3 { pool, .. } = &srv.upstream {
+                let mut g = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let latest_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
+                if g.as_ref()
+                    .is_some_and(|c| c.epoch != latest_epoch || c.conn.close_reason().is_some())
+                    && let Some(old) = g.take()
+                {
+                    evicted_quic.push(old);
+                }
+            }
+        }
+        for old in evicted_quic {
+            old.conn.close(0u32.into(), b"network changed");
+            drop(old);
+        }
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -3489,16 +3506,19 @@ async fn get_or_connect_quic_dns(
     is_h3: bool,
 ) -> Result<Arc<QuicDnsConn>> {
     // Fast path: check cached connection without taking the async dial lock.
-    {
-        let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
+    let stale_fast = {
         let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
         if let Some(cached) = guard.as_ref() {
-            if cached.epoch == dial_epoch && cached.conn.close_reason().is_none() {
+            if cached.epoch == cur_epoch && cached.conn.close_reason().is_none() {
                 return Ok(Arc::clone(cached));
             }
-            let _ = guard.take();
+            guard.take()
+        } else {
+            None
         }
-    }
+    };
+    drop(stale_fast);
 
     // Enforce a single shared deadline across dial-lock wait, DNS target resolution, QUIC
     // handshake across candidate IPs, and DoH3 control-stream setup so unreachable DoQ/DoH3
@@ -3507,16 +3527,19 @@ async fn get_or_connect_quic_dns(
     let _dial_guard = tokio::time::timeout_at(dial_deadline, pool.dial_mu.lock())
         .await
         .context("QUIC DNS dial queue timeout")?;
-    let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
-    {
+    let (dial_epoch, stale_locked) = {
         let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
         if let Some(cached) = guard.as_ref() {
-            if cached.epoch == dial_epoch && cached.conn.close_reason().is_none() {
+            if cached.epoch == cur_epoch && cached.conn.close_reason().is_none() {
                 return Ok(Arc::clone(cached));
             }
-            let _ = guard.take();
+            (cur_epoch, guard.take())
+        } else {
+            (cur_epoch, None)
         }
-    }
+    };
+    drop(stale_locked);
 
     let addrs = tokio::time::timeout_at(
         dial_deadline,
@@ -3632,27 +3655,36 @@ async fn get_or_connect_quic_dns(
                     None
                 };
 
-                let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
-                let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
-                if let Some(existing) = guard.as_ref()
-                    && existing.epoch == cur_epoch
-                    && existing.conn.close_reason().is_none()
-                {
-                    conn.close(0u32.into(), b"superseded");
-                    return Ok(Arc::clone(existing));
+                let (result, superseded_conn, evicted_old) = {
+                    let mut guard = pool.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
+                    if let Some(existing) = guard.as_ref()
+                        && existing.epoch == cur_epoch
+                        && existing.conn.close_reason().is_none()
+                    {
+                        (Arc::clone(existing), Some(conn), None)
+                    } else {
+                        let qconn = Arc::new(QuicDnsConn {
+                            epoch: dial_epoch,
+                            _endpoint: endpoint,
+                            conn,
+                            _h3_ctrl: h3_ctrl,
+                        });
+                        let evicted = if cur_epoch == dial_epoch {
+                            guard.replace(Arc::clone(&qconn))
+                        } else if guard.as_ref().is_some_and(|c| c.epoch != cur_epoch) {
+                            guard.take()
+                        } else {
+                            None
+                        };
+                        (qconn, None, evicted)
+                    }
+                };
+                if let Some(c) = superseded_conn {
+                    c.close(0u32.into(), b"superseded");
                 }
-                let qconn = Arc::new(QuicDnsConn {
-                    epoch: dial_epoch,
-                    _endpoint: endpoint,
-                    conn,
-                    _h3_ctrl: h3_ctrl,
-                });
-                if cur_epoch == dial_epoch {
-                    *guard = Some(Arc::clone(&qconn));
-                } else if guard.as_ref().is_some_and(|c| c.epoch != cur_epoch) {
-                    let _ = guard.take();
-                }
-                return Ok(qconn);
+                drop(evicted_old);
+                return Ok(result);
             }
             Ok(Err(e)) => last_err = Some(e.into()),
             Err(_) => last_err = Some(anyhow::anyhow!("QUIC DNS handshake timeout to {sa}")),

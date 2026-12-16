@@ -993,6 +993,11 @@ async fn cmd_run(cfg: Config) -> Result<()> {
         None
     };
 
+    // Register SIGINT/SIGTERM eagerly BEFORE binding listeners or emitting `FircEvent::Ready`
+    // so early shutdown signals run full graceful cleanup (desync cache flush, Clash API stream
+    // teardown, and FircEmitter finish).
+    let mut shutdown_signals = ShutdownSignals::install(false)?;
+
     // Start background health probes for urltest/fallback groups after DNS resolver is wired
     bg_tasks.extend(outbounds.start_background_tasks());
     bg_tasks.extend(spawn_remote_ruleset_updaters(
@@ -1002,6 +1007,8 @@ async fn cmd_run(cfg: Config) -> Result<()> {
     ));
 
     // Start Clash REST API if configured
+    let mut clash_shutdown_tx: Option<tokio::sync::watch::Sender<bool>> = None;
+    let mut clash_task: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(exp) = &cfg.experimental
         && let Some(clash_cfg) = &exp.clash_api
     {
@@ -1014,8 +1021,15 @@ async fn cmd_run(cfg: Config) -> Result<()> {
             log_broadcaster().clone(),
         ));
         if let Some(api_srv) = ClashApiServer::from_config(clash_cfg, state)? {
-            bg_tasks.push(tokio::spawn(async move {
-                if let Err(e) = api_srv.run().await {
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            clash_shutdown_tx = Some(tx);
+            clash_task = Some(tokio::spawn(async move {
+                if let Err(e) = api_srv
+                    .run_until(async move {
+                        let _ = rx.wait_for(|&v| v).await;
+                    })
+                    .await
+                {
                     log::error!("Clash API stopped: {e:#}");
                 }
             }));
@@ -1090,8 +1104,11 @@ async fn cmd_run(cfg: Config) -> Result<()> {
         cfg.endpoints.len()
     );
 
-    wait_for_shutdown_signal().await;
+    shutdown_signals.wait().await;
     log::info!("shutdown signal received, stopping awgm-core...");
+    if let Some(tx) = clash_shutdown_tx.take() {
+        let _ = tx.send(true);
+    }
     outbounds.flush_desync_caches();
     for h in &inbound_handles {
         h.abort();
@@ -1099,7 +1116,13 @@ async fn cmd_run(cfg: Config) -> Result<()> {
     for h in &bg_tasks {
         h.abort();
     }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let clash_abort = clash_task
+        .as_ref()
+        .map(tokio::task::JoinHandle::abort_handle);
+    if tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        if let Some(h) = clash_task {
+            let _ = h.await;
+        }
         for h in inbound_handles {
             let _ = h.await;
         }
@@ -1107,7 +1130,12 @@ async fn cmd_run(cfg: Config) -> Result<()> {
             let _ = h.await;
         }
     })
-    .await;
+    .await
+    .is_err()
+        && let Some(ah) = clash_abort
+    {
+        ah.abort();
+    }
     if let Some(em) = firc_emitter {
         let _ =
             tokio::task::spawn_blocking(move || em.finish(std::time::Duration::from_secs(2))).await;
@@ -1390,19 +1418,59 @@ fn spawn_remote_ruleset_updaters(
     handles
 }
 
-async fn wait_for_shutdown_signal() {
+pub(crate) struct ShutdownSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    pub(crate) fn install(include_sighup: bool) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+            let sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+            let sighup = if include_sighup {
+                Some(signal(SignalKind::hangup()).context("install SIGHUP handler")?)
+            } else {
+                None
+            };
+            Ok(Self {
+                sigint,
+                sigterm,
+                sighup,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = include_sighup;
+            Ok(Self {})
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    pub(crate) async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {}
+                _ = self.sigterm.recv() => {}
+                _ = async {
+                    if let Some(s) = self.sighup.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 

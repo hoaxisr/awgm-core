@@ -237,7 +237,12 @@ fn spawn_graceful_drain(session: Arc<H3L4Session>, drain_timeout: Duration) {
         drop(session);
         return;
     }
-    tokio::spawn(async move {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        session.conn.close(0u32.into(), b"network changed");
+        drop(session);
+        return;
+    };
+    handle.spawn(async move {
         let drained = await_drain_or_timeout(
             &session.active_streams,
             &session.drain_notify,
@@ -285,9 +290,21 @@ impl MasqueL4Pool {
         self.cfg.net_change.notify_waiters();
         let drain_timeout = self.drain_timeout;
         for slot in &self.slots {
-            if let Ok(mut guard) = slot.try_lock()
-                && let Some(old) = guard.session.take()
-            {
+            let evicted = if let Ok(mut guard) = slot.try_lock() {
+                let cur_epoch = self.cfg.net_epoch.load(Ordering::Acquire);
+                if guard
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| !s.is_usable(cur_epoch))
+                {
+                    guard.session.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(old) = evicted {
                 spawn_graceful_drain(old, drain_timeout);
             }
         }

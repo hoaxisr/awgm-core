@@ -406,16 +406,29 @@ impl Hysteria2Outbound {
         }
     }
 
+    fn teardown_stale_session(sess: Arc<Hy2Session>) {
+        sess.conn.close(0u32.into(), b"network changed");
+        if let Some(t) = &sess.hop_task {
+            t.abort();
+        }
+        drop(sess);
+    }
+
     async fn get_or_connect(&self) -> Result<(Arc<Hy2Session>, bool)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        {
+        let (dial_epoch, stale_first) = {
             let mut guard = self.conn.lock().await;
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
             if let Some(sess) = guard.as_ref() {
-                if sess.epoch == dial_epoch && sess.conn.close_reason().is_none() {
+                if sess.epoch == cur_epoch && sess.conn.close_reason().is_none() {
                     return Ok((Arc::clone(sess), true));
                 }
-                *guard = None;
+                (cur_epoch, guard.take())
+            } else {
+                (cur_epoch, None)
             }
+        };
+        if let Some(old) = stale_first {
+            Self::teardown_stale_session(old);
         }
         // Resolve outside `self.conn` mutex so DNS domain_resolver detours can never self-deadlock.
         let addrs = resolve_target_with_opts(&self.server, &self.dial_opts).await?;
@@ -431,7 +444,9 @@ impl Hysteria2Outbound {
             if sess.epoch == cur_epoch && sess.conn.close_reason().is_none() {
                 return Ok((Arc::clone(sess), true));
             }
-            *guard = None;
+            if let Some(old) = guard.take() {
+                Self::teardown_stale_session(old);
+            }
         }
         let sess = Arc::new(
             self.connect_fresh_addrs(&addrs, quic_crypto, dial_epoch)
@@ -439,10 +454,15 @@ impl Hysteria2Outbound {
         );
         let now_epoch = self.net_epoch.load(Ordering::Acquire);
         if now_epoch == dial_epoch {
-            *guard = Some(Arc::clone(&sess));
-        } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch) {
-            *guard = None;
+            if let Some(old) = guard.replace(Arc::clone(&sess)) {
+                Self::teardown_stale_session(old);
+            }
+        } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch)
+            && let Some(old) = guard.take()
+        {
+            Self::teardown_stale_session(old);
         }
+        drop(guard);
         Ok((sess, false))
     }
 
@@ -1032,13 +1052,21 @@ impl Outbound for Hysteria2Outbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.conn.try_lock()
-            && let Some(sess) = guard.take()
-        {
-            sess.conn.close(0u32.into(), b"network changed");
-            if let Some(t) = &sess.hop_task {
-                t.abort();
+        let evicted = if let Ok(mut guard) = self.conn.try_lock() {
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
+            if guard
+                .as_ref()
+                .is_some_and(|s| s.epoch != cur_epoch || s.conn.close_reason().is_some())
+            {
+                guard.take()
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(sess) = evicted {
+            Self::teardown_stale_session(sess);
         }
     }
 }

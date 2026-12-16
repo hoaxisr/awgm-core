@@ -247,15 +247,21 @@ impl TuicOutbound {
     }
 
     async fn get_or_connect(&self) -> Result<(Arc<TuicSession>, bool)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        {
+        let (dial_epoch, stale_first) = {
             let mut guard = self.conn.lock().await;
+            let cur_epoch = self.net_epoch.load(Ordering::Acquire);
             if let Some(s) = guard.as_ref() {
-                if s.epoch == dial_epoch && s.conn.close_reason().is_none() {
+                if s.epoch == cur_epoch && s.conn.close_reason().is_none() {
                     return Ok((Arc::clone(s), true));
                 }
-                *guard = None;
+                (cur_epoch, guard.take())
+            } else {
+                (cur_epoch, None)
             }
+        };
+        if let Some(old) = stale_first {
+            old.conn.close(0u32.into(), b"network changed");
+            drop(old);
         }
         // Resolve outside `self.conn` mutex so DNS domain_resolver detours can never self-deadlock.
         let addrs = resolve_target_with_opts(&self.server, &self.dial_opts).await?;
@@ -271,7 +277,10 @@ impl TuicOutbound {
             if s.epoch == cur_epoch && s.conn.close_reason().is_none() {
                 return Ok((Arc::clone(s), true));
             }
-            *guard = None;
+            if let Some(old) = guard.take() {
+                old.conn.close(0u32.into(), b"network changed");
+                drop(old);
+            }
         }
         let fresh = Arc::new(
             self.connect_fresh_addrs(&addrs, quic_crypto, dial_epoch)
@@ -279,10 +288,17 @@ impl TuicOutbound {
         );
         let now_epoch = self.net_epoch.load(Ordering::Acquire);
         if now_epoch == dial_epoch {
-            *guard = Some(Arc::clone(&fresh));
-        } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch) {
-            *guard = None;
+            if let Some(old) = guard.replace(Arc::clone(&fresh)) {
+                old.conn.close(0u32.into(), b"network changed");
+                drop(old);
+            }
+        } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch)
+            && let Some(old) = guard.take()
+        {
+            old.conn.close(0u32.into(), b"network changed");
+            drop(old);
         }
+        drop(guard);
         Ok((fresh, false))
     }
 

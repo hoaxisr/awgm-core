@@ -489,6 +489,7 @@ impl OutboundRegistry {
     /// Broadcasts a host network change event (WAN/PPPoE/LTE reconnect or address change)
     /// to every registered outbound and endpoint so persistent tunnels and pools recover immediately.
     pub fn notify_network_change(&self) {
+        crate::direct::invalidate_resolv_conf_cache();
         let obs: Vec<OutboundRef> = self
             .map
             .read()

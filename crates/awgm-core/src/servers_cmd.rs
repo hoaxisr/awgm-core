@@ -3033,13 +3033,29 @@ async fn serve_shared_vless_fp_listener(
     fp_srv: Arc<FpServer>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    struct SharedListenerGuard {
+        stop: CancellationToken,
+        reaper: tokio::task::JoinHandle<()>,
+        fp_srv: Arc<FpServer>,
+        vless_srv: Arc<VlessXhttpServer>,
+    }
+    impl Drop for SharedListenerGuard {
+        fn drop(&mut self) {
+            self.stop.cancel();
+            self.reaper.abort();
+            self.fp_srv.close_all_sessions();
+            self.vless_srv.close_all_sessions();
+        }
+    }
+
     let conn_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_CONNS));
     let preauth_conn_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_PREAUTH_CONNS));
     let head_peek_sem = Arc::new(Semaphore::new(SHARED_HTTP_MAX_HEAD_PEEK));
 
+    let listener_stop = shutdown.child_token();
     let vless_prune = Arc::clone(&vless_srv);
     let fp_reap = Arc::clone(&fp_srv);
-    let reaper_sd = shutdown.clone();
+    let reaper_sd = listener_stop.clone();
     let reaper = tokio::spawn(async move {
         let mut fp_tick = tokio::time::interval(Duration::from_secs(2));
         fp_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -3054,11 +3070,17 @@ async fn serve_shared_vless_fp_listener(
             }
         }
     });
+    let _guard = SharedListenerGuard {
+        stop: listener_stop.clone(),
+        reaper,
+        fp_srv: Arc::clone(&fp_srv),
+        vless_srv: Arc::clone(&vless_srv),
+    };
 
     loop {
         let accepted = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => break,
+            _ = listener_stop.cancelled() => break,
             res = listener.accept() => res,
         };
         let (stream, peer) = match accepted {
@@ -3066,7 +3088,7 @@ async fn serve_shared_vless_fp_listener(
             Err(_) => {
                 tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => break,
+                    _ = listener_stop.cancelled() => break,
                     _ = tokio::time::sleep(SHARED_HTTP_ACCEPT_BACKOFF) => continue,
                 }
             }
@@ -3084,7 +3106,7 @@ async fn serve_shared_vless_fp_listener(
         let vl = Arc::clone(&vless_srv);
         let fp = Arc::clone(&fp_srv);
         let peek_sem = Arc::clone(&head_peek_sem);
-        let conn_sd = shutdown.clone();
+        let conn_sd = listener_stop.clone();
         tokio::spawn(async move {
             let _conn_permit = conn_permit;
             dispatch_shared_vless_fp_conn(
@@ -3100,8 +3122,6 @@ async fn serve_shared_vless_fp_listener(
         });
     }
 
-    reaper.abort();
-    fp_srv.close_all_sessions();
     Ok(())
 }
 
@@ -3713,12 +3733,45 @@ fn canonicalize_vless_or_fp_client_id(raw: &str) -> Result<String> {
     Ok(normalize_client_id(trimmed))
 }
 
+struct DaemonSignals {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sighup: tokio::signal::unix::Signal,
+}
+
+impl DaemonSignals {
+    fn install() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+            let sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+            let sighup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+            Ok(Self {
+                sigint,
+                sigterm,
+                sighup,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
 async fn run_servers_daemon(
     config_path: PathBuf,
     env_token: Option<Zeroizing<String>>,
     mut validated: ValidatedServersConfig,
     version: &str,
 ) -> Result<()> {
+    // Register SIGINT/SIGTERM/SIGHUP eagerly BEFORE binding listeners or logging readiness so an
+    // early SIGHUP triggers hot-reload instead of killing the daemon with the default disposition.
+    let signals = DaemonSignals::install()?;
     let shutdown = CancellationToken::new();
     let _shutdown_guard = shutdown.clone().drop_guard();
 
@@ -4063,7 +4116,7 @@ async fn run_servers_daemon(
 
     log::info!("awgm-core {version} servers started");
 
-    wait_for_signals_with_reload(reload_state, reload_mu, shutdown.clone()).await;
+    wait_for_signals_with_reload(signals, reload_state, reload_mu, shutdown.clone()).await;
 
     log::info!("shutdown signal received, stopping awgm-core servers...");
     shutdown.cancel();
@@ -4075,22 +4128,20 @@ async fn run_servers_daemon(
 }
 
 async fn wait_for_signals_with_reload(
+    #[cfg_attr(not(unix), allow(unused_mut, unused_variables))] mut signals: DaemonSignals,
     reload_state: Arc<Mutex<ReloadState>>,
     reload_mu: Arc<tokio::sync::Mutex<()>>,
     shutdown: CancellationToken,
 ) {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let mut sighup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
         loop {
             tokio::select! {
-                _ = sigint.recv() => break,
-                _ = sigterm.recv() => break,
+                biased;
+                _ = signals.sigint.recv() => break,
+                _ = signals.sigterm.recv() => break,
                 _ = shutdown.cancelled() => break,
-                res = sighup.recv() => {
+                res = signals.sighup.recv() => {
                     if res.is_none() {
                         break;
                     }
@@ -4114,8 +4165,8 @@ async fn wait_for_signals_with_reload(
                     };
                     tokio::select! {
                         biased;
-                        _ = sigint.recv() => break,
-                        _ = sigterm.recv() => break,
+                        _ = signals.sigint.recv() => break,
+                        _ = signals.sigterm.recv() => break,
                         _ = shutdown.cancelled() => break,
                         r = reload_fut => match r {
                             Ok(()) => log::info!("awgm-core servers config reloaded via SIGHUP"),

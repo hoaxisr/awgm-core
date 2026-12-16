@@ -1781,8 +1781,22 @@ impl FpServer {
         listener: TcpListener,
         stop: CancellationToken,
     ) -> Result<()> {
+        struct ListenerGuard {
+            stop: CancellationToken,
+            reaper: tokio::task::JoinHandle<()>,
+            server: Arc<FpServer>,
+        }
+        impl Drop for ListenerGuard {
+            fn drop(&mut self) {
+                self.stop.cancel();
+                self.reaper.abort();
+                self.server.close_all_sessions();
+            }
+        }
+
+        let listener_stop = stop.child_token();
         let reaper_server = Arc::clone(&self);
-        let reaper_stop = stop.clone();
+        let reaper_stop = listener_stop.clone();
         let reaper_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(FP_REAPER_INTERVAL);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1794,11 +1808,16 @@ impl FpServer {
                 }
             }
         });
+        let _guard = ListenerGuard {
+            stop: listener_stop.clone(),
+            reaper: reaper_handle,
+            server: Arc::clone(&self),
+        };
 
         loop {
             let accepted = tokio::select! {
                 biased;
-                _ = stop.cancelled() => break,
+                _ = listener_stop.cancelled() => break,
                 res = listener.accept() => res,
             };
             let (stream, peer) = match accepted {
@@ -1806,7 +1825,7 @@ impl FpServer {
                 Err(_) => {
                     tokio::select! {
                         biased;
-                        _ = stop.cancelled() => break,
+                        _ = listener_stop.cancelled() => break,
                         _ = tokio::time::sleep(ACCEPT_ERR_BACKOFF) => continue,
                     }
                 }
@@ -1822,7 +1841,7 @@ impl FpServer {
                 continue;
             };
             let srv = Arc::clone(&self);
-            let conn_stop = stop.clone();
+            let conn_stop = listener_stop.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 srv.handle_http_conn_with_preauth(stream, peer, conn_stop, Some(preauth_permit))
@@ -1830,8 +1849,6 @@ impl FpServer {
             });
         }
 
-        reaper_handle.abort();
-        self.close_all_sessions();
         Ok(())
     }
 
@@ -7964,5 +7981,108 @@ mod tests {
         echo_task.abort();
         stop.cancel();
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn serve_listener_abort_cleans_up_reaper_and_sessions() {
+        let secret = SecretKey32::new([0x5au8; 32]);
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "c1".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            vless_clients: Vec::new(),
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            trusted_proxies: Vec::new(),
+            trust_cf_connecting_ip: false,
+            skip_dns_acl: true,
+            resolve_opts: TargetResolveOptions::default(),
+            max_sessions: 16,
+            max_global_buf_bytes: 256 * 1024,
+            idle_timeout: Duration::from_secs(30),
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let outbound: Arc<dyn Outbound> = Arc::new(DirectTestOutbound);
+        let srv = FpServer::new(cfg, guard, outbound).unwrap();
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_run = Arc::clone(&srv);
+        let sd = stop.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        let echo_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_lis.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let _conn = echo_lis.accept().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let sid = [0x88u8; 16];
+        let target_payload = echo_addr.to_string().into_bytes();
+        let env = FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 1024,
+            payload: &target_payload,
+        };
+        let raw_fp = encode_fp_request(&env).unwrap();
+        let ts_str = current_epoch_ms().to_string();
+        let nonce = "abort0123456789testnonce1234";
+        let sig = compute_fp_hmac(&secret, "POST", "/fp", "c1", &ts_str, nonce, &raw_fp);
+        let mut open_wire = format!(
+            "POST /fp HTTP/1.1\r\nHost: x\r\nX-FP-Version: fp/1\r\nX-FP-Auth: c1:{ts_str}:{nonce}:{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            hex::encode(sig),
+            raw_fp.len()
+        )
+        .into_bytes();
+        open_wire.extend_from_slice(&raw_fp);
+
+        let mut cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+        cli.write_all(&open_wire).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(2), cli.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(srv.active_session_count(), 1);
+
+        // Abort serve_listener directly WITHOUT cancelling parent `stop`.
+        srv_task.abort();
+        let _ = srv_task.await;
+        assert!(
+            !stop.is_cancelled(),
+            "parent stop token must remain untouched"
+        );
+        assert_eq!(
+            srv.active_session_count(),
+            0,
+            "aborting serve_listener must close all active sessions via Drop guard"
+        );
+
+        // Reaper task must also terminate so Arc<FpServer> strong count returns to 1.
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&srv) > 1 && TokioInstant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&srv),
+            1,
+            "reaper task must not leak Arc<FpServer> after serve_listener abort"
+        );
+        echo_task.abort();
     }
 }

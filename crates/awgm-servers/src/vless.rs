@@ -985,6 +985,19 @@ impl SessionTable {
         }
         false
     }
+
+    fn close_all(&mut self) {
+        for (_, mut s) in self.sessions.drain() {
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(s.buffered_bytes);
+            s.closed = true;
+            s.notify.notify_waiters();
+        }
+        self.auth_sessions = 0;
+        self.preauth_sessions = 0;
+        self.post_only_preauth_sessions = 0;
+        self.preauth_post_only_fifo.clear();
+        self.preauth_all_fifo.clear();
+    }
 }
 
 /// RAII incremental reservation of in-flight POST body bytes against both `SessionTable::total_buffered_bytes`
@@ -1273,6 +1286,13 @@ impl VlessXhttpServer {
         table.prune_expired();
     }
 
+    /// Close and drop all active/pre-auth `packet-up` sessions, waking any waiting downlinks
+    /// and releasing buffered payload memory immediately while preserving in-flight reservations.
+    pub fn close_all_sessions(&self) {
+        let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        table.close_all();
+    }
+
     pub fn guard(&self) -> &Arc<ServerClientGuard> {
         &self.guard
     }
@@ -1282,12 +1302,29 @@ impl VlessXhttpServer {
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> Result<()> {
+        struct ListenerGuard {
+            stop: CancellationToken,
+            server: Arc<VlessXhttpServer>,
+        }
+        impl Drop for ListenerGuard {
+            fn drop(&mut self) {
+                self.stop.cancel();
+                self.server.close_all_sessions();
+            }
+        }
+
+        let listener_stop = shutdown.child_token();
+        let _guard = ListenerGuard {
+            stop: listener_stop.clone(),
+            server: Arc::clone(self),
+        };
+
         let mut prune_tick = tokio::time::interval(SESSION_PRUNE_INTERVAL);
         prune_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => return Ok(()),
+                _ = listener_stop.cancelled() => return Ok(()),
                 _ = prune_tick.tick() => {
                     let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     table.prune_expired();
@@ -1301,7 +1338,7 @@ impl VlessXhttpServer {
                         let _ = stream.set_nodelay(true);
                         let srv = Arc::clone(self);
                         let peer_ip = peer.ip();
-                        let conn_shutdown = shutdown.clone();
+                        let conn_shutdown = listener_stop.clone();
                         tokio::spawn(async move {
                             let _conn_permit = conn_permit;
                             let _ = srv.handle_http_conn(stream, peer_ip, conn_shutdown).await;
@@ -1309,7 +1346,7 @@ impl VlessXhttpServer {
                     }
                     Err(_) => {
                         tokio::select! {
-                            _ = shutdown.cancelled() => return Ok(()),
+                            _ = listener_stop.cancelled() => return Ok(()),
                             _ = tokio::time::sleep(ACCEPT_ERR_BACKOFF) => {}
                         }
                     }
@@ -2212,8 +2249,11 @@ impl VlessXhttpServer {
         // queued chunks cannot exceed `MAX_SESSION_BUFFER_BYTES` / `MAX_TOTAL_SESSION_BUFFER_BYTES` in live heap.
         body.shrink_to_fit();
 
-        let enqueue_res: Result<(), HttpErr> = {
+        let enqueue_res: Result<(), HttpErr> = 'enqueue: {
             let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if shutdown.is_cancelled() {
+                break 'enqueue Err((503, "Service Unavailable", "shutting down"));
+            }
             table.prune_expired();
             let reserved_for_session = reservation.session_target.is_some();
             let reserved_bytes = reservation.bytes;
@@ -2360,8 +2400,11 @@ impl VlessXhttpServer {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let attach_res: Result<(u64, Arc<Notify>), (u16, &'static str, &'static str)> = {
+        let attach_res: Result<(u64, Arc<Notify>), (u16, &'static str, &'static str)> = 'attach: {
             let mut table = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if shutdown.is_cancelled() {
+                break 'attach Err((503, "Service Unavailable", "shutting down"));
+            }
             table.prune_expired();
             if let Some(res) = table.mark_downlink_attached(&sid) {
                 res
@@ -6607,5 +6650,173 @@ mod tests {
         assert!(t.preauth_all_fifo.is_empty());
         assert!(t.preauth_post_only_fifo.is_empty());
         assert!(t.sessions.contains_key("g1"));
+    }
+
+    #[tokio::test]
+    async fn xhttp_serve_listener_abort_drains_buffered_packet_up_sessions() {
+        let u1 = Uuid::parse_str("55555555-5555-5555-5555-555555555555").unwrap();
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            guard,
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 0,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&srv);
+        let sd = shutdown.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(lis, sd).await;
+        });
+
+        // Send a POST-only pre-auth packet-up chunk with valid VLESS v0 + UUID prefix so SessionTable holds buffered bytes.
+        let mut payload = Vec::with_capacity(1 + 16 + 512);
+        payload.push(0x00);
+        payload.extend_from_slice(u1.as_bytes());
+        payload.extend(std::iter::repeat_n(0xABu8, 512));
+        let mut req = format!(
+            "POST /xhttp/sess-abort-1/0 HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&payload);
+        let mut cli = tokio::net::TcpStream::connect(addr).await.unwrap();
+        cli.write_all(&req).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), cli.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"));
+
+        {
+            let t = srv.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(t.sessions.len(), 1);
+            assert!(t.total_buffered_bytes >= 512);
+        }
+
+        // Abort serve_listener directly without cancelling parent `shutdown`.
+        srv_task.abort();
+        let _ = srv_task.await;
+        assert!(!shutdown.is_cancelled());
+        {
+            let t = srv.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(t.sessions.is_empty());
+            assert_eq!(t.total_buffered_bytes, 0);
+            assert_eq!(t.preauth_sessions, 0);
+            assert_eq!(t.post_only_preauth_sessions, 0);
+            assert_eq!(t.auth_sessions, 0);
+            assert!(t.preauth_all_fifo.is_empty());
+            assert!(t.preauth_post_only_fifo.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xhttp_packet_up_post_rejects_commit_after_shutdown_without_leaking_session() {
+        let u1 = Uuid::parse_str("66666666-6666-6666-6666-666666666666").unwrap();
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = VlessXhttpServer::new(
+            Arc::new(LoopbackOutbound),
+            guard,
+            VlessXhttpConfig {
+                path_prefixes: vec!["/xhttp/".to_string()],
+                clients: vec![VlessClientSpec {
+                    uuid: u1,
+                    max_ips: 0,
+                }],
+                acl: DestinationAcl {
+                    allow_private: true,
+                    allow_fakeip: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        let pair_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pair_addr = pair_lis.local_addr().unwrap();
+        let (cli_res, srv_res) = tokio::join!(TcpStream::connect(pair_addr), pair_lis.accept());
+        let mut cli = cli_res.unwrap();
+        let (srv_stream, peer) = srv_res.unwrap();
+
+        let sd = CancellationToken::new();
+        let srv_conn = Arc::clone(&srv);
+        let sd_conn = sd.clone();
+        let conn_task = tokio::spawn(async move {
+            let _ = srv_conn
+                .handle_http_conn(srv_stream, peer.ip(), sd_conn)
+                .await;
+        });
+
+        // Send chunked POST headers + first chunk (VLESS v0 + UUID) so `handle_packet_up_post`
+        // enters the body loop and grows its in-flight `BufferReservation`.
+        let mut first_chunk = Vec::with_capacity(17);
+        first_chunk.push(0x00);
+        first_chunk.extend_from_slice(u1.as_bytes());
+        let mut req_part1 = b"POST /xhttp/sess-post-sd/0 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n".to_vec();
+        req_part1.extend_from_slice(&first_chunk);
+        req_part1.extend_from_slice(b"\r\n");
+        cli.write_all(&req_part1).await.unwrap();
+        cli.flush().await.unwrap();
+
+        // Wait until the handler has read chunk 1 and grown its reservation beyond CHUNK_MEM_OVERHEAD.
+        let want_reserved = CHUNK_MEM_OVERHEAD + 17;
+        let res_deadline = TokioInstant::now() + Duration::from_secs(2);
+        loop {
+            let cur = srv.sessions.lock().unwrap().total_buffered_bytes;
+            if cur >= want_reserved || TokioInstant::now() >= res_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(srv.sessions.lock().unwrap().total_buffered_bytes >= want_reserved);
+
+        // Hold `srv.sessions` mutex on a helper OS thread, send terminating `0\r\n\r\n` so the
+        // handler exits `read_chunk` and blocks right at the commit lock, then cancel `sd`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let srv_lock = Arc::clone(&srv);
+        let locker = std::thread::spawn(move || {
+            let _g = srv_lock.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        cli.write_all(b"0\r\n\r\n").await.unwrap();
+        cli.flush().await.unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        sd.cancel();
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .expect("handle_http_conn must finish promptly after shutdown")
+            .unwrap();
+
+        let t = srv.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            t.sessions.is_empty(),
+            "post-shutdown commit must not leak an orphaned PacketUpSession"
+        );
+        assert_eq!(
+            t.total_buffered_bytes, 0,
+            "BufferReservation must be released cleanly on post-shutdown rejection"
+        );
+        assert_eq!(t.preauth_sessions, 0);
+        assert_eq!(t.post_only_preauth_sessions, 0);
     }
 }

@@ -2482,10 +2482,17 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     }
 
     // Ensure the worker terminates cleanly with SIGTERM if its parent (`fircd`) dies abruptly.
+    // Pass all 5 `c_ulong` variadic arguments required by musl/Linux `prctl(int, ...)` ABI on AArch64 & MIPS32.
     #[cfg(target_os = "linux")]
     if cfg.control {
         unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
         }
     }
 
@@ -2590,6 +2597,10 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         bail!("no usable proxy nodes loaded");
     }
 
+    // Register SIGINT/SIGTERM/SIGHUP eagerly BEFORE creating TUN, installing kernel routes, or
+    // emitting `FircEvent::Ready` so early termination signals run full graceful cleanup.
+    let mut shutdown_signals = crate::ShutdownSignals::install(true)?;
+
     let emitter = Arc::new(FircEmitter::new(cfg.control));
     let pool = FircPoolOutbound::new(cfg.by);
     let ctl_map = CtlMap::new(cfg.tcp_pool);
@@ -2605,16 +2616,25 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     let mut initial_emitted_sync = false;
     if cfg.no_retry || cfg.no_probe || all_nodes.len() <= 1 {
         let probe_urls = cfg.effective_probe_urls();
-        let initial_active = select_active_nodes(
-            &all_nodes,
-            cfg.active,
-            cfg.timeout_s,
-            cfg.no_probe,
-            cfg.no_retry,
-            &probe_urls,
-            cfg.probe_match,
-        )
-        .await;
+        let initial_active = tokio::select! {
+            biased;
+            _ = shutdown_signals.wait() => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    emitter.finish(Duration::from_secs(2));
+                })
+                .await;
+                return Ok(());
+            }
+            active = select_active_nodes(
+                &all_nodes,
+                cfg.active,
+                cfg.timeout_s,
+                cfg.no_probe,
+                cfg.no_retry,
+                &probe_urls,
+                cfg.probe_match,
+            ) => active,
+        };
         if cfg.no_retry && initial_active.is_empty() {
             bail!("no proxy candidate answered at startup (--no-retry)");
         }
@@ -2792,26 +2812,58 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
         Some(ready_tx),
     ));
 
-    let actual_dev = match ready_rx.await {
-        Ok(Ok(dev)) => dev,
-        Ok(Err(e)) => {
+    let actual_dev = tokio::select! {
+        biased;
+        _ = shutdown_signals.wait() => {
             for h in bg_handles {
                 h.abort();
             }
             tun_handle.abort();
-            return Err(e).context("TUN startup failed");
+            let _ = tokio::task::spawn_blocking(move || {
+                emitter.finish(Duration::from_secs(2));
+            })
+            .await;
+            return Ok(());
         }
-        Err(_) => {
-            for h in bg_handles {
-                h.abort();
+        res = ready_rx => match res {
+            Ok(Ok(dev)) => dev,
+            Ok(Err(e)) => {
+                for h in bg_handles {
+                    h.abort();
+                }
+                tun_handle.abort();
+                return Err(e).context("TUN startup failed");
             }
-            let exit_res = tun_handle.await;
-            match exit_res {
-                Ok(Err(e)) => return Err(e).context("TUN startup failed"),
-                _ => bail!("TUN task exited unexpectedly during startup"),
+            Err(_) => {
+                for h in bg_handles {
+                    h.abort();
+                }
+                let exit_res = tun_handle.await;
+                match exit_res {
+                    Ok(Err(e)) => return Err(e).context("TUN startup failed"),
+                    _ => bail!("TUN task exited unexpectedly during startup"),
+                }
             }
         }
     };
+
+    // Abort cleanly before installing kernel routes if a termination signal arrived during TUN startup.
+    let pre_route_shutdown = tokio::select! {
+        biased;
+        _ = shutdown_signals.wait() => true,
+        _ = std::future::ready(()) => false,
+    };
+    if pre_route_shutdown {
+        for h in bg_handles {
+            h.abort();
+        }
+        tun_handle.abort();
+        let _ = tokio::task::spawn_blocking(move || {
+            emitter.finish(Duration::from_secs(2));
+        })
+        .await;
+        return Ok(());
+    }
 
     // Install requested kernel routes via pure-Rust Linux rtnetlink (RAII cleanup on exit/failure).
     let route_table = cfg.table.unwrap_or(crate::netlink::RT_TABLE_MAIN);
@@ -2841,6 +2893,23 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
             return Err(e).context("install kernel routes failed");
         }
     };
+    let post_route_shutdown = tokio::select! {
+        biased;
+        _ = shutdown_signals.wait() => true,
+        _ = std::future::ready(()) => false,
+    };
+    if post_route_shutdown {
+        drop(route_guard);
+        for h in bg_handles {
+            h.abort();
+        }
+        tun_handle.abort();
+        let _ = tokio::task::spawn_blocking(move || {
+            emitter.finish(Duration::from_secs(2));
+        })
+        .await;
+        return Ok(());
+    }
     emitter.emit(&FircEvent::Ready {
         dev: actual_dev.clone(),
         tcp_port: bound_tcp_port,
@@ -2926,33 +2995,14 @@ pub async fn run_firc_worker(args: &[String], version: &str) -> Result<()> {
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     stats_tick.tick().await;
 
-    let shutdown = async {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sighup = signal(SignalKind::hangup()).ok();
-            tokio::select! {
-                _ = crate::wait_for_shutdown_signal() => {}
-                _ = async {
-                    if let Some(s) = sighup.as_mut() {
-                        s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            crate::wait_for_shutdown_signal().await;
-        }
-    };
+    let shutdown = shutdown_signals.wait();
     tokio::pin!(shutdown);
 
     let mut exit_err: Option<anyhow::Error> = None;
     let mut tun_exited = false;
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
             tun_res = &mut tun_handle => {
                 tun_exited = true;

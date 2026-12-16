@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 use awgm_outbound::OutboundRegistry;
 use awgm_proto::config::ClashApiConfig;
@@ -47,6 +47,7 @@ const MAX_CONCURRENT_SCOUT_STARTS: usize = 2;
 const MAX_CHUNK_RAW_BUF: usize = 16_384;
 const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_CLOSE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const WS_LOGS_PING_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(feature = "scout")]
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -136,10 +137,36 @@ impl ClashApiServer {
     }
 
     pub async fn run(self) -> Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    pub async fn run_until<F>(self, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let listener = TcpListener::bind(self.listen_addr)
             .await
             .with_context(|| format!("bind Clash API on {}", self.listen_addr))?;
-        log::info!("Clash API listening on http://{}", self.listen_addr);
+        self.serve_listener(listener, shutdown).await
+    }
+
+    pub async fn serve_listener<F>(self, listener: TcpListener, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        struct ShutdownGuard(watch::Sender<bool>);
+        impl Drop for ShutdownGuard {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+
+        let listen_addr = listener.local_addr().unwrap_or(self.listen_addr);
+        log::info!("Clash API listening on http://{listen_addr}");
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let _shutdown_guard = ShutdownGuard(shutdown_tx);
+        tokio::pin!(shutdown);
 
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
         const RESP_503_CORS: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
@@ -161,7 +188,12 @@ impl ClashApiServer {
         };
         let mut retry = Duration::ZERO;
         loop {
-            let (stream, _peer) = match listener.accept().await {
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut shutdown => return Ok(()),
+                res = listener.accept() => res,
+            };
+            let (stream, _peer) = match accepted {
                 Ok(pair) => {
                     retry = Duration::ZERO;
                     pair
@@ -173,8 +205,11 @@ impl ClashApiServer {
                     _ => {
                         retry = (retry * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
                         log::error!("Clash API accept error: {e}; retrying in {retry:?}");
-                        tokio::time::sleep(retry).await;
-                        continue;
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown => return Ok(()),
+                            _ = tokio::time::sleep(retry) => continue,
+                        }
                     }
                 },
             };
@@ -186,12 +221,17 @@ impl ClashApiServer {
                 continue;
             };
             let st = Arc::clone(&self.state);
+            let conn_sd = shutdown_rx.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_http_conn(stream, st).await;
+                let _ = handle_http_conn_with_shutdown(stream, st, conn_sd).await;
             });
         }
     }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
 }
 
 #[derive(Deserialize)]
@@ -712,7 +752,20 @@ fn format_cors_headers(cors: CorsPolicy<'_>) -> String {
     }
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
+#[cfg(test)]
+async fn handle_http_conn(stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    handle_http_conn_with_shutdown(stream, state, rx).await
+}
+
+async fn handle_http_conn_with_shutdown(
+    mut stream: TcpStream,
+    state: Arc<ClashApiState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
     let has_secret = state.secret.as_deref().is_some_and(|s| !s.is_empty());
     let early_cors = if has_secret {
         CorsPolicy::Wildcard
@@ -742,7 +795,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             return Ok(());
         }
         hdr_scan_off = buf.len().saturating_sub(3);
-        let n = match tokio::time::timeout_at(header_deadline, stream.read(&mut hdr_tmp)).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+            r = tokio::time::timeout_at(header_deadline, stream.read(&mut hdr_tmp)) => r,
+        };
+        let n = match read_res {
             Ok(Ok(n)) => n,
             _ => return Ok(()),
         };
@@ -1181,6 +1239,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             &query,
             state,
             cors_origin,
+            shutdown_rx,
         ))
         .await;
     }
@@ -1232,7 +1291,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
     let mut body: ZeroizingBuf = if te_chunked {
         // Immediately wipe raw HTTP request headers (auth tokens) in-place before awaiting chunk reads.
         buf.consume_prefix(header_end + 4);
-        match read_chunked_body(&mut stream, buf, max_body, body_deadline).await {
+        let chunked_res = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+            r = read_chunked_body(&mut stream, buf, max_body, body_deadline) => r,
+        };
+        match chunked_res {
             Ok(decoded) => decoded,
             Err(ChunkReadError::TooLarge) => {
                 let msg = serde_json::json!({
@@ -1268,9 +1332,12 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let mut tmp = Zeroizing::new(vec![0u8; (expected_len - body.len()).min(8192)]);
             while body.len() < expected_len {
                 let want = (expected_len - body.len()).min(tmp.len());
-                let n = match tokio::time::timeout_at(body_deadline, stream.read(&mut tmp[..want]))
-                    .await
-                {
+                let read_res = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
+                    r = tokio::time::timeout_at(body_deadline, stream.read(&mut tmp[..want])) => r,
+                };
+                let n = match read_res {
                     Ok(Ok(n)) if n > 0 => n,
                     _ => return Ok(()),
                 };
@@ -1325,6 +1392,8 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         let mut watch_eof = true;
         let delay_res = loop {
             tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => return Ok(()),
                 res = &mut delay_fut => break res,
                 r = stream.read(&mut eof_buf), if watch_eof => {
                     match r {
@@ -1431,6 +1500,11 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         let mut watch_eof = true;
         loop {
             tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    join_set.abort_all();
+                    return Ok(());
+                }
                 joined = join_set.join_next() => {
                     match joined {
                         Some(Ok((member, Some(delay)))) => {
@@ -1808,6 +1882,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 since_id,
                 follow,
                 cors_origin,
+                shutdown_rx,
             ))
             .await?;
             return Ok(());
@@ -2047,7 +2122,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                 return Ok(());
             };
             drop(body);
-            stream_http_traffic(stream, state, cors_origin).await?;
+            stream_http_traffic(stream, state, cors_origin, shutdown_rx).await?;
         }
         ("GET", "/logs") => {
             let Ok(_stream_permit) = Arc::clone(&state.stream_sem).try_acquire_owned() else {
@@ -2064,7 +2139,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             };
             let min_rank = log_level_rank(query.get("level").map(String::as_str).unwrap_or("info"));
             drop(body);
-            stream_http_logs(stream, state, min_rank, cors_origin).await?;
+            stream_http_logs(stream, state, min_rank, cors_origin, shutdown_rx).await?;
         }
         _ => {
             write_json(
@@ -2245,6 +2320,23 @@ async fn ws_read_client_event(
     }
 }
 
+async fn ws_write_close_best_effort(wr: &mut OwnedWriteHalf) {
+    let _ = tokio::time::timeout(SHUTDOWN_CLOSE_WRITE_TIMEOUT, async {
+        wr.write_all(&[0x88u8, 0x00u8]).await?;
+        wr.flush().await
+    })
+    .await;
+}
+
+async fn write_http_chunk_end_best_effort(wr: &mut OwnedWriteHalf) {
+    let _ = tokio::time::timeout(SHUTDOWN_CLOSE_WRITE_TIMEOUT, async {
+        wr.write_all(b"0\r\n\r\n").await?;
+        wr.flush().await
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_route(
     mut stream: TcpStream,
     ws_key: &str,
@@ -2253,6 +2345,7 @@ async fn handle_ws_route(
     query: &HashMap<String, String>,
     state: Arc<ClashApiState>,
     cors_origin: CorsPolicy<'_>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     if !matches!(path, "/traffic" | "/memory" | "/logs" | "/connections") {
         write_json(
@@ -2298,6 +2391,11 @@ async fn handle_ws_route(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        ws_write_close_best_effort(&mut wr).await;
+                        break;
+                    }
                     _ = ticker.tick() => {
                         let (cur_up, cur_down) = state.stats.totals();
                         let sample = TrafficSample {
@@ -2333,6 +2431,11 @@ async fn handle_ws_route(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        ws_write_close_best_effort(&mut wr).await;
+                        break;
+                    }
                     _ = ticker.tick() => {
                         let mem = StatsRegistry::memory_info();
                         let payload = serde_json::to_string(&mem)?;
@@ -2367,6 +2470,11 @@ async fn handle_ws_route(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        ws_write_close_best_effort(&mut wr).await;
+                        break;
+                    }
                     _ = ticker.tick() => {
                         let snap = state.stats.snapshot();
                         let payload = serde_json::to_string(&snap)?;
@@ -2401,6 +2509,11 @@ async fn handle_ws_route(
             let mut awaiting_pong = false;
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => {
+                        ws_write_close_best_effort(&mut wr).await;
+                        break;
+                    }
                     _ = ping_ticker.tick() => {
                         if awaiting_pong {
                             let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
@@ -2487,6 +2600,7 @@ async fn stream_http_traffic(
     stream: TcpStream,
     state: Arc<ClashApiState>,
     cors_origin: CorsPolicy<'_>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     write_http_stream_headers(&mut wr, cors_origin).await?;
@@ -2496,6 +2610,11 @@ async fn stream_http_traffic(
     let mut drain = [0u8; 64];
     loop {
         tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                write_http_chunk_end_best_effort(&mut wr).await;
+                break;
+            }
             _ = ticker.tick() => {
                 let (cur_up, cur_down) = state.stats.totals();
                 let sample = TrafficSample {
@@ -2525,6 +2644,7 @@ async fn stream_http_logs(
     state: Arc<ClashApiState>,
     min_rank: u8,
     cors_origin: CorsPolicy<'_>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     write_http_stream_headers(&mut wr, cors_origin).await?;
@@ -2532,6 +2652,11 @@ async fn stream_http_logs(
     let mut drain = [0u8; 64];
     loop {
         tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                write_http_chunk_end_best_effort(&mut wr).await;
+                break;
+            }
             res = rx.recv() => {
                 match res {
                     Ok(entry) => {
@@ -2644,6 +2769,7 @@ async fn stream_http_scout_sse(
     since_id: u64,
     follow: bool,
     cors_origin: CorsPolicy<'_>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     write_http_sse_headers(&mut wr, cors_origin).await?;
@@ -2682,6 +2808,11 @@ async fn stream_http_scout_sse(
 
     loop {
         tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                write_http_chunk_end_best_effort(&mut wr).await;
+                break;
+            }
             _ = keepalive.tick() => {
                 if write_http_chunk_raw(&mut wr, b": keepalive\n\n").await.is_err() {
                     break;
@@ -4681,5 +4812,116 @@ mod tests {
 
         drop(held);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn clash_api_shutdown_closes_ws_and_streaming_tasks_and_drops_state() {
+        let cfg = awgm_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        )
+        .unwrap();
+        let outbounds = OutboundRegistry::from_config(&cfg).unwrap();
+        let router = Arc::new(Router::from_config(&cfg, None).unwrap());
+        let state = Arc::new(ClashApiState::new(
+            "test-v".into(),
+            None,
+            outbounds,
+            router,
+            StatsRegistry::new(),
+            LogBroadcaster::new(16),
+        ));
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let api_srv = ClashApiServer {
+            listen_addr: addr,
+            state: Arc::clone(&state),
+        };
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(async move {
+            api_srv
+                .serve_listener(lis, async move {
+                    let _ = sd_rx.wait_for(|&v| v).await;
+                })
+                .await
+        });
+
+        // 1. Open a live HTTP `/logs` stream.
+        let mut log_cli = TcpStream::connect(addr).await.unwrap();
+        log_cli
+            .write_all(b"GET /logs?level=silent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), log_cli.read(&mut hdr))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&hdr[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 ")
+        );
+
+        // 2. Open a live WebSocket `/logs` connection.
+        let mut ws_cli = TcpStream::connect(addr).await.unwrap();
+        ws_cli
+            .write_all(
+                b"GET /logs?level=silent HTTP/1.1\r\n\
+                  Host: 127.0.0.1\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut ws_hdr = [0u8; 256];
+        let wn = tokio::time::timeout(Duration::from_secs(2), ws_cli.read(&mut ws_hdr))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&ws_hdr[..wn])
+                .unwrap()
+                .starts_with("HTTP/1.1 101 ")
+        );
+
+        // Both detached streaming tasks hold Arc<ClashApiState>.
+        assert!(Arc::strong_count(&state) >= 3);
+
+        // Trigger graceful shutdown: server exits, both streams receive clean EOF/Close, and state refcount drops to 1.
+        let _ = sd_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .expect("serve_listener must exit promptly")
+            .unwrap()
+            .unwrap();
+
+        let mut log_tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), log_cli.read_to_end(&mut log_tail))
+            .await
+            .expect("HTTP /logs stream must close on shutdown")
+            .unwrap();
+        assert_eq!(log_tail, b"0\r\n\r\n");
+
+        let mut ws_tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), ws_cli.read_to_end(&mut ws_tail))
+            .await
+            .expect("WS /logs stream must close on shutdown")
+            .unwrap();
+        assert!(
+            ws_tail.starts_with(&[0x88, 0x00]),
+            "WS client should receive Close frame, got {ws_tail:?}"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&state) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "all detached ClashApiServer tasks must drop Arc<ClashApiState> on shutdown"
+        );
     }
 }

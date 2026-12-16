@@ -4035,8 +4035,22 @@ impl TgWebProxyServer {
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> Result<()> {
+        struct ListenerGuard {
+            stop: CancellationToken,
+            reaper: tokio::task::JoinHandle<()>,
+            server: Arc<TgWebProxyServer>,
+        }
+        impl Drop for ListenerGuard {
+            fn drop(&mut self) {
+                self.stop.cancel();
+                self.reaper.abort();
+                self.server.close_all_sessions();
+            }
+        }
+
+        let listener_stop = shutdown.child_token();
         let srv_reaper = Arc::clone(self);
-        let sd_reaper = shutdown.clone();
+        let sd_reaper = listener_stop.clone();
         let reaper = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4047,12 +4061,15 @@ impl TgWebProxyServer {
                 }
             }
         });
+        let _guard = ListenerGuard {
+            stop: listener_stop.clone(),
+            reaper,
+            server: Arc::clone(self),
+        };
 
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => {
-                    reaper.abort();
-                    self.close_all_sessions();
+                _ = listener_stop.cancelled() => {
                     return Ok(());
                 }
                 res = listener.accept() => match res {
@@ -4068,7 +4085,7 @@ impl TgWebProxyServer {
                         };
                         let _ = stream.set_nodelay(true);
                         let srv = Arc::clone(self);
-                        let conn_sd = shutdown.clone();
+                        let conn_sd = listener_stop.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = srv
@@ -4078,9 +4095,7 @@ impl TgWebProxyServer {
                     }
                     Err(_) => {
                         tokio::select! {
-                            _ = shutdown.cancelled() => {
-                                reaper.abort();
-                                self.close_all_sessions();
+                            _ = listener_stop.cancelled() => {
                                 return Ok(());
                             }
                             _ = tokio::time::sleep(ACCEPT_ERR_BACKOFF) => {}
@@ -4610,11 +4625,15 @@ impl TgWebProxyServer {
             Ok,
             LimitHit,
             Revoked,
+            Shutdown,
         }
         let (boot_token, boot_hash) = self.token_signer.issue(TokenClass::Bootstrap)?;
         let now = Instant::now();
-        let insert_res = {
+        let insert_res = 'bridge_insert: {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if shutdown.is_cancelled() {
+                break 'bridge_insert BridgeInsert::Shutdown;
+            }
             if st.min_bootstrap_expiry.is_some_and(|m| now >= m) {
                 st.bootstraps.retain(|_, b| b.expires_at > now);
                 st.min_bootstrap_expiry = st.bootstraps.values().map(|b| b.expires_at).min();
@@ -4647,6 +4666,7 @@ impl TgWebProxyServer {
             }
         };
         match insert_res {
+            BridgeInsert::Shutdown => return Ok(()),
             BridgeInsert::Revoked => {
                 let _ = write_internal_404(&mut s, shutdown).await;
                 return Ok(());
@@ -4899,8 +4919,14 @@ impl TgWebProxyServer {
         let outcome = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let sessions_full = st.sessions.len() >= self.limits.max_sessions_global;
-            // Split check cleanly: verify bootstrap existence, expiry, idempotency, and session cap under write lock.
+            let invalidated = shutdown.is_cancelled()
+                || lease_cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled);
+            // Split check cleanly: verify shutdown/lease cancellation, bootstrap existence,
+            // expiry, idempotency, and session cap under write lock.
             match st.bootstraps.get(&boot_hash) {
+                _ if invalidated => CommitOutcome::Rejected,
                 None => CommitOutcome::Rejected,
                 Some(entry) if entry.expires_at <= now_commit => CommitOutcome::Rejected,
                 Some(entry) if !st.profiles.iter().any(|p| p.matches_config(&entry.profile)) => {
@@ -9918,5 +9944,238 @@ mod tests {
             ("Host".into(), "127.0.0.1".into()),
             ("Host".into(), "127.0.0.1".into()),
         ]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_listener_abort_cleans_up_reaper_and_sessions_and_rejects_cancelled_commit() {
+        let secret_key = [0x22u8; 16];
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let tg_srv = TelegramProxyServer::new(
+            Arc::new(DirectLoopbackOutbound),
+            Arc::clone(&guard),
+            TelegramProxyConfig {
+                tls_domain: "ya.ru".to_string(),
+                dc_overrides: HashMap::new(),
+                users: vec![TelegramUserSpec {
+                    id: "alice".to_string(),
+                    secret_key,
+                    allow_mtproto: true,
+                    allow_web: true,
+                    max_ips: 2,
+                }],
+            },
+        );
+        guard.sync_clients(&[ClientSpec {
+            id: "alice".to_string(),
+            max_ips: 2,
+        }]);
+        let web_srv = TgWebProxyServer::new(
+            TgWebConfig {
+                public_hostname: "proxy.example.com".to_string(),
+                base_path: String::new(),
+                token_signer: TokenSigner::random().unwrap(),
+                cover: PublicCoverMode::Builtin,
+                limits: TgWebLimits::default(),
+                timeouts: TgWebTimeouts {
+                    long_poll: Duration::from_secs(2),
+                    ..Default::default()
+                },
+                profiles: vec![TgWebProfile {
+                    name: "alice-https".to_string(),
+                    user_id: Some("alice".to_string()),
+                    secret: secret_key.to_vec(),
+                    carrier_mode: CarrierMode::Https,
+                    backend: TgWebBackend::InProcess(Arc::clone(&tg_srv)),
+                    carrier_batch_bytes: 512 * 1024,
+                }],
+                self_hop_label: "tproxy:test".to_string(),
+                trusted_proxies: default_trusted_proxies(),
+                trust_cf_connecting_ip: false,
+            },
+            Some(Arc::clone(&guard)),
+        )
+        .unwrap();
+
+        let web_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web_lis.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let srv_run = Arc::clone(&web_srv);
+        let sd = shutdown.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = srv_run.serve_listener(web_lis, sd).await;
+        });
+
+        let cap = derive_capability_b64(&secret_key, "proxy.example.com", "").unwrap();
+        let bridge_resp = raw_http(
+            web_addr,
+            format!(
+                "GET /?bridge={cap} HTTP/1.1\r\nHost: proxy.example.com\r\nX-Forwarded-For: 203.0.113.42\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let (b_code, _, b_body) = parse_http_resp(&bridge_resp);
+        assert_eq!(b_code, 200);
+        let html = String::from_utf8_lossy(&b_body);
+        let boot_marker = "bootstrap=\"";
+        let b_start = html.find(boot_marker).unwrap() + boot_marker.len();
+        let boot_token = &html[b_start..b_start + 43];
+
+        let hello = Frame::hello().encode();
+        let mut create_req = format!(
+            "POST /api/v1/session HTTP/1.1\r\nHost: proxy.example.com\r\nAuthorization: Bearer {boot_token}\r\nContent-Type: application/octet-stream\r\nX-Forwarded-For: 203.0.113.42\r\nContent-Length: {}\r\n\r\n",
+            hello.len()
+        )
+        .into_bytes();
+        create_req.extend_from_slice(&hello);
+        let create_resp = raw_http(web_addr, &create_req).await;
+        assert_eq!(parse_http_resp(&create_resp).0, 200);
+        assert_eq!(
+            web_srv
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .len(),
+            1
+        );
+
+        // Aborting serve_listener directly must close active sessions and abort reaper without cancelling parent shutdown.
+        srv_task.abort();
+        let _ = srv_task.await;
+        assert!(!shutdown.is_cancelled());
+        assert_eq!(
+            web_srv
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .len(),
+            0
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&web_srv) > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(Arc::strong_count(&web_srv), 1);
+
+        // Verify `serve_create_session` actually runs past `read_req_body` and rejects commit
+        // inside `self.state.write()` when `shutdown` is cancelled before commit.
+        let (boot2_tok, boot2_hash) = web_srv.token_signer.issue(TokenClass::Bootstrap).unwrap();
+        {
+            let mut st = web_srv.state.write().unwrap_or_else(|e| e.into_inner());
+            let prof = st.profiles[0].clone();
+            st.bootstraps.insert(
+                boot2_hash,
+                BootstrapEntry {
+                    profile: prof,
+                    expires_at: Instant::now() + Duration::from_secs(60),
+                    used: false,
+                    body_digest: [0u8; 32],
+                    session_token: None,
+                    session_hash: None,
+                },
+            );
+        }
+
+        // Send headers + first byte of `hello` BEFORE holding `web_srv.state.write()` so
+        // `serve_create_session` deterministically passes its pre-body `self.state.read()` check
+        // and enters `read_req_body`.
+        assert!(hello.len() >= 2);
+        let create_sd = CancellationToken::new();
+        let pair_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pair_addr = pair_lis.local_addr().unwrap();
+        let (cli_res, srv_res) =
+            tokio::join!(tokio::net::TcpStream::connect(pair_addr), pair_lis.accept());
+        let mut cli = cli_res.unwrap();
+        let (srv_stream, _) = srv_res.unwrap();
+
+        let preauth_permit = web_srv.preauth_sem.clone().try_acquire_owned().unwrap();
+        let srv_conn = Arc::clone(&web_srv);
+        let sd_conn = create_sd.clone();
+        let conn_task = tokio::spawn(async move {
+            let _ = srv_conn
+                .handle_http_conn(
+                    srv_stream,
+                    "127.0.0.1:50000".parse().unwrap(),
+                    preauth_permit,
+                    sd_conn,
+                )
+                .await;
+        });
+
+        let mut create2_part1 = format!(
+            "POST /api/v1/session HTTP/1.1\r\nHost: proxy.example.com\r\nAuthorization: Bearer {boot2_tok}\r\nContent-Type: application/octet-stream\r\nX-Forwarded-For: 203.0.113.42\r\nContent-Length: {}\r\n\r\n",
+            hello.len()
+        )
+        .into_bytes();
+        create2_part1.extend_from_slice(&hello[..1]);
+        cli.write_all(&create2_part1).await.unwrap();
+        cli.flush().await.unwrap();
+
+        let p1_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while web_srv.uplink_budget.used.load(Ordering::SeqCst) < 1
+            && tokio::time::Instant::now() < p1_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            web_srv.uplink_budget.used.load(Ordering::SeqCst) >= 1,
+            "serve_create_session must have passed pre-body check and entered read_req_body"
+        );
+
+        // Now hold `web_srv.state.write()` on a helper OS thread, send the rest of `hello` so
+        // `read_req_body` completes cleanly and blocks on `PreCreateCheck`'s `self.state.read()`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let srv_lock = Arc::clone(&web_srv);
+        let locker = std::thread::spawn(move || {
+            let _w = srv_lock.state.write().unwrap_or_else(|e| e.into_inner());
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        cli.write_all(&hello[1..]).await.unwrap();
+        let _ = cli.shutdown().await;
+
+        let p2_deadline = Instant::now() + Duration::from_secs(2);
+        while web_srv.uplink_budget.used.load(Ordering::SeqCst) < hello.len() as u64
+            && Instant::now() < p2_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            web_srv.uplink_budget.used.load(Ordering::SeqCst) >= hello.len() as u64,
+            "read_req_body must have consumed full hello body before cancellation"
+        );
+
+        // Cancel `create_sd` while `serve_create_session` is blocked at post-body `PreCreateCheck`,
+        // then release the write lock so commit executes and hits the `invalidated` guard.
+        create_sd.cancel();
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .expect("serve_create_session must complete promptly")
+            .unwrap();
+        {
+            let st = web_srv.state.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                st.sessions.len(),
+                0,
+                "cancelled shutdown before commit must prevent inserting a new session"
+            );
+            assert!(
+                !st.bootstraps.get(&boot2_hash).unwrap().used,
+                "rejected post-shutdown create must leave bootstrap entry unused"
+            );
+        }
+        assert_eq!(
+            web_srv.uplink_budget.used.load(Ordering::SeqCst),
+            0,
+            "uplink_budget must return to 0 after rejected create"
+        );
     }
 }

@@ -4104,15 +4104,22 @@ fn open_tun_dev_fd() -> Result<libc::c_int> {
     use std::ffi::CString;
 
     let path = CString::new("/dev/net/tun").unwrap();
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
+    let fd = loop {
+        let rc = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if rc >= 0 {
+            break rc;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).context("open /dev/net/tun failed");
     };
-    if fd < 0 {
-        return Err(io::Error::last_os_error()).context("open /dev/net/tun failed");
-    }
     Ok(fd)
 }
 
@@ -4221,7 +4228,7 @@ fn open_linux_tun(
 
 #[cfg(target_os = "linux")]
 fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<()> {
-    let ctl = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let ctl = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if ctl < 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -4296,7 +4303,8 @@ fn configure_tun_interface(name: &str, mtu: usize, addrs: &[String]) -> Result<(
     // Configure IPv6 address(es) on the TUN interface via AF_INET6 SIOCSIFADDR (`in6_ifreq`)
     let has_v6 = addrs.iter().any(|s| s.parse::<ipnet::Ipv6Net>().is_ok());
     if has_v6 {
-        let ctl6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+        let ctl6 =
+            unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if ctl6 >= 0 {
             let _guard6 = CloseGuard(ctl6);
             if let Ok(cname) = std::ffi::CString::new(name) {

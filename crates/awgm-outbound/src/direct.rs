@@ -336,8 +336,10 @@ static RESOLV_CONF_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ResolvConf
     std::sync::OnceLock::new();
 static RESOLV_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+static RESOLV_CONF_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn invalidate_resolv_conf_cache() {
+    RESOLV_CONF_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     if let Some(lock) = RESOLV_CONF_CACHE.get() {
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -345,6 +347,7 @@ pub fn invalidate_resolv_conf_cache() {
 
 async fn read_resolv_conf_servers() -> Vec<SocketAddr> {
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::Ordering as AtomicOrdering;
     use std::time::Instant;
 
     const RESOLV_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -366,6 +369,7 @@ async fn read_resolv_conf_servers() -> Vec<SocketAddr> {
         return servers.clone();
     }
 
+    let gen_before = RESOLV_CONF_GEN.load(AtomicOrdering::Acquire);
     let mut out = Vec::new();
     let content_opt = tokio::task::spawn_blocking(|| std::fs::read_to_string("/etc/resolv.conf"))
         .await
@@ -385,7 +389,10 @@ async fn read_resolv_conf_servers() -> Vec<SocketAddr> {
             }
         }
     }
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out.clone()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if RESOLV_CONF_GEN.load(AtomicOrdering::Acquire) == gen_before {
+        *guard = Some((Instant::now(), out.clone()));
+    }
     out
 }
 

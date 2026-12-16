@@ -1522,22 +1522,26 @@ impl Session {
         Arc::clone(&lane.notify)
     }
 
-    fn caps(&self, data: bool) -> (u64, u64) {
+    fn caps(&self, class: Pending) -> (u64, u64) {
         let sess = self.limits.max_pending_per_session as u64;
         let global = self.limits.max_pending_global as u64;
-        if !data {
+        if class == Pending::Control {
             return (sess, global);
         }
         let reserve = control_reserve(&self.limits);
+        let mut sess = sess.saturating_sub(reserve);
+        if class == Pending::Down {
+            sess = sess.saturating_sub(uplink_reserve(&self.limits));
+        }
         (
-            sess.saturating_sub(reserve),
+            sess,
             global.saturating_sub(reserve.saturating_mul(self.limits.max_sessions_global as u64)),
         )
     }
 
     fn data_allowance(&self, g: &SessionInner, want: usize) -> usize {
         let overhead = (QUEUE_ITEM_COST + FRAME_HEADER_SIZE) as u64;
-        let (sess_cap, global_cap) = self.caps(true);
+        let (sess_cap, global_cap) = self.caps(Pending::Down);
         let sess = sess_cap
             .saturating_sub(g.pending_bytes as u64)
             .saturating_sub(overhead);
@@ -1547,8 +1551,8 @@ impl Session {
         usize::try_from(sess.min(global)).map_or(want, |room| want.min(room))
     }
 
-    fn reserve_locked(&self, g: &SessionInner, cost: u64, data: bool) -> bool {
-        let (sess_cap, global_cap) = self.caps(data);
+    fn reserve_locked(&self, g: &SessionInner, cost: u64, class: Pending) -> bool {
+        let (sess_cap, global_cap) = self.caps(class);
         g.pending_bytes as u64 + cost <= sess_cap
             && self
                 .metrics
@@ -1566,7 +1570,12 @@ impl Session {
             && g.lanes
                 .get(&lane_id)
                 .is_some_and(|l| l.windows.contains_key(&frame.stream_id));
-        if !free && !self.reserve_locked(g, cost, frame.kind == FrameType::Data) {
+        let class = if frame.kind == FrameType::Data {
+            Pending::Down
+        } else {
+            Pending::Control
+        };
+        if !free && !self.reserve_locked(g, cost, class) {
             return None;
         }
         let notify = Self::enqueue_downlink_locked(
@@ -1983,13 +1992,13 @@ impl Session {
                 .iter()
                 .map(|(_, c)| (c.len() + QUEUE_ITEM_COST) as u64)
                 .sum();
-            if up_cost > 0 && !self.reserve_locked(g, up_cost, true) {
+            if up_cost > 0 && !self.reserve_locked(g, up_cost, Pending::Up) {
                 return Err(ProcessUpError::Backpressure);
             }
             g.pending_bytes += up_cost as usize;
             let reject_cost =
                 (planned_rejected.len() * (FRAME_HEADER_SIZE + QUEUE_ITEM_COST)) as u64;
-            if reject_cost > 0 && !self.reserve_locked(g, reject_cost, false) {
+            if reject_cost > 0 && !self.reserve_locked(g, reject_cost, Pending::Control) {
                 g.pending_bytes -= up_cost as usize;
                 self.metrics
                     .pending_bytes
@@ -2545,6 +2554,19 @@ impl Drop for UpCharge {
             s.release_pending(self.cost);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Control,
+    Up,
+    Down,
+}
+
+fn uplink_reserve(limits: &TgWebLimits) -> u64 {
+    let body = limits.max_body_bytes as u64;
+    let items = (body / FRAME_HEADER_SIZE as u64).min(MAX_BATCH_FRAMES as u64);
+    body.saturating_add(items.saturating_mul(QUEUE_ITEM_COST as u64))
 }
 
 fn control_reserve(limits: &TgWebLimits) -> u64 {
@@ -6785,6 +6807,7 @@ mod scan_cost {
             max_pending_global: 500_000,
             max_sessions_global: 2,
             max_streams_per_session: 8,
+            max_body_bytes: 800,
             ..TgWebLimits::default()
         };
         let srv = server_with(1, limits, TgWebBackend::Tcp(backend));
@@ -6932,6 +6955,7 @@ mod scan_cost {
         let limits = TgWebLimits {
             max_pending_per_session: 200_000,
             max_streams_per_session: 4,
+            max_body_bytes: 800,
             ..TgWebLimits::default()
         };
         let srv = server_with(1, limits, TgWebBackend::Tcp(flooding_backend().await));
@@ -6946,6 +6970,33 @@ mod scan_cost {
         assert!(g.pending_bytes > 150_000, "{}", g.pending_bytes);
         assert!(g.streams.contains_key(&1));
         drop(g);
+        s.close();
+    }
+
+    #[tokio::test]
+    async fn downlink_data_leaves_room_for_one_full_uplink_body() {
+        let limits = TgWebLimits {
+            max_pending_per_session: 1_300_000,
+            max_streams_per_session: 4,
+            max_body_bytes: 40_000,
+            ..TgWebLimits::default()
+        };
+        let srv = server_with(1, limits, TgWebBackend::Tcp(flooding_backend().await));
+        let s = session(&srv);
+        let open = Frame::open(1).encode();
+        assert!(
+            s.process_up_batch(0, 1, &open, None, "198.51.100.1")
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pending = s.inner.lock().unwrap().pending_bytes;
+        assert!(pending <= 203_920, "{pending}");
+        assert!(pending > 190_000, "{pending}");
+        let data = Frame::data(1, vec![1u8; 50_000]).encode();
+        assert!(
+            s.process_up_batch(0, 2, &data, None, "198.51.100.1")
+                .is_ok()
+        );
         s.close();
     }
 

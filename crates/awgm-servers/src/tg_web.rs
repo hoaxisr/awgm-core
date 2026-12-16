@@ -46,6 +46,7 @@ pub const DATA_CHUNK_SIZE: usize = 64 * 1024;
 const STREAM_IO_CHUNK_SIZE: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const STREAM_IO_CHUNK_SIZE: usize = DATA_CHUNK_SIZE;
+const WS_BODY_BASE_CAP: usize = STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE;
 #[cfg(target_pointer_width = "32")]
 const INPROCESS_DUPLEX_BUF_BYTES: usize = 16 * 1024;
 #[cfg(not(target_pointer_width = "32"))]
@@ -878,6 +879,25 @@ impl Frame {
         FRAME_HEADER_SIZE + self.payload.len()
     }
 
+    pub fn encode_window_into(stream_id: u32, delta: u32, out: &mut Vec<u8>) {
+        let sid = stream_id & MAX_STREAM_ID;
+        let [d0, d1, d2, d3] = delta.to_be_bytes();
+        out.extend_from_slice(&[
+            FrameType::Window as u8,
+            ((sid >> 16) & 0xff) as u8,
+            ((sid >> 8) & 0xff) as u8,
+            (sid & 0xff) as u8,
+            0,
+            0,
+            0,
+            4,
+            d0,
+            d1,
+            d2,
+            d3,
+        ]);
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         let sid = self.stream_id & MAX_STREAM_ID;
         out.push(self.kind as u8);
@@ -1307,6 +1327,7 @@ struct LaneState {
     /// preventing alternating streams on lane 0 from growing `pending_frames` / `pending_bytes` unboundedly).
     pending_windows: BTreeMap<u32, u32>,
     poll_gen: u64,
+    has_parked_poll: bool,
     notify: Arc<Notify>,
     ws_active: bool,
     closed: bool,
@@ -1324,6 +1345,7 @@ impl LaneState {
             pending_frames: VecDeque::new(),
             pending_windows: BTreeMap::new(),
             poll_gen: 0,
+            has_parked_poll: false,
             notify: Arc::new(Notify::new()),
             ws_active: false,
             closed: false,
@@ -2507,8 +2529,9 @@ impl Session {
         still_deferred
     }
 
-    /// Drain pending window/data frames for `lane_id` into `out` (reusing its capacity),
-    /// returning `(next_cursor, count, removed_cost)` if at least one frame was drained.
+    /// Drain pending window/data frames for `lane_id` into `out` (reusing its capacity with
+    /// growth capped at `batch_limit`), returning `(next_cursor, count, removed_cost)` if at least
+    /// one frame was drained.
     fn encode_lane_batch_locked(
         &self,
         lane: &mut LaneState,
@@ -2523,51 +2546,61 @@ impl Session {
             .min(MAX_CARRIER_BATCH_BYTES);
         let win_wlen = FRAME_HEADER_SIZE + 4;
 
-        // Pre-compute exact wire size so `out.reserve` eliminates intermediate reallocations.
+        // Pre-compute exact wire size so bounded `reserve_exact` eliminates intermediate reallocs
+        // without doubling past `batch_limit` on reused buffers.
         let mut planned_len = 0usize;
         let mut planned_count = 0usize;
         for _ in lane.pending_windows.keys() {
             if planned_count > 0
-                && (planned_len + win_wlen > batch_limit || planned_count >= MAX_BATCH_FRAMES)
+                && (planned_len.saturating_add(win_wlen) > batch_limit
+                    || planned_count >= MAX_BATCH_FRAMES)
             {
                 break;
             }
-            planned_len += win_wlen;
+            planned_len = planned_len.saturating_add(win_wlen);
             planned_count += 1;
         }
         for f in &lane.pending_frames {
             let wlen = f.wire_len();
             if planned_count > 0
-                && (planned_len + wlen > batch_limit || planned_count >= MAX_BATCH_FRAMES)
+                && (planned_len.saturating_add(wlen) > batch_limit
+                    || planned_count >= MAX_BATCH_FRAMES)
             {
                 break;
             }
-            planned_len += wlen;
+            planned_len = planned_len.saturating_add(wlen);
             planned_count += 1;
         }
 
         out.clear();
-        out.reserve(planned_len);
+        if out.capacity() < planned_len {
+            let target = planned_len.max(out.capacity().saturating_mul(2).min(batch_limit));
+            out.reserve_exact(target);
+        }
 
         let mut count = 0usize;
         let mut removed_cost = 0usize;
         while !lane.pending_windows.is_empty() {
-            if count > 0 && (out.len() + win_wlen > batch_limit || count >= MAX_BATCH_FRAMES) {
+            if count > 0
+                && (out.len().saturating_add(win_wlen) > batch_limit || count >= MAX_BATCH_FRAMES)
+            {
                 break;
             }
             let (sid, inc) = lane.pending_windows.pop_first().unwrap();
-            Frame::window(sid, inc).encode_into(out);
-            removed_cost += win_wlen + QUEUE_ITEM_COST;
+            Frame::encode_window_into(sid, inc, out);
+            removed_cost = removed_cost.saturating_add(win_wlen + QUEUE_ITEM_COST);
             count += 1;
         }
         while let Some(front) = lane.pending_frames.front() {
             let wlen = front.wire_len();
-            if count > 0 && (out.len() + wlen > batch_limit || count >= MAX_BATCH_FRAMES) {
+            if count > 0
+                && (out.len().saturating_add(wlen) > batch_limit || count >= MAX_BATCH_FRAMES)
+            {
                 break;
             }
             let f = lane.pending_frames.pop_front().unwrap();
             f.encode_into(out);
-            removed_cost += wlen + QUEUE_ITEM_COST;
+            removed_cost = removed_cost.saturating_add(wlen.saturating_add(QUEUE_ITEM_COST));
             count += 1;
         }
 
@@ -2578,13 +2611,14 @@ impl Session {
     }
 
     /// Drain pending frames for a WebSocket lane directly into `out` without retaining `unacked`
-    /// or allocating an `Arc<[u8]>`, updating per-session and global pending byte accounting.
+    /// or allocating an `Arc<[u8]>`, returning `(next_cursor, freed_space)` so callers notify
+    /// `space_notify`/`global_space_notify` strictly after releasing `self.inner`.
     fn drain_lane_ws_into_locked(
         &self,
         g_ref: &mut SessionInner,
         lane_id: u32,
         out: &mut Vec<u8>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         let lane = g_ref.lanes.get_mut(&lane_id)?;
         let (next_cursor, count, removed_cost) = self.encode_lane_batch_locked(lane, out)?;
         lane.unacked = None;
@@ -2595,20 +2629,19 @@ impl Session {
                 .pending_items
                 .fetch_sub(count as u64, Ordering::Relaxed);
         }
-        if removed_cost > 0 {
+        let freed_space = removed_cost > 0;
+        if freed_space {
             g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(removed_cost);
             self.metrics
                 .pending_bytes
                 .fetch_sub(removed_cost as u64, Ordering::SeqCst);
-            self.space_notify.notify_waiters();
-            self.global_space_notify.notify_waiters();
         }
-        Some(next_cursor)
+        Some((next_cursor, freed_space))
     }
 
     /// WebSocket-specialized downlink poll: single-lock fast path when data is already queued,
     /// reusing caller's `out` buffer (0 `Arc::from` copies, 0 `Vec` reallocations, 0 `Notify`
-    /// registrations on busy streams).
+    /// registrations on busy streams, and all `notify_waiters()` calls strictly outside `self.inner`).
     async fn poll_down_ws_into(
         &self,
         lane_id: u32,
@@ -2616,7 +2649,11 @@ impl Session {
         wait_timeout: Duration,
         out: &mut Vec<u8>,
     ) -> Result<WsPollResult, ProcessUpError> {
-        let (my_gen, notify) = {
+        enum Lock1Outcome {
+            Ready(Result<WsPollResult, ProcessUpError>),
+            Park { my_gen: u64, notify: Arc<Notify> },
+        }
+        let (outcome, freed_space, supersede_notify) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
                 return Err(ProcessUpError::Closed);
@@ -2628,7 +2665,7 @@ impl Session {
                     && lane_id != 0
                     && g_ref.closed_streams.contains(&lane_id)
                 {
-                    return Ok(WsPollResult::LaneClosed(cursor));
+                    return Ok(WsPollResult::LaneClosed);
                 }
                 return Err(ProcessUpError::Protocol);
             };
@@ -2638,13 +2675,13 @@ impl Session {
             let acked_bytes = lane.unacked_bytes;
             lane.unacked = None;
             lane.unacked_bytes = 0;
+            let mut freed_space = false;
             if acked_bytes > 0 {
                 g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(acked_bytes);
                 self.metrics
                     .pending_bytes
                     .fetch_sub(acked_bytes as u64, Ordering::SeqCst);
-                self.space_notify.notify_waiters();
-                self.global_space_notify.notify_waiters();
+                freed_space = true;
             }
 
             let _ = self.flush_deferred_windows_locked(g_ref, lane_id);
@@ -2652,20 +2689,54 @@ impl Session {
             let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
             lane.poll_gen = lane.poll_gen.wrapping_add(1).max(1);
             let poll_gen = lane.poll_gen;
-            let n = Arc::clone(&lane.notify);
-            n.notify_waiters();
+            let supersede_notify =
+                std::mem::take(&mut lane.has_parked_poll).then(|| Arc::clone(&lane.notify));
 
-            if let Some(next_cursor) = self.drain_lane_ws_into_locked(g_ref, lane_id, out) {
-                return Ok(WsPollResult::Data(next_cursor));
-            }
-            let lane = g_ref.lanes.get(&lane_id).unwrap();
-            if lane.closed && lane_id != 0 {
-                if lane.unacked.is_none() && !lane.ws_active {
-                    g_ref.lanes.remove(&lane_id);
+            if let Some((next_cursor, drained_space)) =
+                self.drain_lane_ws_into_locked(g_ref, lane_id, out)
+            {
+                (
+                    Lock1Outcome::Ready(Ok(WsPollResult::Data(next_cursor))),
+                    freed_space || drained_space,
+                    supersede_notify,
+                )
+            } else {
+                let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
+                if lane.closed && lane_id != 0 {
+                    if lane.unacked.is_none() && !lane.ws_active {
+                        g_ref.lanes.remove(&lane_id);
+                    }
+                    (
+                        Lock1Outcome::Ready(Ok(WsPollResult::LaneClosed)),
+                        freed_space,
+                        supersede_notify,
+                    )
+                } else {
+                    lane.has_parked_poll = true;
+                    let n = Arc::clone(&lane.notify);
+                    (
+                        Lock1Outcome::Park {
+                            my_gen: poll_gen,
+                            notify: n,
+                        },
+                        freed_space,
+                        supersede_notify,
+                    )
                 }
-                return Ok(WsPollResult::LaneClosed(cursor));
             }
-            (poll_gen, n)
+        };
+
+        if let Some(n) = supersede_notify {
+            n.notify_waiters();
+        }
+        if freed_space {
+            self.space_notify.notify_waiters();
+            self.global_space_notify.notify_waiters();
+        }
+
+        let (my_gen, notify) = match outcome {
+            Lock1Outcome::Ready(res) => return res,
+            Lock1Outcome::Park { my_gen, notify } => (my_gen, notify),
         };
 
         let deadline = tokio::time::Instant::now() + wait_timeout;
@@ -2679,30 +2750,59 @@ impl Session {
             let g_notified = self.global_space_notify.notified();
             tokio::pin!(g_notified);
             g_notified.as_mut().enable();
-            let has_deferred = {
+            enum Lock2Outcome {
+                Ready(Result<WsPollResult, ProcessUpError>, bool),
+                Wait(bool),
+            }
+            let step = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.closed {
-                    return Err(ProcessUpError::Closed);
-                }
-                let g_ref = &mut *g;
-                let Some(lane_gen) = g_ref.lanes.get(&lane_id).map(|l| l.poll_gen) else {
-                    return Ok(WsPollResult::LaneClosed(cursor));
-                };
-                if lane_gen != my_gen {
-                    return Ok(WsPollResult::Empty(cursor));
-                }
-                let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
-                if let Some(next_cursor) = self.drain_lane_ws_into_locked(g_ref, lane_id, out) {
-                    return Ok(WsPollResult::Data(next_cursor));
-                }
-                let lane = g_ref.lanes.get(&lane_id).unwrap();
-                if lane.closed && lane_id != 0 {
-                    if lane.unacked.is_none() && !lane.ws_active {
-                        g_ref.lanes.remove(&lane_id);
+                    Lock2Outcome::Ready(Err(ProcessUpError::Closed), false)
+                } else {
+                    let g_ref = &mut *g;
+                    match g_ref.lanes.get(&lane_id).map(|l| l.poll_gen) {
+                        None => Lock2Outcome::Ready(Ok(WsPollResult::LaneClosed), false),
+                        Some(lane_gen) if lane_gen != my_gen => {
+                            Lock2Outcome::Ready(Ok(WsPollResult::Empty), false)
+                        }
+                        Some(_) => {
+                            let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
+                            if let Some((next_cursor, drained_space)) =
+                                self.drain_lane_ws_into_locked(g_ref, lane_id, out)
+                            {
+                                if let Some(lane) = g_ref.lanes.get_mut(&lane_id) {
+                                    lane.has_parked_poll = false;
+                                }
+                                Lock2Outcome::Ready(
+                                    Ok(WsPollResult::Data(next_cursor)),
+                                    drained_space,
+                                )
+                            } else {
+                                let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
+                                if lane.closed && lane_id != 0 {
+                                    lane.has_parked_poll = false;
+                                    if lane.unacked.is_none() && !lane.ws_active {
+                                        g_ref.lanes.remove(&lane_id);
+                                    }
+                                    Lock2Outcome::Ready(Ok(WsPollResult::LaneClosed), false)
+                                } else {
+                                    lane.has_parked_poll = true;
+                                    Lock2Outcome::Wait(still_deferred)
+                                }
+                            }
+                        }
                     }
-                    return Ok(WsPollResult::LaneClosed(cursor));
                 }
-                still_deferred
+            };
+            let has_deferred = match step {
+                Lock2Outcome::Ready(res, drained_space) => {
+                    if drained_space {
+                        self.space_notify.notify_waiters();
+                        self.global_space_notify.notify_waiters();
+                    }
+                    return res;
+                }
+                Lock2Outcome::Wait(hd) => hd,
             };
             if has_deferred {
                 tokio::select! {
@@ -2711,14 +2811,14 @@ impl Session {
                     _ = notified => {}
                     _ = s_notified => {}
                     _ = g_notified => {}
-                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty(cursor)),
+                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty),
                 }
             } else {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => return Err(ProcessUpError::Closed),
                     _ = notified => {}
-                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty(cursor)),
+                    _ = tokio::time::sleep_until(deadline) => return Ok(WsPollResult::Empty),
                 }
             }
         }
@@ -2732,7 +2832,7 @@ impl Session {
         client_ip: &str,
         wait_timeout: Duration,
     ) -> Result<PollResult, ProcessUpError> {
-        let (my_gen, notify) = {
+        let (my_gen, notify, acked_freed) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
                 return Err(ProcessUpError::Closed);
@@ -2771,13 +2871,12 @@ impl Session {
             let acked_bytes = lane.unacked_bytes;
             lane.unacked = None;
             lane.unacked_bytes = 0;
-            if acked_bytes > 0 {
+            let acked_freed = acked_bytes > 0;
+            if acked_freed {
                 g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(acked_bytes);
                 self.metrics
                     .pending_bytes
                     .fetch_sub(acked_bytes as u64, Ordering::SeqCst);
-                self.space_notify.notify_waiters();
-                self.global_space_notify.notify_waiters();
             }
 
             // Flush any deferred window credits on this lane now that acked bytes were freed.
@@ -2786,11 +2885,16 @@ impl Session {
             // Supersede any older parked poll on this lane.
             let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
             lane.poll_gen = lane.poll_gen.wrapping_add(1).max(1);
+            lane.has_parked_poll = true;
             let poll_gen = lane.poll_gen;
             let n = Arc::clone(&lane.notify);
-            n.notify_waiters();
-            (poll_gen, n)
+            (poll_gen, n, acked_freed)
         };
+        if acked_freed {
+            self.space_notify.notify_waiters();
+            self.global_space_notify.notify_waiters();
+        }
+        notify.notify_waiters();
 
         let deadline = tokio::time::Instant::now() + wait_timeout;
         loop {
@@ -2803,63 +2907,86 @@ impl Session {
             let g_notified = self.global_space_notify.notified();
             tokio::pin!(g_notified);
             g_notified.as_mut().enable();
-            let has_deferred = {
+            enum HttpLockOutcome {
+                Ready(Result<PollResult, ProcessUpError>, bool),
+                Wait(bool),
+            }
+            let step = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.closed {
-                    return Err(ProcessUpError::Closed);
-                }
-                let g_ref = &mut *g;
-                let Some(lane_gen) = g_ref.lanes.get(&lane_id).map(|l| l.poll_gen) else {
-                    return Ok(PollResult::LaneClosed(cursor));
-                };
-                if lane_gen != my_gen {
-                    return Ok(PollResult::Empty(cursor));
-                }
-                let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
-                let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
-                let mut raw_body = Vec::new();
-                if let Some((next_cursor, count, removed_cost)) =
-                    self.encode_lane_batch_locked(lane, &mut raw_body)
-                {
-                    let body: Arc<[u8]> = Arc::from(raw_body);
-                    let body_len = body.len();
-                    // In WebSocket mode (including lane 0 where `g_ref.ws_attached` is set instead of
-                    // `lane.ws_active`) there is no HTTP cursor replay, so do not pin `unacked`.
-                    let retained_bytes = if self.profile.carrier_mode.is_ws() {
-                        lane.unacked = None;
-                        lane.unacked_bytes = 0;
-                        0
-                    } else {
-                        lane.unacked = Some(Arc::clone(&body));
-                        lane.unacked_bytes = body_len;
-                        body_len
-                    };
-                    if count > 0 {
-                        g_ref.pending_items = g_ref.pending_items.saturating_sub(count);
-                        self.metrics
-                            .pending_items
-                            .fetch_sub(count as u64, Ordering::Relaxed);
+                    HttpLockOutcome::Ready(Err(ProcessUpError::Closed), false)
+                } else {
+                    let g_ref = &mut *g;
+                    match g_ref.lanes.get(&lane_id).map(|l| l.poll_gen) {
+                        None => HttpLockOutcome::Ready(Ok(PollResult::LaneClosed(cursor)), false),
+                        Some(lane_gen) if lane_gen != my_gen => {
+                            HttpLockOutcome::Ready(Ok(PollResult::Empty(cursor)), false)
+                        }
+                        Some(_) => {
+                            let still_deferred = self.flush_deferred_windows_locked(g_ref, lane_id);
+                            let lane = g_ref.lanes.get_mut(&lane_id).unwrap();
+                            let mut raw_body = Vec::new();
+                            if let Some((next_cursor, count, removed_cost)) =
+                                self.encode_lane_batch_locked(lane, &mut raw_body)
+                            {
+                                lane.has_parked_poll = false;
+                                let body: Arc<[u8]> = Arc::from(raw_body);
+                                let body_len = body.len();
+                                // In WebSocket mode (including lane 0 where `g_ref.ws_attached` is set instead of
+                                // `lane.ws_active`) there is no HTTP cursor replay, so do not pin `unacked`.
+                                let retained_bytes = if self.profile.carrier_mode.is_ws() {
+                                    lane.unacked = None;
+                                    lane.unacked_bytes = 0;
+                                    0
+                                } else {
+                                    lane.unacked = Some(Arc::clone(&body));
+                                    lane.unacked_bytes = body_len;
+                                    body_len
+                                };
+                                if count > 0 {
+                                    g_ref.pending_items = g_ref.pending_items.saturating_sub(count);
+                                    self.metrics
+                                        .pending_items
+                                        .fetch_sub(count as u64, Ordering::Relaxed);
+                                }
+                                // Replace queued frame cost with retained unacked byte cost.
+                                let net_drop = removed_cost.saturating_sub(retained_bytes);
+                                let freed_space = net_drop > 0;
+                                if freed_space {
+                                    g_ref.pending_bytes =
+                                        g_ref.pending_bytes.saturating_sub(net_drop);
+                                    self.metrics
+                                        .pending_bytes
+                                        .fetch_sub(net_drop as u64, Ordering::SeqCst);
+                                }
+                                HttpLockOutcome::Ready(
+                                    Ok(PollResult::Data { next_cursor, body }),
+                                    freed_space,
+                                )
+                            } else if lane.closed && lane_id != 0 {
+                                lane.has_parked_poll = false;
+                                // Lane is closed and drained (both pending_frames & unacked are empty) -> prune!
+                                if lane.unacked.is_none() && !lane.ws_active {
+                                    g_ref.lanes.remove(&lane_id);
+                                }
+                                HttpLockOutcome::Ready(Ok(PollResult::LaneClosed(cursor)), false)
+                            } else {
+                                lane.has_parked_poll = true;
+                                HttpLockOutcome::Wait(still_deferred)
+                            }
+                        }
                     }
-                    // Replace queued frame cost with retained unacked byte cost.
-                    let net_drop = removed_cost.saturating_sub(retained_bytes);
-                    if net_drop > 0 {
-                        g_ref.pending_bytes = g_ref.pending_bytes.saturating_sub(net_drop);
-                        self.metrics
-                            .pending_bytes
-                            .fetch_sub(net_drop as u64, Ordering::SeqCst);
+                }
+            };
+            let has_deferred = match step {
+                HttpLockOutcome::Ready(res, freed_space) => {
+                    if freed_space {
                         self.space_notify.notify_waiters();
                         self.global_space_notify.notify_waiters();
                     }
-                    return Ok(PollResult::Data { next_cursor, body });
+                    return res;
                 }
-                if lane.closed && lane_id != 0 {
-                    // Lane is closed and drained (both pending_frames & unacked are empty) -> prune!
-                    if lane.unacked.is_none() && !lane.ws_active {
-                        g_ref.lanes.remove(&lane_id);
-                    }
-                    return Ok(PollResult::LaneClosed(cursor));
-                }
-                still_deferred
+                HttpLockOutcome::Wait(hd) => hd,
             };
             if has_deferred {
                 tokio::select! {
@@ -2896,8 +3023,8 @@ enum PollResult {
 
 enum WsPollResult {
     Data(u64),
-    Empty(u64),
-    LaneClosed(u64),
+    Empty,
+    LaneClosed,
 }
 
 async fn run_logical_stream(
@@ -5469,7 +5596,8 @@ impl TgWebProxyServer {
                 Stop,
             }
             let mut down_cursor = 0u64;
-            let mut ws_body = Vec::with_capacity(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
+            let mut ws_body = Vec::with_capacity(WS_BODY_BASE_CAP);
+            let mut small_batches = 0u8;
             let mut ping_tick = tokio::time::interval(ping_period);
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_tick.tick().await; // consume immediate initial tick
@@ -5489,8 +5617,8 @@ impl TgWebProxyServer {
                         &mut ws_body,
                     ) => match down_res {
                         Ok(WsPollResult::Data(next_cursor)) => WsOutAction::Data(next_cursor),
-                        Ok(WsPollResult::Empty(_)) => WsOutAction::Empty,
-                        Ok(WsPollResult::LaneClosed(_)) | Err(_) => WsOutAction::Stop,
+                        Ok(WsPollResult::Empty) => WsOutAction::Empty,
+                        Ok(WsPollResult::LaneClosed) | Err(_) => WsOutAction::Stop,
                     }
                 };
                 match action {
@@ -5520,9 +5648,10 @@ impl TgWebProxyServer {
                         ) {
                             break;
                         }
-                        if ws_body.capacity() > 64 * 1024 {
+                        if ws_body.capacity() > WS_BODY_BASE_CAP {
                             ws_body.clear();
-                            ws_body.shrink_to(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
+                            ws_body.shrink_to(WS_BODY_BASE_CAP);
+                            small_batches = 0;
                         }
                     }
                     WsOutAction::Data(next_cursor) => {
@@ -5538,11 +5667,24 @@ impl TgWebProxyServer {
                         ) {
                             break;
                         }
+                        if ws_body.capacity() > WS_BODY_BASE_CAP * 2
+                            && ws_body.len() <= WS_BODY_BASE_CAP
+                        {
+                            small_batches = small_batches.saturating_add(1);
+                            if small_batches >= 4 {
+                                ws_body.clear();
+                                ws_body.shrink_to(WS_BODY_BASE_CAP);
+                                small_batches = 0;
+                            }
+                        } else {
+                            small_batches = 0;
+                        }
                     }
                     WsOutAction::Empty => {
-                        if ws_body.capacity() > 64 * 1024 {
+                        if ws_body.capacity() > WS_BODY_BASE_CAP {
                             ws_body.clear();
-                            ws_body.shrink_to(STREAM_IO_CHUNK_SIZE + FRAME_HEADER_SIZE);
+                            ws_body.shrink_to(WS_BODY_BASE_CAP);
+                            small_batches = 0;
                         }
                     }
                 }
@@ -9215,35 +9357,51 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_down_ws_into_fast_path_wait_close_and_vectored_ws_frame() {
-        let profile = Arc::new(TgWebProfile {
-            name: "ws-lanes".into(),
-            user_id: Some("u1".into()),
-            secret: [0x11u8; 16],
-            carrier_mode: CarrierMode::WebSocketLanes,
-            carrier_batch_bytes: 256 * 1024,
-            backend: TgWebBackend::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
-            max_ips: 0,
-        });
-        let limits = TgWebLimits {
-            max_pending_per_session: 4 * 1024 * 1024,
-            max_pending_global: 8 * 1024 * 1024,
-            ..TgWebLimits::default()
-        };
         let metrics = Arc::new(TgWebMetrics::default());
         let global_space_notify = Arc::new(Notify::new());
+        let profile = CompiledProfile::from_spec(
+            &TgWebProfile {
+                name: "ws-lanes".to_string(),
+                user_id: Some("u1".to_string()),
+                secret: vec![0x11u8; 16],
+                carrier_mode: CarrierMode::WebsocketLanes,
+                backend: TgWebBackend::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+                carrier_batch_bytes: 256 * 1024,
+            },
+            "ws.example.test",
+            "",
+            256 * 1024,
+        )
+        .unwrap();
         let sess = Arc::new(Session::new(
-            [0x42u8; 32],
             profile,
-            limits,
-            TgWebTimeouts::default(),
-            "198.51.100.10".into(),
+            "198.51.100.10".to_string(),
             None,
-            metrics,
-            global_space_notify,
+            None,
+            Arc::clone(&metrics),
+            TgWebLimits::default(),
+            TgWebTimeouts::default(),
+            Arc::clone(&global_space_notify),
+            MAX_INFLIGHT_UPLINK_BYTES,
+            Arc::new(InflightByteBudget::new(MAX_QUEUED_UPLINK_BYTES)),
         ));
+        let (up_tx, _up_rx) = mpsc::channel::<UplinkChunk>(4);
         {
             let mut g = sess.inner.lock().unwrap();
             g.lanes.insert(7, LaneState::new());
+            g.streams.insert(
+                7,
+                LogicalStreamHandle {
+                    up_tx,
+                    receive_window: INITIAL_STREAM_WINDOW,
+                    send_credit: Arc::new(AtomicU64::new(INITIAL_STREAM_WINDOW as u64)),
+                    credit_notify: Arc::new(Notify::new()),
+                    cancel: CancellationToken::new(),
+                    close_reserved: 0,
+                    win_reserved: false,
+                    deferred_window_credit: 0,
+                },
+            );
         }
 
         // 1. Fast path: already queued data drains in a single lock reusing caller Vec capacity,
@@ -9258,13 +9416,18 @@ mod tests {
         let res1 = sess
             .poll_down_ws_into(7, 0, Duration::from_millis(50), &mut reuse_buf)
             .await
+            .ok()
             .expect("fast-path ws poll ok");
         assert!(matches!(res1, WsPollResult::Data(1)));
-        assert_eq!(reuse_buf.as_ptr(), orig_ptr, "fast path must reuse Vec buffer");
-        let frames1 = decode_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(
+            reuse_buf.as_ptr(),
+            orig_ptr,
+            "fast path must reuse Vec buffer"
+        );
+        let frames1 = decode_frame_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
         assert_eq!(frames1.len(), 1);
         assert_eq!(frames1[0].payload, payload1);
-        assert_eq!(sess.metrics.pending_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(metrics.pending_bytes.load(Ordering::SeqCst), 0);
         {
             let g = sess.inner.lock().unwrap();
             assert!(g.lanes.get(&7).unwrap().unacked.is_none());
@@ -9285,25 +9448,297 @@ mod tests {
         )
         .await
         .expect("parked ws poll must wake promptly")
+        .ok()
         .expect("parked ws poll ok");
         wake_task.await.unwrap();
         assert!(matches!(res2, WsPollResult::Data(2)));
-        let frames2 = decode_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
+        let frames2 = decode_frame_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
         assert_eq!(frames2.len(), 1);
         assert_eq!(frames2[0].payload, b"WAKE-OK");
 
-        // 3. Closed drained non-zero lane returns LaneClosed.
+        // 3. Closed lane with trailing data must drain trailing data first, then return LaneClosed
+        //    and prune the lane when `!ws_active` (vs retain when `ws_active`).
+        assert!(
+            sess.enqueue_downlink_data_bounded(&CancellationToken::new(), 7, b"TAIL".to_vec())
+                .await
+        );
         {
             let mut g = sess.inner.lock().unwrap();
-            g.lanes.get_mut(&7).unwrap().closed = true;
+            let lane = g.lanes.get_mut(&7).unwrap();
+            lane.closed = true;
+            lane.ws_active = true;
         }
-        let res3 = sess
+        let res_tail = sess
             .poll_down_ws_into(7, 2, Duration::from_millis(50), &mut reuse_buf)
             .await
-            .expect("closed lane poll ok");
-        assert!(matches!(res3, WsPollResult::LaneClosed(2)));
+            .ok()
+            .expect("closed lane trailing data poll ok");
+        assert!(matches!(res_tail, WsPollResult::Data(3)));
+        let tail_frames = decode_frame_batch(&reuse_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(tail_frames.len(), 1);
+        assert_eq!(tail_frames[0].payload, b"TAIL");
 
-        // 4. Vectored ws_write_frame encodes 0B, <126B, 126..=65535B, and >65535B frames cleanly.
+        // Still ws_active == true -> returns LaneClosed without removing lane from map.
+        let res3 = sess
+            .poll_down_ws_into(7, 3, Duration::from_millis(50), &mut reuse_buf)
+            .await
+            .ok()
+            .expect("closed lane poll ok");
+        assert!(matches!(res3, WsPollResult::LaneClosed));
+        assert!(sess.inner.lock().unwrap().lanes.contains_key(&7));
+
+        // Flip ws_active == false -> returns LaneClosed and prunes lane from map.
+        sess.inner
+            .lock()
+            .unwrap()
+            .lanes
+            .get_mut(&7)
+            .unwrap()
+            .ws_active = false;
+        let res3b = sess
+            .poll_down_ws_into(7, 3, Duration::from_millis(50), &mut reuse_buf)
+            .await
+            .ok()
+            .expect("closed pruned lane poll ok");
+        assert!(matches!(res3b, WsPollResult::LaneClosed));
+        assert!(!sess.inner.lock().unwrap().lanes.contains_key(&7));
+
+        // 4. Multi-frame batching (pending_windows + pending_frames), batch_limit split, oversized
+        //    single frame > batch_limit, bounded capacity growth, and full budget accounting.
+        let batch_cap = 2048usize;
+        let prof_small = CompiledProfile::from_spec(
+            &TgWebProfile {
+                name: "ws-batch".to_string(),
+                user_id: Some("u1".to_string()),
+                secret: vec![0x22u8; 16],
+                carrier_mode: CarrierMode::WebsocketLanes,
+                backend: TgWebBackend::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+                carrier_batch_bytes: batch_cap,
+            },
+            "ws.example.test",
+            "",
+            batch_cap,
+        )
+        .unwrap();
+        let m2 = Arc::new(TgWebMetrics::default());
+        let gsn2 = Arc::new(Notify::new());
+        let sess2 = Arc::new(Session::new(
+            prof_small,
+            "198.51.100.11".to_string(),
+            None,
+            None,
+            Arc::clone(&m2),
+            TgWebLimits::default(),
+            TgWebTimeouts::default(),
+            Arc::clone(&gsn2),
+            MAX_INFLIGHT_UPLINK_BYTES,
+            Arc::new(InflightByteBudget::new(MAX_QUEUED_UPLINK_BYTES)),
+        ));
+        let (up_tx2, _up_rx2) = mpsc::channel::<UplinkChunk>(4);
+        {
+            let mut g = sess2.inner.lock().unwrap();
+            g.lanes.insert(9, LaneState::new());
+            g.streams.insert(
+                9,
+                LogicalStreamHandle {
+                    up_tx: up_tx2,
+                    receive_window: INITIAL_STREAM_WINDOW,
+                    send_credit: Arc::new(AtomicU64::new(INITIAL_STREAM_WINDOW as u64)),
+                    credit_notify: Arc::new(Notify::new()),
+                    cancel: CancellationToken::new(),
+                    close_reserved: 0,
+                    win_reserved: false,
+                    deferred_window_credit: 0,
+                },
+            );
+            // Queue a Window frame (12B) + two 1500B Data frames (second splits past 2048B limit)
+            // + one oversized 3000B Data frame (> 2048B limit, must still drain solo).
+            let lane = g.lanes.get_mut(&9).unwrap();
+            lane.pending_windows.insert(9, 65_536);
+            let win_cost = FRAME_HEADER_SIZE + 4 + QUEUE_ITEM_COST;
+            g.pending_bytes += win_cost;
+            g.pending_items += 1;
+            m2.pending_bytes
+                .fetch_add(win_cost as u64, Ordering::SeqCst);
+            m2.pending_items.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(
+            sess2
+                .enqueue_downlink_data_bounded(&CancellationToken::new(), 9, vec![0xA1u8; 1500])
+                .await
+        );
+        assert!(
+            sess2
+                .enqueue_downlink_data_bounded(&CancellationToken::new(), 9, vec![0xB2u8; 1500])
+                .await
+        );
+        assert!(
+            sess2
+                .enqueue_downlink_data_bounded(&CancellationToken::new(), 9, vec![0xC3u8; 3000])
+                .await
+        );
+
+        let mut bbuf = Vec::with_capacity(64);
+        let r_b1 = sess2
+            .poll_down_ws_into(9, 0, Duration::from_millis(50), &mut bbuf)
+            .await
+            .ok()
+            .expect("batch 1 ok");
+        assert!(matches!(r_b1, WsPollResult::Data(1)));
+        assert!(
+            bbuf.capacity() <= batch_cap,
+            "bounded reserve must not exceed batch_limit for in-limit batch (cap={})",
+            bbuf.capacity()
+        );
+        let f_b1 = decode_frame_batch(&bbuf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(f_b1.len(), 2); // Window + first 1500B Data
+        assert_eq!(f_b1[0].kind, FrameType::Window);
+        assert_eq!(f_b1[0].stream_id, 9);
+        assert_eq!(f_b1[0].payload, 65_536u32.to_be_bytes());
+        assert_eq!(f_b1[1].payload, vec![0xA1u8; 1500]);
+
+        let r_b2 = sess2
+            .poll_down_ws_into(9, 1, Duration::from_millis(50), &mut bbuf)
+            .await
+            .ok()
+            .expect("batch 2 ok");
+        assert!(matches!(r_b2, WsPollResult::Data(2)));
+        let f_b2 = decode_frame_batch(&bbuf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(f_b2.len(), 1);
+        assert_eq!(f_b2[0].payload, vec![0xB2u8; 1500]);
+
+        let r_b3 = sess2
+            .poll_down_ws_into(9, 2, Duration::from_millis(50), &mut bbuf)
+            .await
+            .ok()
+            .expect("oversized solo frame ok");
+        assert!(matches!(r_b3, WsPollResult::Data(3)));
+        let f_b3 = decode_frame_batch(&bbuf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(f_b3.len(), 1);
+        assert_eq!(f_b3[0].payload, vec![0xC3u8; 3000]);
+        {
+            let g = sess2.inner.lock().unwrap();
+            assert_eq!(g.pending_bytes, 0);
+            assert_eq!(g.pending_items, 0);
+            assert_eq!(g.lanes.get(&9).unwrap().unacked_bytes, 0);
+        }
+        assert_eq!(m2.pending_bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(m2.pending_items.load(Ordering::Relaxed), 0);
+
+        // 5. Deferred-window wakeup via global_space_notify on parked poll_down_ws_into.
+        let lim_tight = TgWebLimits {
+            max_pending_global: 1024,
+            max_pending_per_session: 4 * 1024 * 1024,
+            ..TgWebLimits::default()
+        };
+        let m3 = Arc::new(TgWebMetrics::default());
+        m3.pending_bytes.store(1024, Ordering::SeqCst);
+        let gsn3 = Arc::new(Notify::new());
+        let prof3 = CompiledProfile::from_spec(
+            &TgWebProfile {
+                name: "ws-def".to_string(),
+                user_id: Some("u1".to_string()),
+                secret: vec![0x33u8; 16],
+                carrier_mode: CarrierMode::WebsocketLanes,
+                backend: TgWebBackend::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+                carrier_batch_bytes: 64 * 1024,
+            },
+            "ws.example.test",
+            "",
+            64 * 1024,
+        )
+        .unwrap();
+        let sess3 = Arc::new(Session::new(
+            prof3,
+            "198.51.100.12".to_string(),
+            None,
+            None,
+            Arc::clone(&m3),
+            lim_tight,
+            TgWebTimeouts::default(),
+            Arc::clone(&gsn3),
+            MAX_INFLIGHT_UPLINK_BYTES,
+            Arc::new(InflightByteBudget::new(MAX_QUEUED_UPLINK_BYTES)),
+        ));
+        let (up_tx3, _up_rx3) = mpsc::channel::<UplinkChunk>(4);
+        {
+            let mut g = sess3.inner.lock().unwrap();
+            g.lanes.insert(11, LaneState::new());
+            g.streams.insert(
+                11,
+                LogicalStreamHandle {
+                    up_tx: up_tx3,
+                    receive_window: INITIAL_STREAM_WINDOW,
+                    send_credit: Arc::new(AtomicU64::new(INITIAL_STREAM_WINDOW as u64)),
+                    credit_notify: Arc::new(Notify::new()),
+                    cancel: CancellationToken::new(),
+                    close_reserved: 0,
+                    win_reserved: false,
+                    deferred_window_credit: 32_768,
+                },
+            );
+        }
+        let m3_bg = Arc::clone(&m3);
+        let gsn3_bg = Arc::clone(&gsn3);
+        let unblock_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            m3_bg.pending_bytes.store(0, Ordering::SeqCst);
+            gsn3_bg.notify_waiters();
+        });
+        let mut def_buf = Vec::new();
+        let def_res = timeout(
+            Duration::from_secs(2),
+            sess3.poll_down_ws_into(11, 0, Duration::from_secs(5), &mut def_buf),
+        )
+        .await
+        .expect("parked poll_down_ws_into must wake on global_space_notify")
+        .ok()
+        .expect("deferred window ws poll ok");
+        unblock_task.await.unwrap();
+        assert!(matches!(def_res, WsPollResult::Data(1)));
+        let def_frames = decode_frame_batch(&def_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(def_frames.len(), 1);
+        assert_eq!(def_frames[0].kind, FrameType::Window);
+        assert_eq!(def_frames[0].payload, 32_768u32.to_be_bytes());
+
+        // 6. Cancel-safety of parked poll_down_ws_into inside tokio::select!.
+        let mut cancel_buf = b"PRE-EXISTING".to_vec();
+        let (trig_tx, mut trig_rx) = mpsc::channel::<()>(1);
+        let trig_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = trig_tx.send(()).await;
+        });
+        let cancelled_early = tokio::select! {
+            biased;
+            _ = trig_rx.recv() => true,
+            _ = sess3.poll_down_ws_into(11, 1, Duration::from_secs(5), &mut cancel_buf) => false,
+        };
+        trig_task.await.unwrap();
+        assert!(
+            cancelled_early,
+            "select must cancel parked poll_down_ws_into"
+        );
+        assert!(
+            sess3
+                .enqueue_downlink_data_bounded(
+                    &CancellationToken::new(),
+                    11,
+                    b"AFTER-CANCEL".to_vec()
+                )
+                .await
+        );
+        let after_res = sess3
+            .poll_down_ws_into(11, 1, Duration::from_millis(50), &mut cancel_buf)
+            .await
+            .ok()
+            .expect("re-poll with unchanged cursor after cancel must succeed");
+        assert!(matches!(after_res, WsPollResult::Data(2)));
+        let after_frames = decode_frame_batch(&cancel_buf, MAX_FRAME_PAYLOAD).unwrap();
+        assert_eq!(after_frames.len(), 1);
+        assert_eq!(after_frames[0].payload, b"AFTER-CANCEL");
+
+        // 7. Vectored ws_write_frame encodes exact RFC 6455 boundaries (0, 125, 126, 65535, 65536)
+        //    plus control opcodes (0x08 Close, 0x09 Ping, 0x0A Pong) cleanly.
         let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = lis.local_addr().unwrap();
         let (cli_res, srv_res) = tokio::join!(TcpStream::connect(addr), lis.accept());
@@ -9311,31 +9746,39 @@ mod tests {
         let (srv, _) = srv_res.unwrap();
         let (_sr, mut sw) = srv.into_split();
 
-        let payloads: Vec<Vec<u8>> = vec![
-            vec![],
-            b"small-payload".to_vec(),
-            vec![0x33u8; 2000],
-            vec![0x77u8; 70_000],
+        let cases: Vec<(u8, Vec<u8>)> = vec![
+            (0x02, vec![]),
+            (0x02, vec![0x11u8; 125]),
+            (0x02, vec![0x22u8; 126]),
+            (0x02, vec![0x33u8; 65_535]),
+            (0x02, vec![0x44u8; 65_536]),
+            (0x09, vec![]),
+            (0x0A, b"pong-body".to_vec()),
+            (0x08, vec![]),
         ];
-        let expected_payloads = payloads.clone();
+        let expected_cases = cases.clone();
         let writer = tokio::spawn(async move {
-            for p in payloads {
-                ws_write_frame(&mut sw, 0x02, &p).await.unwrap();
+            for (op, p) in cases {
+                ws_write_frame(&mut sw, op, &p).await.unwrap();
             }
         });
-        for exp in expected_payloads {
+        for (exp_op, exp) in expected_cases {
             let mut h2 = [0u8; 2];
             cli.read_exact(&mut h2).await.unwrap();
-            assert_eq!(h2[0], 0x82);
+            assert_eq!(h2[0], 0x80 | exp_op);
             assert_eq!(h2[1] & 0x80, 0);
             let len7 = (h2[1] & 0x7f) as usize;
             let plen = if len7 < 126 {
+                assert!(exp.len() < 126);
                 len7
             } else if len7 == 126 {
+                assert!((126..=65_535).contains(&exp.len()));
                 let mut ext = [0u8; 2];
                 cli.read_exact(&mut ext).await.unwrap();
                 u16::from_be_bytes(ext) as usize
             } else {
+                assert_eq!(len7, 127);
+                assert!(exp.len() > 65_535);
                 let mut ext = [0u8; 8];
                 cli.read_exact(&mut ext).await.unwrap();
                 u64::from_be_bytes(ext) as usize

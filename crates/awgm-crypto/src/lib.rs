@@ -4,6 +4,7 @@
 )]
 
 pub mod aead;
+pub mod aes_ctr;
 pub mod chrome_quic;
 pub mod ech;
 pub mod mieru_crypto;

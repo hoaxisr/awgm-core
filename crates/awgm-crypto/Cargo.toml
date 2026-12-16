@@ -17,6 +17,7 @@ tokio.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
 aes.workspace = true
 aes-gcm.workspace = true
+ctr.workspace = true
 chacha20.workspace = true
 chacha20poly1305.workspace = true
 x25519-dalek.workspace = true

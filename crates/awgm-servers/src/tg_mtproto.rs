@@ -5,10 +5,9 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes::Aes256;
 use anyhow::{Context as _, Result, anyhow, bail};
+use awgm_crypto::aes_ctr::Aes256Ctr;
 use awgm_proto::{Outbound, ProxyStream, TargetAddr};
-use ctr::cipher::{KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
 use lru::LruCache;
 use sha2::{Digest, Sha256};
@@ -25,7 +24,6 @@ use crate::util::{
     IdleTracker, cancel_or_timeout, link_cancellation, wait_idle_expired, write_all_vectored,
 };
 
-type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const CONN_TYPE_SECURE: [u8; 4] = [0xdd, 0xdd, 0xdd, 0xdd];
@@ -46,7 +44,7 @@ const REPLAY_CACHE_CAPACITY: usize = 1024;
 #[cfg(not(target_pointer_width = "32"))]
 const REPLAY_CACHE_CAPACITY: usize = 4096;
 #[cfg(target_pointer_width = "32")]
-const MAX_CONCURRENT_CONNS: usize = 256;
+const MAX_CONCURRENT_CONNS: usize = 128;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_CONNS: usize = 1024;
 #[cfg(target_pointer_width = "32")]
@@ -57,9 +55,6 @@ const MAX_PREAUTH_HANDSHAKES: usize = 128;
 const MAX_CONCURRENT_FALLBACKS: usize = 16;
 #[cfg(not(target_pointer_width = "32"))]
 const MAX_CONCURRENT_FALLBACKS: usize = 32;
-#[cfg(target_pointer_width = "32")]
-const RELAY_BUF_SIZE: usize = 8 * 1024;
-#[cfg(not(target_pointer_width = "32"))]
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DC_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1555,8 +1550,7 @@ where
                     }
                 }
             };
-            client_recv.apply_keystream(&mut buf[..n]);
-            dc_send.apply_keystream(&mut buf[..n]);
+            Aes256Ctr::apply_dual_keystream(&mut client_recv, &mut dc_send, &mut buf[..n]);
             let write_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop_c2d, async {
                 dc_wr.write_all(&buf[..n]).await?;
                 dc_wr.flush().await
@@ -1610,8 +1604,7 @@ where
                     }
                 }
             };
-            dc_recv.apply_keystream(&mut buf[..n]);
-            client_send.apply_keystream(&mut buf[..n]);
+            Aes256Ctr::apply_dual_keystream(&mut dc_recv, &mut client_send, &mut buf[..n]);
             let write_res = cancel_or_timeout(
                 RELAY_WRITE_TIMEOUT,
                 &stop_d2c,
@@ -1683,8 +1676,7 @@ where
                     }
                 }
             };
-            client_recv.apply_keystream(&mut buf[..n]);
-            dc_send.apply_keystream(&mut buf[..n]);
+            Aes256Ctr::apply_dual_keystream(&mut client_recv, &mut dc_send, &mut buf[..n]);
             let write_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop_c2d, async {
                 dc_wr.write_all(&buf[..n]).await?;
                 dc_wr.flush().await
@@ -1738,8 +1730,7 @@ where
                     }
                 }
             };
-            dc_recv.apply_keystream(&mut buf[..n]);
-            client_send.apply_keystream(&mut buf[..n]);
+            Aes256Ctr::apply_dual_keystream(&mut dc_recv, &mut client_send, &mut buf[..n]);
             let write_res = cancel_or_timeout(RELAY_WRITE_TIMEOUT, &stop_d2c, async {
                 c_wr.write_all(&buf[..n]).await?;
                 c_wr.flush().await
@@ -2352,10 +2343,10 @@ mod tests {
             relay_raw_obfuscated2(
                 c_srv,
                 Box::new(dc_srv),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
                 |up, down| lease.record_activity(up, down),
                 stop,
                 Duration::from_millis(40),
@@ -2381,10 +2372,10 @@ mod tests {
             relay_raw_obfuscated2(
                 c_srv2,
                 Box::new(dc_srv2),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
-                Aes256Ctr::new(&zero_key.into(), &zero_iv.into()),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
+                Aes256Ctr::new(&zero_key, &zero_iv),
                 |up, down| lease2.record_activity(up, down),
                 stop2,
                 Duration::from_secs(5),

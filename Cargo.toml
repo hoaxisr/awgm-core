@@ -114,6 +114,8 @@ opt-level = 3
 opt-level = 3
 [profile.release-mips.package.aes]
 opt-level = 3
+[profile.release-mips.package.ctr]
+opt-level = 3
 [profile.release-mips.package.aes-gcm]
 opt-level = 3
 [profile.release-mips.package.ghash]
@@ -139,6 +141,8 @@ opt-level = 3
 [profile.release-mips.package.awgm-inbound]
 opt-level = 3
 [profile.release-mips.package.awgm-outbound]
+opt-level = 3
+[profile.release-mips.package.awgm-servers]
 opt-level = 3
 [profile.release-mips.package.rustls]
 opt-level = 3

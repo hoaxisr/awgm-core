@@ -1789,10 +1789,18 @@ impl FpServer {
         }
 
         // Acquire ServerClientGuard lease (outside table lock!).
-        let lease = match self
-            .guard
-            .acquire(&guard_client_id, client_ip, ConnKind::Web)
-        {
+        let acquired = if cred.owner_uuid.is_none() && vless_owner.is_some() {
+            self.guard.acquire_paired(
+                &guard_client_id,
+                &canonicalize_fp_client_id(&cred.client_id),
+                client_ip,
+                ConnKind::Web,
+            )
+        } else {
+            self.guard
+                .acquire(&guard_client_id, client_ip, ConnKind::Web)
+        };
+        let lease = match acquired {
             Ok(l) => l,
             Err(_) => {
                 return (
@@ -4688,6 +4696,100 @@ mod tests {
         assert_eq!(r_blk.status, 429);
         assert_eq!(p_blk.status, FP_STATUS_RESOURCE_LIMIT);
 
+        stop.cancel();
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn a_shared_credential_guards_vless_framed_sessions_too() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let client_uuid = Uuid::new_v4();
+        let secret = test_secret(0x5a);
+        let cfg = FpServerConfig {
+            path_prefixes: vec!["/fp".to_string()],
+            credentials: vec![FpCredential {
+                client_id: "shared".to_string(),
+                secret: secret.clone(),
+                owner_uuid: None,
+                max_ips: 0,
+            }],
+            vless_clients: vec![VlessClientSpec {
+                uuid: client_uuid,
+                max_ips: 0,
+            }],
+            acl: DestinationAcl {
+                allow_private: true,
+                allow_fakeip: false,
+            },
+            ..Default::default()
+        };
+        let guard = ServerClientGuard::new(Duration::from_secs(15));
+        let srv = FpServer::new(cfg, Arc::clone(&guard), Arc::new(DirectTestOutbound)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let srv_task = tokio::spawn(Arc::clone(&srv).serve_listener(listener, stop.clone()));
+        let payload = build_vless_header(&client_uuid, VLESS_CMD_TCP, echo_addr, b"hi");
+        let open = |sid: u8| FpRequestEnvelope {
+            op: FP_OP_OPEN,
+            flags: 0,
+            sid: [sid; 16],
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 0,
+            payload: &payload,
+        };
+        let (r1, p1) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared",
+            &secret,
+            &open(0x41),
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r1.status, 200);
+        guard.kick_client("shared", false);
+        let down = FpRequestEnvelope {
+            op: FP_OP_DOWN,
+            flags: 0,
+            sid: p1.sid,
+            up_offset: 0,
+            ack_down_offset: 0,
+            want_down_offset: 0,
+            max_down_bytes: 1024,
+            payload: &[],
+        };
+        let (r_down, p_down) =
+            send_fp_call(srv_addr, "POST", "/fp", "shared", &secret, &down, false, "").await;
+        assert_eq!(r_down.status, 410);
+        assert_eq!(p_down.status, FP_STATUS_UNKNOWN_SESSION);
+        guard.set_client_blocked("shared", true);
+        let (r2, p2) = send_fp_call(
+            srv_addr,
+            "POST",
+            "/fp",
+            "shared",
+            &secret,
+            &open(0x42),
+            false,
+            "",
+        )
+        .await;
+        assert_eq!(r2.status, 429);
+        assert_eq!(p2.status, FP_STATUS_RESOURCE_LIMIT);
         stop.cancel();
         let _ = srv_task.await;
     }

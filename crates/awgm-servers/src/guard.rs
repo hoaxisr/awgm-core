@@ -290,6 +290,7 @@ pub struct ClientLease {
     conn_id: u64,
     cancel: CancellationToken,
     released: bool,
+    paired: Option<Box<ClientLease>>,
 }
 
 impl ClientLease {
@@ -621,12 +622,35 @@ impl ServerClientGuard {
         raw_ip: &str,
         kind: ConnKind,
     ) -> Result<ClientLease, AcquireError> {
+        self.acquire_with(client_id, raw_ip, kind, CancellationToken::new())
+    }
+
+    pub fn acquire_paired(
+        self: &Arc<Self>,
+        client_id: &str,
+        paired_id: &str,
+        raw_ip: &str,
+        kind: ConnKind,
+    ) -> Result<ClientLease, AcquireError> {
+        self.is_admissible(client_id, raw_ip)?;
+        let paired = self.acquire(paired_id, raw_ip, kind)?;
+        let mut lease = self.acquire_with(client_id, raw_ip, kind, paired.cancel.child_token())?;
+        lease.paired = Some(Box::new(paired));
+        Ok(lease)
+    }
+
+    fn acquire_with(
+        self: &Arc<Self>,
+        client_id: &str,
+        raw_ip: &str,
+        kind: ConnKind,
+        cancel: CancellationToken,
+    ) -> Result<ClientLease, AcquireError> {
         let cid = normalize_client_id(client_id);
         let norm_ip = normalize_client_ip(raw_ip);
         let now_ms = (self.mono_clock)();
         let now_unix = (self.wall_unix_clock)();
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
         let mut to_cancel = Vec::new();
 
         let slot_gen = {
@@ -748,6 +772,7 @@ impl ServerClientGuard {
             conn_id,
             cancel,
             released: false,
+            paired: None,
         })
     }
 
@@ -1279,6 +1304,61 @@ mod tests {
         assert!(!l_direct.cancel_token().is_cancelled());
         drop(l_web);
         drop(l_direct);
+    }
+
+    #[test]
+    fn a_refused_paired_acquire_evicts_nothing_on_the_paired_record() {
+        let guard = test_guard(Arc::new(AtomicU64::new(200_000)));
+        guard.sync_clients(&[
+            ClientSpec {
+                id: "vless".to_string(),
+                max_ips: 0,
+            },
+            ClientSpec {
+                id: "cred".to_string(),
+                max_ips: 1,
+            },
+        ]);
+        let held = guard
+            .acquire("cred", "198.51.100.1", ConnKind::Web)
+            .expect("held");
+        guard.set_client_blocked("vless", true);
+        assert_eq!(
+            guard
+                .acquire_paired("vless", "cred", "198.51.100.2", ConnKind::Web)
+                .err(),
+            Some(AcquireError::Blocked)
+        );
+        assert!(!held.cancel_token().is_cancelled());
+    }
+
+    #[test]
+    fn a_paired_lease_holds_both_records_until_dropped() {
+        let guard = test_guard(Arc::new(AtomicU64::new(200_000)));
+        guard.sync_clients(&[
+            ClientSpec {
+                id: "vless".to_string(),
+                max_ips: 0,
+            },
+            ClientSpec {
+                id: "cred".to_string(),
+                max_ips: 1,
+            },
+        ]);
+        let lease = guard
+            .acquire_paired("vless", "cred", "198.51.100.1", ConnKind::Web)
+            .expect("paired");
+        let other = guard
+            .acquire("cred", "198.51.100.2", ConnKind::Web)
+            .expect("other");
+        assert!(lease.cancel_token().is_cancelled());
+        drop(lease);
+        drop(other);
+        let again = guard
+            .acquire_paired("vless", "cred", "198.51.100.3", ConnKind::Web)
+            .expect("again");
+        guard.kick_client("vless", false);
+        assert!(again.cancel_token().is_cancelled());
     }
 
     #[test]

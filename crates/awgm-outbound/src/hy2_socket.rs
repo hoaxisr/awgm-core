@@ -229,11 +229,11 @@ impl Hy2Socket {
     pub(crate) fn new(
         sock: std::net::UdpSocket,
         peer: SocketAddr,
-        psk: Option<Vec<u8>>,
+        psk: Option<&[u8]>,
     ) -> io::Result<Self> {
         let psk_hasher = psk.map(|p| {
             let mut h = Blake2b::<U32>::new();
-            h.update(&p);
+            h.update(p);
             h
         });
         Ok(Self {
@@ -792,7 +792,7 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let huge = vec![0u8; 70_000];
         for psk in [None, Some(b"pw".to_vec())] {
-            let sock = Hy2Socket::new(connected(pa), pa, psk).unwrap();
+            let sock = Hy2Socket::new(connected(pa), pa, psk.as_deref()).unwrap();
             sock.current().writable().await.unwrap();
             let res = sock.try_send(&Transmit {
                 destination: pa,
@@ -811,7 +811,7 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let first = connected(pa);
         let local = first.local_addr().unwrap();
-        let sock = Hy2Socket::new(first, pa, Some(b"pw".to_vec())).unwrap();
+        let sock = Hy2Socket::new(first, pa, Some(b"pw".as_slice())).unwrap();
         send(&sock, b"hello").await;
         let mut buf = [0u8; 64];
         let (n, _) = a.recv_from(&mut buf).unwrap();
@@ -829,7 +829,7 @@ mod tests {
         let server_addr = server.local_addr().unwrap();
         let cli_std = connected(server_addr);
         let cli_addr = cli_std.local_addr().unwrap();
-        let recv_sock = Hy2Socket::new(cli_std, server_addr, Some(psk.clone())).unwrap();
+        let recv_sock = Hy2Socket::new(cli_std, server_addr, Some(&psk)).unwrap();
 
         let mut hasher = Blake2b::<U32>::new();
         hasher.update(&psk);

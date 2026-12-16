@@ -111,6 +111,50 @@ pub async fn serve_http_or_mixed_listener(
     }
 }
 
+struct WipeVec(Vec<u8>);
+
+impl WipeVec {
+    /// Appends `data`, volatile-wiping any replaced backing allocation if growth is needed.
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        let needed = self.0.len().saturating_add(data.len());
+        if needed > self.0.capacity() {
+            let new_cap = needed.max(self.0.capacity().saturating_mul(2));
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.0);
+            next.extend_from_slice(data);
+            let old = WipeVec(std::mem::replace(&mut self.0, next));
+            drop(old);
+        } else {
+            self.0.extend_from_slice(data);
+        }
+    }
+}
+
+impl std::ops::Deref for WipeVec {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WipeVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for WipeVec {
+    fn drop(&mut self) {
+        let cap = self.0.capacity();
+        self.0.resize(cap, 0);
+        for b in &mut self.0 {
+            // SAFETY: `b` is a valid, aligned `&mut u8` into live initialized storage.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Constant-time HTTP `Proxy-Authorization: Basic <b64>` validator (C1).
 pub(crate) fn verify_http_proxy_auth(auth_header: Option<&str>, users: &[InboundUser]) -> bool {
     if users.is_empty() {
@@ -134,6 +178,7 @@ pub(crate) fn verify_http_proxy_auth(auth_header: Option<&str>, users: &[Inbound
     else {
         return false;
     };
+    let decoded = WipeVec(decoded);
     let Ok(cred) = std::str::from_utf8(&decoded) else {
         return false;
     };
@@ -156,13 +201,13 @@ async fn handle_http_stream(
     rt: Arc<InboundRuntime>,
     first_byte: Option<u8>,
 ) -> Result<()> {
-    let mut header_buf = Vec::with_capacity(2048);
+    let mut header_buf = WipeVec(Vec::with_capacity(2048));
     if let Some(b) = first_byte {
         header_buf.push(b);
     }
 
     let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut tmp = vec![0u8; 2048];
+        let mut tmp = WipeVec(vec![0u8; 2048]);
         loop {
             if let Some(pos) = find_crlf_crlf(&header_buf) {
                 return Ok::<usize, anyhow::Error>(pos);
@@ -181,7 +226,6 @@ async fn handle_http_stream(
     .context("HTTP proxy handshake timeout")??;
 
     let head_bytes = &header_buf[..header_end];
-    let leftover = header_buf[header_end + 4..].to_vec();
     let head_str = std::str::from_utf8(head_bytes).context("invalid UTF-8 HTTP header")?;
     if !validate_http_head_lines(head_str) {
         let _ = stream
@@ -260,11 +304,11 @@ async fn handle_http_stream(
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        let init = if leftover.is_empty() {
-            None
-        } else {
-            Some(leftover)
-        };
+        let init = (!header_buf[header_end + 4..].is_empty())
+            .then(|| header_buf[header_end + 4..].to_vec());
+        // Drop and zeroize the raw HTTP header buffer (containing Proxy-Authorization) before
+        // entering the potentially long-lived tunnel relay.
+        drop(header_buf);
         return relay_tcp(
             rt,
             &cfg.tag,
@@ -331,7 +375,7 @@ async fn handle_http_stream(
         &origin_path,
         version,
         head_str,
-        &leftover,
+        &header_buf[header_end + 4..],
         is_absolute.then_some(host_port.trim_matches([' ', '\t'])),
     ) else {
         let _ = stream
@@ -341,6 +385,9 @@ async fn handle_http_stream(
             .await;
         bail!("ambiguous or invalid HTTP proxy request framing");
     };
+    // Drop and zeroize the raw HTTP header buffer (containing Proxy-Authorization) before
+    // entering `relay_tcp`.
+    drop(header_buf);
 
     // M5 + H2: Enforce strict single-request body framing (both Content-Length and chunked)
     // and wake `up_fut` immediately on origin response EOF so keep-alive / pipelined follow-up

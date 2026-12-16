@@ -26,22 +26,53 @@ const DEFAULT_MAX_RESPONSE_BODY: usize = 16 * 1024 * 1024;
 /// 8 KiB `BufReader` without buffering uncompressed JSON in RAM; kept at 16 MiB even on 32-bit).
 const DEFAULT_MAX_STREAM_DECOMPRESSED_BODY: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: Zeroizing<Vec<u8>>,
 }
 
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field(
+                "headers",
+                &format_args!("<redacted:{}>", self.headers.len()),
+            )
+            .field("body", &format_args!("<redacted:{}>", self.body.len()))
+            .finish()
+    }
+}
+
 /// Raw HTTP response preserving optional gzip compression so large payloads (e.g. `/vpn/v2/logicals`)
 /// can be stream-decoded directly without holding a full decompressed buffer in RAM.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RawHttpResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub raw_body: Zeroizing<Vec<u8>>,
     pub is_gzip: bool,
     pub max_decompressed_bytes: usize,
+}
+
+impl std::fmt::Debug for RawHttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawHttpResponse")
+            .field("status", &self.status)
+            .field(
+                "headers",
+                &format_args!("<redacted:{}>", self.headers.len()),
+            )
+            .field(
+                "raw_body",
+                &format_args!("<redacted:{}>", self.raw_body.len()),
+            )
+            .field("is_gzip", &self.is_gzip)
+            .field("max_decompressed_bytes", &self.max_decompressed_bytes)
+            .finish()
+    }
 }
 
 /// Configuration for `OutboundHttpsClient`.

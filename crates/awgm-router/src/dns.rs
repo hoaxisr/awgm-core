@@ -4215,19 +4215,27 @@ async fn forward_udp_dns(
             let rem = deadline
                 .checked_duration_since(tokio::time::Instant::now())
                 .unwrap_or(Duration::from_millis(250));
+            let mut upstream_q = query.to_vec();
+            if upstream_q.len() >= 2 {
+                upstream_q[0..2].copy_from_slice(&next_dns_txid().to_be_bytes());
+            }
             let resp = tokio::time::timeout(rem, async {
-                pkt.send_to(query, target).await?;
+                pkt.send_to(&upstream_q, target).await?;
                 let mut resp = vec![0u8; 4096];
-                loop {
+                for _ in 0..8 {
                     let (n, from_addr) = pkt.recv_from(&mut resp).await?;
                     if !dns_sender_matches(target, &from_addr) {
                         continue;
                     }
-                    if is_valid_dns_reply(query, &resp[..n]) {
+                    if is_valid_dns_reply(&upstream_q, &resp[..n]) {
                         resp.truncate(n);
+                        if resp.len() >= 2 && query.len() >= 2 {
+                            resp[0..2].copy_from_slice(&query[0..2]);
+                        }
                         return Ok::<Vec<u8>, anyhow::Error>(resp);
                     }
                 }
+                bail!("DNS detour UDP returned only invalid or mismatched replies")
             })
             .await
             .context("DNS detour UDP response timeout")??;
@@ -4307,7 +4315,13 @@ async fn forward_raw_udp_dns_timeout(
     let sock = UdpSocket::from_std(std_udp)?;
     // Connect socket to upstream so kernel rejects spoofed off-path packets from other IPs/ports.
     sock.connect(upstream).await?;
-    sock.send(query).await?;
+    // RFC 5452 §9.2: randomize upstream TXID so client-controlled or sequential stub TXIDs cannot
+    // weaken plaintext UDP DNS cache-poisoning resistance, then restore client TXID on return.
+    let mut upstream_q = query.to_vec();
+    if upstream_q.len() >= 2 {
+        upstream_q[0..2].copy_from_slice(&next_dns_txid().to_be_bytes());
+    }
+    sock.send(&upstream_q).await?;
     let mut resp = vec![0u8; 4096];
     let deadline = tokio::time::Instant::now() + timeout;
     for _ in 0..8 {
@@ -4315,8 +4329,11 @@ async fn forward_raw_udp_dns_timeout(
             bail!("DNS upstream UDP timeout");
         };
         let n = tokio::time::timeout(rem, sock.recv(&mut resp)).await??;
-        if is_valid_dns_reply(query, &resp[..n]) {
+        if is_valid_dns_reply(&upstream_q, &resp[..n]) {
             resp.truncate(n);
+            if resp.len() >= 2 && query.len() >= 2 {
+                resp[0..2].copy_from_slice(&query[0..2]);
+            }
             return Ok(resp);
         }
     }
@@ -5387,6 +5404,7 @@ mod tests {
     #[tokio::test]
     async fn detour_udp_dns_drops_spoofed_sender_and_falls_back_to_tcp() {
         struct MockUdpPkt {
+            sent_txid: Mutex<Option<[u8; 2]>>,
             replies: Mutex<Vec<(Vec<u8>, TargetAddr)>>,
         }
         impl PacketStream for MockUdpPkt {
@@ -5395,6 +5413,9 @@ mod tests {
                 data: &'a [u8],
                 _target: &'a TargetAddr,
             ) -> BoxFuture<'a, std::io::Result<usize>> {
+                if data.len() >= 2 {
+                    *self.sent_txid.lock().unwrap() = Some([data[0], data[1]]);
+                }
                 let n = data.len();
                 Box::pin(async move { Ok(n) })
             }
@@ -5406,6 +5427,11 @@ mod tests {
                     let (pkt, from) = self.replies.lock().unwrap().remove(0);
                     let n = pkt.len().min(buf.len());
                     buf[..n].copy_from_slice(&pkt[..n]);
+                    if n >= 2
+                        && let Some(txid) = *self.sent_txid.lock().unwrap()
+                    {
+                        buf[0..2].copy_from_slice(&txid);
+                    }
                     Ok((n, from))
                 })
             }
@@ -5455,6 +5481,7 @@ mod tests {
                 let replies = self.replies.clone();
                 Box::pin(async move {
                     Ok(Box::new(MockUdpPkt {
+                        sent_txid: Mutex::new(None),
                         replies: Mutex::new(replies),
                     }) as Box<dyn PacketStream>)
                 })
@@ -6241,11 +6268,14 @@ mod tests {
         // 2. forward_raw_udp_dns_timeout discards mismatched leading datagram and accepts valid 2nd.
         let mock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock.local_addr().unwrap();
-        let bad_clone = bad_qname.clone();
-        let good_clone = good.clone();
+        let mut bad_clone = bad_qname.clone();
+        let mut good_clone = good.clone();
         let mock_task = tokio::spawn(async move {
             let mut b = [0u8; 512];
-            let (_, peer) = mock.recv_from(&mut b).await.unwrap();
+            let (n, peer) = mock.recv_from(&mut b).await.unwrap();
+            assert!(n >= 2);
+            bad_clone[0..2].copy_from_slice(&b[0..2]);
+            good_clone[0..2].copy_from_slice(&b[0..2]);
             let _ = mock.send_to(&bad_clone, peer).await;
             let _ = mock.send_to(&good_clone, peer).await;
         });
@@ -6922,5 +6952,53 @@ mod tests {
         )
         .unwrap();
         assert!(DnsServer::from_config(&bad_action_cfg, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_raw_udp_dns_randomizes_txid_rejects_client_txid_spoof_and_restores_txid() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let client_txid = 0x1234u16;
+        let query = make_query(client_txid, "txid.example.test", QTYPE_A);
+
+        let seen_txids = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let seen_c = Arc::clone(&seen_txids);
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..8 {
+                let (n, peer) = srv.recv_from(&mut buf).await.unwrap();
+                let wire_txid = u16::from_be_bytes([buf[0], buf[1]]);
+                seen_c.lock().unwrap().push(wire_txid);
+                // First send a spoofed reply with the client's original TXID (if different)
+                // to verify the forwarder rejects it and waits for the randomized upstream TXID.
+                if wire_txid != client_txid {
+                    let mut spoof = build_fakeip_response(&buf[..n], n, QTYPE_A, &[6, 6, 6, 6]);
+                    spoof[0..2].copy_from_slice(&client_txid.to_be_bytes());
+                    let _ = srv.send_to(&spoof, peer).await;
+                }
+                let good = build_fakeip_response(&buf[..n], n, QTYPE_A, &[93, 184, 216, 34]);
+                let _ = srv.send_to(&good, peer).await;
+            }
+        });
+
+        for _ in 0..8 {
+            let resp = forward_raw_udp_dns_timeout(&query, srv_addr, None, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                u16::from_be_bytes([resp[0], resp[1]]),
+                client_txid,
+                "returned response must restore client TXID"
+            );
+            let ips = extract_dns_answer_ips(&resp, QTYPE_A);
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        }
+        srv_task.await.unwrap();
+        let observed = seen_txids.lock().unwrap();
+        let unique: std::collections::HashSet<u16> = observed.iter().copied().collect();
+        assert!(
+            unique.len() > 1,
+            "upstream UDP TXID must be randomized across repeated identical client queries: {observed:?}"
+        );
     }
 }

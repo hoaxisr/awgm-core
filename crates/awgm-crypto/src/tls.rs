@@ -635,10 +635,10 @@ fn der_asn1_time(unix_secs: u64) -> Vec<u8> {
     }
 }
 
-fn decode_pem_or_base64(raw: &str) -> Result<Vec<u8>> {
+fn decode_pem_or_base64(raw: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let trimmed = raw.trim();
     if trimmed.contains("-----BEGIN ") {
-        let mut lines = Vec::new();
+        let mut b64 = zeroize::Zeroizing::new(String::with_capacity(trimmed.len()));
         let mut inside = false;
         for line in trimmed.lines() {
             let l = line.trim();
@@ -650,33 +650,41 @@ fn decode_pem_or_base64(raw: &str) -> Result<Vec<u8>> {
                 break;
             }
             if inside && !l.is_empty() {
-                lines.push(l);
+                b64.push_str(l);
             }
         }
-        let b64 = lines.concat();
-        return base64::engine::general_purpose::STANDARD
-            .decode(&b64)
-            .context("invalid base64 inside PEM block");
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity((b64.len() / 4 + 1) * 3));
+        base64::engine::general_purpose::STANDARD
+            .decode_vec(b64.as_str(), &mut out)
+            .context("invalid base64 inside PEM block")?;
+        return Ok(out);
     }
-    let compact: String = trimmed
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if compact.len() == 64
-        && compact.bytes().all(|b| b.is_ascii_hexdigit())
-        && let Ok(bytes) = hex::decode(&compact)
-    {
-        return Ok(bytes);
+    let mut compact = zeroize::Zeroizing::new(String::with_capacity(trimmed.len()));
+    for ch in trimmed.chars().filter(|c| !c.is_ascii_whitespace()) {
+        compact.push(ch);
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(&compact)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&compact))
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact))
-        .context("invalid base64 key material")
+    if compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = zeroize::Zeroizing::new(vec![0u8; 32]);
+        if hex::decode_to_slice(compact.as_str(), &mut out).is_ok() {
+            return Ok(out);
+        }
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity((compact.len() / 4 + 1) * 3));
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        zeroize::Zeroize::zeroize(&mut *out);
+        if engine.decode_vec(compact.as_str(), &mut out).is_ok() {
+            return Ok(out);
+        }
+    }
+    bail!("invalid base64 key material")
 }
 
-fn parse_sec1_p256_scalar(der: &[u8]) -> Result<[u8; 32]> {
+fn parse_sec1_p256_scalar(der: &[u8]) -> Result<zeroize::Zeroizing<[u8; 32]>> {
     let (tag, body, tail) = read_der_tlv(der)?;
     if tag != 0x30 || !tail.is_empty() {
         bail!("SEC1 ECPrivateKey must be a DER SEQUENCE");
@@ -704,7 +712,7 @@ fn parse_sec1_p256_scalar(der: &[u8]) -> Result<[u8; 32]> {
         }
     }
     let _ = rest;
-    let mut scalar = [0u8; 32];
+    let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
     scalar[32 - key_bytes.len()..].copy_from_slice(key_bytes);
     Ok(scalar)
 }
@@ -713,10 +721,10 @@ fn parse_sec1_p256_scalar(der: &[u8]) -> Result<[u8; 32]> {
 /// base64-encoded SEC1 DER (`usque` format), base64-encoded PKCS#8 DER, or raw 32-byte scalar.
 pub fn parse_ec_p256_private_key(input: &str) -> Result<P256SigningKey> {
     let der = decode_pem_or_base64(input)?;
-    let scalar: [u8; 32] = if der.len() == 32 {
-        der.as_slice()
-            .try_into()
-            .expect("32-byte P-256 scalar slice")
+    let scalar: zeroize::Zeroizing<[u8; 32]> = if der.len() == 32 {
+        let mut s = zeroize::Zeroizing::new([0u8; 32]);
+        s.copy_from_slice(&der);
+        s
     } else if der.first() == Some(&0x30) {
         let (_, seq_body, tail) = read_der_tlv(&der)?;
         if !tail.is_empty() {
@@ -758,7 +766,7 @@ pub fn parse_ec_p256_private_key(input: &str) -> Result<P256SigningKey> {
             der.len()
         );
     };
-    P256SigningKey::from_bytes((&scalar).into())
+    P256SigningKey::from_bytes((&*scalar).into())
         .map_err(|_| anyhow::anyhow!("invalid ECDSA P-256 private scalar"))
 }
 

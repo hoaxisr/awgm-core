@@ -236,8 +236,18 @@ impl ServersControlApi {
             .map(String::as_str);
 
         if path == "/v1/servers/health" && method == "GET" {
-            let body = serde_json::to_string(&self.health_snapshot())?;
             let mut s = reader.into_inner();
+            let is_loopback_listener = s.local_addr().map_or(true, |a| is_loopback_ip(a.ip()));
+            if is_loopback_listener && !is_safe_loopback_health_request(&headers) {
+                let _ = cancel_or_timeout(
+                    CTRL_IO_TIMEOUT,
+                    &shutdown,
+                    write_json(&mut s, 403, "Forbidden", r#"{"error":"forbidden"}"#),
+                )
+                .await;
+                return Ok(());
+            }
+            let body = serde_json::to_string(&self.health_snapshot())?;
             let _ = cancel_or_timeout(
                 CTRL_IO_TIMEOUT,
                 &shutdown,
@@ -621,6 +631,18 @@ async fn read_ctrl_head<R: AsyncBufRead + Unpin>(
             let parsed_u64 = parse_ascii_u64(val).ok_or(CtrlHeadError::BadRequest)?;
             let parsed = usize::try_from(parsed_u64).map_err(|_| CtrlHeadError::BadRequest)?;
             content_len = Some(parsed);
+        } else if name.eq_ignore_ascii_case("host") {
+            if headers.contains_key("host") {
+                return Err(CtrlHeadError::BadRequest);
+            }
+            headers.insert("host".to_string(), val.to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            headers.insert("origin".to_string(), val.to_string());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if headers.contains_key("sec-fetch-site") {
+                return Err(CtrlHeadError::BadRequest);
+            }
+            headers.insert("sec-fetch-site".to_string(), val.to_string());
         } else if name.eq_ignore_ascii_case("x-awgm-token") {
             headers.insert("x-awgm-token".to_string(), val.to_string());
         } else if name.eq_ignore_ascii_case("x-awgm-reload-token") {
@@ -629,6 +651,71 @@ async fn read_ctrl_head<R: AsyncBufRead + Unpin>(
     }
 
     Ok((method, target, headers, content_len.unwrap_or(0)))
+}
+
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let h = raw.trim();
+    if h.is_empty() || h.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                return false;
+            }
+        }
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v6| is_loopback_ip(std::net::IpAddr::V6(v6)));
+    }
+    let host_only = if let Some((host, port)) = h.rsplit_once(':') {
+        if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+            return false;
+        }
+        host
+    } else {
+        h
+    };
+    if host_only
+        .strip_suffix('.')
+        .unwrap_or(host_only)
+        .eq_ignore_ascii_case("localhost")
+    {
+        return true;
+    }
+    host_only
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| v4.is_loopback())
+}
+
+fn is_safe_loopback_health_request(headers: &HashMap<String, String>) -> bool {
+    if headers.contains_key("origin") {
+        return false;
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let s = sfs.trim();
+        if !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+    headers
+        .get("host")
+        .is_some_and(|h| is_loopback_host_header(h))
 }
 
 async fn write_json(s: &mut TcpStream, code: u16, reason: &str, body: &str) -> io::Result<()> {
@@ -895,6 +982,46 @@ mod tests {
         );
         assert!(bad_reload.contains("bad config on second reload"));
         assert_eq!(reload_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Unauthenticated loopback /v1/servers/health must reject DNS-rebinding Host,
+        // cross-origin Origin, cross-site Sec-Fetch-Site, and duplicate Host headers.
+        for bad_req in [
+            "GET /v1/servers/health HTTP/1.1\r\nHost: attacker.example:9090\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: [localhost]:9090\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: [127.0.0.1]:9090\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\n\r\n",
+        ] {
+            let r = send_raw_http(addr2, bad_req).await;
+            assert!(
+                r.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for {bad_req:?}, got: {r}"
+            );
+        }
+        for ok_req in [
+            "GET /v1/servers/health HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:9090\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: localhost.:9090\r\n\r\n",
+        ] {
+            let r = send_raw_http(addr2, ok_req).await;
+            assert!(
+                r.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 for {ok_req:?}, got: {r}"
+            );
+        }
+        for dup_req in [
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /v1/servers/health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Site: none\r\n\r\n",
+        ] {
+            let dup = send_raw_http(addr2, dup_req).await;
+            assert!(
+                dup.starts_with("HTTP/1.1 400 Bad Request"),
+                "duplicate Host/Sec-Fetch-Site must return 400, got: {dup}"
+            );
+        }
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
 
         sd2.cancel();
     }

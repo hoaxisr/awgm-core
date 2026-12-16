@@ -24,7 +24,7 @@ const VLESS_CMD_MUX: u8 = 0x03;
 pub struct VlessOutbound {
     tag: String,
     server: TargetAddr,
-    uuid: [u8; 16],
+    uuid: zeroize::Zeroizing<[u8; 16]>,
     vision: bool,
     use_xudp: bool,
     security: StreamSecurity,
@@ -49,7 +49,7 @@ impl VlessOutbound {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("vless '{}' missing uuid", cfg.tag))?;
         let parsed_uuid = uuid::Uuid::parse_str(uuid_str)
-            .with_context(|| format!("vless '{}' invalid uuid '{}'", cfg.tag, uuid_str))?;
+            .with_context(|| format!("vless '{}' invalid uuid", cfg.tag))?;
 
         let flow = cfg.flow.as_deref().unwrap_or("");
         let mut vision = flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443";
@@ -110,7 +110,7 @@ impl VlessOutbound {
         Ok(Self {
             tag: cfg.tag.clone(),
             server,
-            uuid: *parsed_uuid.as_bytes(),
+            uuid: zeroize::Zeroizing::new(*parsed_uuid.as_bytes()),
             vision,
             use_xudp,
             security,
@@ -125,10 +125,15 @@ impl VlessOutbound {
         cmd: u8,
         target: &TargetAddr,
         with_vision_addon: bool,
-    ) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(64);
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let target_cap = match target {
+            TargetAddr::Domain(d, _) => 4 + d.len(),
+            TargetAddr::Ip(sa) if sa.is_ipv4() => 7,
+            TargetAddr::Ip(_) => 19,
+        };
+        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(40 + target_cap));
         buf.push(0x00); // VLESS version 0
-        buf.extend_from_slice(&self.uuid);
+        buf.extend_from_slice(&*self.uuid);
         if with_vision_addon {
             const FLOW: &[u8] = b"xtls-rprx-vision";
             buf.push((2 + FLOW.len()) as u8);
@@ -160,7 +165,7 @@ impl VlessOutbound {
             // Only TCP streams may enter XTLS direct-copy splice; XUDP (cmd=0x03) stays over outer TLS.
             let may_direct = cmd == VLESS_CMD_TCP;
             return Ok(Box::new(VisionTls13Stream::new(
-                tls_stream, self.uuid, req_hdr, may_direct,
+                tls_stream, *self.uuid, req_hdr, may_direct,
             )));
         }
 
@@ -176,7 +181,7 @@ impl VlessOutbound {
             )
             .await
             .with_context(|| format!("vless '{}' transport handshake failed", self.tag))?;
-        let remaining_hdr = req_hdr[consumed..].to_vec();
+        let remaining_hdr = zeroize::Zeroizing::new(req_hdr[consumed..].to_vec());
         Ok(Box::new(VlessPlainStream::new(stream, remaining_hdr)))
     }
 }
@@ -260,8 +265,8 @@ impl Outbound for VlessOutbound {
 /// and strips the 2+addon_len VLESS response header on first read.
 struct VlessPlainStream<S> {
     inner: S,
-    pending_req: Option<Vec<u8>>,
-    tx_buf: Vec<u8>,
+    pending_req: Option<zeroize::Zeroizing<Vec<u8>>>,
+    tx_buf: zeroize::Zeroizing<Vec<u8>>,
     tx_pos: usize,
     resp_parsed: bool,
     resp_buf: Vec<u8>,
@@ -270,7 +275,8 @@ struct VlessPlainStream<S> {
 }
 
 impl<S> VlessPlainStream<S> {
-    fn new(inner: S, req_hdr: Vec<u8>) -> Self {
+    fn new(inner: S, req_hdr: impl Into<zeroize::Zeroizing<Vec<u8>>>) -> Self {
+        let req_hdr = req_hdr.into();
         Self {
             inner,
             pending_req: if req_hdr.is_empty() {
@@ -278,7 +284,7 @@ impl<S> VlessPlainStream<S> {
             } else {
                 Some(req_hdr)
             },
-            tx_buf: Vec::new(),
+            tx_buf: zeroize::Zeroizing::new(Vec::new()),
             tx_pos: 0,
             resp_parsed: false,
             resp_buf: Vec::with_capacity(8),
@@ -382,7 +388,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
             }
         }
         if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
-            this.tx_buf = Vec::new();
+            this.tx_buf = zeroize::Zeroizing::new(Vec::new());
             this.tx_pos = 0;
         }
 
@@ -404,7 +410,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
                 }
             }
             if this.tx_pos == this.tx_buf.len() {
-                this.tx_buf = Vec::new();
+                this.tx_buf = zeroize::Zeroizing::new(Vec::new());
                 this.tx_pos = 0;
             }
             return Poll::Ready(Ok(buf.len()));
@@ -432,7 +438,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessPlainStream<S> {
             }
         }
         if !this.tx_buf.is_empty() || this.tx_buf.capacity() > 0 {
-            this.tx_buf = Vec::new();
+            this.tx_buf = zeroize::Zeroizing::new(Vec::new());
             this.tx_pos = 0;
         }
         Pin::new(&mut this.inner).poll_flush(cx)

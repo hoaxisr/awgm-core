@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 #[cfg(not(target_os = "linux"))]
 use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -221,17 +221,12 @@ struct FastCsprng {
 
 impl FastCsprng {
     fn new() -> Self {
-        let mut seed = [0u8; 44];
-        if random_bytes(&mut seed).is_err() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_le_bytes();
-            seed[..16].copy_from_slice(&now);
-        }
-        let mut key = [0u8; 32];
-        let mut nonce = [0u8; 12];
+        let mut seed = Zeroizing::new([0u8; 44]);
+        // Fail closed if OS CSPRNG is unavailable: never fall back to SystemTime (which can
+        // produce repeatable seeds and AWG 3.x header-protection nonce reuse on RTC-less routers).
+        random_bytes(&mut *seed).expect("OS CSPRNG failed to seed WireGuard/AWG FastCsprng");
+        let mut key = Zeroizing::new([0u8; 32]);
+        let mut nonce = Zeroizing::new([0u8; 12]);
         key.copy_from_slice(&seed[..32]);
         nonce.copy_from_slice(&seed[32..44]);
         let buf: Box<[u8; CSPRNG_BUF_LEN]> = vec![0u8; CSPRNG_BUF_LEN]
@@ -239,7 +234,7 @@ impl FastCsprng {
             .try_into()
             .unwrap_or_else(|_| unreachable!());
         Self {
-            cipher: ChaCha20::new((&key).into(), (&nonce).into()),
+            cipher: ChaCha20::new((&*key).into(), (&*nonce).into()),
             buf,
             pos: CSPRNG_BUF_LEN,
             refills: 0,
@@ -248,13 +243,13 @@ impl FastCsprng {
 
     fn refill(&mut self) {
         if self.refills >= CSPRNG_REKEY_REFILLS {
-            let mut seed = [0u8; 44];
-            self.cipher.apply_keystream(&mut seed);
-            let mut key = [0u8; 32];
-            let mut nonce = [0u8; 12];
+            let mut seed = Zeroizing::new([0u8; 44]);
+            self.cipher.apply_keystream(&mut *seed);
+            let mut key = Zeroizing::new([0u8; 32]);
+            let mut nonce = Zeroizing::new([0u8; 12]);
             key.copy_from_slice(&seed[..32]);
             nonce.copy_from_slice(&seed[32..44]);
-            self.cipher = ChaCha20::new((&key).into(), (&nonce).into());
+            self.cipher = ChaCha20::new((&*key).into(), (&*nonce).into());
             self.refills = 0;
         }
         self.buf.fill(0);
@@ -624,9 +619,15 @@ enum CpsStep {
     Sleep(Duration),
 }
 
+impl Drop for FastCsprng {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+    }
+}
+
 // ---- AWG 1.0–3.1 Device Obfuscation & Timing Configuration ----
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AwgObfConfig {
     pub jc: u32,
     pub jmin: usize,
@@ -651,6 +652,31 @@ pub struct AwgObfConfig {
     pub keepalive_timeout: UintRangeField,
     pub max_handshake_attempts: UintRangeField,
     pub reserved: Option<[u8; 3]>,
+}
+
+impl std::fmt::Debug for AwgObfConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AwgObfConfig")
+            .field("jc", &self.jc)
+            .field("jmin", &self.jmin)
+            .field("jmax", &self.jmax)
+            .field("s1", &self.s1)
+            .field("s2", &self.s2)
+            .field("s3", &self.s3)
+            .field("s4", &self.s4)
+            .field("h1", &self.h1)
+            .field("h2", &self.h2)
+            .field("h3", &self.h3)
+            .field("h4", &self.h4)
+            .field(
+                "header_protection_key",
+                &self.header_protection_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("random_trailers", &self.random_trailers)
+            .field("disable_cookies", &self.disable_cookies)
+            .field("reserved", &self.reserved)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AwgObfConfig {
@@ -1134,7 +1160,7 @@ fn wg_calculate_padding_size(packet_size: usize, mtu: usize) -> usize {
 
 // ---- Peer State & Symmetric Session Keypairs ----
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PeerConfig {
     endpoint_target: TargetAddr,
     public_key: [u8; 32],
@@ -1142,6 +1168,19 @@ struct PeerConfig {
     allowed_ips: Vec<IpNet>,
     persistent_keepalive: UintRangeField,
     reserved: Option<[u8; 3]>,
+}
+
+impl std::fmt::Debug for PeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerConfig")
+            .field("endpoint_target", &self.endpoint_target)
+            .field("public_key", &self.public_key)
+            .field("preshared_key", &"<redacted>")
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
 }
 
 impl Drop for PeerConfig {
@@ -2307,8 +2346,15 @@ impl WireGuardOutbound {
             let ctrl_tx_c = ctrl_tx.clone();
             let clock_c = Arc::clone(&coarse_clock);
             tokio::spawn(async move {
-                run_rx_worker_with_clock(snap_rx_rx, ctrl_tx_c, inbound_disp, obf, mtu, Some(clock_c))
-                    .await;
+                run_rx_worker_with_clock(
+                    snap_rx_rx,
+                    ctrl_tx_c,
+                    inbound_disp,
+                    obf,
+                    mtu,
+                    Some(clock_c),
+                )
+                .await;
             })
         };
 
@@ -9197,9 +9243,12 @@ mod tests {
             peers: vec![awgm_proto::config::EndpointPeerConfig {
                 address: Some(peer_addr.ip().to_string()),
                 port: Some(peer_addr.port()),
+                endpoint: None,
                 public_key: srv_pub_b64.to_string(),
+                preshared_key: None,
                 allowed_ips: awgm_proto::config::StringOrVec(vec!["0.0.0.0/0".to_string()]),
-                ..Default::default()
+                persistent_keepalive_interval: None,
+                reserved: None,
             }],
             ..Default::default()
         }

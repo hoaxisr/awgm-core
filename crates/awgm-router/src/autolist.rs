@@ -2738,10 +2738,21 @@ fn is_bogon_v6(v6: Ipv6Addr) -> bool {
     let s = v6.segments();
     v6.is_unspecified()
         || v6.is_loopback()
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // ::/96 deprecated IPv4-compatible
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0) // ::ffff:0:0:0/96 SIIT IPv4-translated
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // 64:ff9b::/96 NAT64 well-known
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 NAT64 local-use
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) // 100::/64 discard
+        || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // 2001:2::/48 benchmarking
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // 2001:10::/28 ORCHID
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
         || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+        || s[0] == 0x2002 // 2002::/16 6to4
+        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 RFC 9637 documentation
         || (s[0] & 0xFE00) == 0xFC00 // fc00::/7 ULA / FakeIPv6
         || (s[0] & 0xFFC0) == 0xFE80 // fe80::/10 link-local
+        || (s[0] & 0xFFC0) == 0xFEC0 // fec0::/10 deprecated site-local
         || (s[0] & 0xFF00) == 0xFF00 // ff00::/8 multicast
 }
 
@@ -3747,5 +3758,34 @@ mod tests {
         let g = eng.inner.lock().unwrap();
         assert_eq!(g.min_domain_expiry_mono_ms, None);
         assert_eq!(g.min_ip_expiry_mono_ms, None);
+    }
+
+    #[test]
+    fn is_bogon_ip_blocks_nat64_siit_6to4_teredo_sitelocal_and_special_v6() {
+        for bogon in [
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:192.168.1.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::192.168.90.1",
+            "2001:0::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2002:7f00:0001::1",
+            "3fff::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = bogon.parse().unwrap();
+            assert!(is_bogon_ip(ip), "{bogon} must be classified as bogon");
+        }
+        for public in [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "93.184.216.34",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_bogon_ip(ip), "{public} must NOT be classified as bogon");
+        }
     }
 }

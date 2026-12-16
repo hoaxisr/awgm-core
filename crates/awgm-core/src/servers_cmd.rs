@@ -878,13 +878,13 @@ fn validate_servers_config(
                 continue;
             }
             let uuid = Uuid::parse_str(trimmed)
-                .with_context(|| format!("invalid reality.blocked_ids uuid '{b}'"))?;
+                .with_context(|| "invalid reality.blocked_ids uuid".to_string())?;
             blocked_ids.insert(uuid.hyphenated().to_string());
         }
         let mut clients = Vec::with_capacity(r.clients.len());
         for c in &r.clients {
             let uuid = Uuid::parse_str(c.uuid.trim())
-                .with_context(|| format!("invalid reality client uuid '{}'", c.uuid))?;
+                .with_context(|| "invalid reality client uuid".to_string())?;
             let id_str = uuid.hyphenated().to_string();
             if c.blocked {
                 blocked_ids.insert(id_str.clone());
@@ -914,6 +914,14 @@ fn validate_servers_config(
             max_concurrent_conns: r.max_concurrent_conns,
         };
         let mut rt_cfg = json_cfg.into_runtime().context("invalid reality config")?;
+        if let Ok(TargetAddr::Ip(dest_sa)) = TargetAddr::parse_host_port(&rt_cfg.dest)
+            && tg_web_cover_upstream_conflicts(dest_sa, listen)
+        {
+            bail!(
+                "reality.dest '{}' is unspecified or points to reality.listen '{listen}'",
+                rt_cfg.dest
+            );
+        }
         let r_egress = std::mem::take(&mut r.egress);
         rt_cfg.resolve_opts = validate_egress_config(&r_egress, "reality")?;
         Some(ParsedReality {
@@ -6366,5 +6374,32 @@ mod tests {
             epoch_before,
             "eviction during invalidate must advance evict_epoch"
         );
+    }
+
+    #[test]
+    fn reality_dest_rejects_unspecified_and_self_loop_against_listen() {
+        let make_cfg = |listen: &str, dest: &str| {
+            serde_json::from_value::<ServersDaemonConfig>(serde_json::json!({
+                "reality": {
+                    "enabled": true,
+                    "listen": listen,
+                    "private_key": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+                    "short_ids": ["01020304"],
+                    "server_names": ["example.com"],
+                    "dest": dest,
+                    "clients": [{"uuid": "11111111-2222-3333-4444-555555555555"}]
+                }
+            }))
+            .unwrap()
+        };
+        assert!(validate_servers_config(make_cfg("0.0.0.0:443", "0.0.0.0:443"), None).is_err());
+        assert!(validate_servers_config(make_cfg("0.0.0.0:443", "[::]:443"), None).is_err());
+        assert!(validate_servers_config(make_cfg("0.0.0.0:443", "127.0.0.1:443"), None).is_err());
+        assert!(validate_servers_config(make_cfg("[::]:443", "127.0.0.1:443"), None).is_err());
+        assert!(
+            validate_servers_config(make_cfg("127.0.0.1:2053", "127.0.0.1:2053"), None).is_err()
+        );
+        // Legitimate local cover server on a distinct port remains allowed.
+        assert!(validate_servers_config(make_cfg("0.0.0.0:2053", "127.0.0.1:8443"), None).is_ok());
     }
 }

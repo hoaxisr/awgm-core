@@ -1041,6 +1041,9 @@ const MAX_CONSECUTIVE_POST_HS_MSGS: usize = 64;
 const MAX_PENDING_KEY_UPDATES: usize = 8;
 /// RFC 8446 §5.5: rotate AES-GCM write key proactively well before the 2^24.5-record confidentiality limit.
 const AES_GCM_KEY_UPDATE_SEQ: u64 = 1 << 23;
+/// RFC 8446 §5.5: hard cap on received AES-GCM records under a single key if the peer ignores KeyUpdate(1)
+/// (strictly below 2^24.5 ≈ 23.7M records).
+const AES_GCM_RX_HARD_LIMIT: u64 = 1 << 24;
 
 struct DualWaker {
     a: Waker,
@@ -1090,6 +1093,7 @@ pub struct Tls13Stream<S = TcpStream> {
     consecutive_post_hs_records: usize,
     consecutive_empty_records: usize,
     pending_key_updates: usize,
+    rx_key_update_requested: bool,
     read_eof: bool,
     read_fatal: bool,
     read_direct: bool,
@@ -1468,6 +1472,7 @@ impl<S> Tls13Stream<S> {
             consecutive_post_hs_records: 0,
             consecutive_empty_records: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             read_eof: false,
             read_fatal: false,
             read_direct: false,
@@ -1573,6 +1578,7 @@ impl<S> Tls13Stream<S> {
             consecutive_post_hs_records: 0,
             consecutive_empty_records: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             read_eof: false,
             read_fatal: false,
             read_direct: false,
@@ -1626,8 +1632,8 @@ impl<S> Tls13Stream<S> {
         }
     }
 
-    fn enqueue_client_key_update(&mut self) -> io::Result<()> {
-        let ku = [0x18, 0x00, 0x00, 0x01, 0x00];
+    fn enqueue_client_key_update(&mut self, request_peer_update: bool) -> io::Result<()> {
+        let ku = [0x18, 0x00, 0x00, 0x01, u8::from(request_peer_update)];
         encrypt_tls13_record_into(
             &self.write_cipher,
             &self.write_iv,
@@ -1742,6 +1748,7 @@ impl<S> Tls13Stream<S> {
                     self.read_cipher = new_cip;
                     self.read_iv = new_iv;
                     self.read_seq = 0;
+                    self.rx_key_update_requested = false;
                     self.server_app_secret = next_s;
 
                     if ku_req == 1 && !self.write_direct && !self.write_shutdown {
@@ -1756,7 +1763,7 @@ impl<S> Tls13Stream<S> {
                             break;
                         }
                         self.pending_key_updates += 1;
-                        if let Err(e) = self.enqueue_client_key_update() {
+                        if let Err(e) = self.enqueue_client_key_update(false) {
                             loop_err = Some(e);
                             break;
                         }
@@ -1787,6 +1794,25 @@ impl<S> Tls13Stream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
+    /// RFC 8446 §5.5: request peer key rotation once per AES-GCM RX epoch when `read_seq`
+    /// reaches `AES_GCM_KEY_UPDATE_SEQ`, flushing proactively so downlink-only streams don't stall.
+    fn maybe_request_rx_key_update(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if matches!(
+            self.suite,
+            Tls13Suite::Aes128GcmSha256 | Tls13Suite::Aes256GcmSha384
+        ) && self.read_seq >= AES_GCM_KEY_UPDATE_SEQ
+            && !self.rx_key_update_requested
+            && !self.write_direct
+            && !self.write_shutdown
+        {
+            self.enqueue_client_key_update(true)?;
+            self.rx_key_update_requested = true;
+            self.pending_key_updates = self.pending_key_updates.saturating_add(1);
+            self.try_flush_pending_key_update(cx);
+        }
+        Ok(())
+    }
+
     fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
         if self.write_direct
             || self.write_shutdown
@@ -1982,6 +2008,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                             ));
                         }
                         0x17 => {
+                            if matches!(
+                                this.suite,
+                                Tls13Suite::Aes128GcmSha256 | Tls13Suite::Aes256GcmSha384
+                            ) && this.read_seq >= AES_GCM_RX_HARD_LIMIT
+                            {
+                                fail_or_defer!(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "TLS 1.3 AES-GCM receive record confidentiality limit exceeded without peer KeyUpdate",
+                                ));
+                            }
                             let payload_slice =
                                 &mut this.raw_in[rec_start + 5..rec_start + 5 + rlen];
                             let (inner_type, plain) = match decrypt_tls13_record_slice(
@@ -2035,6 +2071,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                     if reset_raw {
                                         this.reset_raw_in_if_empty();
                                     }
+                                    if let Err(e) = this.maybe_request_rx_key_update(cx) {
+                                        fail_or_defer!(e);
+                                    }
                                     // Batch-drain additional complete records already buffered in raw_in
                                     // without blocking on another socket read (when batching is allowed).
                                     if this.batch_read && buf.remaining() > 0 && !this.read_direct {
@@ -2074,6 +2113,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                         this.reset_raw_in_if_empty();
                                     }
                                     if let Err(e) = this.handle_post_handshake_msg(&hs_copy) {
+                                        fail_or_defer!(e);
+                                    }
+                                    if let Err(e) = this.maybe_request_rx_key_update(cx) {
                                         fail_or_defer!(e);
                                     }
                                     // Best-effort flush of any KeyUpdate(0) reply queued by server
@@ -2293,7 +2335,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
             this.suite,
             Tls13Suite::Aes128GcmSha256 | Tls13Suite::Aes256GcmSha384
         ) && this.write_seq >= AES_GCM_KEY_UPDATE_SEQ
-            && let Err(e) = this.enqueue_client_key_update()
+            && let Err(e) = this.enqueue_client_key_update(false)
         {
             return Poll::Ready(Err(e));
         }
@@ -2716,6 +2758,7 @@ mod tests {
             consecutive_post_hs_records: 0,
             consecutive_empty_records: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             read_eof: false,
             read_fatal: false,
             read_direct: false,
@@ -2938,6 +2981,7 @@ mod tests {
             consecutive_post_hs_records: 0,
             consecutive_empty_records: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             read_eof: false,
             read_fatal: false,
             read_direct: false,
@@ -3060,6 +3104,7 @@ mod tests {
             consecutive_post_hs_records: 0,
             consecutive_empty_records: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             read_eof: false,
             read_fatal: false,
             read_direct: false,
@@ -3864,7 +3909,7 @@ mod tests {
         });
         for _ in 0..(MAX_PENDING_KEY_UPDATES + 3) {
             tls3.pending_key_updates += 1;
-            tls3.enqueue_client_key_update().unwrap();
+            tls3.enqueue_client_key_update(false).unwrap();
             tls3.write_all(b"chunk").await.unwrap();
             assert_eq!(
                 tls3.pending_key_updates, 0,
@@ -4009,7 +4054,7 @@ mod tests {
         let mut cx = TaskContext::from_waker(&noop_waker);
 
         tls.pending_key_updates = 1;
-        tls.enqueue_client_key_update().unwrap();
+        tls.enqueue_client_key_update(false).unwrap();
         let w1 = Arc::new(FlagWake(AtomicBool::new(false)));
         tls.parked_key_update_reader = Some(Waker::from(Arc::clone(&w1)));
         write_eintr.store(1, Ordering::Release);
@@ -4030,7 +4075,7 @@ mod tests {
         assert!(w2.0.load(Ordering::Acquire));
         assert!(tls.parked_key_update_reader.is_none());
 
-        tls.enqueue_client_key_update().unwrap();
+        tls.enqueue_client_key_update(false).unwrap();
         let w3 = Arc::new(FlagWake(AtomicBool::new(false)));
         tls.parked_key_update_reader = Some(Waker::from(Arc::clone(&w3)));
         write_eintr.store(1, Ordering::Release);
@@ -4116,5 +4161,86 @@ mod tests {
         srv2.write_all(&flood2).await.unwrap();
         let err2 = tls2.read(&mut buf).await.unwrap_err();
         assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn tls13_aes_gcm_rx_requests_key_update_and_enforces_hard_limit() {
+        let s_sec0 = vec![0x51u8; 32];
+        let c_sec0 = vec![0x62u8; 32];
+        let (s_cip0, s_iv0) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec0).unwrap();
+        let (r_cip0, r_iv0) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec0).unwrap();
+        let (w_cip0, w_iv0) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &c_sec0).unwrap();
+        let (c_cip0, c_iv0) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &c_sec0).unwrap();
+
+        let (cli, mut srv) = tokio::io::duplex(65_536);
+        let mut tls = Tls13Stream::from_traffic_keys(
+            cli,
+            Tls13Suite::Aes128GcmSha256,
+            (r_cip0, r_iv0, Zeroizing::new(s_sec0.clone())),
+            (w_cip0, w_iv0, Zeroizing::new(c_sec0.clone())),
+            MAX_TLS_PLAINTEXT,
+        );
+        tls.read_seq = AES_GCM_KEY_UPDATE_SEQ - 1;
+
+        // 1. Receiving record AES_GCM_KEY_UPDATE_SEQ-1 pushes read_seq to threshold and flushes KeyUpdate(1).
+        let mut s_seq = AES_GCM_KEY_UPDATE_SEQ - 1;
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(&s_cip0, &s_iv0, &mut s_seq, 0x17, b"hi", &mut wire).unwrap();
+        srv.write_all(&wire).await.unwrap();
+        let mut out = [0u8; 16];
+        let n = tls.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"hi");
+        assert!(tls.rx_key_update_requested);
+
+        let (_, hdr, mut pay) = read_tls_record_raw(&mut srv).await.unwrap();
+        let mut c_seq = 0u64;
+        let t = decrypt_tls13_record(&c_cip0, &c_iv0, &mut c_seq, &hdr, &mut pay).unwrap();
+        assert_eq!(t, 0x16);
+        assert_eq!(pay.as_slice(), &[0x18, 0x00, 0x00, 0x01, 0x01]);
+
+        // 2. Peer KeyUpdate rotates RX key, resets read_seq and rx_key_update_requested.
+        let mut ku_wire = Vec::new();
+        encrypt_tls13_record_into(
+            &s_cip0,
+            &s_iv0,
+            &mut s_seq,
+            0x16,
+            &[0x18, 0x00, 0x00, 0x01, 0x00],
+            &mut ku_wire,
+        )
+        .unwrap();
+        let s_sec1 = hkdf_expand_label(
+            Tls13Suite::Aes128GcmSha256,
+            &s_sec0,
+            b"traffic upd",
+            &[],
+            32,
+        )
+        .unwrap();
+        let (s_cip1, s_iv1) = derive_traffic_keys(Tls13Suite::Aes128GcmSha256, &s_sec1).unwrap();
+        let mut s_seq1 = 0u64;
+        encrypt_tls13_record_into(&s_cip1, &s_iv1, &mut s_seq1, 0x17, b"ok", &mut ku_wire).unwrap();
+        srv.write_all(&ku_wire).await.unwrap();
+        let n2 = tls.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n2], b"ok");
+        assert!(!tls.rx_key_update_requested);
+        assert_eq!(tls.read_seq, 1);
+
+        // 3. If peer ignores KeyUpdate(1) and read_seq reaches AES_GCM_RX_HARD_LIMIT, fail closed.
+        tls.read_seq = AES_GCM_RX_HARD_LIMIT;
+        let mut s_seq_over = AES_GCM_RX_HARD_LIMIT;
+        let mut over_wire = Vec::new();
+        encrypt_tls13_record_into(
+            &s_cip1,
+            &s_iv1,
+            &mut s_seq_over,
+            0x17,
+            b"late",
+            &mut over_wire,
+        )
+        .unwrap();
+        srv.write_all(&over_wire).await.unwrap();
+        let err = tls.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

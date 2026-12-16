@@ -1569,35 +1569,26 @@ fn read_block<R: BufRead>(
 }
 
 fn apply_worker_overrides(ob: &mut OutboundConfig, args: &FircArgs) -> Result<()> {
-    let kind = ob.outbound_type.clone();
     if let Some(tls) = ob.tls.as_mut() {
-        apply_worker_tls(tls, &kind, args)?;
+        apply_worker_tls(tls, args)?;
     }
     if let Some(awgm_proto::config::TransportField::Config(t)) = ob.transport.as_mut()
         && let Some(dl) = t.rest.get_mut("download")
         && let Some(raw) = dl.get("tls").filter(|v| !v.is_null()).cloned()
     {
         let mut tls: awgm_proto::config::TlsConfig = serde_json::from_value(raw)?;
-        apply_worker_tls(&mut tls, &kind, args)?;
+        apply_worker_tls(&mut tls, args)?;
         dl["tls"] = serde_json::to_value(tls)?;
     }
     Ok(())
 }
 
-fn apply_worker_tls(
-    tls: &mut awgm_proto::config::TlsConfig,
-    kind: &str,
-    args: &FircArgs,
-) -> Result<()> {
+fn apply_worker_tls(tls: &mut awgm_proto::config::TlsConfig, args: &FircArgs) -> Result<()> {
     if tls.enabled {
         // Match C `tunvless` security policy (`sublink.c:1008-1017`): untrusted subscription
         // share links must not disable TLS certificate verification unless `--insecure` was
-        // explicitly passed (TrustTunnel and AnyTLS follow their own link policy).
-        if tls.insecure
-            && !args.insecure
-            && !tls.reality.as_ref().is_some_and(|r| r.enabled)
-            && !matches!(kind, "trusttunnel" | "anytls")
-        {
+        // explicitly passed (only REALITY is genuinely non-X.509 and authenticates via AuthKey).
+        if tls.insecure && !args.insecure && !tls.reality.as_ref().is_some_and(|r| r.enabled) {
             bail!("allowInsecure/insecure link requires --insecure");
         }
         if args.insecure {
@@ -1751,7 +1742,27 @@ fn fallback_link_name(link: &str) -> String {
             return truncate_utf8_bytes(&dec, 96);
         }
     }
-    truncate_utf8_bytes(link, 48)
+    // Never echo userinfo (`<uuid>@`, `<user>:<pass>@`), query secrets, or base64 credential blobs
+    // (e.g., `ss://`, `vmess://`, `tt://?`) to stdout/logs.
+    let no_frag = link.split_once('#').map(|(a, _)| a).unwrap_or(link);
+    let no_query = no_frag.split_once('?').map(|(a, _)| a).unwrap_or(no_frag);
+    if let Some((scheme, rest)) = no_query.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.len() <= 24
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let authority = rest.split_once('/').map(|(a, _)| a).unwrap_or(rest);
+        if valid_scheme
+            && let Some((_, host_port)) = authority.rsplit_once('@')
+            && !host_port.is_empty()
+            && !host_port.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return truncate_utf8_bytes(&format!("{scheme}://{host_port}"), 48);
+        }
+    }
+    "<redacted-link>".to_string()
 }
 
 /// Builds 1-to-1 positional probe entries preserving exact 0-based input row indices even when
@@ -3607,7 +3618,7 @@ mod tests {
     #[test]
     fn builds_multi_protocol_nodes_with_persistent_indices_and_bounded_active_line() {
         let cfg = FircArgs::default();
-        let tt = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAQkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
+        let tt = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAAkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
         let ss = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@9.9.9.9:8388#MySS".to_string();
         let tr = "trojan://secret@t.example:443?sni=t.example#MyTrojan".to_string();
 
@@ -3782,7 +3793,7 @@ mod tests {
     #[tokio::test]
     async fn replace_candidates_preserves_exact_endpoint_and_reconcile_syncs_node_index() {
         let cfg = FircArgs::default();
-        let tt = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAQkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
+        let tt = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAAkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
         let mut table = NodeIndexTable::default();
         let (nodes, _) = build_nodes_from_lines(&[tt], &cfg, &mut table, true);
         assert_eq!(nodes.len(), 2);
@@ -3904,7 +3915,7 @@ mod tests {
         assert_eq!(rnodes.len(), 1);
 
         // 5. `select_unique_index_prefix` takes at most one active slot per distinct `node.index`
-        let tt_multi = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAQkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
+        let tt_multi = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAAkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE".to_string();
         let ss_ok = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@9.9.9.9:8388#SS2".to_string();
         let mut mtbl = NodeIndexTable::default();
         let (mcands, _) = build_nodes_from_lines(
@@ -4674,6 +4685,80 @@ mod tests {
         assert_eq!(
             g.entries.get(&Ipv4Addr::new(198, 19, 255, 1)).map(|e| e.0),
             Some(IpAddr::V4(Ipv4Addr::new(93, 184, 250, 2)))
+        );
+    }
+
+    #[test]
+    fn anytls_and_trusttunnel_insecure_links_require_flag_and_fallback_name_redacts_creds() {
+        let unsafe_anytls = "anytls://secret-pw@a.example:443?sni=a.example&insecure=1#UnsafeAny";
+        let unsafe_tt_uri = "tt://alice:secret-pw@t.example:443?allowInsecure=1#UnsafeTTUri";
+        // Deep-link TLV fixture with TT_TAG_SKIP_VERIFY=1.
+        let unsafe_tt_tlv = "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CCzEuMi4zLjQ6NDQzAhJbMjAwMTpkYjg6OjFdOjg0NDMDD2Nkbi5leGFtcGxlLm9yZwUHcHJlbWl1bQYKczNjcmV0UGFzcwcBAQkBAgoBAQsNYWFiYmNjL2ZmZmZmZgwFTXVsdGkqBmZ1dHVyZQ0IBzEuMS4xLjE";
+
+        let mut tbl_strict = NodeIndexTable::default();
+        let (strict_nodes, _) = build_nodes_from_lines(
+            &[
+                unsafe_anytls.to_string(),
+                unsafe_tt_uri.to_string(),
+                unsafe_tt_tlv.to_string(),
+            ],
+            &FircArgs::default(),
+            &mut tbl_strict,
+            true,
+        );
+        assert!(
+            strict_nodes.is_empty(),
+            "anytls and trusttunnel insecure links must be rejected without --insecure"
+        );
+
+        let mut tbl_insec = NodeIndexTable::default();
+        let insec_args = FircArgs {
+            insecure: true,
+            ..FircArgs::default()
+        };
+        let (insec_nodes, _) = build_nodes_from_lines(
+            &[
+                unsafe_anytls.to_string(),
+                unsafe_tt_uri.to_string(),
+                unsafe_tt_tlv.to_string(),
+            ],
+            &insec_args,
+            &mut tbl_insec,
+            true,
+        );
+        assert_eq!(insec_nodes.len(), 4);
+
+        // `fallback_link_name` must never echo UUIDs, passwords, or base64 credential blobs.
+        assert_eq!(
+            fallback_link_name(
+                "vless://11111111-2222-3333-4444-555555555555@vpn.example:443?security=tls"
+            ),
+            "vless://vpn.example:443"
+        );
+        assert_eq!(
+            fallback_link_name("trojan://superSecretPass@tr.example:443?sni=tr.example"),
+            "trojan://tr.example:443"
+        );
+        assert_eq!(
+            fallback_link_name("ss://YWVzLTI1Ni1nY206c3VwZXJTZWNyZXQ=@ss.example:8388"),
+            "ss://ss.example:8388"
+        );
+        assert_eq!(
+            fallback_link_name("vmess://eyJpZCI6InNlY3JldC11dWlkIn0="),
+            "<redacted-link>"
+        );
+        assert_eq!(fallback_link_name(unsafe_tt_tlv), "<redacted-link>");
+        assert_eq!(
+            fallback_link_name("trojan://superSecretPass@tr.example:443#SafeLabel"),
+            "SafeLabel"
+        );
+        assert_eq!(
+            fallback_link_name("user:secretPass@vless://x@vpn.example:443"),
+            "<redacted-link>"
+        );
+        assert_eq!(
+            fallback_link_name("://x@vpn.example:443"),
+            "<redacted-link>"
         );
     }
 }

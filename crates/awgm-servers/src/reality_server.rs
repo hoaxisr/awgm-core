@@ -235,6 +235,18 @@ impl RealityServerConfig {
         if dest_target.port() == 0 {
             bail!("reality dest port must be non-zero");
         }
+        if let TargetAddr::Ip(sa) = dest_target {
+            let norm = match sa.ip() {
+                IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(v6)),
+                ip => ip,
+            };
+            if norm.is_unspecified() {
+                bail!("reality dest must not be an unspecified IP address");
+            }
+        }
         self.dest = dest_target.to_host_port();
         TargetAddr::parse_host_port(&self.dest)
             .with_context(|| format!("invalid reality dest '{}'", self.dest))?;

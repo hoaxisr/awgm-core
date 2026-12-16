@@ -434,27 +434,80 @@ fn skip_wire_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-fn parse_udp_dns_ips(pkt: &[u8], expected_qtype: u16) -> (u8, Vec<IpAddr>) {
-    let mut ips = Vec::new();
-    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 {
-        return (2, ips);
+/// Validates an uncompressed DNS Question section at offset 12 of `resp` against the sent
+/// `query` (case-insensitive QNAME label match + exact QTYPE/QCLASS match) and returns the byte
+/// offset immediately after the Question section.
+fn match_wire_dns_question(query: &[u8], resp: &[u8]) -> Option<usize> {
+    if query.len() < 17 || resp.len() < 17 {
+        return None;
+    }
+    let mut off = 12usize;
+    loop {
+        if off >= query.len() || off >= resp.len() {
+            return None;
+        }
+        let qlen = query[off];
+        let rlen = resp[off];
+        if qlen != rlen || (qlen & 0xc0) != 0 {
+            return None;
+        }
+        off += 1;
+        if qlen == 0 {
+            break;
+        }
+        let l = qlen as usize;
+        let next = off.checked_add(l)?;
+        if next > query.len() || next > resp.len() {
+            return None;
+        }
+        if !query[off..next].eq_ignore_ascii_case(&resp[off..next]) {
+            return None;
+        }
+        off = next;
+    }
+    let end = off.checked_add(4)?;
+    if end > query.len() || end > resp.len() || query[off..end] != resp[off..end] {
+        return None;
+    }
+    Some(end)
+}
+
+fn validate_and_parse_udp_dns_reply(
+    query: &[u8],
+    pkt: &[u8],
+    expected_qtype: u16,
+) -> Option<(u8, Vec<IpAddr>)> {
+    if query.len() < 12 || pkt.len() < 12 {
+        return None;
+    }
+    // Require matching TXID, QR=1 (response), OPCODE=0 (standard query), TC=0 (not truncated).
+    if pkt[0..2] != query[0..2]
+        || (pkt[2] & 0x80) == 0
+        || (pkt[2] & 0x78) != 0
+        || (pkt[2] & 0x02) != 0
+    {
+        return None;
     }
     let rcode = pkt[3] & 0x0F;
-    if rcode != 0 {
-        return (rcode, ips);
-    }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        let Some(next) = skip_wire_dns_name(pkt, pos) else {
-            return (rcode, ips);
-        };
-        if next + 4 > pkt.len() {
-            return (rcode, ips);
+    let mut pos = if qdcount == 1 {
+        match_wire_dns_question(query, pkt)?
+    } else if qdcount == 0 {
+        // RFC 1035: only error replies other than NOERROR/NXDOMAIN (e.g. FORMERR/SERVFAIL/REFUSED)
+        // may legitimately omit the Question section, and carry no usable answers.
+        if rcode == 0 || rcode == 3 {
+            return None;
         }
-        pos = next + 4;
+        return Some((rcode, Vec::new()));
+    } else {
+        return None;
+    };
+
+    let mut ips = Vec::new();
+    if rcode != 0 {
+        return Some((rcode, ips));
     }
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
     for _ in 0..ancount {
         let Some(next) = skip_wire_dns_name(pkt, pos) else {
             break;
@@ -492,7 +545,7 @@ fn parse_udp_dns_ips(pkt: &[u8], expected_qtype: u16) -> (u8, Vec<IpAddr>) {
         }
         pos += rdlen;
     }
-    (rcode, ips)
+    Some((rcode, ips))
 }
 
 static FALLBACK_UDP_TXID: AtomicU16 = AtomicU16::new(0x5A3C);
@@ -523,7 +576,6 @@ async fn query_single_udp_dns(
     timeout: Duration,
 ) -> Result<(u8, Vec<IpAddr>)> {
     let txid = next_udp_dns_txid();
-    let txid_b = txid.to_be_bytes();
     let query = build_udp_dns_query(txid, host, qtype)
         .ok_or_else(|| anyhow::anyhow!("invalid DNS name '{host}'"))?;
     let sock_opts = if is_loopback_ip(ns.ip()) {
@@ -539,14 +591,15 @@ async fn query_single_udp_dns(
     sock.send(&query).await?;
     let mut buf = vec![0u8; 1500];
     let deadline = deadline_after(timeout);
-    loop {
+    for _ in 0..8 {
         let n = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
             .await
             .context("UDP DNS query timeout")??;
-        if n >= 12 && buf[0..2] == txid_b && (buf[2] & 0x80) != 0 {
-            return Ok(parse_udp_dns_ips(&buf[..n], qtype));
+        if let Some(parsed) = validate_and_parse_udp_dns_reply(&query, &buf[..n], qtype) {
+            return Ok(parsed);
         }
     }
+    bail!("UDP DNS upstream returned only invalid or mismatched replies")
 }
 
 async fn resolve_via_resolv_conf_udp(
@@ -1439,14 +1492,11 @@ mod tests {
 
     #[test]
     fn parse_udp_dns_ips_caps_answer_count() {
-        // Synthesize a DNS response containing 30 distinct A records.
-        let mut pkt = Vec::new();
-        pkt.extend_from_slice(&0x1234u16.to_be_bytes()); // txid
-        pkt.extend_from_slice(&0x8180u16.to_be_bytes()); // flags: response, NOERROR
-        pkt.extend_from_slice(&0u16.to_be_bytes()); // qdcount = 0
-        pkt.extend_from_slice(&30u16.to_be_bytes()); // ancount = 30
-        pkt.extend_from_slice(&0u16.to_be_bytes());
-        pkt.extend_from_slice(&0u16.to_be_bytes());
+        // Synthesize a valid DNS response (with matching Question) containing 30 distinct A records.
+        let query = build_udp_dns_query(0x1234, "many.example", 1).unwrap();
+        let mut pkt = query.clone();
+        pkt[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // flags: response, NOERROR
+        pkt[6..8].copy_from_slice(&30u16.to_be_bytes()); // ancount = 30
         for i in 1u8..=30u8 {
             pkt.push(0); // root name
             pkt.extend_from_slice(&1u16.to_be_bytes()); // A
@@ -1455,7 +1505,7 @@ mod tests {
             pkt.extend_from_slice(&4u16.to_be_bytes()); // rdlen
             pkt.extend_from_slice(&[93, 184, 216, i]);
         }
-        let (rcode, ips) = parse_udp_dns_ips(&pkt, 1);
+        let (rcode, ips) = validate_and_parse_udp_dns_reply(&query, &pkt, 1).unwrap();
         assert_eq!(rcode, 0);
         assert_eq!(ips.len(), MAX_RESOLVED_DNS_IPS);
     }
@@ -1585,5 +1635,38 @@ mod tests {
         let dom = TargetAddr::Domain("stale.example".to_string(), 53);
         assert!(ps.try_send_to(b"hi", &dom).is_none());
         assert_eq!(ps.lookup_cached_domain("stale.example", 53), None);
+    }
+
+    #[test]
+    fn direct_udp_dns_reply_validates_question_opcode_and_tc() {
+        let query = build_udp_dns_query(0x4242, "example.com", 1).unwrap();
+        let make_reply = |q_name: &str, flags_hi: u8, qd: u16| {
+            let mut q = build_udp_dns_query(0x4242, q_name, 1).unwrap();
+            q[2] = flags_hi;
+            q[3] = 0x80; // RA=1, RCODE=0
+            q[4..6].copy_from_slice(&qd.to_be_bytes());
+            q[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+            // Pointer to name at offset 12, A/IN, TTL=60, RDLEN=4, 93.184.216.34
+            q.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+            q
+        };
+        // Case-insensitive matching QNAME succeeds.
+        let ok = make_reply("ExAmPlE.CoM", 0x81, 1);
+        assert_eq!(
+            validate_and_parse_udp_dns_reply(&query, &ok, 1),
+            Some((0, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]))
+        );
+        // Mismatched QNAME rejected.
+        let bad_q = make_reply("evil.com", 0x81, 1);
+        assert_eq!(validate_and_parse_udp_dns_reply(&query, &bad_q, 1), None);
+        // Truncated (TC=1) rejected.
+        let tc = make_reply("example.com", 0x83, 1);
+        assert_eq!(validate_and_parse_udp_dns_reply(&query, &tc, 1), None);
+        // Non-zero OPCODE rejected.
+        let bad_op = make_reply("example.com", 0x89, 1);
+        assert_eq!(validate_and_parse_udp_dns_reply(&query, &bad_op, 1), None);
+        // QDCOUNT=0 with RCODE=0 rejected.
+        let qd0 = make_reply("example.com", 0x81, 0);
+        assert_eq!(validate_and_parse_udp_dns_reply(&query, &qd0, 1), None);
     }
 }

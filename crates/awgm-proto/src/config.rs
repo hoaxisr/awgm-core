@@ -433,10 +433,26 @@ fn default_fakeip_v6() -> String {
     "fc00::/18".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct InboundUser {
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for InboundUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundUser")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for InboundUser {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -512,7 +528,7 @@ pub struct MultiplexConfig {
     pub brutal: Option<MultiplexBrutalConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct OutboundConfig {
     #[serde(rename = "type")]
     pub outbound_type: String,
@@ -833,6 +849,82 @@ pub struct OutboundConfig {
     pub desync_fallback: Option<String>,
 }
 
+impl OutboundConfig {
+    /// Wipes sensitive credential and private-key fields in place.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        for s in [
+            &mut self.password,
+            &mut self.secret,
+            &mut self.uuid,
+            &mut self.private_key,
+            &mut self.pre_shared_key,
+            &mut self.header_protection_key,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            s.zeroize();
+        }
+        for p in &mut self.peers {
+            p.zeroize_secrets();
+        }
+        if let Some(ref mut obfs) = self.obfs {
+            obfs.password.zeroize();
+        }
+        if let Some(TransportField::Config(ref mut tc)) = self.transport {
+            for v in tc.headers.values_mut() {
+                for s in &mut v.0 {
+                    s.zeroize();
+                }
+            }
+        }
+        for v in self.extra_headers.values_mut() {
+            v.zeroize();
+        }
+        for v in self.headers.values_mut() {
+            for s in &mut v.0 {
+                s.zeroize();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for OutboundConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundConfig")
+            .field("outbound_type", &self.outbound_type)
+            .field("tag", &self.tag)
+            .field("server", &self.server)
+            .field("server_port", &self.server_port)
+            .field("detour", &self.detour)
+            .field("method", &self.method)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("client_id", &self.client_id)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("uuid", &self.uuid.as_ref().map(|_| "<redacted>"))
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "pre_shared_key",
+                &self.pre_shared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "header_protection_key",
+                &self.header_protection_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("obfs", &self.obfs)
+            .field("tls", &self.tls)
+            .field("peers", &self.peers)
+            .field("endpoint", &self.endpoint)
+            .field("outbounds", &self.outbounds)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Adaptive learning & cache tuning options for `type: "desync"` outbounds
 /// (mirrors `awg-manager/internal/singbox/router.DesyncAdaptive`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -937,7 +1029,7 @@ impl OutboundConfig {
 }
 
 /// WireGuard / AmneziaWG peer entry inside `endpoints[].peers` (sing-box 1.11+ & RouteBox `16-awg3.json`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EndpointPeerConfig {
     #[serde(default)]
     pub address: Option<String>,
@@ -957,9 +1049,46 @@ pub struct EndpointPeerConfig {
     pub reserved: Option<ReservedField>,
 }
 
+impl std::fmt::Debug for EndpointPeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointPeerConfig")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("endpoint", &self.endpoint)
+            .field("public_key", &self.public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowed_ips", &self.allowed_ips)
+            .field(
+                "persistent_keepalive_interval",
+                &self.persistent_keepalive_interval,
+            )
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+impl EndpointPeerConfig {
+    /// Wipes the peer pre-shared key in place.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(ref mut psk) = self.preshared_key {
+            psk.zeroize();
+        }
+    }
+}
+
+impl Drop for EndpointPeerConfig {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Top-level `sing-box` 1.11+ / `awg-manager` (`16-awg3.json`) endpoint configuration supporting
 /// `"type": "wireguard"`, `"type": "awg"` (1.0 / 1.5 / 2.0 / 3.0 / 3.1), and `"type": "masque"` (H3 / H2).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EndpointConfig {
     #[serde(rename = "type")]
     pub endpoint_type: String,
@@ -1097,7 +1226,57 @@ pub struct EndpointConfig {
     pub password: Option<String>,
 }
 
+impl std::fmt::Debug for EndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndpointConfig")
+            .field("endpoint_type", &self.endpoint_type)
+            .field("tag", &self.tag)
+            .field("address", &self.address)
+            .field("detour", &self.detour)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "pre_shared_key",
+                &self.pre_shared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "header_protection_key",
+                &self.header_protection_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("peers", &self.peers)
+            .field("endpoint", &self.endpoint)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EndpointConfig {
+    /// Wipes sensitive credential and private-key fields in place.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        for s in [
+            &mut self.private_key,
+            &mut self.pre_shared_key,
+            &mut self.header_protection_key,
+            &mut self.password,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            s.zeroize();
+        }
+        for p in &mut self.peers {
+            p.zeroize_secrets();
+        }
+        for v in self.extra_headers.values_mut() {
+            v.zeroize();
+        }
+    }
+
     /// Returns true when a MASQUE endpoint is configured to use HTTP/2 over TCP+TLS.
     pub fn masque_uses_h2(&self) -> bool {
         if self.use_http2 {
@@ -1119,12 +1298,28 @@ impl EndpointConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ObfsConfig {
     #[serde(rename = "type")]
     pub obfs_type: String,
     #[serde(default)]
     pub password: String,
+}
+
+impl std::fmt::Debug for ObfsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObfsConfig")
+            .field("obfs_type", &self.obfs_type)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ObfsConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1504,7 +1699,7 @@ pub struct CacheFileConfig {
     pub store_fakeip: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ClashApiConfig {
     #[serde(default)]
     pub external_controller: Option<String>,
@@ -1512,6 +1707,32 @@ pub struct ClashApiConfig {
     pub secret: Option<String>,
     #[serde(default)]
     pub default_mode: Option<String>,
+}
+
+impl std::fmt::Debug for ClashApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClashApiConfig")
+            .field("external_controller", &self.external_controller)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("default_mode", &self.default_mode)
+            .finish()
+    }
+}
+
+impl ClashApiConfig {
+    /// Wipes the API bearer secret in place.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(ref mut s) = self.secret {
+            s.zeroize();
+        }
+    }
+}
+
+impl Drop for ClashApiConfig {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 /// Multi-TUN runtime configuration for Mode 2 (`awgm-core tun-mux`), replacing multiple
@@ -2132,7 +2353,7 @@ impl Config {
                     }
                     let u = ob.uuid.as_deref().unwrap_or("");
                     if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("vless outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                        bail!("vless outbound '{}' has invalid uuid", ob.tag);
                     }
                     if let Some(tf) = &ob.transport
                         && tf.as_config().is_none()
@@ -2177,7 +2398,7 @@ impl Config {
                     }
                     let u = ob.uuid.as_deref().unwrap_or("");
                     if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("vmess outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                        bail!("vmess outbound '{}' has invalid uuid", ob.tag);
                     }
                     if ob.alter_id.unwrap_or(0) != 0 {
                         bail!(
@@ -2241,7 +2462,7 @@ impl Config {
                     }
                     let u = ob.uuid.as_deref().unwrap_or("");
                     if uuid::Uuid::parse_str(u).is_err() {
-                        bail!("tuic outbound '{}' has invalid uuid '{}'", ob.tag, u);
+                        bail!("tuic outbound '{}' has invalid uuid", ob.tag);
                     }
                 }
                 "naive" => {
@@ -3559,5 +3780,129 @@ mod tests {
             format!("{e:#}").contains(r#"can not use "download" in "stream-one" mode"#),
             "{e:#}"
         );
+    }
+
+    #[test]
+    fn config_debug_and_uuid_errors_redact_secrets() {
+        let user = InboundUser {
+            username: "alice".into(),
+            password: "super-secret-inbound-pw".into(),
+        };
+        assert!(!format!("{user:?}").contains("super-secret-inbound-pw"));
+
+        let obfs = ObfsConfig {
+            obfs_type: "salamander".into(),
+            password: "salamander-secret-psk".into(),
+        };
+        assert!(!format!("{obfs:?}").contains("salamander-secret-psk"));
+
+        let clash = ClashApiConfig {
+            external_controller: Some("127.0.0.1:9090".into()),
+            secret: Some("clash-bearer-secret-999".into()),
+            default_mode: None,
+        };
+        assert!(!format!("{clash:?}").contains("clash-bearer-secret-999"));
+
+        let peer = EndpointPeerConfig {
+            address: None,
+            port: None,
+            endpoint: None,
+            public_key: "pub".into(),
+            preshared_key: Some("wg-peer-psk-secret-777".into()),
+            allowed_ips: StringOrVec::default(),
+            persistent_keepalive_interval: None,
+            reserved: None,
+        };
+        assert!(!format!("{peer:?}").contains("wg-peer-psk-secret-777"));
+
+        let mut ob = OutboundConfig {
+            outbound_type: "vless".into(),
+            tag: "v".into(),
+            password: Some("ob-pass-secret".into()),
+            secret: Some("ob-fp-secret".into()),
+            uuid: Some("ob-uuid-secret".into()),
+            private_key: Some("ob-privkey-secret".into()),
+            pre_shared_key: Some("ob-psk-secret".into()),
+            header_protection_key: Some("ob-hpk-secret".into()),
+            obfs: Some(ObfsConfig {
+                obfs_type: "salamander".into(),
+                password: "ob-salamander-secret".into(),
+            }),
+            transport: Some(TransportField::Config(Box::new(TransportConfig {
+                transport_type: "ws".into(),
+                headers: HashMap::from([(
+                    "Authorization".into(),
+                    StringOrVec(vec!["Bearer ws-secret".into()]),
+                )]),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let ob_dbg = format!("{ob:?}");
+        for s in [
+            "ob-pass-secret",
+            "ob-fp-secret",
+            "ob-uuid-secret",
+            "ob-privkey-secret",
+            "ob-psk-secret",
+            "ob-hpk-secret",
+            "ob-salamander-secret",
+        ] {
+            assert!(
+                !ob_dbg.contains(s),
+                "OutboundConfig Debug leaked {s}: {ob_dbg}"
+            );
+        }
+        ob.zeroize_secrets();
+        assert!(ob.password.as_deref().unwrap().is_empty());
+        assert!(ob.secret.as_deref().unwrap().is_empty());
+        assert!(ob.uuid.as_deref().unwrap().is_empty());
+        assert!(ob.private_key.as_deref().unwrap().is_empty());
+        assert!(ob.pre_shared_key.as_deref().unwrap().is_empty());
+        assert!(ob.header_protection_key.as_deref().unwrap().is_empty());
+        assert!(ob.obfs.as_ref().unwrap().password.is_empty());
+        if let Some(TransportField::Config(tc)) = &ob.transport {
+            assert!(tc.headers["Authorization"].0[0].is_empty());
+        } else {
+            panic!("expected transport config");
+        }
+
+        let mut ep = EndpointConfig {
+            endpoint_type: "awg".into(),
+            tag: "e".into(),
+            private_key: Some("ep-privkey-secret".into()),
+            pre_shared_key: Some("ep-psk-secret".into()),
+            header_protection_key: Some("ep-hpk-secret".into()),
+            password: Some("ep-pass-secret".into()),
+            ..Default::default()
+        };
+        let ep_dbg = format!("{ep:?}");
+        for s in [
+            "ep-privkey-secret",
+            "ep-psk-secret",
+            "ep-hpk-secret",
+            "ep-pass-secret",
+        ] {
+            assert!(
+                !ep_dbg.contains(s),
+                "EndpointConfig Debug leaked {s}: {ep_dbg}"
+            );
+        }
+        ep.zeroize_secrets();
+        assert!(ep.private_key.as_deref().unwrap().is_empty());
+        assert!(ep.pre_shared_key.as_deref().unwrap().is_empty());
+        assert!(ep.header_protection_key.as_deref().unwrap().is_empty());
+        assert!(ep.password.as_deref().unwrap().is_empty());
+
+        for ty in ["vless", "vmess", "tuic"] {
+            let bad = format!(
+                r#"{{"outbounds":[{{"type":"{ty}","tag":"t","server":"a.test","server_port":443,"uuid":"leaked-raw-cred-xyz"}}]}}"#
+            );
+            let err = format!("{:#}", Config::from_json_str(&bad).unwrap_err());
+            assert!(
+                !err.contains("leaked-raw-cred-xyz"),
+                "{ty} validation error leaked raw uuid: {err}"
+            );
+        }
     }
 }

@@ -18,7 +18,7 @@ use flate2::read::GzDecoder;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use awgm_proto::OutboundRef;
 use awgm_proto::config::{EndpointConfig, EndpointPeerConfig, StringOrVec, UintRangeField};
@@ -35,7 +35,7 @@ pub const DEFAULT_PROTON_LOCAL_IPV4: &str = "10.2.0.2/32";
 
 /// Human Verification challenge returned by Proton (`Code == 9001`).
 /// Callers must surface this to the user for manual completion — never bypass CAPTCHA.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HumanVerificationChallenge {
     pub token: String,
     pub methods: Vec<String>,
@@ -43,11 +43,93 @@ pub struct HumanVerificationChallenge {
     pub verification_url: Option<String>,
 }
 
+impl std::fmt::Debug for HumanVerificationChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanVerificationChallenge")
+            .field("token", &"<redacted>")
+            .field("methods", &self.methods)
+            .field(
+                "verification_url",
+                &self.verification_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for HumanVerificationChallenge {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        if let Some(ref mut url) = self.verification_url {
+            url.zeroize();
+        }
+    }
+}
+
 /// Optional Human Verification solution headers supplied by the user after completing a challenge.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct HumanVerificationHeaders {
     pub token_type: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for HumanVerificationHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanVerificationHeaders")
+            .field("token_type", &self.token_type)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for HumanVerificationHeaders {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+/// RAII wrapper that zeroizes known sensitive string fields in a Proton auth JSON object on drop
+/// (including error/early-return paths before `take_required_secret` runs).
+struct SecretJsonGuard(Value);
+
+impl std::ops::Deref for SecretJsonGuard {
+    type Target = Value;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretJsonGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+fn zeroize_proton_json_secrets(val: &mut Value) {
+    if let Some(map) = val.as_object_mut() {
+        for key in [
+            "AccessToken",
+            "RefreshToken",
+            "ServerProof",
+            "SRPSession",
+            "ClientProof",
+            "HumanVerificationToken",
+        ] {
+            if let Some(Value::String(s)) = map.get_mut(key) {
+                s.zeroize();
+            }
+        }
+        if let Some(Value::Object(details)) = map.get_mut("Details")
+            && let Some(Value::String(tok)) = details.get_mut("HumanVerificationToken")
+        {
+            tok.zeroize();
+        }
+    }
+}
+
+impl Drop for SecretJsonGuard {
+    fn drop(&mut self) {
+        zeroize_proton_json_secrets(&mut self.0);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -296,7 +378,7 @@ impl ProtonApiClient {
         auth: SessionAuth<'_>,
         hv: Option<&HumanVerificationHeaders>,
         body: Option<&T>,
-    ) -> Result<Value, ProtonError> {
+    ) -> Result<SecretJsonGuard, ProtonError> {
         let mut headers: Vec<(&str, String)> = vec![
             ("x-pm-appversion", DEFAULT_PROTON_APP_VERSION.to_string()),
             ("user-agent", DEFAULT_PROTON_USER_AGENT.to_string()),
@@ -322,17 +404,21 @@ impl ProtonApiClient {
                 }
             }
         }
+        let mut hv_token: Option<Zeroizing<String>> = None;
         if let Some(hv) = hv {
             let tt = hv.token_type.trim();
             let tok = hv.token.trim();
             if !tt.is_empty() && !tok.is_empty() {
                 headers.push(("x-pm-human-verification-token-type", tt.to_string()));
-                headers.push(("x-pm-human-verification-token", tok.to_string()));
+                hv_token = Some(Zeroizing::new(tok.to_string()));
             }
         }
 
         let mut hdr_refs: Vec<(&str, &str)> =
             headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        if let Some(ref tok) = hv_token {
+            hdr_refs.push(("x-pm-human-verification-token", tok.as_str()));
+        }
         if let Some(ref bearer) = auth_bearer {
             hdr_refs.push(("authorization", bearer.as_str()));
         }
@@ -365,7 +451,7 @@ impl ProtonApiClient {
         session: Option<&ProtonSession>,
         hv: Option<&HumanVerificationHeaders>,
         body: Option<&Value>,
-    ) -> Result<Value, ProtonError> {
+    ) -> Result<SecretJsonGuard, ProtonError> {
         let auth = match session {
             Some(s) => SessionAuth::Bearer(s),
             None => SessionAuth::None,
@@ -446,7 +532,7 @@ impl ProtonApiClient {
             ));
         }
 
-        let info_val = self
+        let mut info_val = self
             .send_json(
                 "POST",
                 "/auth/v4/info",
@@ -464,7 +550,7 @@ impl ProtonApiClient {
         let salt = required_str(&info_val, "Salt")?;
         let modulus = required_str(&info_val, "Modulus")?;
         let server_ephemeral = required_str(&info_val, "ServerEphemeral")?;
-        let srp_session = required_str(&info_val, "SRPSession")?;
+        let srp_session = take_required_secret(&mut info_val, "SRPSession")?;
 
         let pw_owned = Zeroizing::new(password.to_vec());
         let proofs = tokio::task::spawn_blocking(move || {
@@ -474,18 +560,18 @@ impl ProtonApiClient {
         .map_err(|e| ProtonError::Transport(anyhow::anyhow!("SRP worker task failed: {e}")))?
         .map_err(|e| ProtonError::InvalidResponse(format!("SRP proof computation failed: {e}")))?;
 
-        let auth_body = json!({
+        let auth_body = SecretJsonGuard(json!({
             "Username": user,
             "ClientEphemeral": proofs.client_ephemeral_b64,
             "ClientProof": proofs.client_proof_b64,
-            "SRPSession": srp_session,
-        });
+            "SRPSession": srp_session.as_str(),
+        }));
 
         let mut auth_val = self
             .send_json("POST", "/auth/v4", None, hv, Some(&auth_body))
             .await?;
 
-        let server_proof = required_str(&auth_val, "ServerProof")?;
+        let server_proof = take_required_secret(&mut auth_val, "ServerProof")?;
         proofs
             .verify_server_proof(&server_proof)
             .map_err(|e| ProtonError::InvalidResponse(e.to_string()))?;
@@ -889,7 +975,7 @@ impl<'de> DeserializeSeed<'de> for LogicalServerListSeed<'_> {
 struct LogicalsEnvelope {
     code: i64,
     error: Option<String>,
-    details: Option<Value>,
+    details: Option<SecretJsonGuard>,
     saw_logical_servers: bool,
     dedup: HashMap<LogicalsDedupKey, ProtonServerNode>,
 }
@@ -931,7 +1017,7 @@ impl<'de> DeserializeSeed<'de> for LogicalsEnvelopeSeed<'_> {
                             error = map.next_value::<Option<String>>()?;
                         }
                         "Details" => {
-                            details = map.next_value::<Option<Value>>()?;
+                            details = map.next_value::<Option<Value>>()?.map(SecretJsonGuard);
                         }
                         "LogicalServers" => {
                             saw_logical_servers = map.next_value_seed(LogicalServerListSeed {
@@ -1139,7 +1225,7 @@ fn stream_parse_logicals(
         raw.status,
         env.code,
         env.error.as_deref(),
-        env.details.as_ref(),
+        env.details.as_deref(),
     )?;
     if !env.saw_logical_servers {
         return Err(ProtonError::InvalidResponse(
@@ -1227,10 +1313,10 @@ fn check_proton_envelope(
     Ok(())
 }
 
-fn parse_proton_response(resp: &HttpResponse) -> Result<Value, ProtonError> {
+fn parse_proton_response(resp: &HttpResponse) -> Result<SecretJsonGuard, ProtonError> {
     let parsed: Result<Value, _> = serde_json::from_slice(&resp.body);
     let val = match parsed {
-        Ok(v) => v,
+        Ok(v) => SecretJsonGuard(v),
         Err(e) => {
             if resp.status == 401 {
                 return Err(ProtonError::SessionExpired);
@@ -1976,5 +2062,43 @@ mod tests {
             stream_parse_logicals(raw_err, &ProtonServerFilter::default()),
             Err(ProtonError::HumanVerification(_))
         ));
+    }
+
+    #[test]
+    fn proton_hv_debug_redacts_and_secret_json_guard_wipes_nested_details() {
+        let ch = HumanVerificationChallenge {
+            token: "hv-secret-token-123".into(),
+            methods: vec!["captcha".into()],
+            verification_url: Some("https://verify.proton.me/?token=hv-secret-token-123".into()),
+        };
+        let ch_dbg = format!("{ch:?}");
+        assert!(!ch_dbg.contains("hv-secret-token-123"), "{ch_dbg}");
+        assert!(ch_dbg.contains("<redacted>"), "{ch_dbg}");
+
+        let hdrs = HumanVerificationHeaders {
+            token_type: "captcha".into(),
+            token: "hv-solution-secret-456".into(),
+        };
+        let hdrs_dbg = format!("{hdrs:?}");
+        assert!(!hdrs_dbg.contains("hv-solution-secret-456"), "{hdrs_dbg}");
+        assert!(hdrs_dbg.contains("<redacted>"), "{hdrs_dbg}");
+
+        let mut v = json!({
+            "Code": 9001,
+            "AccessToken": "acc-secret",
+            "RefreshToken": "ref-secret",
+            "ServerProof": "proof-secret",
+            "SRPSession": "srp-secret",
+            "Details": {
+                "HumanVerificationToken": "nested-hv-secret",
+                "HumanVerificationMethods": ["captcha"]
+            }
+        });
+        zeroize_proton_json_secrets(&mut v);
+        assert_eq!(v["AccessToken"].as_str(), Some(""));
+        assert_eq!(v["RefreshToken"].as_str(), Some(""));
+        assert_eq!(v["ServerProof"].as_str(), Some(""));
+        assert_eq!(v["SRPSession"].as_str(), Some(""));
+        assert_eq!(v["Details"]["HumanVerificationToken"].as_str(), Some(""));
     }
 }

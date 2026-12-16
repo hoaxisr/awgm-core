@@ -55,7 +55,7 @@ pub struct NaiveOutbound {
     quic: bool,
     quic_congestion_control: Option<String>,
     udp_over_tcp: bool,
-    auth_header: Option<String>,
+    auth_header: Option<zeroize::Zeroizing<String>>,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
     dial_opts: DialOptions,
     h2_pool: Vec<Mutex<Option<H2PooledConn>>>,
@@ -132,9 +132,14 @@ impl NaiveOutbound {
         let user = cfg.username.as_deref().unwrap_or("");
         let pass = cfg.password.as_deref().unwrap_or("");
         let auth_header = if !user.is_empty() || !pass.is_empty() {
-            let encoded =
-                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {encoded}"))
+            let raw = zeroize::Zeroizing::new(format!("{user}:{pass}"));
+            let encoded = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()),
+            );
+            Some(zeroize::Zeroizing::new(format!(
+                "Basic {}",
+                encoded.as_str()
+            )))
         } else {
             None
         };
@@ -340,7 +345,7 @@ impl NaiveOutbound {
                 .header("padding-type-request", "1, 0");
 
             if let Some(auth) = &self.auth_header {
-                req_b = req_b.header("proxy-authorization", auth);
+                req_b = req_b.header("proxy-authorization", auth.as_str());
             }
             let mut has_ua = false;
             for (k, v) in &self.extra_headers {
@@ -610,7 +615,14 @@ impl NaiveOutbound {
         let slot = self.rr_idx.fetch_add(1, Ordering::Relaxed) % self.h3_pool.len();
         let pad_hdr = generate_naive_padding_header()?;
 
-        let mut hdr_block = Vec::with_capacity(256);
+        let extra_cap: usize = self
+            .extra_headers
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 8)
+            .sum();
+        let auth_cap = self.auth_header.as_ref().map_or(0, |a| 28 + a.len());
+        let hdr_cap = 220 + authority.len() + pad_hdr.len() + auth_cap + extra_cap;
+        let mut hdr_block = zeroize::Zeroizing::new(Vec::with_capacity(hdr_cap));
         // QPACK header block prefix: Required Insert Count = 0, Delta Base = 0
         hdr_block.extend_from_slice(&[0x00, 0x00]);
         // Static indexed `:method = CONNECT` (RFC 9204 Appendix A, index 15 => 0xC0 | 15 = 0xCF)
@@ -621,7 +633,7 @@ impl NaiveOutbound {
         qpack_write_literal(&mut hdr_block, "padding", &pad_hdr);
         qpack_write_literal(&mut hdr_block, "padding-type-request", "1, 0");
         if let Some(auth) = &self.auth_header {
-            qpack_write_literal(&mut hdr_block, "proxy-authorization", auth);
+            qpack_write_literal(&mut hdr_block, "proxy-authorization", auth.as_str());
         }
         let mut has_ua = false;
         for (k, v) in &self.extra_headers {
@@ -641,7 +653,7 @@ impl NaiveOutbound {
             );
         }
 
-        let mut frame = Vec::with_capacity(16 + hdr_block.len());
+        let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(16 + hdr_block.len()));
         write_quic_varint(&mut frame, H3_FRAME_HEADERS);
         write_quic_varint(&mut frame, hdr_block.len() as u64);
         frame.extend_from_slice(&hdr_block);

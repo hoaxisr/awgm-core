@@ -2,6 +2,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -73,7 +74,7 @@ fn reshape_at(b: &[u8]) -> usize {
 
 /// Pure-Rust XTLS-Vision framing state machine matching Xray `proxy/proxy.go` & `tunvless/vision.c`.
 pub struct VisionState {
-    uuid: [u8; 16],
+    uuid: zeroize::Zeroizing<[u8; 16]>,
     allow_direct: bool,
     is_server: bool,
     need_uuid: bool,
@@ -93,7 +94,7 @@ pub struct VisionState {
     recv_uuid_seen: bool,
     recv_done: bool,
     pub recv_direct: bool,
-    rx_pre: [u8; 21],
+    rx_pre: zeroize::Zeroizing<[u8; 21]>,
     rx_pre_n: usize,
     rx_hdr: [u8; 5],
     rx_hdr_n: usize,
@@ -119,7 +120,7 @@ impl VisionState {
 
     pub fn new_with_direct(uuid: [u8; 16], allow_direct: bool) -> Self {
         Self {
-            uuid,
+            uuid: zeroize::Zeroizing::new(uuid),
             allow_direct,
             is_server: false,
             need_uuid: true,
@@ -137,7 +138,7 @@ impl VisionState {
             recv_uuid_seen: false,
             recv_done: false,
             recv_direct: false,
-            rx_pre: [0u8; 21],
+            rx_pre: zeroize::Zeroizing::new([0u8; 21]),
             rx_pre_n: 0,
             rx_hdr: [0u8; 5],
             rx_hdr_n: 0,
@@ -269,7 +270,7 @@ impl VisionState {
             pad = max_pad;
         }
         if self.need_uuid {
-            out.extend_from_slice(&self.uuid);
+            out.extend_from_slice(&*self.uuid);
             self.need_uuid = false;
         }
         out.push(cmd);
@@ -391,7 +392,7 @@ impl VisionState {
                 if self.rx_pre_n < 21 {
                     break;
                 }
-                if self.rx_pre[..16] != self.uuid {
+                if !bool::from(self.rx_pre[..16].ct_eq(&*self.uuid)) {
                     // Server did not wrap with Vision UUID -> stream is plain
                     self.recv_done = true;
                     dst.extend_from_slice(&self.rx_pre[..self.rx_pre_n]);
@@ -400,6 +401,7 @@ impl VisionState {
                 self.recv_uuid_seen = true;
                 self.rx_hdr.copy_from_slice(&self.rx_pre[16..21]);
                 self.rx_hdr_n = 5;
+                zeroize::Zeroize::zeroize(&mut *self.rx_pre);
             }
 
             if self.rx_data_left > 0 {
@@ -477,13 +479,13 @@ impl VisionState {
 pub struct VisionTls13Stream<S = TcpStream> {
     inner: Tls13Stream<S>,
     state: VisionState,
-    pending_vless_req: Option<Vec<u8>>,
+    pending_vless_req: Option<zeroize::Zeroizing<Vec<u8>>>,
     vless_resp_parsed: bool,
     vless_resp_buf: Vec<u8>,
     rx_tmp: Vec<u8>,
     rx_out: Vec<u8>,
     rx_out_pos: usize,
-    tx_buf: Vec<u8>,
+    tx_buf: zeroize::Zeroizing<Vec<u8>>,
     tx_buf_pos: usize,
     pending_tx_direct: bool,
     may_direct: bool,
@@ -513,7 +515,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
     pub fn new(
         mut inner: Tls13Stream<S>,
         uuid: [u8; 16],
-        vless_req_header: Vec<u8>,
+        vless_req_header: impl Into<zeroize::Zeroizing<Vec<u8>>>,
         may_direct: bool,
     ) -> Self {
         // Disable multi-record batching while Vision RX is active so a coalesced
@@ -523,13 +525,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
         Self {
             inner,
             state: VisionState::new_with_direct(uuid, may_direct),
-            pending_vless_req: Some(vless_req_header),
+            pending_vless_req: Some(vless_req_header.into()),
             vless_resp_parsed: false,
             vless_resp_buf: Vec::new(),
             rx_tmp: Vec::new(),
             rx_out: Vec::new(),
             rx_out_pos: 0,
-            tx_buf: Vec::new(),
+            tx_buf: zeroize::Zeroizing::new(Vec::new()),
             tx_buf_pos: 0,
             pending_tx_direct: false,
             may_direct,
@@ -552,9 +554,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
         }
         if self.pending_vless_req.is_none() && !self.state.is_padding {
             // Release Vision TX scratch capacity once padding has ended.
-            self.tx_buf = Vec::new();
+            self.tx_buf = zeroize::Zeroizing::new(Vec::new());
         } else {
-            self.tx_buf.clear();
+            zeroize::Zeroize::zeroize(&mut *self.tx_buf);
         }
         self.tx_buf_pos = 0;
 
@@ -565,7 +567,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionTls13Stream<S> {
                 Poll::Ready(Ok(())) => {
                     self.inner.enable_write_direct();
                     self.pending_tx_direct = false;
-                    self.tx_buf = Vec::new();
+                    self.tx_buf = zeroize::Zeroizing::new(Vec::new());
                 }
             }
         }
@@ -755,8 +757,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
-        // Prepend VLESS header on the very first write (bundled with the first Vision frame!)
+        // Prepend VLESS header on the very first write (bundled with the first Vision frame!).
+        // Pre-reserve worst-case wrapped size so `tx_buf` never reallocates while holding the UUID.
         if let Some(hdr) = this.pending_vless_req.take() {
+            let worst_wrap = 16usize
+                .saturating_add(((buf.len() / VISION_BUF) + 1).saturating_mul(2 * VISION_BUF));
+            this.tx_buf.reserve(hdr.len().saturating_add(worst_wrap));
             this.tx_buf.extend_from_slice(&hdr);
         }
 
@@ -780,6 +786,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionTls13Stream<S> {
         // Allow server-speaks-first protocols (SSH, SMTP, etc.) to flush the VLESS+Vision header
         // with an empty continue frame when the client hasn't written payload bytes yet.
         if let Some(hdr) = this.pending_vless_req.take() {
+            this.tx_buf.reserve(hdr.len().saturating_add(VISION_BUF));
             this.tx_buf.extend_from_slice(&hdr);
             this.state.wrap(&[], false, &mut this.tx_buf);
         }

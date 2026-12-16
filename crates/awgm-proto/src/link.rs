@@ -873,7 +873,7 @@ fn parse_vmess_uri_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLi
         None => (None, userinfo.trim()),
     };
     if uuid::Uuid::parse_str(uuid_raw).is_err() {
-        bail!("vmess link has invalid UUID '{uuid_raw}'");
+        bail!("vmess link has invalid UUID");
     }
     let uuid = uuid_raw.to_string();
     let name = if u.fragment.is_empty() {
@@ -1053,7 +1053,7 @@ fn parse_vmess_link(rest: &str, default_fp: Option<&str>) -> Result<ParsedLink> 
     }
     let uuid = v.id.as_deref().unwrap_or("").trim().to_string();
     if uuid::Uuid::parse_str(&uuid).is_err() {
-        bail!("vmess link has invalid UUID '{uuid}'");
+        bail!("vmess link has invalid UUID");
     }
     let aid = v
         .aid

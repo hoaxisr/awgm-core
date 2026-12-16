@@ -349,16 +349,26 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
     let ulen = stream.read_u8().await? as usize;
     let mut ubuf = [0u8; 255];
     stream.read_exact(&mut ubuf[..ulen]).await?;
+    struct WipeArray<const N: usize>([u8; N]);
+    impl<const N: usize> Drop for WipeArray<N> {
+        fn drop(&mut self) {
+            for b in &mut self.0 {
+                // SAFETY: `b` is a valid, aligned `&mut u8` into live stack storage.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     let plen = stream.read_u8().await? as usize;
-    let mut pbuf = [0u8; 255];
-    stream.read_exact(&mut pbuf[..plen]).await?;
+    let mut pbuf = WipeArray([0u8; 255]);
+    stream.read_exact(&mut pbuf.0[..plen]).await?;
 
     let ok = users.iter().any(|u| {
         let eu = u.username.as_bytes();
         let ep = u.password.as_bytes();
         ulen == eu.len()
             && plen == ep.len()
-            && bool::from(ubuf[..ulen].ct_eq(eu) & pbuf[..plen].ct_eq(ep))
+            && bool::from(ubuf[..ulen].ct_eq(eu) & pbuf.0[..plen].ct_eq(ep))
     });
     if ok {
         stream.write_all(&[0x01, 0x00]).await?;

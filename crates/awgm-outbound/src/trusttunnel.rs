@@ -256,7 +256,6 @@ struct UdpMuxState {
     tasks: StdMutex<Vec<JoinHandle<()>>>,
     next_port: AtomicU16,
     dns_cache: StdMutex<BoundedUdpDnsCache>,
-    dns_txid: AtomicU16,
 }
 
 fn close_udp_mux(inner: &UdpMuxShared, stop_tx: &watch::Sender<bool>) {
@@ -340,7 +339,7 @@ impl Drop for UdpMuxState {
 pub struct TrustTunnelOutbound {
     tag: String,
     server: TargetAddr,
-    auth_header: String,
+    auth_header: zeroize::Zeroizing<String>,
     security: StreamSecurity,
     dial_opts: DialOptions,
     h2_pool: Arc<Mutex<Option<H2PoolEntry>>>,
@@ -389,9 +388,11 @@ impl TrustTunnelOutbound {
             .unwrap_or_else(|| vec!["h2".to_string()]);
         let security = StreamSecurity::from_mandatory_tls(tls_opt, &sni, alpn, None, None)?;
 
-        let creds = base64::engine::general_purpose::STANDARD
-            .encode(format!("{username}:{password}").as_bytes());
-        let auth_header = format!("Basic {creds}");
+        let raw_creds = zeroize::Zeroizing::new(format!("{username}:{password}"));
+        let creds = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD.encode(raw_creds.as_bytes()),
+        );
+        let auth_header = zeroize::Zeroizing::new(format!("Basic {}", creds.as_str()));
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -522,7 +523,7 @@ impl TrustTunnelOutbound {
                 .method(Method::CONNECT)
                 .uri(authority)
                 .header("user-agent", user_agent)
-                .header("proxy-authorization", &self.auth_header)
+                .header("proxy-authorization", self.auth_header.as_str())
                 .body(())
                 .with_context(|| {
                     format!(
@@ -817,7 +818,6 @@ fn start_udp_mux_tasks(
         tasks: StdMutex::new(vec![writer_handle, reader_handle]),
         next_port: AtomicU16::new(20_000),
         dns_cache: StdMutex::new(BoundedUdpDnsCache::default()),
-        dns_txid: AtomicU16::new(1),
     })
 }
 
@@ -875,7 +875,10 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
     ];
     for dns_sa in resolvers {
-        let txid = mux.dns_txid.fetch_add(1, Ordering::Relaxed);
+        let mut txid_b = [0u8; 2];
+        awgm_crypto::random_bytes(&mut txid_b)
+            .map_err(|e| io::Error::other(format!("DNS TXID CSPRNG failed: {e}")))?;
+        let txid = u16::from_be_bytes(txid_b);
         let query = encode_dns_a_query(clean, txid)?;
         let frame = encode_udp2_outgoing(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -904,13 +907,16 @@ async fn resolve_domain_over_udp2(mux: &Arc<UdpMuxState>, domain: &str) -> io::R
             }
         }
 
-        while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        for _ in 0..8 {
+            let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
             match tokio::time::timeout(rem, rx.recv()).await {
                 Ok(Some(pkt)) => {
                     if pkt.peer != TargetAddr::Ip(dns_sa) {
                         continue;
                     }
-                    if let Some(v4) = parse_dns_a_reply(&pkt.payload, txid) {
+                    if let Some(v4) = parse_dns_a_reply(&pkt.payload, &query) {
                         let ip = IpAddr::V4(v4);
                         let mut cache = mux.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
                         cache.insert(key, ip, Instant::now());
@@ -982,24 +988,60 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
     None
 }
 
-fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<Ipv4Addr> {
-    if pkt.len() < 12 {
+fn match_dns_a_question(query: &[u8], resp: &[u8]) -> Option<usize> {
+    if query.len() < 17 || resp.len() < 17 {
         return None;
     }
-    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
-    if txid != expected_txid || (pkt[2] & 0x80) == 0 || (pkt[3] & 0x0f) != 0 {
+    let mut off = 12usize;
+    loop {
+        if off >= query.len() || off >= resp.len() {
+            return None;
+        }
+        let qlen = query[off];
+        let rlen = resp[off];
+        if qlen != rlen || (qlen & 0xc0) != 0 {
+            return None;
+        }
+        off += 1;
+        if qlen == 0 {
+            break;
+        }
+        let l = qlen as usize;
+        let next = off.checked_add(l)?;
+        if next > query.len() || next > resp.len() {
+            return None;
+        }
+        if !query[off..next].eq_ignore_ascii_case(&resp[off..next]) {
+            return None;
+        }
+        off = next;
+    }
+    let end = off.checked_add(4)?;
+    if end > query.len() || end > resp.len() || query[off..end] != resp[off..end] {
+        return None;
+    }
+    Some(end)
+}
+
+fn parse_dns_a_reply(pkt: &[u8], expected_query: &[u8]) -> Option<Ipv4Addr> {
+    if pkt.len() < 12 || expected_query.len() < 12 {
+        return None;
+    }
+    // Require matching TXID, QR=1, OPCODE=0, TC=0, RCODE=0, QDCOUNT=1, and matching Question.
+    if pkt[0..2] != expected_query[0..2]
+        || (pkt[2] & 0x80) == 0
+        || (pkt[2] & 0x78) != 0
+        || (pkt[2] & 0x02) != 0
+        || (pkt[3] & 0x0f) != 0
+    {
         return None;
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut off = 12usize;
-    for _ in 0..qdcount {
-        off = skip_dns_name(pkt, off)?;
-        off = off.checked_add(4)?;
-        if off > pkt.len() {
-            return None;
-        }
+    if qdcount != 1 {
+        return None;
     }
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut off = match_dns_a_question(expected_query, pkt)?;
     for _ in 0..ancount {
         off = skip_dns_name(pkt, off)?;
         if off.checked_add(10)? > pkt.len() {
@@ -1566,7 +1608,7 @@ mod tests {
         let ob = TrustTunnelOutbound {
             tag: "tt-test".to_string(),
             server: TargetAddr::from_host_port("127.0.0.1", 443),
-            auth_header: "Basic dXNlcjpwYXNz".to_string(),
+            auth_header: zeroize::Zeroizing::new("Basic dXNlcjpwYXNz".to_string()),
             security: StreamSecurity::from_mandatory_tls(
                 Some(&awgm_proto::config::TlsConfig {
                     insecure: true,
@@ -1680,7 +1722,7 @@ mod tests {
         let ob = TrustTunnelOutbound {
             tag: "tt-iso".to_string(),
             server: TargetAddr::from_host_port("127.0.0.1", 1), // unreachable if re-dialed!
-            auth_header: "Basic dXNlcjpwYXNz".to_string(),
+            auth_header: zeroize::Zeroizing::new("Basic dXNlcjpwYXNz".to_string()),
             security: StreamSecurity::from_mandatory_tls(
                 Some(&awgm_proto::config::TlsConfig {
                     insecure: true,
@@ -1756,7 +1798,7 @@ mod tests {
         let ob = TrustTunnelOutbound {
             tag: "tt-bh".to_string(),
             server: TargetAddr::from_host_port("127.0.0.1", 1),
-            auth_header: "Basic dXNlcjpwYXNz".to_string(),
+            auth_header: zeroize::Zeroizing::new("Basic dXNlcjpwYXNz".to_string()),
             security: StreamSecurity::from_mandatory_tls(
                 Some(&awgm_proto::config::TlsConfig {
                     insecure: true,
@@ -2070,7 +2112,6 @@ mod tests {
             tasks: StdMutex::new(Vec::new()),
             next_port: AtomicU16::new(20_000),
             dns_cache: StdMutex::new(BoundedUdpDnsCache::default()),
-            dns_txid: AtomicU16::new(1),
         });
 
         // Verify per-session byte cap helper rejects oversize reservation.
@@ -2208,5 +2249,44 @@ mod tests {
         }
         assert_eq!(sess_q.load(Ordering::Acquire), 0);
         assert_eq!(glob_q.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn parse_dns_a_reply_validates_question_opcode_tc_and_qdcount() {
+        let query = encode_dns_a_query("api.example.org", 0x9a31).unwrap();
+        let make_reply = |domain: &str, flags_hi: u8, qd: u16| {
+            let mut pkt = encode_dns_a_query(domain, 0x9a31).unwrap();
+            pkt[2] = flags_hi;
+            pkt[3] = 0x80;
+            pkt[4..6].copy_from_slice(&qd.to_be_bytes());
+            pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+            pkt
+        };
+        // Case-insensitive QNAME match accepted.
+        assert_eq!(
+            parse_dns_a_reply(&make_reply("API.ExAmPlE.OrG", 0x81, 1), &query),
+            Some(Ipv4Addr::new(1, 2, 3, 4))
+        );
+        // Mismatched QNAME rejected.
+        assert_eq!(
+            parse_dns_a_reply(&make_reply("spoof.example.org", 0x81, 1), &query),
+            None
+        );
+        // Truncated (TC=1) rejected.
+        assert_eq!(
+            parse_dns_a_reply(&make_reply("api.example.org", 0x83, 1), &query),
+            None
+        );
+        // Non-zero OPCODE rejected.
+        assert_eq!(
+            parse_dns_a_reply(&make_reply("api.example.org", 0x89, 1), &query),
+            None
+        );
+        // QDCOUNT != 1 rejected.
+        assert_eq!(
+            parse_dns_a_reply(&make_reply("api.example.org", 0x81, 0), &query),
+            None
+        );
     }
 }

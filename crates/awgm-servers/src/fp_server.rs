@@ -1372,8 +1372,14 @@ const FP_REPLAY_CACHE_MAX: usize = 16_384;
 const FP_REPLAY_TTL_MS: i64 = (FP_AUTH_SKEW_MS as i64) * 2 + 1_000;
 
 struct FpReplayCache {
-    entries: HashMap<[u8; 32], i64>,
-    order: VecDeque<([u8; 32], i64)>,
+    /// `replay_key -> (req_ts_ms, exp_ms)`
+    entries: HashMap<[u8; 32], (i64, i64)>,
+    /// FIFO insertion order: `(replay_key, client_id_lower, req_ts_ms, exp_ms)`
+    order: VecDeque<([u8; 32], String, i64, i64)>,
+    /// Per-client highest `req_ts_ms` of any *unexpired* entry evicted due to `FP_REPLAY_CACHE_MAX`.
+    /// Prevents bounded-cache FIFO eviction from reopening replay of earlier captured `FP_OP_OPEN`
+    /// requests within the ±5 min auth skew window, while isolating clients from each other.
+    evicted_watermark: HashMap<String, i64>,
 }
 
 impl FpReplayCache {
@@ -1381,25 +1387,49 @@ impl FpReplayCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            evicted_watermark: HashMap::new(),
         }
     }
 
+    fn record_evicted_watermark(&mut self, client_id_lower: String, req_ts_ms: i64) {
+        self.evicted_watermark
+            .entry(client_id_lower)
+            .and_modify(|wm| {
+                if req_ts_ms > *wm {
+                    *wm = req_ts_ms;
+                }
+            })
+            .or_insert(req_ts_ms);
+    }
+
     fn prune(&mut self, now_ms: i64) {
-        while let Some(&(k, exp)) = self.order.front() {
-            if exp > now_ms && self.entries.len() <= FP_REPLAY_CACHE_MAX {
+        // Drop watermarks older than the ±5 min acceptance window (`verify_fp_auth` already
+        // rejects timestamps below `now_ms - FP_AUTH_SKEW_MS`).
+        let min_window_ts = now_ms.saturating_sub(FP_AUTH_SKEW_MS as i64);
+        self.evicted_watermark.retain(|_, wm| *wm >= min_window_ts);
+
+        while let Some(front) = self.order.front() {
+            if front.3 > now_ms && self.entries.len() <= FP_REPLAY_CACHE_MAX {
                 break;
             }
-            self.order.pop_front();
-            if self.entries.get(&k).copied() == Some(exp) {
+            if let Some((k, cid, ts_ms, exp)) = self.order.pop_front()
+                && self.entries.get(&k).copied() == Some((ts_ms, exp))
+            {
                 self.entries.remove(&k);
+                if exp > now_ms {
+                    self.record_evicted_watermark(cid, ts_ms);
+                }
             }
         }
         if self.entries.len() > FP_REPLAY_CACHE_MAX {
-            self.entries.retain(|_, &mut exp| exp > now_ms);
+            self.entries.retain(|_, &mut (_, exp)| exp > now_ms);
             while self.entries.len() > FP_REPLAY_CACHE_MAX {
-                if let Some((k, exp)) = self.order.pop_front() {
-                    if self.entries.get(&k).copied() == Some(exp) {
+                if let Some((k, cid, ts_ms, exp)) = self.order.pop_front() {
+                    if self.entries.get(&k).copied() == Some((ts_ms, exp)) {
                         self.entries.remove(&k);
+                        if exp > now_ms {
+                            self.record_evicted_watermark(cid, ts_ms);
+                        }
                     }
                 } else {
                     self.entries.clear();
@@ -1410,17 +1440,29 @@ impl FpReplayCache {
     }
 
     /// Returns `true` if `key` is fresh and was inserted; `false` if it was already seen
-    /// within its replay window.
-    fn check_and_insert(&mut self, key: [u8; 32], now_ms: i64) -> bool {
+    /// within its replay window or falls at/below this client's capacity-eviction watermark.
+    fn check_and_insert(
+        &mut self,
+        key: [u8; 32],
+        client_id: &str,
+        req_ts_ms: i64,
+        now_ms: i64,
+    ) -> bool {
         self.prune(now_ms);
-        if let Some(&exp) = self.entries.get(&key)
+        let cid_lower = client_id.to_ascii_lowercase();
+        if let Some(&wm) = self.evicted_watermark.get(&cid_lower)
+            && req_ts_ms <= wm
+        {
+            return false;
+        }
+        if let Some(&(_, exp)) = self.entries.get(&key)
             && exp > now_ms
         {
             return false;
         }
         let exp = now_ms.saturating_add(FP_REPLAY_TTL_MS);
-        self.entries.insert(key, exp);
-        self.order.push_back((key, exp));
+        self.entries.insert(key, (req_ts_ms, exp));
+        self.order.push_back((key, cid_lower, req_ts_ms, exp));
         if self.entries.len() > FP_REPLAY_CACHE_MAX {
             self.prune(now_ms);
         }
@@ -2358,7 +2400,7 @@ impl FpServer {
         };
 
         // 4. Full X-FP-Auth HMAC verification -> 401 UNAUTHORIZED on any failure.
-        let Some((matched_cred, replay_key)) =
+        let Some((matched_cred, replay_key, req_ts_ms)) =
             verify_fp_auth(&req, &cfg.credentials, &raw_fp_bytes, now_ms)
         else {
             // Free ALL request buffers BEFORE releasing permits/budget and awaiting the 401 write.
@@ -2417,7 +2459,7 @@ impl FpServer {
         // `wait_idempotent_open` without re-entering `handle_open`, DNS, or `ServerClientGuard`.
         let is_fresh_nonce = {
             let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
-            rc.check_and_insert(replay_key, now_ms)
+            rc.check_and_insert(replay_key, &matched_cred.client_id, req_ts_ms, now_ms)
         };
         if !is_fresh_nonce {
             if fpreq.op == FP_OP_OPEN {
@@ -4762,7 +4804,7 @@ fn verify_fp_auth(
     creds: &[FpCredential],
     raw_fp_bytes: &[u8],
     now_ms: i64,
-) -> Option<(FpCredential, [u8; 32])> {
+) -> Option<(FpCredential, [u8; 32], i64)> {
     let auth = req.fp_auth.as_deref()?;
     let mut parts = auth.split(':');
     let client_id = parts.next()?;
@@ -4836,7 +4878,7 @@ fn verify_fp_auth(
     rk.update([0u8]);
     rk.update(got_sig);
     let replay_key: [u8; 32] = rk.finalize().into();
-    Some((cred, replay_key))
+    Some((cred, replay_key, ts_ms))
 }
 
 fn is_trusted_proxy_ip(ip: IpAddr, trusted: &[IpAddr]) -> bool {
@@ -7253,9 +7295,34 @@ mod tests {
     fn fp_replay_cache_rejects_duplicate_and_expires_after_ttl() {
         let mut rc = FpReplayCache::new();
         let key = [0x42u8; 32];
-        assert!(rc.check_and_insert(key, 1_000));
-        assert!(!rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS - 1));
-        assert!(rc.check_and_insert(key, 1_000 + FP_REPLAY_TTL_MS));
+        assert!(rc.check_and_insert(key, "c1", 1_000, 1_000));
+        assert!(!rc.check_and_insert(key, "c1", 1_000, 1_000 + FP_REPLAY_TTL_MS - 1));
+        assert!(rc.check_and_insert(
+            key,
+            "c1",
+            1_000 + FP_REPLAY_TTL_MS,
+            1_000 + FP_REPLAY_TTL_MS
+        ));
+
+        // Capacity eviction of unexpired nonces advances per-client watermark so evicted
+        // FP_OP_OPEN nonces cannot be replayed, while other clients remain isolated.
+        let mut rc2 = FpReplayCache::new();
+        let base_now = 1_000_000i64;
+        let open_key = [0x99u8; 32];
+        assert!(rc2.check_and_insert(open_key, "alice", base_now, base_now));
+        // Malicious client "bob" floods FP_REPLAY_CACHE_MAX + 32 entries with future timestamps,
+        // forcing alice's unexpired `open_key` out of the bounded map.
+        for i in 0..(FP_REPLAY_CACHE_MAX + 32) {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert!(rc2.check_and_insert(k, "bob", base_now + 200_000 + i as i64, base_now + 100));
+        }
+        // Replaying alice's evicted open_key at `base_now` MUST be rejected by alice's watermark.
+        assert!(!rc2.check_and_insert(open_key, "alice", base_now, base_now + 500));
+        // Alice's newer request (`base_now + 500 > base_now`) MUST still succeed (bob's future
+        // timestamps did NOT poison alice's watermark!).
+        let fresh_alice = [0x88u8; 32];
+        assert!(rc2.check_and_insert(fresh_alice, "alice", base_now + 500, base_now + 500));
     }
 
     #[tokio::test]

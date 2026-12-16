@@ -191,7 +191,7 @@ impl PaddingScheme {
 pub struct AnytlsOutbound {
     tag: String,
     server: TargetAddr,
-    password_sha256: [u8; 32],
+    password_sha256: zeroize::Zeroizing<[u8; 32]>,
     security: StreamSecurity,
     padding_scheme: Arc<RwLock<PaddingScheme>>,
     idle_timeout_secs: u64,
@@ -218,7 +218,7 @@ impl AnytlsOutbound {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("anytls '{}' missing password", cfg.tag))?;
 
-        let mut password_sha256 = [0u8; 32];
+        let mut password_sha256 = zeroize::Zeroizing::new([0u8; 32]);
         password_sha256.copy_from_slice(&Sha256::digest(password.as_bytes()));
 
         // AnyTLS has no transport encryption of its own and always requires TLS.
@@ -342,7 +342,7 @@ impl AnytlsOutbound {
         }
         let sess = AnyTlsSession::from_stream_with_epoch(
             tls_stream,
-            self.password_sha256,
+            self.password_sha256.clone(),
             Arc::clone(&self.padding_scheme),
             dial_epoch,
         );
@@ -746,12 +746,17 @@ impl AnyTlsSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_stream_with_epoch(stream, password_sha256, padding_scheme, 0)
+        Self::from_stream_with_epoch(
+            stream,
+            zeroize::Zeroizing::new(password_sha256),
+            padding_scheme,
+            0,
+        )
     }
 
     fn from_stream_with_epoch<S>(
         stream: S,
-        password_sha256: [u8; 32],
+        password_sha256: zeroize::Zeroizing<[u8; 32]>,
         padding_scheme: Arc<RwLock<PaddingScheme>>,
         epoch: u32,
     ) -> Arc<Self>
@@ -979,7 +984,8 @@ async fn write_shaped_batch<W: AsyncWrite + Unpin>(
                     tx.flush().await?;
                     pos += target_len;
                 } else {
-                    let mut chunk = Vec::with_capacity(target_len.max(rem));
+                    let mut chunk =
+                        zeroize::Zeroizing::new(Vec::with_capacity(target_len.max(rem)));
                     if rem > 0 {
                         chunk.extend_from_slice(&wire[pos..]);
                         pos = wire.len();
@@ -992,7 +998,8 @@ async fn write_shaped_batch<W: AsyncWrite + Unpin>(
                         chunk.push(CMD_WASTE);
                         chunk.extend_from_slice(&0u32.to_be_bytes());
                         chunk.extend_from_slice(&(waste_data_len as u16).to_be_bytes());
-                        chunk.resize(chunk.len() + waste_data_len, 0u8);
+                        let new_len = chunk.len() + waste_data_len;
+                        chunk.resize(new_len, 0u8);
                         waste_emitted = waste_emitted.saturating_add(pad_need);
                     }
                     if !chunk.is_empty() {
@@ -1015,7 +1022,7 @@ async fn write_shaped_batch<W: AsyncWrite + Unpin>(
 async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     mut tx: W,
     mut rx: mpsc::Receiver<AnyTlsOutMsg>,
-    password_sha256: [u8; 32],
+    password_sha256: zeroize::Zeroizing<[u8; 32]>,
     padding_scheme: Arc<RwLock<PaddingScheme>>,
     streams: StreamTable,
     alive: Arc<AtomicBool>,
@@ -1025,7 +1032,7 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
 ) {
     let mut handshake_sent = false;
     let mut pkt_counter = 0u32;
-    let mut wire = Vec::with_capacity(4096);
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(4096));
 
     loop {
         let msg = tokio::select! {
@@ -1037,17 +1044,40 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
             }
         };
 
+        let mut wrote_handshake = false;
         if !handshake_sent {
             let (pad0_len, md5_hex) = {
                 let sc = padding_scheme.read().unwrap_or_else(|e| e.into_inner());
                 (sc.padding0_len(), sc.md5_hex.clone())
             };
-            wire.extend_from_slice(&password_sha256);
-            wire.extend_from_slice(&(pad0_len as u16).to_be_bytes());
-            wire.resize(wire.len() + pad0_len, 0u8);
             let settings = format!("v=2\nclient=awgm-core/0.1\npadding-md5={md5_hex}\n");
+            let msg_wire_len = match &msg {
+                AnyTlsOutMsg::OpenStream { dst_wire, .. } => 14usize.saturating_add(dst_wire.len()),
+                AnyTlsOutMsg::Frame { data, .. } => {
+                    if data.len() <= u16::MAX as usize {
+                        7usize.saturating_add(data.len())
+                    } else {
+                        let chunks = data.len().div_ceil(MAX_ANYTLS_PSH_CHUNK);
+                        chunks.saturating_mul(7).saturating_add(data.len())
+                    }
+                }
+                AnyTlsOutMsg::Flush(_) => 0,
+            };
+            let hs_total = 34usize
+                .saturating_add(pad0_len)
+                .saturating_add(7)
+                .saturating_add(settings.len())
+                .saturating_add(msg_wire_len);
+            // Pre-reserve exact handshake + first-message size before writing `password_sha256`
+            // so `wire` cannot reallocate and free an unzeroized copy of the digest.
+            wire.reserve(hs_total);
+            wire.extend_from_slice(&*password_sha256);
+            wire.extend_from_slice(&(pad0_len as u16).to_be_bytes());
+            let new_len = wire.len() + pad0_len;
+            wire.resize(new_len, 0u8);
             encode_frame(&mut wire, CMD_SETTINGS, 0, settings.as_bytes());
             handshake_sent = true;
+            wrote_handshake = true;
         }
 
         let mut open_acks: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
@@ -1083,7 +1113,9 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
         append_msg(msg, &mut wire, &mut open_acks, &mut flush_dones);
         // Once initial padding-scheme shaping has finished, coalesce up to 15 already-queued
         // frames (<= 48 KiB) into a single TLS write+flush to slash syscalls and record overhead.
-        let past_shaping = {
+        // Skip extra coalescing on the handshake batch so `wire` never reallocates while holding
+        // `password_sha256`.
+        let past_shaping = !wrote_handshake && {
             let sc = padding_scheme.read().unwrap_or_else(|e| e.into_inner());
             pkt_counter >= sc.stop
         };
@@ -1121,6 +1153,11 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
                 }
             }
         };
+        if wrote_handshake {
+            // Wipe `password_sha256` from `wire`'s full backing capacity before any future
+            // `shrink_to` or growth reallocation can free the buffer.
+            zeroize::Zeroize::zeroize(&mut *wire);
+        }
         if wire.capacity() > 64 * 1024 && wire.is_empty() {
             wire.shrink_to(16 * 1024);
         }
@@ -2209,7 +2246,7 @@ mod tests {
         let (cli, _srv) = tokio::io::duplex(4096);
         let sess = AnyTlsSession::from_stream_with_epoch(
             cli,
-            ob.password_sha256,
+            ob.password_sha256.clone(),
             Arc::clone(&ob.padding_scheme),
             0,
         );

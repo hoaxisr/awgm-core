@@ -142,8 +142,8 @@ pub struct TuicOutbound {
     sni: String,
     quic_crypto: ResolvedQuicCrypto,
     dynamic_ech: Option<(UtlsClientConfig, String)>,
-    uuid: [u8; 16],
-    password: String,
+    uuid: zeroize::Zeroizing<[u8; 16]>,
+    password: zeroize::Zeroizing<String>,
     udp_over_stream: bool,
     dial_opts: DialOptions,
     conn: Mutex<Option<Arc<TuicSession>>>,
@@ -187,7 +187,7 @@ impl TuicOutbound {
             .ok_or_else(|| anyhow::anyhow!("tuic '{}' missing uuid", cfg.tag))?;
         let parsed = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("tuic '{}' invalid uuid", cfg.tag))?;
-        let password = cfg.password.clone().unwrap_or_default();
+        let password = zeroize::Zeroizing::new(cfg.password.clone().unwrap_or_default());
 
         let (sni, alpn) = if let Some(tls) = &cfg.tls {
             let s = tls
@@ -227,7 +227,7 @@ impl TuicOutbound {
             sni,
             quic_crypto,
             dynamic_ech,
-            uuid: *parsed.as_bytes(),
+            uuid: zeroize::Zeroizing::new(*parsed.as_bytes()),
             password,
             udp_over_stream,
             dial_opts,
@@ -356,15 +356,15 @@ impl TuicOutbound {
         let (endpoint, conn) = connected
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("tuic dial failed")))?;
 
-        let mut token = [0u8; 32];
-        conn.export_keying_material(&mut token, &self.uuid, self.password.as_bytes())
+        let mut token = zeroize::Zeroizing::new([0u8; 32]);
+        conn.export_keying_material(&mut *token, &*self.uuid, self.password.as_bytes())
             .map_err(|_| anyhow::anyhow!("TUIC export_keying_material failed"))?;
 
-        let mut auth_buf = Vec::with_capacity(50);
+        let mut auth_buf = zeroize::Zeroizing::new(Vec::with_capacity(50));
         auth_buf.push(TUIC_VERSION);
         auth_buf.push(TUIC_CMD_AUTH);
-        auth_buf.extend_from_slice(&self.uuid);
-        auth_buf.extend_from_slice(&token);
+        auth_buf.extend_from_slice(&*self.uuid);
+        auth_buf.extend_from_slice(&*token);
 
         tokio::time::timeout(self.dial_opts.connect_timeout, async {
             let mut uni = conn.open_uni().await.context("tuic open auth uni stream")?;

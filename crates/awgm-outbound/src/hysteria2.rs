@@ -104,11 +104,11 @@ pub struct Hysteria2Outbound {
     tag: String,
     server: TargetAddr,
     sni: String,
-    password: String,
+    password: zeroize::Zeroizing<String>,
     quic_crypto: ResolvedQuicCrypto,
     dynamic_ech: Option<(UtlsClientConfig, String)>,
     down_bps: u64,
-    salamander_psk: Option<Vec<u8>>,
+    salamander_psk: Option<zeroize::Zeroizing<Vec<u8>>>,
     dial_opts: DialOptions,
     quic: Hy2Quic,
     send_bps: u64,
@@ -317,7 +317,7 @@ impl Hysteria2Outbound {
             hop_dur(&cfg.hop_interval, "hop_interval")?,
             hop_dur(&cfg.hop_interval_max, "hop_interval_max")?,
         );
-        let password = cfg.password.clone().unwrap_or_default();
+        let password = zeroize::Zeroizing::new(cfg.password.clone().unwrap_or_default());
         let sni = cfg
             .tls
             .as_ref()
@@ -355,7 +355,7 @@ impl Hysteria2Outbound {
                             cfg.tag
                         );
                     }
-                    Some(o.password.as_bytes().to_vec())
+                    Some(zeroize::Zeroizing::new(o.password.as_bytes().to_vec()))
                 } else {
                     bail!(
                         "hysteria2 '{}' unsupported obfs type '{}'",
@@ -499,7 +499,7 @@ impl Hysteria2Outbound {
                         let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
                             std_udp,
                             server_sa,
-                            self.salamander_psk.clone(),
+                            self.salamander_psk.as_deref().map(Vec::as_slice),
                         )?);
                         let hop_setup =
                             hop.map(|bounds| (Arc::downgrade(&sock), server_sa, bounds));
@@ -1393,8 +1393,8 @@ fn qpack_put_literal_field(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
-fn build_hy2_auth_request(auth: &str, rx_bps: u64, pad: &str) -> Vec<u8> {
-    let mut section = Vec::with_capacity(256);
+fn build_hy2_auth_request(auth: &str, rx_bps: u64, pad: &str) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut section = zeroize::Zeroizing::new(Vec::with_capacity(256));
     section.push(0);
     section.push(0);
     qpack_put_int(&mut section, 6, 0xc0, 20);
@@ -1407,7 +1407,7 @@ fn build_hy2_auth_request(auth: &str, rx_bps: u64, pad: &str) -> Vec<u8> {
     qpack_put_int(&mut section, 6, 0xc0, 4);
     qpack_put_literal_field(&mut section, "user-agent", "quic-go HTTP/3");
 
-    let mut frame = Vec::with_capacity(8 + section.len());
+    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(8 + section.len()));
     frame.push(0x01);
     put_varint(&mut frame, section.len() as u64);
     frame.extend_from_slice(&section);

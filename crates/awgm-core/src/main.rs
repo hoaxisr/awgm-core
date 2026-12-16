@@ -1146,6 +1146,107 @@ fn parse_ruleset_update_interval(raw: Option<&str>) -> std::time::Duration {
         .clamp(Duration::from_secs(300), Duration::from_secs(7 * 86_400))
 }
 
+fn validate_ruleset_cache_path(dst: &std::path::Path) -> Result<()> {
+    let Some(parent) = dst.parent() else {
+        anyhow::bail!(
+            "remote rule_set cache path '{}' has no parent",
+            dst.display()
+        );
+    };
+    let check_parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    for anc in check_parent.ancestors() {
+        if anc.as_os_str().is_empty() || anc.parent().is_none() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            let trusted = {
+                use std::os::unix::fs::MetadataExt;
+                meta.uid() == 0 && std::fs::metadata(anc).is_ok_and(|m| m.is_dir())
+            };
+            #[cfg(not(unix))]
+            let trusted = false;
+            if !trusted {
+                anyhow::bail!(
+                    "refusing symlinked ancestor '{}' for cache path '{}'",
+                    anc.display(),
+                    dst.display()
+                );
+            }
+        } else if !meta.file_type().is_dir() {
+            anyhow::bail!(
+                "ancestor '{}' is not a directory for cache path '{}'",
+                anc.display(),
+                dst.display()
+            );
+        }
+    }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst)
+        && (dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_file())
+    {
+        anyhow::bail!(
+            "refusing non-regular or symlinked cache destination '{}'",
+            dst.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_ruleset_cache_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    validate_ruleset_cache_path(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    // Re-validate every ancestor and destination after `create_dir_all` to close intermediate
+    // symlink creation races while preserving trusted root-owned system directory symlinks.
+    validate_ruleset_cache_path(path)?;
+    if !std::fs::metadata(parent)?.is_dir() {
+        anyhow::bail!("refusing non-directory cache parent '{}'", parent.display());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ruleset");
+    let mut rnd = [0u8; 8];
+    awgm_crypto::random_bytes(&mut rnd)?;
+    let tmp_name = format!(
+        ".{file_name}.{}.{:016x}.tmp",
+        std::process::id(),
+        u64::from_ne_bytes(rnd)
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp_path)?;
+    let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn spawn_remote_ruleset_updaters(
     cfg: &Config,
     outbounds: Arc<OutboundRegistry>,
@@ -1208,12 +1309,15 @@ fn spawn_remote_ruleset_updaters(
             };
             tokio::time::sleep(initial_delay).await;
             loop {
-                let ob = detour_tag
+                let ob_tag = detour_tag
                     .as_deref()
-                    .and_then(|t| outbounds_c.get(t))
-                    .or_else(|| outbounds_c.get("direct"))
-                    .or_else(|| outbounds_c.get(router_c.final_outbound()));
-                let Some(ob) = ob else {
+                    .filter(|t| outbounds_c.get(t).is_some())
+                    .or_else(|| outbounds_c.get("direct").map(|_| "direct"))
+                    .or_else(|| {
+                        let fin = router_c.final_outbound();
+                        outbounds_c.get(fin).map(|_| fin)
+                    });
+                let Some(ob_tag) = ob_tag else {
                     log::warn!(
                         "remote rule_set '{tag}': no outbound available for download; retrying later"
                     );
@@ -1223,13 +1327,14 @@ fn spawn_remote_ruleset_updaters(
                 let Ok(_dl_permit) = download_sem_c.acquire().await else {
                     break;
                 };
-                match awgm_outbound::fetch_http_bytes_via_outbound(
-                    ob,
-                    &url,
-                    MAX_REMOTE_RULESET_BYTES,
-                    Duration::from_secs(20),
-                )
-                .await
+                match outbounds_c
+                    .fetch_http_bytes(
+                        ob_tag,
+                        &url,
+                        MAX_REMOTE_RULESET_BYTES,
+                        Duration::from_secs(20),
+                    )
+                    .await
                 {
                     Ok(bytes) => {
                         let byte_len = bytes.len();
@@ -1245,21 +1350,9 @@ fn spawn_remote_ruleset_updaters(
                             )?;
                             if let Some(ref p) = cache_c {
                                 let path = std::path::Path::new(p);
-                                if let Some(parent) = path.parent()
-                                    && !parent.as_os_str().is_empty()
-                                {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                let tmp = format!("{p}.tmp");
-                                if let Err(e) = std::fs::write(&tmp, &bytes) {
-                                    let _ = std::fs::remove_file(&tmp);
+                                if let Err(e) = write_ruleset_cache_atomic(path, &bytes) {
                                     log::warn!(
-                                        "remote rule_set '{tag_c}' cache write '{tmp}' failed: {e}"
-                                    );
-                                } else if let Err(e) = std::fs::rename(&tmp, path) {
-                                    let _ = std::fs::remove_file(&tmp);
-                                    log::warn!(
-                                        "remote rule_set '{tag_c}' cache rename '{tmp}' -> '{p}' failed: {e}"
+                                        "remote rule_set '{tag_c}' cache write '{p}' failed: {e}"
                                     );
                                 }
                             }
@@ -1954,5 +2047,45 @@ mod tests {
         assert_eq!(build_profile_name_for(false, false, false, false), "lite");
         assert_eq!(build_profile_name_for(false, false, false, true), "custom");
         assert_eq!(build_profile_name_for(true, true, true, false), "custom");
+    }
+
+    #[test]
+    fn write_ruleset_cache_atomic_writes_safely_and_rejects_symlinks() {
+        let mut rnd = [0u8; 8];
+        awgm_crypto::random_bytes(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "awgm_ruleset_cache_test_{}_{:016x}",
+            std::process::id(),
+            u64::from_ne_bytes(rnd)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("geo.srs");
+        write_ruleset_cache_atomic(&dst, b"payload-v1").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&dst)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            // Pre-planted predictable `<path>.tmp` symlink must NOT be touched or followed.
+            let decoy = dir.join("decoy.txt");
+            std::fs::write(&decoy, b"untouched").unwrap();
+            let old_tmp = dir.join("geo.srs.tmp");
+            std::os::unix::fs::symlink(&decoy, &old_tmp).unwrap();
+            write_ruleset_cache_atomic(&dst, b"payload-v2").unwrap();
+            assert_eq!(std::fs::read(&dst).unwrap(), b"payload-v2");
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+
+            // Symlinked destination itself must be rejected.
+            let sym_dst = dir.join("sym.srs");
+            std::os::unix::fs::symlink(&decoy, &sym_dst).unwrap();
+            assert!(write_ruleset_cache_atomic(&sym_dst, b"evil").is_err());
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

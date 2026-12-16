@@ -1953,7 +1953,7 @@ impl VmessOutbound {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("vmess '{}' missing uuid", cfg.tag))?;
         let parsed_uuid = uuid::Uuid::parse_str(uuid_str)
-            .with_context(|| format!("vmess '{}' invalid uuid '{uuid_str}'", cfg.tag))?;
+            .with_context(|| format!("vmess '{}' invalid uuid", cfg.tag))?;
         if cfg.alter_id.unwrap_or(0) != 0 {
             bail!(
                 "vmess '{}' legacy alter_id != 0 is unsupported; configure AEAD (alter_id = 0)",

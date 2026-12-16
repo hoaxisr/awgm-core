@@ -935,11 +935,27 @@ enum HandshakePhase {
     Connected,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HandshakeKeyUpdate {
     pub suite: Tls13CipherSuite,
     pub client_secret: Zeroizing<Vec<u8>>,
     pub server_secret: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for HandshakeKeyUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeKeyUpdate")
+            .field("suite", &self.suite)
+            .field(
+                "client_secret",
+                &format_args!("<redacted:{}>", self.client_secret.len()),
+            )
+            .field(
+                "server_secret",
+                &format_args!("<redacted:{}>", self.server_secret.len()),
+            )
+            .finish()
+    }
 }
 
 /// Pure synchronous TLS 1.3 handshake engine driving BOTH TCP (`UtlsStream`) and QUIC (`UtlsQuicSession`)
@@ -3070,6 +3086,7 @@ pub async fn connect_utls<S: AsyncRead + AsyncWrite + Unpin>(
         write_buf: Vec::new(),
         write_pos: 0,
         pending_key_updates: 0,
+        rx_key_update_requested: false,
         consecutive_key_updates: 0,
         consecutive_empty_records: 0,
         consecutive_post_hs_msgs: 0,
@@ -3090,6 +3107,9 @@ const MAX_CONSECUTIVE_POST_HS_MSGS: u8 = 64;
 const MAX_CONSECUTIVE_POST_HS_RECORDS: u8 = 128;
 /// RFC 8446 §5.5: rotate AES-GCM write key proactively well before the 2^24.5-record confidentiality limit.
 const AES_GCM_KEY_UPDATE_SEQ: u64 = 1 << 23;
+/// RFC 8446 §5.5: hard cap on received AES-GCM records under a single key if the peer ignores KeyUpdate(1)
+/// (strictly below 2^24.5 ≈ 23.7M records).
+const AES_GCM_RX_HARD_LIMIT: u64 = 1 << 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteShutdownState {
@@ -3124,6 +3144,7 @@ pub struct UtlsStream<S> {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_key_updates: u8,
+    rx_key_update_requested: bool,
     consecutive_key_updates: u8,
     consecutive_empty_records: u8,
     consecutive_post_hs_msgs: u8,
@@ -3200,8 +3221,8 @@ impl<S> UtlsStream<S> {
         }
     }
 
-    fn enqueue_client_key_update(&mut self) -> io::Result<()> {
-        let ku = [0x18, 0x00, 0x00, 0x01, 0x00];
+    fn enqueue_client_key_update(&mut self, request_peer_update: bool) -> io::Result<()> {
+        let ku = [0x18, 0x00, 0x00, 0x01, u8::from(request_peer_update)];
         encrypt_tls13_record_into(
             &self.write_cipher,
             &self.write_iv,
@@ -3323,6 +3344,7 @@ impl<S> UtlsStream<S> {
                     self.read_cipher = new_cip;
                     self.read_iv = new_iv;
                     self.read_seq = 0;
+                    self.rx_key_update_requested = false;
                     self.server_app_secret = next_s;
 
                     if ku_req == 1
@@ -3340,7 +3362,7 @@ impl<S> UtlsStream<S> {
                             break;
                         }
                         self.pending_key_updates += 1;
-                        if let Err(e) = self.enqueue_client_key_update() {
+                        if let Err(e) = self.enqueue_client_key_update(false) {
                             loop_err = Some(e);
                             break;
                         }
@@ -3371,6 +3393,25 @@ impl<S> UtlsStream<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> UtlsStream<S> {
+    /// RFC 8446 §5.5: request peer key rotation once per AES-GCM RX epoch when `read_seq`
+    /// reaches `AES_GCM_KEY_UPDATE_SEQ`, flushing proactively so downlink-only streams don't stall.
+    fn maybe_request_rx_key_update(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if matches!(
+            self.suite,
+            Tls13CipherSuite::Aes128GcmSha256 | Tls13CipherSuite::Aes256GcmSha384
+        ) && self.read_seq >= AES_GCM_KEY_UPDATE_SEQ
+            && !self.rx_key_update_requested
+            && !self.write_fatal
+            && self.write_shutdown == WriteShutdownState::Open
+        {
+            self.enqueue_client_key_update(true)?;
+            self.rx_key_update_requested = true;
+            self.pending_key_updates = self.pending_key_updates.saturating_add(1);
+            self.try_flush_pending_key_update(cx);
+        }
+        Ok(())
+    }
+
     fn try_flush_pending_key_update(&mut self, cx: &mut TaskContext<'_>) {
         if self.write_fatal
             || self.write_shutdown != WriteShutdownState::Open
@@ -3531,6 +3572,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
 
                     match rtype {
                         0x17 => {
+                            if matches!(
+                                this.suite,
+                                Tls13CipherSuite::Aes128GcmSha256
+                                    | Tls13CipherSuite::Aes256GcmSha384
+                            ) && this.read_seq >= AES_GCM_RX_HARD_LIMIT
+                            {
+                                fail_or_defer!(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "TLS 1.3 AES-GCM receive record confidentiality limit exceeded without peer KeyUpdate",
+                                ));
+                            }
                             let body_slice =
                                 &mut this.raw_read_buf[rec_start + 5..rec_start + 5 + rlen];
                             let (inner, plain) = match decrypt_tls13_record_slice(
@@ -3586,6 +3638,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                     if reset_raw {
                                         this.reset_raw_read_if_empty();
                                     }
+                                    if let Err(e) = this.maybe_request_rx_key_update(cx) {
+                                        fail_or_defer!(e);
+                                    }
                                     // Batch-drain additional complete records already buffered
                                     // without blocking on another socket read.
                                     if buf.remaining() > 0 {
@@ -3624,6 +3679,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UtlsStream<S> {
                                         this.reset_raw_read_if_empty();
                                     }
                                     if let Err(e) = this.handle_post_handshake_msg(&hs_copy) {
+                                        fail_or_defer!(e);
+                                    }
+                                    if let Err(e) = this.maybe_request_rx_key_update(cx) {
                                         fail_or_defer!(e);
                                     }
                                     // Best-effort flush of any KeyUpdate(0) reply queued by
@@ -3853,7 +3911,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UtlsStream<S> {
             Tls13CipherSuite::Aes128GcmSha256 | Tls13CipherSuite::Aes256GcmSha384
         ) && this.write_seq >= AES_GCM_KEY_UPDATE_SEQ
         {
-            this.enqueue_client_key_update()?;
+            this.enqueue_client_key_update(false)?;
         }
         let n = buf.len().min(this.max_write_plaintext);
         encrypt_tls13_record_into(
@@ -4357,6 +4415,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -4441,6 +4500,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -4527,6 +4587,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -4650,6 +4711,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -5081,6 +5143,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -5243,6 +5306,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -5421,6 +5485,7 @@ mod tests {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_key_updates: 0,
+            rx_key_update_requested: false,
             consecutive_key_updates: 0,
             consecutive_empty_records: 0,
             consecutive_post_hs_msgs: 0,
@@ -5471,7 +5536,7 @@ mod tests {
         let mut cx = TaskContext::from_waker(&noop_waker);
 
         stream.pending_key_updates = 1;
-        stream.enqueue_client_key_update().unwrap();
+        stream.enqueue_client_key_update(false).unwrap();
         let w1 = Arc::new(FlagWake(AtomicBool::new(false)));
         stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w1)));
         write_eintr.store(1, Ordering::Release);
@@ -5494,7 +5559,7 @@ mod tests {
         assert!(stream.parked_key_update_reader.is_none());
         assert!(!stream.write_fatal);
 
-        stream.enqueue_client_key_update().unwrap();
+        stream.enqueue_client_key_update(false).unwrap();
         let w3 = Arc::new(FlagWake(AtomicBool::new(false)));
         stream.parked_key_update_reader = Some(Waker::from(Arc::clone(&w3)));
         write_eintr.store(1, Ordering::Release);
@@ -5560,5 +5625,116 @@ mod tests {
             "unexpected error: {err:#}"
         );
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_utls_handshake_key_update_debug_redacts_and_rx_limit_enforced() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hku = HandshakeKeyUpdate {
+            suite: Tls13CipherSuite::Aes128GcmSha256,
+            client_secret: Zeroizing::new(vec![0xaa; 32]),
+            server_secret: Zeroizing::new(vec![0xbb; 32]),
+        };
+        let dbg = format!("{hku:?}");
+        assert!(
+            dbg.contains("<redacted:32>"),
+            "expected redacted debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("170"),
+            "client_secret bytes leaked in Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("187"),
+            "server_secret bytes leaked in Debug: {dbg}"
+        );
+
+        let s_sec0 = vec![0x41u8; 32];
+        let c_sec0 = vec![0x52u8; 32];
+        let (s_cip0, s_iv0) =
+            derive_traffic_keys(Tls13CipherSuite::Aes128GcmSha256, &s_sec0).unwrap();
+        let (r_cip0, r_iv0) =
+            derive_traffic_keys(Tls13CipherSuite::Aes128GcmSha256, &s_sec0).unwrap();
+        let (w_cip0, w_iv0) =
+            derive_traffic_keys(Tls13CipherSuite::Aes128GcmSha256, &c_sec0).unwrap();
+        let (c_cip0, c_iv0) =
+            derive_traffic_keys(Tls13CipherSuite::Aes128GcmSha256, &c_sec0).unwrap();
+
+        let (cli, mut srv) = tokio::io::duplex(65_536);
+        let mut stream = UtlsStream {
+            inner: cli,
+            suite: Tls13CipherSuite::Aes128GcmSha256,
+            info: UtlsConnectionInfo {
+                cipher_suite: Tls13CipherSuite::Aes128GcmSha256,
+                key_exchange_group: GROUP_X25519,
+                alpn: Some(b"h2".to_vec()),
+                ech_accepted: false,
+                cert_count: 1,
+                peer_certificates: Vec::new(),
+                quic_transport_params: None,
+            },
+            max_write_plaintext: MAX_TLS_PLAINTEXT,
+            read_cipher: r_cip0,
+            read_iv: r_iv0,
+            read_seq: AES_GCM_KEY_UPDATE_SEQ - 1,
+            server_app_secret: Zeroizing::new(s_sec0.clone()),
+            write_cipher: w_cip0,
+            write_iv: w_iv0,
+            write_seq: 0,
+            client_app_secret: Zeroizing::new(c_sec0.clone()),
+            raw_read_buf: Vec::new(),
+            raw_read_pos: 0,
+            post_hs_buf: Vec::new(),
+            plain_read_buf: Vec::new(),
+            plain_read_pos: 0,
+            read_eof: false,
+            read_fatal: false,
+            pending_err: None,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            pending_key_updates: 0,
+            rx_key_update_requested: false,
+            consecutive_key_updates: 0,
+            consecutive_empty_records: 0,
+            consecutive_post_hs_msgs: 0,
+            consecutive_post_hs_records: 0,
+            write_fatal: false,
+            write_shutdown: WriteShutdownState::Open,
+            pending_key_update_flush: false,
+            parked_writer: None,
+            parked_key_update_reader: None,
+        };
+
+        let mut s_seq = AES_GCM_KEY_UPDATE_SEQ - 1;
+        let mut wire = Vec::new();
+        encrypt_tls13_record_into(&s_cip0, &s_iv0, &mut s_seq, 0x17, b"rx", &mut wire).unwrap();
+        srv.write_all(&wire).await.unwrap();
+        let mut out = [0u8; 16];
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"rx");
+        assert!(stream.rx_key_update_requested);
+
+        // Verify client emitted KeyUpdate(update_requested=1).
+        let mut hdr = [0u8; 5];
+        srv.read_exact(&mut hdr).await.unwrap();
+        let rlen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; rlen];
+        srv.read_exact(&mut body).await.unwrap();
+        let mut c_seq = 0u64;
+        let (inner_t, plain) =
+            decrypt_tls13_record_slice(&c_cip0, &c_iv0, &mut c_seq, &hdr, &mut body).unwrap();
+        assert_eq!(inner_t, 0x16);
+        assert_eq!(plain, &[0x18, 0x00, 0x00, 0x01, 0x01]);
+
+        // Peer ignores KeyUpdate(1) and reaches AES_GCM_RX_HARD_LIMIT -> fail closed.
+        stream.read_seq = AES_GCM_RX_HARD_LIMIT;
+        let mut s_seq_over = AES_GCM_RX_HARD_LIMIT;
+        let mut over = Vec::new();
+        encrypt_tls13_record_into(&s_cip0, &s_iv0, &mut s_seq_over, 0x17, b"no", &mut over)
+            .unwrap();
+        srv.write_all(&over).await.unwrap();
+        let err = stream.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -4140,6 +4140,20 @@ impl TgWebProxyServer {
             return Ok(());
         };
         let mut s = reader.into_inner();
+        if !is_safe_loopback_admin_request(&req.headers) {
+            let _ = write_http_response(
+                &mut s,
+                403,
+                "Forbidden",
+                "text/plain; charset=utf-8",
+                &[],
+                b"forbidden\n",
+                false,
+                &shutdown,
+            )
+            .await;
+            return Ok(());
+        }
         if req.method != "GET" {
             let _ = write_http_response(
                 &mut s,
@@ -6150,6 +6164,69 @@ async fn read_http_req_head<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<P
         content_len: content_len.unwrap_or(0),
         chunked,
     })
+}
+
+fn is_loopback_admin_host(raw: &str) -> bool {
+    let h = raw.trim();
+    if h.is_empty() || h.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                return false;
+            }
+        }
+        return inner.parse::<Ipv6Addr>().is_ok_and(|v6| {
+            v6.to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback())
+        });
+    }
+    let host_only = if let Some((host, port)) = h.rsplit_once(':') {
+        if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+            return false;
+        }
+        host
+    } else {
+        h
+    };
+    if host_only
+        .strip_suffix('.')
+        .unwrap_or(host_only)
+        .eq_ignore_ascii_case("localhost")
+    {
+        return true;
+    }
+    host_only
+        .parse::<Ipv4Addr>()
+        .is_ok_and(|v4| v4.is_loopback())
+}
+
+fn is_safe_loopback_admin_request(headers: &[(String, String)]) -> bool {
+    let mut host_count = 0usize;
+    let mut host_ok = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("origin") {
+            return false;
+        }
+        if k.eq_ignore_ascii_case("sec-fetch-site") {
+            let s = v.trim();
+            if !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("same-origin") {
+                return false;
+            }
+        }
+        if k.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            host_ok = is_loopback_admin_host(v);
+        }
+    }
+    host_count == 1 && host_ok
 }
 
 enum BodyReadError {
@@ -9788,5 +9865,58 @@ mod tests {
             assert_eq!(got, exp);
         }
         writer.await.unwrap();
+    }
+
+    #[test]
+    fn tg_web_admin_rejects_dns_rebinding_and_cross_origin_headers() {
+        assert!(is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "127.0.0.1:9100".into()
+        )]));
+        assert!(is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "[::1]:9100".into()
+        )]));
+        assert!(is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "[::ffff:127.0.0.1]:9100".into()
+        )]));
+        assert!(is_safe_loopback_admin_request(&[
+            ("Host".into(), "localhost.:9100".into()),
+            ("Sec-Fetch-Site".into(), "same-origin".into()),
+        ]));
+        assert!(!is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "[localhost]:9100".into()
+        )]));
+        assert!(!is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "[127.0.0.1]:9100".into()
+        )]));
+        assert!(!is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "127.0.0.1:0".into()
+        )]));
+        assert!(!is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "127.0.0.1:99999".into()
+        )]));
+        assert!(!is_safe_loopback_admin_request(&[]));
+        assert!(!is_safe_loopback_admin_request(&[(
+            "Host".into(),
+            "evil.example:9100".into()
+        )]));
+        assert!(!is_safe_loopback_admin_request(&[
+            ("Host".into(), "127.0.0.1".into()),
+            ("Origin".into(), "https://evil.example".into()),
+        ]));
+        assert!(!is_safe_loopback_admin_request(&[
+            ("Host".into(), "127.0.0.1".into()),
+            ("Sec-Fetch-Site".into(), "cross-site".into()),
+        ]));
+        assert!(!is_safe_loopback_admin_request(&[
+            ("Host".into(), "127.0.0.1".into()),
+            ("Host".into(), "127.0.0.1".into()),
+        ]));
     }
 }

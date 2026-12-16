@@ -35,7 +35,8 @@ async fn api_keeps_serving_after_running_out_of_descriptors() {
     ));
     let api = ClashApiConfig {
         external_controller: Some(format!("127.0.0.1:{port}")),
-        ..Default::default()
+        secret: None,
+        default_mode: None,
     };
     let server = ClashApiServer::from_config(&api, state).unwrap().unwrap();
     let serving = tokio::spawn(server.run());
